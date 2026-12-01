@@ -1,0 +1,218 @@
+#include "http_client.hpp"
+
+#include <curl/curl.h>
+#include <mutex>
+
+namespace tenso {
+
+namespace {
+
+std::once_flag g_curl_init_flag;
+
+size_t write_string_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
+    auto* out = static_cast<std::string*>(userdata);
+    size_t total = size * nmemb;
+    out->append(ptr, total);
+    return total;
+}
+
+struct SseContext {
+    std::string buffer;
+    std::string raw_body;
+    std::function<void(const std::string&)> on_data;
+    std::function<bool()> should_cancel;
+    long status = 0;
+    CURL* curl = nullptr;
+};
+
+size_t write_sse_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
+    auto* ctx = static_cast<SseContext*>(userdata);
+    if (ctx->should_cancel && ctx->should_cancel()) {
+        return 0; // abort transfer
+    }
+    if (ctx->status == 0 && ctx->curl) {
+        curl_easy_getinfo(ctx->curl, CURLINFO_RESPONSE_CODE, &ctx->status);
+    }
+    size_t total = size * nmemb;
+    if (ctx->status >= 400) {
+        ctx->raw_body.append(ptr, total);
+        return total;
+    }
+
+    ctx->buffer.append(ptr, total);
+    size_t pos = 0;
+    while (true) {
+        size_t nl = ctx->buffer.find('\n', pos);
+        if (nl == std::string::npos) {
+            break;
+        }
+        std::string line = ctx->buffer.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        pos = nl + 1;
+
+        if (line.rfind("data:", 0) == 0) {
+            std::string payload = line.substr(5);
+            if (!payload.empty() && payload.front() == ' ') {
+                payload.erase(0, 1);
+            }
+            if (ctx->on_data) {
+                ctx->on_data(payload);
+            }
+        }
+    }
+    if (pos > 0) {
+        ctx->buffer.erase(0, pos);
+    }
+    return total;
+}
+
+int xfer_info_cb(void* clientp, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+    const auto* should_cancel = static_cast<const std::function<bool()>*>(clientp);
+    if (should_cancel && *should_cancel && (*should_cancel)()) {
+        return 1; // abort
+    }
+    return 0;
+}
+
+} // namespace
+
+HttpClient::HttpClient() {
+    std::call_once(g_curl_init_flag, []() {
+        curl_global_init(CURL_GLOBAL_DEFAULT);
+    });
+}
+
+HttpClient::~HttpClient() = default;
+
+HttpResponse HttpClient::get(const std::string& url, long timeout_ms) {
+    HttpResponse resp;
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        resp.error = "Failed to initialize CURL";
+        return resp;
+    }
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_string_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp.body);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, timeout_ms);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 3000L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+
+    CURLcode res = curl_easy_perform(curl);
+    if (res != CURLE_OK) {
+        resp.error = curl_easy_strerror(res);
+    } else {
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &resp.status);
+    }
+    curl_easy_cleanup(curl);
+    return resp;
+}
+
+HttpResponse HttpClient::post_json(
+    const std::string& url,
+    const std::string& json_body,
+    long timeout_ms,
+    const std::function<bool()>& should_cancel
+) {
+    HttpResponse resp;
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        resp.error = "Failed to initialize CURL";
+        return resp;
+    }
+
+    struct curl_slist* headers = nullptr;
+    headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = curl_slist_append(headers, "Accept: application/json");
+
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, json_body.c_str());
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(json_body.size()));
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_string_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp.body);
+    if (should_cancel) {
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, xfer_info_cb);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &should_cancel);
+    }
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, timeout_ms);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 3000L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+
+    CURLcode res = curl_easy_perform(curl);
+    if (res != CURLE_OK) {
+        if ((res == CURLE_ABORTED_BY_CALLBACK || res == CURLE_WRITE_ERROR) &&
+            should_cancel && should_cancel()) {
+            resp.error = "Cancelled";
+        } else {
+            resp.error = curl_easy_strerror(res);
+        }
+    } else {
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &resp.status);
+    }
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+    return resp;
+}
+
+HttpResponse HttpClient::post_sse(
+    const std::string& url,
+    const std::string& json_body,
+    const std::function<void(const std::string& data)>& on_data,
+    const std::function<bool()>& should_cancel,
+    long timeout_ms
+) {
+    HttpResponse resp;
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        resp.error = "Failed to initialize CURL";
+        return resp;
+    }
+
+    SseContext ctx;
+    ctx.on_data = on_data;
+    ctx.should_cancel = should_cancel;
+    ctx.curl = curl;
+
+    struct curl_slist* headers = nullptr;
+    headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = curl_slist_append(headers, "Accept: text/event-stream");
+
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, json_body.c_str());
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(json_body.size()));
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_sse_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, xfer_info_cb);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &ctx.should_cancel);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 5000L);
+    if (timeout_ms > 0) {
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, timeout_ms);
+    }
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+
+    CURLcode res = curl_easy_perform(curl);
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &resp.status);
+    resp.body = std::move(ctx.raw_body);
+    if (res != CURLE_OK) {
+        if (res == CURLE_ABORTED_BY_CALLBACK || res == CURLE_WRITE_ERROR) {
+            if (should_cancel && should_cancel()) {
+                resp.error = "Cancelled";
+            } else {
+                resp.error = curl_easy_strerror(res);
+            }
+        } else {
+            resp.error = curl_easy_strerror(res);
+        }
+    }
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+    return resp;
+}
+
+} // namespace tenso

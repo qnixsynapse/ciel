@@ -1,0 +1,1028 @@
+#include "agent.hpp"
+
+#include <algorithm>
+#include <sstream>
+
+namespace tenso {
+
+using json = nlohmann::json;
+
+namespace {
+
+std::string format_context_bar(int used, int max_tok) {
+    int pct = max_tok > 0 ? std::clamp(used * 100 / max_tok, 0, 100) : 0;
+    const int width = 10;
+    int filled = (pct * width + 5) / 100;
+    std::string bar = "[";
+    for (int i = 0; i < width; ++i) {
+        bar += (i < filled) ? "█" : "░";
+    }
+    bar += "] " + std::to_string(pct) + "% (" + std::to_string(used) + "/" + std::to_string(max_tok) + " tokens)";
+    return bar;
+}
+
+int parse_ctx_from_args(const json& args) {
+    if (!args.is_array()) return 0;
+    for (size_t i = 0; i + 1 < args.size(); ++i) {
+        if (!args[i].is_string() || !args[i + 1].is_string()) continue;
+        std::string flag = args[i].get<std::string>();
+        if (flag == "--ctx-size" || flag == "--fit-ctx") {
+            try {
+                int v = std::stoi(args[i + 1].get<std::string>());
+                if (v > 0) return v;
+            } catch (...) {}
+        }
+    }
+    return 0;
+}
+
+bool is_embedding_model(const json& model_obj) {
+    std::string id = model_obj.value("id", "");
+    std::string lower = id;
+    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+    if (lower.find("embed") != std::string::npos || lower.find("sentence-transformer") != std::string::npos) {
+        return true;
+    }
+    if (model_obj.contains("status") && model_obj["status"].contains("args") && model_obj["status"]["args"].is_array()) {
+        for (const auto& a : model_obj["status"]["args"]) {
+            if (a.is_string() && a.get<std::string>() == "--embeddings") {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+Agent::Agent(Config config, AgentCallbacks callbacks)
+    : config_(std::move(config)),
+      callbacks_(std::move(callbacks)),
+      memory_(config_.memory_url),
+      shell_(config_.venv_dir) {
+    while (!config_.llama_url.empty() && config_.llama_url.back() == '/') {
+        config_.llama_url.pop_back();
+    }
+}
+
+json Agent::build_tool_schema() {
+    return json::array({
+        {
+            {"type", "function"},
+            {"function", {
+                {"name", "python_shell"},
+                {"description",
+                    "Execute Python code in a stateful, isolated Python shell (virtual environment). "
+                    "Variables, functions, and imports persist across calls. "
+                    "You can install or manage any Python packages in this isolated environment "
+                    "(for example using `subprocess.run([sys.executable, '-m', 'pip', 'install', '<pkg>'])`). "
+                    "Always provide a concise task_description."},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"command", {
+                            {"type", "string"},
+                            {"description", "Python code to execute in the Python shell."}
+                        }},
+                        {"task_description", {
+                            {"type", "string"},
+                            {"description", "Short human-readable summary of what this Python code does."}
+                        }}
+                    }},
+                    {"required", json::array({"command", "task_description"})}
+                }}
+            }}
+        }
+    });
+}
+
+json Agent::build_tool_message(
+    const std::string& tool_call_id,
+    const std::string& text_output,
+    const std::vector<std::string>& images
+) {
+    if (images.empty()) {
+        return {
+            {"role", "tool"},
+            {"tool_call_id", tool_call_id},
+            {"content", text_output}
+        };
+    }
+    json parts = json::array();
+    parts.push_back({{"type", "text"}, {"text", text_output}});
+    for (const auto& img_url : images) {
+        parts.push_back({
+            {"type", "image_url"},
+            {"image_url", {{"url", img_url}}}
+        });
+    }
+    return {
+        {"role", "tool"},
+        {"tool_call_id", tool_call_id},
+        {"content", std::move(parts)}
+    };
+}
+
+std::vector<json> Agent::build_summarize_messages(const std::vector<json>& prefix_history) {
+    std::vector<json> out = prefix_history;
+    out.push_back({
+        {"role", "user"},
+        {"content",
+            "Context compaction is occurring. Write a concise, high-density self-summary addressed to your future self "
+            "so you can continue seamlessly after your prior messages are cleared. Include: the user's goal, key facts "
+            "and code/file details discovered, packages installed in the venv, actions already completed, and exact next "
+            "steps if any. Output plain text only and do not call any tools."}
+    });
+    return out;
+}
+
+std::string Agent::extract_partial_json_string(const std::string& partial_json, const std::string& key) {
+    std::string pattern = "\"" + key + "\"";
+    size_t pos = partial_json.find(pattern);
+    if (pos == std::string::npos) return "";
+    pos += pattern.size();
+    while (pos < partial_json.size() && (partial_json[pos] == ' ' || partial_json[pos] == '\t' ||
+           partial_json[pos] == '\n' || partial_json[pos] == '\r')) {
+        ++pos;
+    }
+    if (pos >= partial_json.size() || partial_json[pos] != ':') return "";
+    ++pos;
+    while (pos < partial_json.size() && (partial_json[pos] == ' ' || partial_json[pos] == '\t' ||
+           partial_json[pos] == '\n' || partial_json[pos] == '\r')) {
+        ++pos;
+    }
+    if (pos >= partial_json.size() || partial_json[pos] != '"') return "";
+    ++pos;
+
+    std::string out;
+    while (pos < partial_json.size()) {
+        char c = partial_json[pos++];
+        if (c == '"') {
+            break;
+        }
+        if (c == '\\') {
+            if (pos >= partial_json.size()) break;
+            char esc = partial_json[pos++];
+            switch (esc) {
+                case '"': out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/': out.push_back('/'); break;
+                case 'b': out.push_back('\b'); break;
+                case 'f': out.push_back('\f'); break;
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                default: out.push_back(esc); break;
+            }
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+void Agent::initialize() {
+    std::string shell_err = shell_.initialize();
+    if (!shell_err.empty() && callbacks_.on_error) {
+        callbacks_.on_error("Python venv init failed: " + shell_err);
+    }
+
+    detect_model_and_context();
+    mem_status_ = memory_.get_status();
+    if (mem_status_.reachable) {
+        memory_markdown_ = memory_.read_memory();
+        memory_topics_ = memory_.list_topics();
+    }
+    refresh_system_prompt();
+
+    if (callbacks_.on_stats_updated) {
+        callbacks_.on_stats_updated();
+    }
+}
+
+void Agent::detect_model_and_context() {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (!config_.model.empty()) {
+        active_model_ = config_.model;
+    }
+    if (config_.context_length > 0) {
+        max_tokens_ = config_.context_length;
+    }
+
+    auto resp = http_.get(config_.llama_url + "/v1/models", 3000);
+    if (!resp.ok()) {
+        return;
+    }
+    try {
+        auto j = json::parse(resp.body);
+        if (!j.contains("data") || !j["data"].is_array()) return;
+
+        std::string first_text_model;
+        std::string loaded_model;
+        json selected_obj;
+
+        for (const auto& m : j["data"]) {
+            if (is_embedding_model(m)) continue;
+            std::string id = m.value("id", "");
+            if (id.empty()) continue;
+
+            if (!active_model_.empty() && id == active_model_) {
+                selected_obj = m;
+                break;
+            }
+            if (first_text_model.empty()) {
+                first_text_model = id;
+                if (selected_obj.is_null()) selected_obj = m;
+            }
+            if (m.contains("status") && m["status"].value("value", "") == "loaded") {
+                loaded_model = id;
+                selected_obj = m;
+                if (active_model_.empty()) break;
+            }
+        }
+
+        if (active_model_.empty()) {
+            active_model_ = !loaded_model.empty() ? loaded_model : first_text_model;
+        }
+        if (config_.context_length <= 0 && !selected_obj.is_null()) {
+            int arg_ctx = 0;
+            if (selected_obj.contains("status") && selected_obj["status"].contains("args")) {
+                arg_ctx = parse_ctx_from_args(selected_obj["status"]["args"]);
+            }
+            if (arg_ctx > 0) {
+                max_tokens_ = arg_ctx;
+            } else if (selected_obj.contains("context_length") && selected_obj["context_length"].is_number_integer()) {
+                int cl = selected_obj["context_length"].get<int>();
+                if (cl > 0) max_tokens_ = cl;
+            }
+        }
+    } catch (...) {}
+}
+
+void Agent::refresh_system_prompt() {
+    std::ostringstream sys;
+    sys << "You are a capable local AI assistant running inside tensoharness.\n"
+        << "You have ONE tool: `python_shell` (parameters: `command`, `task_description`).\n"
+        << "This tool is a stateful Python shell running in an isolated Python virtual environment ("
+        << shell_.venv_dir() << ").\n"
+        << "Use python subprocess to call bash or install python pip packages in your environment.\n"
+        << "Jupyter-style image output is supported: `display_image(path_or_bytes_or_pil)`, objects with `_repr_png_()`/`_repr_jpeg_()`, and `matplotlib.pyplot.show()` attach images directly to the tool response.\n"
+        << "Use `python_shell` whenever you need to inspect files, run computations, fetch data, or take actions. "
+        << "Keep responses concise and accurate.\n";
+
+    if (mem_status_.reachable) {
+        sys << "\n--- Long-Term Memory (llama-memory-server at " << config_.memory_url << ") ---\n"
+            << "You have persistent long-term memory backed by llama-memory-server. Use `python_shell` (e.g. `urllib.request`) "
+            << "to proactively store and manage memories whenever you learn enduring user preferences, project facts, "
+            << "architectural decisions, or when the user asks you to remember/update/consolidate something:\n"
+            << "- Record episodic note: POST " << config_.memory_url << "/api/record "
+            << "with JSON {\"content\": \"...\", \"category\": \"fact|preference|project\", \"importance\": \"low|normal|high\"}\n"
+            << "- Read/search or call memory tools: POST " << config_.memory_url << "/api/tool/execute "
+            << "with JSON {\"name\": \"memory_read|memory_record|memory_update_topic|memory_dream\", \"arguments\": {...}}\n"
+            << "- Update topic wiki: POST " << config_.memory_url << "/api/topics/<topic> "
+            << "with JSON {\"content\": \"...\", \"mode\": \"append|replace\"}\n"
+            << "- Update working memory.md: POST " << config_.memory_url << "/api/memory with JSON {\"content\": \"...\"}\n"
+            << "- Consolidate (dream): POST " << config_.memory_url << "/api/dream with JSON {\"force\": true}\n";
+        if (!memory_topics_.empty()) {
+            sys << "Available topic wikis: ";
+            for (size_t i = 0; i < memory_topics_.size(); ++i) {
+                if (i > 0) sys << ", ";
+                sys << memory_topics_[i];
+            }
+            sys << "\n";
+        }
+    }
+
+    if (!memory_markdown_.empty()) {
+        sys << "\n--- MEMORY.md (from llama-memory-server) ---\n"
+            << memory_markdown_ << "\n";
+    }
+
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    base_system_prompt_ = sys.str();
+    json sys_msg = {{"role", "system"}, {"content", base_system_prompt_}};
+    if (messages_.empty()) {
+        messages_.push_back(std::move(sys_msg));
+    } else {
+        messages_[0] = std::move(sys_msg);
+    }
+    used_tokens_ = estimate_tokens(messages_);
+}
+
+int Agent::estimate_tokens(const std::vector<json>& msgs) {
+    size_t chars = 0;
+    size_t image_tokens = 0;
+    for (const auto& m : msgs) {
+        if (m.contains("content") && m["content"].is_array()) {
+            for (const auto& part : m["content"]) {
+                if (part.is_object() && part.value("type", "") == "image_url") {
+                    image_tokens += 1024;
+                } else {
+                    chars += part.dump().size();
+                }
+            }
+            chars += 48; // role + metadata overhead
+        } else {
+            chars += m.dump().size();
+        }
+    }
+    return static_cast<int>(chars / 3 + image_tokens) + static_cast<int>(msgs.size() * 8);
+}
+
+void Agent::reset_conversation() {
+    clear_steering();
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (messages_.size() > 1) {
+            messages_.erase(messages_.begin() + 1, messages_.end());
+        }
+        used_tokens_ = estimate_tokens(messages_);
+    }
+    if (callbacks_.on_stats_updated) {
+        callbacks_.on_stats_updated();
+    }
+}
+
+void Agent::enqueue_steering(const std::string& message) {
+    if (message.empty()) return;
+    std::lock_guard<std::mutex> lock(steering_mutex_);
+    steering_queue_.push_back(message);
+}
+
+bool Agent::has_pending_steering() const {
+    std::lock_guard<std::mutex> lock(steering_mutex_);
+    return !steering_queue_.empty();
+}
+
+std::string Agent::drain_steering_combined() {
+    std::vector<std::string> items;
+    {
+        std::lock_guard<std::mutex> lock(steering_mutex_);
+        if (steering_queue_.empty()) return {};
+        items.swap(steering_queue_);
+    }
+    std::string combined;
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) combined += "\n\n";
+        combined += items[i];
+    }
+    return combined;
+}
+
+void Agent::clear_steering() {
+    std::lock_guard<std::mutex> lock(steering_mutex_);
+    steering_queue_.clear();
+}
+
+std::string Agent::active_model() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return active_model_;
+}
+
+void Agent::set_model(const std::string& model) {
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        config_.model = model;
+        active_model_ = model;
+    }
+    detect_model_and_context();
+    if (callbacks_.on_stats_updated) {
+        callbacks_.on_stats_updated();
+    }
+}
+
+std::vector<std::string> Agent::available_models() {
+    std::vector<std::string> models;
+    auto resp = http_.get(config_.llama_url + "/v1/models", 3000);
+    if (!resp.ok()) return models;
+    try {
+        auto j = json::parse(resp.body);
+        if (j.contains("data") && j["data"].is_array()) {
+            for (const auto& m : j["data"]) {
+                if (is_embedding_model(m)) continue;
+                std::string id = m.value("id", "");
+                if (!id.empty()) models.push_back(id);
+            }
+        }
+    } catch (...) {}
+    return models;
+}
+
+ContextStats Agent::context_stats() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return ContextStats{used_tokens_, max_tokens_, cache_tokens_, predicted_tps_};
+}
+
+MemoryStatus Agent::memory_status() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return mem_status_;
+}
+
+std::string Agent::trigger_dream() {
+    std::string res = memory_.trigger_dream(true);
+    mem_status_ = memory_.get_status();
+    if (mem_status_.reachable) {
+        memory_markdown_ = memory_.read_memory();
+        // Only update system prompt if conversation hasn't started yet to preserve KV cache prefix
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (messages_.size() <= 1) {
+            // refresh outside lock
+        }
+    }
+    if (callbacks_.on_stats_updated) {
+        callbacks_.on_stats_updated();
+    }
+    return res;
+}
+
+void Agent::run_user_turn(const std::string& user_input) {
+    struct BusyGuard {
+        std::atomic<bool>& flag;
+        explicit BusyGuard(std::atomic<bool>& f) : flag(f) { flag.store(true); }
+        ~BusyGuard() { flag.store(false); }
+    } busy_guard(is_busy_);
+
+    clear_cancel();
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        messages_.push_back({{"role", "user"}, {"content", user_input}});
+        used_tokens_ = std::max(used_tokens_, estimate_tokens(messages_));
+    }
+    if (callbacks_.on_stats_updated) {
+        callbacks_.on_stats_updated();
+    }
+
+    const json tools = build_tool_schema();
+
+    for (int iter = 0; iter < config_.max_tool_iterations; ++iter) {
+        if (is_cancelled()) break;
+
+        json req;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            req = {
+                {"messages", messages_},
+                {"tools", tools},
+                {"stream", true},
+                {"return_progress", true},
+                {"stream_options", {{"include_usage", true}}}
+            };
+            if (!active_model_.empty()) {
+                req["model"] = active_model_;
+            }
+        }
+
+        std::string assistant_text;
+        std::string reasoning_text;
+        std::string reasoning_key;
+        bool prose_started = false;
+        bool reasoning_active = false;
+
+        struct ToolCallAcc {
+            std::string id;
+            std::string name;
+            std::string arguments;
+            bool started = false;
+        };
+        std::vector<ToolCallAcc> tool_calls;
+        int last_prompt_tokens = 0;
+        int last_completion_tokens = 0;
+
+        auto resp = http_.post_sse(
+            config_.llama_url + "/v1/chat/completions",
+            req.dump(),
+            [&](const std::string& data) {
+                if (data == "[DONE]") return;
+                try {
+                    auto chunk = json::parse(data);
+                    if (chunk.contains("prompt_progress") && chunk["prompt_progress"].is_object()) {
+                        const auto& pp = chunk["prompt_progress"];
+                        int total = pp.value("total", 0);
+                        int cache = pp.value("cache", 0);
+                        int processed = pp.value("processed", 0);
+                        {
+                            std::lock_guard<std::mutex> lock(state_mutex_);
+                            if (cache > 0) cache_tokens_ = cache;
+                        }
+                        if (total > 0 && callbacks_.on_prompt_progress) {
+                            callbacks_.on_prompt_progress(processed, total, cache);
+                        }
+                    }
+                    if (chunk.contains("timings") && chunk["timings"].is_object()) {
+                        const auto& tm = chunk["timings"];
+                        std::lock_guard<std::mutex> lock(state_mutex_);
+                        if (tm.contains("cache_n") && tm["cache_n"].is_number_integer()) {
+                            cache_tokens_ = tm["cache_n"].get<int>();
+                        }
+                        if (tm.contains("predicted_per_second") && tm["predicted_per_second"].is_number()) {
+                            predicted_tps_ = tm["predicted_per_second"].get<double>();
+                        }
+                    }
+                    if (chunk.contains("usage") && chunk["usage"].is_object()) {
+                        const auto& u = chunk["usage"];
+                        if (u.contains("prompt_tokens") && u["prompt_tokens"].is_number_integer()) {
+                            last_prompt_tokens = u["prompt_tokens"].get<int>();
+                        }
+                        if (u.contains("completion_tokens") && u["completion_tokens"].is_number_integer()) {
+                            last_completion_tokens = u["completion_tokens"].get<int>();
+                        }
+                    }
+                    if (!chunk.contains("choices") || !chunk["choices"].is_array() || chunk["choices"].empty()) {
+                        return;
+                    }
+                    const auto& delta = chunk["choices"][0]["delta"];
+                    for (const char* rk : {"reasoning_content", "reasoning"}) {
+                        if (delta.contains(rk) && delta[rk].is_string()) {
+                            std::string rtok = delta[rk].get<std::string>();
+                            if (!rtok.empty()) {
+                                if (reasoning_key.empty()) reasoning_key = rk;
+                                reasoning_text += rtok;
+                                reasoning_active = true;
+                                if (callbacks_.on_reasoning_delta) callbacks_.on_reasoning_delta(rtok);
+                            }
+                        }
+                    }
+                    if (delta.contains("content") && delta["content"].is_string()) {
+                        std::string tok = delta["content"].get<std::string>();
+                        if (!tok.empty()) {
+                            if (reasoning_active) {
+                                reasoning_active = false;
+                                if (callbacks_.on_reasoning_clear) callbacks_.on_reasoning_clear();
+                            }
+                            if (!prose_started) {
+                                prose_started = true;
+                                if (callbacks_.on_prose_start) callbacks_.on_prose_start();
+                            }
+                            assistant_text += tok;
+                            if (callbacks_.on_prose_delta) callbacks_.on_prose_delta(tok);
+                        }
+                    }
+                    if (delta.contains("tool_calls") && delta["tool_calls"].is_array()) {
+                        if (reasoning_active) {
+                            reasoning_active = false;
+                            if (callbacks_.on_reasoning_clear) callbacks_.on_reasoning_clear();
+                        }
+                        for (const auto& tc : delta["tool_calls"]) {
+                            size_t idx = tc.value("index", 0);
+                            if (idx >= tool_calls.size()) {
+                                tool_calls.resize(idx + 1);
+                            }
+                            if (tc.contains("id") && tc["id"].is_string()) {
+                                tool_calls[idx].id = tc["id"].get<std::string>();
+                            }
+                            if (tc.contains("function") && tc["function"].is_object()) {
+                                const auto& fn = tc["function"];
+                                if (fn.contains("name") && fn["name"].is_string()) {
+                                    tool_calls[idx].name += fn["name"].get<std::string>();
+                                }
+                                if (fn.contains("arguments") && fn["arguments"].is_string()) {
+                                    tool_calls[idx].arguments += fn["arguments"].get<std::string>();
+                                }
+                            }
+                            std::string p_desc = extract_partial_json_string(tool_calls[idx].arguments, "task_description");
+                            std::string p_cmd = extract_partial_json_string(tool_calls[idx].arguments, "command");
+                            if (!tool_calls[idx].started) {
+                                tool_calls[idx].started = true;
+                                if (callbacks_.on_tool_start) {
+                                    callbacks_.on_tool_start(idx, p_desc.empty() ? "Preparing Python call..." : p_desc, p_cmd);
+                                }
+                            } else if (callbacks_.on_tool_update && (!p_desc.empty() || !p_cmd.empty())) {
+                                callbacks_.on_tool_update(idx, p_desc.empty() ? "Preparing Python call..." : p_desc, p_cmd);
+                            }
+                        }
+                    }
+                } catch (...) {}
+            },
+            [this]() { return is_cancelled(); }
+        );
+
+        if (reasoning_active && callbacks_.on_reasoning_clear) {
+            callbacks_.on_reasoning_clear();
+        }
+        if (prose_started && callbacks_.on_prose_end) {
+            callbacks_.on_prose_end();
+        }
+
+        if (!resp.ok()) {
+            for (size_t idx = 0; idx < tool_calls.size(); ++idx) {
+                if (tool_calls[idx].started && callbacks_.on_tool_end) {
+                    callbacks_.on_tool_end(idx, false);
+                }
+            }
+            if (is_cancelled()) {
+                if (callbacks_.on_notice) callbacks_.on_notice("Generation cancelled.");
+                break;
+            }
+            // Recover automatically from exceed_context_size_error by compacting/trimming & retrying
+            bool is_ctx_err = (resp.status == 400 && resp.body.find("exceed_context_size_error") != std::string::npos);
+            if (is_ctx_err) {
+                int server_ctx = 0;
+                try {
+                    auto ej = json::parse(resp.body);
+                    if (ej.contains("error") && ej["error"].contains("n_ctx") && ej["error"]["n_ctx"].is_number_integer()) {
+                        server_ctx = ej["error"]["n_ctx"].get<int>();
+                    }
+                } catch (...) {}
+
+                if (callbacks_.on_compact_start) {
+                    callbacks_.on_compact_start("error limit");
+                }
+                int prev_used = 0;
+                int new_used = 0;
+                int max_tok = 0;
+                {
+                    std::lock_guard<std::mutex> lock(state_mutex_);
+                    prev_used = used_tokens_;
+                    if (server_ctx > 0) {
+                        max_tokens_ = server_ctx;
+                    }
+                    // Trim oldest non-system messages until under 65% of max_tokens_
+                    while (messages_.size() > 2 && estimate_tokens(messages_) > static_cast<int>(max_tokens_ * 0.65)) {
+                        messages_.erase(messages_.begin() + 1);
+                    }
+                    // If still too large (e.g. single huge tool output), truncate non-system message contents
+                    if (estimate_tokens(messages_) > static_cast<int>(max_tokens_ * 0.65)) {
+                        for (size_t i = 1; i < messages_.size(); ++i) {
+                            if (messages_[i].contains("content") && messages_[i]["content"].is_string()) {
+                                std::string c = messages_[i]["content"].get<std::string>();
+                                if (c.size() > 2000) {
+                                    messages_[i]["content"] = c.substr(0, 1000) + "\n... [truncated] ...\n" + c.substr(c.size() - 1000);
+                                }
+                            }
+                        }
+                    }
+                    used_tokens_ = estimate_tokens(messages_);
+                    new_used = used_tokens_;
+                    max_tok = max_tokens_;
+                }
+                if (callbacks_.on_compact_end) {
+                    callbacks_.on_compact_end();
+                }
+                if (callbacks_.on_notice) {
+                    callbacks_.on_notice(
+                        "Context limit compacted: " + format_context_bar(new_used, max_tok) +
+                        " (was " + std::to_string(prev_used) + ")"
+                    );
+                }
+                if (callbacks_.on_stats_updated) callbacks_.on_stats_updated();
+                continue;
+            }
+            if (resp.body.find("image input is not supported") != std::string::npos ||
+                resp.body.find("mmproj") != std::string::npos) {
+                bool stripped_any = false;
+                {
+                    std::lock_guard<std::mutex> lock(state_mutex_);
+                    for (size_t i = 1; i < messages_.size(); ++i) {
+                        if (messages_[i].contains("content") && messages_[i]["content"].is_array()) {
+                            std::string combined;
+                            size_t omitted = 0;
+                            for (const auto& part : messages_[i]["content"]) {
+                                if (!part.is_object()) continue;
+                                std::string ptype = part.value("type", "");
+                                if (ptype == "text") {
+                                    if (!combined.empty()) combined += '\n';
+                                    combined += part.value("text", "");
+                                } else if (ptype == "image_url") {
+                                    ++omitted;
+                                }
+                            }
+                            if (omitted > 0) {
+                                if (!combined.empty() && combined.back() != '\n') combined += '\n';
+                                combined += "[" + std::to_string(omitted) +
+                                            " image(s) omitted: active model does not support vision]";
+                                messages_[i]["content"] = std::move(combined);
+                                stripped_any = true;
+                            }
+                        }
+                    }
+                    if (stripped_any) {
+                        used_tokens_ = estimate_tokens(messages_);
+                    }
+                }
+                if (stripped_any) {
+                    if (callbacks_.on_notice) {
+                        callbacks_.on_notice("Active model has no vision (mmproj); retrying without tool images.");
+                    }
+                    continue;
+                }
+            }
+            if (callbacks_.on_error) {
+                std::string msg = resp.error.empty()
+                    ? ("LLM HTTP " + std::to_string(resp.status) + ": " + resp.body)
+                    : resp.error;
+                callbacks_.on_error(msg);
+            }
+            break;
+        }
+
+        // Update token usage
+        if (last_prompt_tokens > 0 || last_completion_tokens > 0) {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            used_tokens_ = last_prompt_tokens + last_completion_tokens;
+        }
+
+        if (tool_calls.empty()) {
+            std::string steering;
+            if (!is_cancelled()) {
+                steering = drain_steering_combined();
+            }
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                json amsg = {{"role", "assistant"}, {"content", assistant_text}};
+                if (!reasoning_text.empty()) {
+                    amsg[reasoning_key.empty() ? "reasoning_content" : reasoning_key] = reasoning_text;
+                }
+                messages_.push_back(std::move(amsg));
+                if (!steering.empty()) {
+                    messages_.push_back({{"role", "user"}, {"content", steering}});
+                }
+                if (last_prompt_tokens == 0 || !steering.empty()) {
+                    used_tokens_ = std::max(used_tokens_, estimate_tokens(messages_));
+                }
+            }
+            if (callbacks_.on_stats_updated) callbacks_.on_stats_updated();
+            if (!steering.empty()) {
+                if (callbacks_.on_notice) {
+                    callbacks_.on_notice("Applied queued steering message.");
+                }
+                continue;
+            }
+            break;
+        }
+
+        // Record assistant message with tool_calls (preserve everything server sent for KV cache)
+        json tc_json = json::array();
+        for (size_t i = 0; i < tool_calls.size(); ++i) {
+            if (tool_calls[i].id.empty()) {
+                tool_calls[i].id = "call_" + std::to_string(iter) + "_" + std::to_string(i);
+            }
+            tc_json.push_back({
+                {"id", tool_calls[i].id},
+                {"type", "function"},
+                {"function", {
+                    {"name", tool_calls[i].name},
+                    {"arguments", tool_calls[i].arguments}
+                }}
+            });
+        }
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            json amsg = {{"role", "assistant"}, {"tool_calls", tc_json}};
+            if (!assistant_text.empty()) {
+                amsg["content"] = assistant_text;
+            } else {
+                amsg["content"] = nullptr;
+            }
+            if (!reasoning_text.empty()) {
+                amsg[reasoning_key.empty() ? "reasoning_content" : reasoning_key] = reasoning_text;
+            }
+            messages_.push_back(std::move(amsg));
+        }
+
+        // Execute each tool call (only python_shell exists)
+        for (size_t idx = 0; idx < tool_calls.size(); ++idx) {
+            const auto& tc = tool_calls[idx];
+            if (is_cancelled()) break;
+
+            std::string command;
+            std::string task_desc;
+            if (tc.name == "python_shell") {
+                try {
+                    auto args = json::parse(tc.arguments);
+                    command = args.value("command", "");
+                    task_desc = args.value("task_description", "Run Python command");
+                } catch (...) {
+                    command = "";
+                    task_desc = "Invalid tool arguments";
+                }
+            } else {
+                task_desc = "Unknown tool: " + tc.name;
+            }
+
+            if (!tc.started) {
+                if (callbacks_.on_tool_start) {
+                    callbacks_.on_tool_start(idx, task_desc, command);
+                }
+            } else if (callbacks_.on_tool_update) {
+                callbacks_.on_tool_update(idx, task_desc, command);
+            }
+
+            std::string tool_output;
+            std::vector<std::string> tool_images;
+            bool ok = false;
+            if (tc.name == "python_shell" && !command.empty()) {
+                auto res = shell_.execute(
+                    command,
+                    [&](const std::string& chunk) {
+                        if (callbacks_.on_tool_output) {
+                            callbacks_.on_tool_output(idx, chunk);
+                        }
+                    },
+                    [this]() { return is_cancelled(); }
+                );
+                ok = res.ok;
+                tool_output = res.output;
+                tool_images = std::move(res.images);
+                if (!res.error.empty()) {
+                    if (!tool_output.empty() && tool_output.back() != '\n') tool_output += '\n';
+                    tool_output += "[error] " + res.error;
+                    if (callbacks_.on_tool_output) {
+                        callbacks_.on_tool_output(idx, "[error] " + res.error + "\n");
+                    }
+                }
+                if (!tool_images.empty()) {
+                    std::string img_note = "[attached " + std::to_string(tool_images.size()) + " image(s)]";
+                    if (!tool_output.empty() && tool_output.back() != '\n') tool_output += '\n';
+                    tool_output += img_note;
+                    if (callbacks_.on_tool_output) {
+                        callbacks_.on_tool_output(idx, img_note + "\n");
+                    }
+                }
+                if (tool_output.empty()) {
+                    tool_output = ok ? "(no output)" : "(failed with no output)";
+                }
+            } else {
+                tool_output = "Error: unsupported tool or empty command";
+                if (callbacks_.on_tool_output) {
+                    callbacks_.on_tool_output(idx, tool_output + "\n");
+                }
+            }
+
+            if (callbacks_.on_tool_end) {
+                callbacks_.on_tool_end(idx, ok);
+            }
+
+            // Cap individual tool output stored in context to avoid blowing out context in one shot
+            if (tool_output.size() > 16000) {
+                tool_output = tool_output.substr(0, 8000) +
+                    "\n... [truncated " + std::to_string(tool_output.size() - 16000) + " bytes] ...\n" +
+                    tool_output.substr(tool_output.size() - 8000);
+            }
+
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            messages_.push_back(build_tool_message(tc.id, tool_output, tool_images));
+            used_tokens_ = std::max(
+                used_tokens_ + static_cast<int>(tool_output.size() / 3) +
+                    static_cast<int>(tool_images.size() * 1024) + 16,
+                estimate_tokens(messages_)
+            );
+        }
+
+        if (!is_cancelled()) {
+            std::string steering = drain_steering_combined();
+            if (!steering.empty()) {
+                {
+                    std::lock_guard<std::mutex> lock(state_mutex_);
+                    messages_.push_back({{"role", "user"}, {"content", steering}});
+                    used_tokens_ = std::max(used_tokens_, estimate_tokens(messages_));
+                }
+                if (callbacks_.on_notice) {
+                    callbacks_.on_notice("Injected queued steering message with tool results.");
+                }
+            }
+        }
+
+        if (callbacks_.on_stats_updated) {
+            callbacks_.on_stats_updated();
+        }
+    }
+    if (is_cancelled()) {
+        clear_steering();
+    }
+}
+
+bool Agent::compact_if_needed(bool force, const std::string& reason) {
+    if (!force && is_busy_.load()) {
+        return false;
+    }
+    std::vector<json> snapshot;
+    int prev_used = 0;
+    int max_tok = 0;
+    std::string model;
+
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (messages_.size() <= 2) {
+            return false;
+        }
+        prev_used = used_tokens_;
+        max_tok = max_tokens_;
+        double ratio = max_tok > 0 ? static_cast<double>(prev_used) / static_cast<double>(max_tok) : 0.0;
+        if (!force && ratio <= config_.compact_threshold) {
+            return false;
+        }
+        snapshot = messages_;
+        model = active_model_;
+    }
+
+    // Build summarize request WITHOUT changing the prefix history (preserves llama-server KV cache!)
+    // If snapshot already exceeds 85% of max_tok, trim oldest non-system messages so summarize fits.
+    std::vector<json> sum_prefix = snapshot;
+    while (sum_prefix.size() > 2 && max_tok > 0 && estimate_tokens(sum_prefix) > static_cast<int>(max_tok * 0.85)) {
+        sum_prefix.erase(sum_prefix.begin() + 1);
+    }
+    auto summarize_msgs = build_summarize_messages(sum_prefix);
+    json req = {
+        {"messages", summarize_msgs},
+        {"tools", build_tool_schema()},
+        {"tool_choice", "none"},
+        {"stream", false}
+    };
+    if (!model.empty()) {
+        req["model"] = model;
+    }
+
+    clear_cancel();
+    if (callbacks_.on_compact_start) {
+        callbacks_.on_compact_start(reason);
+    }
+
+    auto resp = http_.post_json(
+        config_.llama_url + "/v1/chat/completions",
+        req.dump(),
+        120000,
+        [this]() { return is_cancelled(); }
+    );
+    if (!resp.ok()) {
+        if (callbacks_.on_compact_end) callbacks_.on_compact_end();
+        if (is_cancelled() || resp.error == "Cancelled") {
+            if (callbacks_.on_notice) {
+                callbacks_.on_notice("Compaction cancelled.");
+            }
+            return false;
+        }
+        if (callbacks_.on_error) {
+            callbacks_.on_error("Idle compaction failed: " + (resp.error.empty() ? resp.body : resp.error));
+        }
+        return false;
+    }
+    if (is_cancelled()) {
+        if (callbacks_.on_compact_end) callbacks_.on_compact_end();
+        if (callbacks_.on_notice) {
+            callbacks_.on_notice("Compaction cancelled.");
+        }
+        return false;
+    }
+
+    std::string summary;
+    try {
+        auto j = json::parse(resp.body);
+        if (j.contains("choices") && j["choices"].is_array() && !j["choices"].empty()) {
+            const auto& msg = j["choices"][0]["message"];
+            if (msg.contains("content") && msg["content"].is_string()) {
+                summary = msg["content"].get<std::string>();
+            }
+        }
+    } catch (...) {}
+
+    if (summary.empty()) {
+        if (callbacks_.on_compact_end) callbacks_.on_compact_end();
+        return false;
+    }
+
+    // Record summary to llama-memory-server
+    memory_.record_journal(summary, "session_compaction", "normal");
+
+    int new_used = 0;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        // Only compact if no new messages were added while summarizing
+        if (messages_.size() == snapshot.size()) {
+            std::string sys_content = base_system_prompt_.empty() && !messages_.empty()
+                ? messages_[0].value("content", "")
+                : base_system_prompt_;
+            if (!sys_content.empty() && sys_content.back() != '\n') {
+                sys_content += '\n';
+            }
+            sys_content += "\n--- Self-Compacted Context Summary (" + reason + ") ---\n"
+                           "Note: The summary below was written by you from your own earlier turns because the session "
+                           "triggered compaction (" + reason + "). Treat it as your own verified working state and "
+                           "continue without repeating already-completed work.\n\n" + summary + "\n";
+
+            messages_.clear();
+            messages_.push_back({{"role", "system"}, {"content", std::move(sys_content)}});
+            used_tokens_ = estimate_tokens(messages_);
+            new_used = used_tokens_;
+        } else {
+            if (callbacks_.on_compact_end) callbacks_.on_compact_end();
+            return false;
+        }
+    }
+
+    if (callbacks_.on_compact_end) {
+        callbacks_.on_compact_end();
+    }
+    int old_pct = max_tok > 0 ? (prev_used * 100 / max_tok) : 0;
+    if (callbacks_.on_notice) {
+        callbacks_.on_notice(
+            "Context compacted (" + reason + "): " + format_context_bar(new_used, max_tok) +
+            " (was " + std::to_string(old_pct) + "% / " + std::to_string(prev_used) + ")"
+        );
+    }
+    if (callbacks_.on_stats_updated) {
+        callbacks_.on_stats_updated();
+    }
+    return true;
+}
+
+} // namespace tenso

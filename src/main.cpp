@@ -1,0 +1,412 @@
+#include "agent.hpp"
+#include "config.hpp"
+#include "tui.hpp"
+
+#include <atomic>
+#include <condition_variable>
+#include <iostream>
+#include <mutex>
+#include <queue>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unistd.h>
+
+namespace {
+
+void print_usage(const char* prog) {
+    std::cout << "Usage: " << prog << " [options]\n"
+              << "Options:\n"
+              << "  -p, --prompt <text>        Run non-interactively with the given prompt\n"
+              << "  --non-interactive          Read prompt from stdin and run non-interactively\n"
+              << "  --llama-url <url>          llama-server base URL (default: http://127.0.0.1:8912)\n"
+              << "  --memory-url <url>         llama-memory-server URL (default: http://127.0.0.1:8128)\n"
+              << "  --model <name>             Model ID to use (default: auto-detect)\n"
+              << "  --venv-dir <path>          Python venv directory (default: ~/.local/share/tensoharness/venv)\n"
+              << "  --ctx-size <tokens>        Override context size (default: auto-detect)\n"
+              << "  --idle-compact-sec <sec>   Idle seconds before >50% compaction (default: 8)\n"
+              << "  -h, --help                 Show this help\n";
+}
+
+int run_non_interactive(const tenso::Config& cfg, const std::string& prompt) {
+    std::atomic<bool> had_error{false};
+    std::mutex io_mutex;
+    std::vector<std::string> last_desc;
+
+    tenso::AgentCallbacks cbs;
+    cbs.on_prose_delta = [&](const std::string& delta) {
+        std::lock_guard<std::mutex> lock(io_mutex);
+        std::cout << delta << std::flush;
+    };
+    cbs.on_prose_end = [&]() {
+        std::lock_guard<std::mutex> lock(io_mutex);
+        std::cout << "\n" << std::flush;
+    };
+    cbs.on_tool_start = [&](size_t call_idx, const std::string& desc, const std::string&) {
+        std::lock_guard<std::mutex> lock(io_mutex);
+        if (call_idx >= last_desc.size()) last_desc.resize(call_idx + 1);
+        last_desc[call_idx] = desc;
+    };
+    cbs.on_tool_update = [&](size_t call_idx, const std::string& desc, const std::string&) {
+        std::lock_guard<std::mutex> lock(io_mutex);
+        if (call_idx < last_desc.size()) last_desc[call_idx] = desc;
+    };
+    cbs.on_tool_end = [&](size_t call_idx, bool ok) {
+        std::lock_guard<std::mutex> lock(io_mutex);
+        std::string desc = call_idx < last_desc.size() ? last_desc[call_idx] : "Python shell";
+        std::cerr << (ok ? "● " : "● [err] ") << desc << "\n" << std::flush;
+    };
+    cbs.on_notice = [&](const std::string& msg) {
+        std::lock_guard<std::mutex> lock(io_mutex);
+        std::cerr << "└ " << msg << "\n" << std::flush;
+    };
+    cbs.on_error = [&](const std::string& err) {
+        had_error.store(true);
+        std::lock_guard<std::mutex> lock(io_mutex);
+        std::cerr << "└ [err] " << err << "\n" << std::flush;
+    };
+
+    tenso::Agent agent(cfg, cbs);
+    agent.initialize();
+    agent.run_user_turn(prompt);
+    return had_error.load() ? 1 : 0;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    tenso::Config cfg;
+    std::string cli_prompt;
+    bool non_interactive = false;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "-h" || arg == "--help") {
+            print_usage(argv[0]);
+            return 0;
+        } else if ((arg == "-p" || arg == "--prompt") && i + 1 < argc) {
+            cli_prompt = argv[++i];
+            non_interactive = true;
+        } else if (arg == "--non-interactive") {
+            non_interactive = true;
+        } else if (arg == "--llama-url" && i + 1 < argc) {
+            cfg.llama_url = argv[++i];
+        } else if (arg == "--memory-url" && i + 1 < argc) {
+            cfg.memory_url = argv[++i];
+        } else if (arg == "--model" && i + 1 < argc) {
+            cfg.model = argv[++i];
+        } else if (arg == "--venv-dir" && i + 1 < argc) {
+            cfg.venv_dir = argv[++i];
+        } else if (arg == "--ctx-size" && i + 1 < argc) {
+            cfg.context_length = std::stoi(argv[++i]);
+        } else if (arg == "--idle-compact-sec" && i + 1 < argc) {
+            cfg.idle_compact_sec = std::stoi(argv[++i]);
+        } else {
+            std::cerr << "Unknown argument: " << arg << "\n";
+            print_usage(argv[0]);
+            return 1;
+        }
+    }
+
+    if (!non_interactive && !isatty(STDIN_FILENO)) {
+        non_interactive = true;
+    }
+
+    if (non_interactive) {
+        if (cli_prompt.empty()) {
+            std::ostringstream ss;
+            ss << std::cin.rdbuf();
+            cli_prompt = ss.str();
+            while (!cli_prompt.empty() && (cli_prompt.back() == '\n' || cli_prompt.back() == '\r')) {
+                cli_prompt.pop_back();
+            }
+        }
+        if (cli_prompt.empty()) {
+            std::cerr << "No prompt provided for non-interactive mode.\n";
+            return 1;
+        }
+        return run_non_interactive(cfg, cli_prompt);
+    }
+
+    tenso::Tui tui;
+    if (!tui.enter_raw_mode()) {
+        std::cerr << "tensoharness requires an interactive terminal (TTY).\n";
+        return 1;
+    }
+
+    std::atomic<bool> busy{false};
+    std::atomic<bool> running_user_turn{false};
+    std::atomic<bool> compacted_this_idle{false};
+
+    size_t current_prose_idx = 0;
+    std::vector<size_t> tool_block_indices;
+    std::mutex cb_mutex;
+
+    tenso::Agent* agent_ptr = nullptr;
+
+    auto update_header = [&](const std::string& status_text) {
+        if (!agent_ptr) return;
+        auto cs = agent_ptr->context_stats();
+        auto ms = agent_ptr->memory_status();
+        tenso::TuiHeaderState hdr;
+        hdr.model = agent_ptr->active_model();
+        hdr.used_tokens = cs.used_tokens;
+        hdr.max_tokens = cs.max_tokens;
+        hdr.cache_tokens = cs.cache_tokens;
+        hdr.predicted_tps = cs.predicted_tps;
+        hdr.memory_reachable = ms.reachable;
+        hdr.busy = busy.load();
+        hdr.status_text = status_text;
+        tui.set_header(hdr);
+    };
+
+    tenso::AgentCallbacks cbs;
+    cbs.on_prose_start = [&]() {
+        tui.clear_transient_status();
+        std::lock_guard<std::mutex> lock(cb_mutex);
+        current_prose_idx = tui.start_agent_prose();
+    };
+    cbs.on_prose_delta = [&](const std::string& delta) {
+        std::lock_guard<std::mutex> lock(cb_mutex);
+        tui.append_agent_prose(current_prose_idx, delta);
+    };
+    cbs.on_prose_end = [&]() {};
+    cbs.on_reasoning_delta = [&](const std::string& delta) {
+        tui.clear_transient_status();
+        tui.append_transient_reasoning(delta);
+    };
+    cbs.on_reasoning_clear = [&]() {
+        tui.clear_transient_reasoning();
+    };
+    cbs.on_tool_start = [&](size_t call_idx, const std::string& desc, const std::string& cmd) {
+        tui.clear_transient_status();
+        std::lock_guard<std::mutex> lock(cb_mutex);
+        if (call_idx >= tool_block_indices.size()) {
+            tool_block_indices.resize(call_idx + 1, 0);
+        }
+        tool_block_indices[call_idx] = tui.start_tool_action(desc, cmd);
+    };
+    cbs.on_tool_update = [&](size_t call_idx, const std::string& desc, const std::string& cmd) {
+        std::lock_guard<std::mutex> lock(cb_mutex);
+        if (call_idx < tool_block_indices.size()) {
+            tui.update_tool_action(tool_block_indices[call_idx], desc, cmd);
+        }
+    };
+    cbs.on_tool_output = [&](size_t call_idx, const std::string& chunk) {
+        std::lock_guard<std::mutex> lock(cb_mutex);
+        if (call_idx < tool_block_indices.size()) {
+            tui.append_tool_output(tool_block_indices[call_idx], chunk);
+        }
+    };
+    cbs.on_tool_end = [&](size_t call_idx, bool ok) {
+        std::lock_guard<std::mutex> lock(cb_mutex);
+        if (call_idx < tool_block_indices.size()) {
+            tui.finish_tool_action(tool_block_indices[call_idx], ok);
+        }
+    };
+    cbs.on_notice = [&](const std::string& msg) {
+        tui.add_notice(msg);
+    };
+    cbs.on_error = [&](const std::string& err) {
+        tui.add_error(err);
+    };
+    cbs.on_stats_updated = [&]() {
+        if (!busy.load()) {
+            tui.clear_transient_status();
+            update_header("Idle");
+        } else {
+            update_header("Working");
+        }
+    };
+    cbs.on_prompt_progress = [&](int processed, int total, int cache) {
+        if (total <= 0 || processed >= total) {
+            tui.clear_transient_status();
+            return;
+        }
+        int pct = processed * 100 / total;
+        std::string st = "prefill " + std::to_string(pct) + "% (" +
+                         std::to_string(processed) + "/" + std::to_string(total);
+        if (cache > 0) {
+            st += ", kv:" + std::to_string(cache);
+        }
+        st += ")";
+        tui.set_transient_status(st);
+    };
+    cbs.on_compact_start = [&](const std::string& reason) {
+        tui.set_transient_status("Compacting context (" + reason + ")...");
+    };
+    cbs.on_compact_end = [&]() {
+        tui.clear_transient_status();
+    };
+
+    tenso::Agent agent(cfg, cbs);
+    agent_ptr = &agent;
+
+    struct Task {
+        enum Type { UserPrompt, Compact, Dream };
+        Type type;
+        std::string payload;
+    };
+    std::mutex q_mutex;
+    std::condition_variable q_cv;
+    std::queue<Task> task_queue;
+    bool worker_stop = false;
+
+    std::thread worker([&]() {
+        agent.initialize();
+        tui.add_notice("Python venv ready at " + agent.venv_dir());
+        auto ms = agent.memory_status();
+        if (ms.reachable) {
+            tui.add_notice("Connected to llama-memory-server (unconsolidated: " +
+                           std::to_string(ms.unconsolidated_count) + ")");
+        } else {
+            tui.add_notice("llama-memory-server not reachable at " + cfg.memory_url);
+        }
+        update_header("Idle");
+
+        while (true) {
+            Task t;
+            bool skip_auto_compact = false;
+            {
+                std::unique_lock<std::mutex> lock(q_mutex);
+                q_cv.wait(lock, [&]() { return worker_stop || !task_queue.empty(); });
+                if (worker_stop && task_queue.empty()) break;
+                t = std::move(task_queue.front());
+                task_queue.pop();
+                if (t.type == Task::Compact && t.payload == "auto" && !task_queue.empty()) {
+                    skip_auto_compact = true;
+                }
+            }
+            if (skip_auto_compact) {
+                continue;
+            }
+
+            busy.store(true);
+            if (t.type == Task::UserPrompt) {
+                compacted_this_idle.store(false);
+            }
+            update_header(t.type == Task::Compact ? "Compacting" : "Working");
+
+            if (t.type == Task::UserPrompt) {
+                running_user_turn.store(true);
+                agent.run_user_turn(t.payload);
+                while (!agent.is_cancelled() && agent.has_pending_steering()) {
+                    std::string leftover = agent.drain_steering_combined();
+                    if (leftover.empty()) break;
+                    agent.run_user_turn(leftover);
+                }
+                running_user_turn.store(false);
+            } else if (t.type == Task::Compact) {
+                bool is_force = (t.payload == "force");
+                agent.compact_if_needed(
+                    is_force,
+                    is_force ? "manual /compact" : "idle efficiency (>50% context)"
+                );
+            } else if (t.type == Task::Dream) {
+                std::string res = agent.trigger_dream();
+                tui.add_notice("Dream result: " + res);
+            }
+
+            busy.store(false);
+            tui.clear_transient_status();
+            update_header("Idle");
+        }
+    });
+
+    auto enqueue = [&](Task::Type type, std::string payload = "") {
+        {
+            std::lock_guard<std::mutex> lock(q_mutex);
+            task_queue.push(Task{type, std::move(payload)});
+        }
+        q_cv.notify_one();
+    };
+
+    tui.run(
+        [&](const std::string& input) {
+            if (input == "/quit" || input == "/exit") {
+                tui.request_quit();
+                return;
+            }
+            if (input == "/help") {
+                tui.add_notice("Commands: /help, /expand (or Ctrl+O), /models, /model <id>, /compact, /dream, /clear, /quit");
+                return;
+            }
+            if (input == "/expand") {
+                tui.toggle_expand_tools();
+                return;
+            }
+            if (input == "/models") {
+                auto models = agent.available_models();
+                std::string s = "Available models: ";
+                for (size_t i = 0; i < models.size(); ++i) {
+                    if (i > 0) s += ", ";
+                    s += models[i];
+                }
+                tui.add_notice(models.empty() ? "No models returned by llama-server" : s);
+                return;
+            }
+            if (input.rfind("/model ", 0) == 0) {
+                std::string m = input.substr(7);
+                agent.set_model(m);
+                tui.add_notice("Switched model to " + m);
+                return;
+            }
+            if (input == "/compact") {
+                if (!busy.load()) enqueue(Task::Compact, "force");
+                return;
+            }
+            if (input == "/dream") {
+                if (!busy.load()) enqueue(Task::Dream);
+                return;
+            }
+            if (input == "/clear") {
+                if (!busy.load()) {
+                    agent.reset_conversation();
+                    tui.clear_blocks();
+                    tui.add_notice("Conversation cleared.");
+                }
+                return;
+            }
+            if (busy.load()) {
+                if (running_user_turn.load()) {
+                    tui.add_user_message(input);
+                    agent.enqueue_steering(input);
+                    tui.add_notice("Steering message queued (will be sent with next tool result).");
+                } else {
+                    tui.add_user_message(input);
+                    enqueue(Task::UserPrompt, input);
+                    tui.add_notice("Message queued after current background task.");
+                }
+                return;
+            }
+            busy.store(true);
+            running_user_turn.store(true);
+            compacted_this_idle.store(false);
+            tui.add_user_message(input);
+            enqueue(Task::UserPrompt, input);
+        },
+        [&]() {
+            agent.request_cancel();
+        },
+        [&](int idle_seconds) {
+            if (busy.load() || compacted_this_idle.load()) return;
+            if (idle_seconds >= cfg.idle_compact_sec) {
+                auto cs = agent.context_stats();
+                if (cs.usage_ratio() > cfg.compact_threshold) {
+                    compacted_this_idle.store(true);
+                    enqueue(Task::Compact, "auto");
+                }
+            }
+        }
+    );
+
+    agent.request_cancel();
+    {
+        std::lock_guard<std::mutex> lock(q_mutex);
+        worker_stop = true;
+    }
+    q_cv.notify_one();
+    if (worker.joinable()) worker.join();
+    tui.leave_raw_mode();
+    return 0;
+}

@@ -1,0 +1,120 @@
+#pragma once
+
+#include "config.hpp"
+#include "http_client.hpp"
+#include "memory_client.hpp"
+#include "python_shell.hpp"
+
+#include <atomic>
+#include <functional>
+#include <mutex>
+#include <nlohmann/json.hpp>
+#include <string>
+#include <vector>
+
+namespace tenso {
+
+struct AgentCallbacks {
+    std::function<void()> on_prose_start;
+    std::function<void(const std::string& delta)> on_prose_delta;
+    std::function<void()> on_prose_end;
+
+    std::function<void(const std::string& delta)> on_reasoning_delta;
+    std::function<void()> on_reasoning_clear;
+
+    std::function<void(size_t call_idx, const std::string& task_description, const std::string& command)> on_tool_start;
+    std::function<void(size_t call_idx, const std::string& task_description, const std::string& command)> on_tool_update;
+    std::function<void(size_t call_idx, const std::string& chunk)> on_tool_output;
+    std::function<void(size_t call_idx, bool ok)> on_tool_end;
+
+    std::function<void(const std::string& notice)> on_notice;
+    std::function<void(const std::string& error)> on_error;
+    std::function<void()> on_stats_updated;
+    std::function<void(int processed, int total, int cache)> on_prompt_progress;
+    std::function<void(const std::string& reason)> on_compact_start;
+    std::function<void()> on_compact_end;
+};
+
+struct ContextStats {
+    int used_tokens = 0;
+    int max_tokens = 32768;
+    int cache_tokens = 0;
+    double predicted_tps = 0.0;
+    double usage_ratio() const {
+        return max_tokens > 0 ? static_cast<double>(used_tokens) / static_cast<double>(max_tokens) : 0.0;
+    }
+};
+
+class Agent {
+public:
+    Agent(Config config, AgentCallbacks callbacks);
+
+    // Initializes Python venv, queries llama-server models/context, and loads llama-memory-server context.
+    void initialize();
+
+    // Runs a user turn (blocking; intended to be called from worker thread).
+    void run_user_turn(const std::string& user_input);
+
+    // Checks if context usage > threshold and compacts using prefix-preserving summarize request.
+    // Returns true if compaction occurred.
+    bool compact_if_needed(bool force = false, const std::string& reason = "idle efficiency (>50% context)");
+
+    // Clears conversation history (keeping system prompt + memory).
+    void reset_conversation();
+
+    void request_cancel() { cancel_requested_.store(true); }
+    void clear_cancel() { cancel_requested_.store(false); }
+    bool is_cancelled() const { return cancel_requested_.load(); }
+
+    void enqueue_steering(const std::string& message);
+    bool has_pending_steering() const;
+    std::string drain_steering_combined();
+    void clear_steering();
+
+    std::string active_model() const;
+    void set_model(const std::string& model);
+    std::vector<std::string> available_models();
+    ContextStats context_stats() const;
+    MemoryStatus memory_status() const;
+    std::string trigger_dream();
+    const std::string& venv_dir() const { return shell_.venv_dir(); }
+
+    // Exposed for unit testing SSE delta parsing and prefix preservation
+    static nlohmann::json build_tool_schema();
+    static nlohmann::json build_tool_message(
+        const std::string& tool_call_id,
+        const std::string& text_output,
+        const std::vector<std::string>& images = {}
+    );
+    static std::vector<nlohmann::json> build_summarize_messages(const std::vector<nlohmann::json>& prefix_history);
+    static std::string extract_partial_json_string(const std::string& partial_json, const std::string& key);
+    static int estimate_tokens(const std::vector<nlohmann::json>& msgs);
+
+private:
+    void detect_model_and_context();
+    void refresh_system_prompt();
+
+    Config config_;
+    AgentCallbacks callbacks_;
+    HttpClient http_;
+    MemoryClient memory_;
+    PythonShell shell_;
+
+    mutable std::mutex state_mutex_;
+    std::vector<nlohmann::json> messages_;
+    std::string active_model_;
+    int max_tokens_ = 32768;
+    int used_tokens_ = 0;
+    int cache_tokens_ = 0;
+    double predicted_tps_ = 0.0;
+    MemoryStatus mem_status_;
+    std::string memory_markdown_;
+    std::vector<std::string> memory_topics_;
+    std::string base_system_prompt_;
+    std::atomic<bool> cancel_requested_{false};
+    std::atomic<bool> is_busy_{false};
+    mutable std::mutex steering_mutex_;
+    std::vector<std::string> steering_queue_;
+};
+
+} // namespace tenso

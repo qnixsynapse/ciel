@@ -1,0 +1,1194 @@
+#include "tui.hpp"
+
+#include <algorithm>
+#include <csignal>
+#include <cstring>
+#include <fcntl.h>
+#include <poll.h>
+#include <sstream>
+#include <sys/ioctl.h>
+#include <termios.h>
+#include <unistd.h>
+
+namespace tenso {
+
+namespace {
+
+struct termios g_orig_termios;
+bool g_has_orig_termios = false;
+std::atomic<bool> g_winch_received{false};
+
+void handle_sigwinch(int) {
+    g_winch_received.store(true);
+}
+
+// Counts UTF-8 codepoints (approximate display columns for BMP/ASCII/box-drawing).
+int utf8_cols(const std::string& s) {
+    int count = 0;
+    for (unsigned char c : s) {
+        if ((c & 0xC0) != 0x80) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+// Advances byte offset by 1 UTF-8 codepoint backward.
+size_t utf8_prev(const std::string& s, size_t pos) {
+    if (pos == 0) return 0;
+    --pos;
+    while (pos > 0 && (static_cast<unsigned char>(s[pos]) & 0xC0) == 0x80) {
+        --pos;
+    }
+    return pos;
+}
+
+// Advances byte offset by 1 UTF-8 codepoint forward.
+size_t utf8_next(const std::string& s, size_t pos) {
+    if (pos >= s.size()) return s.size();
+    ++pos;
+    while (pos < s.size() && (static_cast<unsigned char>(s[pos]) & 0xC0) == 0x80) {
+        ++pos;
+    }
+    return pos;
+}
+
+std::vector<std::string> wrap_text(const std::string& text, int max_cols) {
+    std::vector<std::string> out;
+    if (max_cols < 4) max_cols = 4;
+
+    std::istringstream iss(text);
+    std::string raw_line;
+    bool any_line = false;
+    while (std::getline(iss, raw_line, '\n')) {
+        any_line = true;
+        if (!raw_line.empty() && raw_line.back() == '\r') {
+            raw_line.pop_back();
+        }
+        if (raw_line.empty()) {
+            out.emplace_back("");
+            continue;
+        }
+        size_t i = 0;
+        while (i < raw_line.size()) {
+            size_t start = i;
+            int cols = 0;
+            size_t last_space = std::string::npos;
+            while (i < raw_line.size()) {
+                size_t next = utf8_next(raw_line, i);
+                if (cols + 1 > max_cols) {
+                    if (last_space != std::string::npos && last_space > start) {
+                        i = last_space + 1;
+                    }
+                    break;
+                }
+                if (raw_line[i] == ' ') {
+                    last_space = i;
+                }
+                ++cols;
+                i = next;
+            }
+            if (i == start) {
+                i = utf8_next(raw_line, start);
+            }
+            std::string seg = raw_line.substr(start, i - start);
+            while (!seg.empty() && seg.back() == ' ' && i < raw_line.size()) {
+                seg.pop_back();
+            }
+            out.push_back(std::move(seg));
+        }
+    }
+    if (!any_line) {
+        out.emplace_back("");
+    }
+    return out;
+}
+
+std::string pad_spaces(int n) {
+    return n > 0 ? std::string(static_cast<size_t>(n), ' ') : "";
+}
+
+void write_all(int fd, const std::string& data) {
+    size_t off = 0;
+    while (off < data.size()) {
+        ssize_t n = write(fd, data.data() + off, data.size() - off);
+        if (n <= 0) break;
+        off += static_cast<size_t>(n);
+    }
+}
+
+} // namespace
+
+Tui::Tui() : last_activity_(std::chrono::steady_clock::now()) {
+    if (pipe(wakeup_pipe_) != 0) {
+        wakeup_pipe_[0] = -1;
+        wakeup_pipe_[1] = -1;
+    } else {
+        for (int fd : wakeup_pipe_) {
+            int flags = fcntl(fd, F_GETFL, 0);
+            if (flags >= 0) {
+                fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+            }
+        }
+    }
+}
+
+Tui::~Tui() {
+    leave_raw_mode();
+    if (wakeup_pipe_[0] >= 0) close(wakeup_pipe_[0]);
+    if (wakeup_pipe_[1] >= 0) close(wakeup_pipe_[1]);
+}
+
+bool Tui::enter_raw_mode() {
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
+        return false;
+    }
+    if (tcgetattr(STDIN_FILENO, &g_orig_termios) == -1) {
+        return false;
+    }
+    g_has_orig_termios = true;
+
+    struct termios raw = g_orig_termios;
+    raw.c_iflag &= ~(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
+    raw.c_oflag &= ~(OPOST);
+    raw.c_cflag |= (CS8);
+    raw.c_lflag &= ~(ECHO | ICANON | IEXTEN | ISIG);
+    raw.c_cc[VMIN] = 0;
+    raw.c_cc[VTIME] = 0;
+
+    if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) == -1) {
+        return false;
+    }
+    raw_active_ = true;
+
+    struct sigaction sa{};
+    sa.sa_handler = handle_sigwinch;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGWINCH, &sa, nullptr);
+
+    update_terminal_size();
+    // Alternate screen + enable SGR mouse wheel + bracketed paste + show cursor
+    write_all(STDOUT_FILENO, "\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[2J");
+    return true;
+}
+
+void Tui::leave_raw_mode() {
+    if (!raw_active_) return;
+    raw_active_ = false;
+    write_all(STDOUT_FILENO, "\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l");
+    if (g_has_orig_termios) {
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &g_orig_termios);
+    }
+}
+
+void Tui::update_terminal_size() {
+    struct winsize ws{};
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0) {
+        cols_ = ws.ws_col;
+        rows_ = ws.ws_row;
+    }
+}
+
+std::string Tui::truncate_command(const std::string& cmd, int max_chars) {
+    if (max_chars < 8) max_chars = 8;
+    std::string flat;
+    flat.reserve(cmd.size());
+    bool prev_space = false;
+    for (char c : cmd) {
+        if (c == '\n' || c == '\r' || c == '\t') {
+            if (!prev_space && !flat.empty()) {
+                flat.push_back(' ');
+                prev_space = true;
+            }
+        } else {
+            flat.push_back(c);
+            prev_space = (c == ' ');
+        }
+    }
+    while (!flat.empty() && flat.back() == ' ') flat.pop_back();
+    if (utf8_cols(flat) <= max_chars) {
+        return flat;
+    }
+    size_t byte_pos = 0;
+    int count = 0;
+    while (byte_pos < flat.size() && count < max_chars - 3) {
+        byte_pos = utf8_next(flat, byte_pos);
+        ++count;
+    }
+    return flat.substr(0, byte_pos) + "...";
+}
+
+std::vector<VisualLine> Tui::layout_block(const DisplayBlock& b, int width) {
+    std::vector<VisualLine> lines;
+    int body_width = std::max(10, width - 3);
+
+    switch (b.kind) {
+        case BlockKind::UserMessage: {
+            auto wrapped = wrap_text(b.text, body_width);
+            for (size_t i = 0; i < wrapped.size(); ++i) {
+                lines.push_back(VisualLine{
+                    i == 0 ? "> " : "  ",
+                    wrapped[i],
+                    i == 0,
+                    false
+                });
+            }
+            break;
+        }
+        case BlockKind::AgentProse: {
+            auto wrapped = wrap_text(b.text, body_width);
+            for (size_t i = 0; i < wrapped.size(); ++i) {
+                lines.push_back(VisualLine{
+                    i == 0 ? "● " : "  ",
+                    wrapped[i],
+                    i == 0,
+                    false
+                });
+            }
+            break;
+        }
+        case BlockKind::ToolAction: {
+            std::string desc = b.task_description.empty() ? "Python shell" : b.task_description;
+            int tool_body_width = std::max(10, width - 5);
+            if (!b.expanded) {
+                auto wrapped = wrap_text(desc, tool_body_width);
+                for (size_t i = 0; i < wrapped.size(); ++i) {
+                    lines.push_back(VisualLine{
+                        i == 0 ? "  ● " : "    ",
+                        wrapped[i],
+                        i == 0,
+                        false
+                    });
+                }
+                break;
+            }
+
+            lines.push_back(VisualLine{"  ● ", truncate_command(desc, tool_body_width), true, false});
+            int cmd_budget = std::max(16, width - 7);
+            std::string tcmd = truncate_command(b.command, cmd_budget);
+            if (!tcmd.empty()) {
+                lines.push_back(VisualLine{"    └ ", tcmd, false, false});
+            }
+
+            if (!b.output.empty()) {
+                int out_width = std::max(10, width - 7);
+                auto wrapped = wrap_text(b.output, out_width);
+                if (!b.output.empty() && b.output.back() == '\n' && wrapped.size() > 1 && wrapped.back().empty()) {
+                    wrapped.pop_back();
+                }
+                for (size_t i = 0; i < wrapped.size(); ++i) {
+                    bool is_last = (i + 1 == wrapped.size()) && !b.tool_running;
+                    lines.push_back(VisualLine{
+                        is_last ? "      └ " : "      │ ",
+                        wrapped[i],
+                        false,
+                        is_last
+                    });
+                }
+            } else if (b.tool_running) {
+                lines.push_back(VisualLine{"      └ ", "running...", false, true});
+            }
+            break;
+        }
+        case BlockKind::Notice: {
+            auto wrapped = wrap_text(b.text, body_width);
+            for (size_t i = 0; i < wrapped.size(); ++i) {
+                lines.push_back(VisualLine{i == 0 ? "└ " : "  ", wrapped[i], i == 0, false});
+            }
+            break;
+        }
+        case BlockKind::Error: {
+            auto wrapped = wrap_text(b.text, body_width);
+            for (size_t i = 0; i < wrapped.size(); ++i) {
+                lines.push_back(VisualLine{i == 0 ? "└ [err] " : "        ", wrapped[i], i == 0, false});
+            }
+            break;
+        }
+    }
+    return lines;
+}
+
+void Tui::add_user_message(const std::string& text) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        DisplayBlock b;
+        b.kind = BlockKind::UserMessage;
+        b.text = text;
+        blocks_.push_back(std::move(b));
+        scroll_from_bottom_ = 0;
+        last_activity_ = std::chrono::steady_clock::now();
+    }
+    notify_redraw();
+}
+
+size_t Tui::start_agent_prose() {
+    size_t idx = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        DisplayBlock b;
+        b.kind = BlockKind::AgentProse;
+        idx = blocks_.size();
+        blocks_.push_back(std::move(b));
+        last_activity_ = std::chrono::steady_clock::now();
+    }
+    notify_redraw();
+    return idx;
+}
+
+void Tui::append_agent_prose(size_t block_idx, const std::string& delta) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (block_idx < blocks_.size()) {
+            blocks_[block_idx].text += delta;
+            blocks_[block_idx].cached_width = -1;
+            last_activity_ = std::chrono::steady_clock::now();
+        }
+    }
+    notify_redraw();
+}
+
+size_t Tui::start_tool_action(const std::string& task_description, const std::string& command) {
+    size_t idx = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        DisplayBlock b;
+        b.kind = BlockKind::ToolAction;
+        b.task_description = task_description;
+        b.command = command;
+        b.tool_running = true;
+        b.expanded = tools_expanded_default_;
+        idx = blocks_.size();
+        blocks_.push_back(std::move(b));
+        last_activity_ = std::chrono::steady_clock::now();
+    }
+    notify_redraw();
+    return idx;
+}
+
+void Tui::update_tool_action(size_t block_idx, const std::string& task_description, const std::string& command) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (block_idx < blocks_.size()) {
+            blocks_[block_idx].task_description = task_description;
+            blocks_[block_idx].command = command;
+            blocks_[block_idx].cached_width = -1;
+            last_activity_ = std::chrono::steady_clock::now();
+        }
+    }
+    notify_redraw();
+}
+
+void Tui::append_tool_output(size_t block_idx, const std::string& chunk) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (block_idx < blocks_.size()) {
+            blocks_[block_idx].output += chunk;
+            blocks_[block_idx].cached_width = -1;
+            last_activity_ = std::chrono::steady_clock::now();
+        }
+    }
+    notify_redraw();
+}
+
+void Tui::finish_tool_action(size_t block_idx, bool ok) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (block_idx < blocks_.size()) {
+            blocks_[block_idx].tool_running = false;
+            blocks_[block_idx].tool_ok = ok;
+            blocks_[block_idx].cached_width = -1;
+            last_activity_ = std::chrono::steady_clock::now();
+        }
+    }
+    notify_redraw();
+}
+
+void Tui::add_notice(const std::string& text) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        DisplayBlock b;
+        b.kind = BlockKind::Notice;
+        b.text = text;
+        blocks_.push_back(std::move(b));
+    }
+    notify_redraw();
+}
+
+void Tui::add_error(const std::string& text) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        DisplayBlock b;
+        b.kind = BlockKind::Error;
+        b.text = text;
+        blocks_.push_back(std::move(b));
+    }
+    notify_redraw();
+}
+
+void Tui::clear_blocks() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        blocks_.clear();
+        transient_reasoning_.clear();
+        scroll_from_bottom_ = 0;
+    }
+    notify_redraw();
+}
+
+void Tui::toggle_expand_tools() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        tools_expanded_default_ = !tools_expanded_default_;
+        for (auto& b : blocks_) {
+            if (b.kind == BlockKind::ToolAction) {
+                b.expanded = tools_expanded_default_;
+                b.cached_width = -1;
+            }
+        }
+    }
+    notify_redraw();
+}
+
+void Tui::append_transient_reasoning(const std::string& delta) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        transient_reasoning_ += delta;
+        if (transient_reasoning_.size() > 600) {
+            transient_reasoning_ = transient_reasoning_.substr(transient_reasoning_.size() - 600);
+        }
+        last_activity_ = std::chrono::steady_clock::now();
+    }
+    notify_redraw();
+}
+
+void Tui::clear_transient_reasoning() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (transient_reasoning_.empty()) return;
+        transient_reasoning_.clear();
+    }
+    notify_redraw();
+}
+
+void Tui::set_transient_status(const std::string& text) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (transient_status_ == text) return;
+        transient_status_ = text;
+    }
+    notify_redraw();
+}
+
+void Tui::clear_transient_status() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (transient_status_.empty()) return;
+        transient_status_.clear();
+    }
+    notify_redraw();
+}
+
+void Tui::set_header(const TuiHeaderState& header) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        header_ = header;
+    }
+    notify_redraw();
+}
+
+void Tui::request_quit() {
+    quit_.store(true);
+    notify_redraw();
+}
+
+void Tui::notify_redraw() {
+    dirty_.store(true);
+    if (wakeup_pipe_[1] >= 0) {
+        char c = 1;
+        ssize_t r = write(wakeup_pipe_[1], &c, 1);
+        (void)r;
+    }
+}
+
+void Tui::render_visible() {
+    if (!raw_active_) return;
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (rows_ < 5 || cols_ < 20) return;
+
+    // Layout:
+    // Row 1: Header bar
+    // Rows 2 .. rows_-2: Virtualized viewport (minus transient reasoning rows if active)
+    // Row rows_-1: Separator / status hint
+    // Row rows_: Input field
+    std::vector<std::string> reasoning_lines;
+    if (!transient_reasoning_.empty()) {
+        std::string flat = truncate_command(transient_reasoning_, std::max(20, (cols_ - 6) * 2));
+        auto wrapped = wrap_text(flat, std::max(10, cols_ - 4));
+        if (wrapped.size() > 2) {
+            reasoning_lines.assign(wrapped.end() - 2, wrapped.end());
+        } else {
+            reasoning_lines = std::move(wrapped);
+        }
+    }
+    const int reasoning_rows = static_cast<int>(reasoning_lines.size());
+    const int status_rows = transient_status_.empty() ? 0 : 1;
+    const int viewport_rows = std::max(1, rows_ - 3 - reasoning_rows - status_rows);
+
+    // Ensure cached layout per block for current width, and count total lines
+    int total_lines = 0;
+    std::vector<int> block_starts;
+    block_starts.reserve(blocks_.size());
+    for (size_t i = 0; i < blocks_.size(); ++i) {
+        if (blocks_[i].cached_width != cols_) {
+            blocks_[i].cached_lines = layout_block(blocks_[i], cols_);
+            blocks_[i].cached_width = cols_;
+        }
+        block_starts.push_back(total_lines);
+        total_lines += static_cast<int>(blocks_[i].cached_lines.size());
+        if (i + 1 < blocks_.size()) {
+            total_lines += 1; // 1 blank spacer line between blocks
+        }
+    }
+
+    int max_scroll = std::max(0, total_lines - viewport_rows);
+    if (scroll_from_bottom_ > max_scroll) scroll_from_bottom_ = max_scroll;
+    if (scroll_from_bottom_ < 0) scroll_from_bottom_ = 0;
+
+    int end_line = total_lines - scroll_from_bottom_;
+    int start_line = std::max(0, end_line - viewport_rows);
+
+    std::ostringstream frame;
+    frame << "\x1b[?2026h\x1b[?25l"; // begin synchronized update, hide cursor
+
+    // 1. Header bar (Row 1)
+    int pct = header_.max_tokens > 0
+        ? static_cast<int>(static_cast<double>(header_.used_tokens) * 100.0 / header_.max_tokens)
+        : 0;
+    std::string model_str = header_.model.empty() ? "auto" : header_.model;
+    std::string hdr_left = " tensoharness · " + model_str +
+        " · ctx " + std::to_string(pct) + "% (" +
+        std::to_string(header_.used_tokens) + "/" + std::to_string(header_.max_tokens) + ")" +
+        " · mem:" + (header_.memory_reachable ? "on" : "off") +
+        " · " + (header_.busy ? "Working" : "Idle");
+    if (utf8_cols(hdr_left) > cols_) {
+        hdr_left = truncate_command(hdr_left, cols_);
+    }
+    frame << "\x1b[1;1H\x1b[48;5;236m\x1b[97m" << hdr_left
+          << pad_spaces(cols_ - utf8_cols(hdr_left)) << "\x1b[0m";
+
+    // 2. Visible-only viewport rendering (Rows 2 .. 1 + viewport_rows)
+    // Jump directly to first block intersecting [start_line, end_line)
+    size_t bi = 0;
+    if (!blocks_.empty() && start_line > 0) {
+        auto it = std::upper_bound(block_starts.begin(), block_starts.end(), start_line);
+        if (it != block_starts.begin()) {
+            bi = static_cast<size_t>((it - block_starts.begin()) - 1);
+        }
+    }
+
+    int screen_row = 2;
+    int cur_line = start_line;
+
+    while (screen_row < 2 + viewport_rows && cur_line < end_line && bi < blocks_.size()) {
+        const auto& b = blocks_[bi];
+        int b_start = block_starts[bi];
+        int b_len = static_cast<int>(b.cached_lines.size());
+        int b_end = b_start + b_len;
+
+        if (cur_line < b_end) {
+            int local_idx = cur_line - b_start;
+            const auto& vl = b.cached_lines[static_cast<size_t>(local_idx)];
+            frame << "\x1b[" << screen_row << ";1H\x1b[2K";
+
+            int content_cols = utf8_cols(vl.prefix) + utf8_cols(vl.text);
+            switch (b.kind) {
+                case BlockKind::UserMessage: {
+                    // Grey solid background across the entire row with `>` unicode mark
+                    frame << "\x1b[48;5;238m\x1b[97m"
+                          << (vl.is_header ? "\x1b[1m" : "")
+                          << vl.prefix << "\x1b[22m" << vl.text
+                          << pad_spaces(cols_ - content_cols)
+                          << "\x1b[0m";
+                    break;
+                }
+                case BlockKind::AgentProse: {
+                    if (vl.is_header) {
+                        frame << "\x1b[97m" << vl.prefix << "\x1b[0m" << vl.text;
+                    } else {
+                        frame << vl.prefix << vl.text;
+                    }
+                    break;
+                }
+                case BlockKind::ToolAction: {
+                    if (vl.is_header) {
+                        if (b.tool_running) {
+                            const char* dot = (anim_frame_ % 6 < 3) ? "\x1b[96m  ● \x1b[0m" : "\x1b[36m  ● \x1b[0m";
+                            frame << dot;
+                            int nchars = std::max(1, utf8_cols(vl.text));
+                            int wave = anim_frame_ % (nchars + 8);
+                            size_t pos = 0;
+                            int col = 0;
+                            while (pos < vl.text.size()) {
+                                size_t next = utf8_next(vl.text, pos);
+                                int d = std::abs(col - wave);
+                                if (d == 0) {
+                                    frame << "\x1b[38;2;255;255;255m";
+                                } else if (d == 1) {
+                                    frame << "\x1b[38;2;165;243;252m";
+                                } else if (d == 2) {
+                                    frame << "\x1b[38;2;103;232;249m";
+                                } else {
+                                    frame << "\x1b[38;2;148;163;184m";
+                                }
+                                frame.write(vl.text.data() + pos, static_cast<std::streamsize>(next - pos));
+                                pos = next;
+                                ++col;
+                            }
+                            frame << "\x1b[0m";
+                        } else {
+                            const char* dot_color = b.tool_ok ? "\x1b[92m" : "\x1b[91m";
+                            frame << dot_color << vl.prefix << "\x1b[38;5;246m" << vl.text << "\x1b[0m";
+                        }
+                    } else {
+                        frame << "\x1b[90m" << vl.prefix << "\x1b[0m" << vl.text;
+                    }
+                    break;
+                }
+                case BlockKind::Notice: {
+                    frame << "\x1b[90m" << vl.prefix << vl.text << "\x1b[0m";
+                    break;
+                }
+                case BlockKind::Error: {
+                    frame << "\x1b[91m" << vl.prefix << vl.text << "\x1b[0m";
+                    break;
+                }
+            }
+            ++screen_row;
+            ++cur_line;
+        } else if (cur_line == b_end && bi + 1 < blocks_.size()) {
+            // Spacer line between blocks
+            frame << "\x1b[" << screen_row << ";1H\x1b[2K";
+            ++screen_row;
+            ++cur_line;
+            ++bi;
+        } else {
+            ++bi;
+        }
+    }
+
+    // Clear any remaining empty viewport rows
+    while (screen_row < 2 + viewport_rows) {
+        frame << "\x1b[" << screen_row << ";1H\x1b[2K";
+        ++screen_row;
+    }
+
+    // 2b. Transient reasoning rows (only while model is thinking)
+    for (size_t ri = 0; ri < reasoning_lines.size(); ++ri) {
+        frame << "\x1b[" << screen_row << ";1H\x1b[2K\x1b[90m\x1b[3m"
+              << (ri == 0 ? "◌ " : "  ") << reasoning_lines[ri] << "\x1b[0m";
+        ++screen_row;
+    }
+
+    // 2c. Transient prompt processing / KV-cache status row (above input separator)
+    if (!transient_status_.empty()) {
+        std::string st = truncate_command(transient_status_, std::max(10, cols_ - 4));
+        frame << "\x1b[" << screen_row << ";1H\x1b[2K\x1b[36m◌ \x1b[90m" << st << "\x1b[0m";
+        ++screen_row;
+    }
+
+    // 3. Separator row (rows_ - 1)
+    int sep_row = rows_ - 1;
+    std::string sep_hint = scroll_from_bottom_ > 0
+        ? (" [scrolled +" + std::to_string(scroll_from_bottom_) + " lines · PgDn to bottom] ")
+        : " [Enter: send · Ctrl+O: expand tools · Ctrl+C: cancel/quit · /help] ";
+    int dash_count = std::max(0, cols_ - utf8_cols(sep_hint));
+    frame << "\x1b[" << sep_row << ";1H\x1b[90m" << sep_hint;
+    for (int i = 0; i < dash_count; ++i) frame << "─";
+    frame << "\x1b[0m";
+
+    // 4. Input field (rows_)
+    int in_row = rows_;
+    std::string prompt = "> ";
+    int avail = std::max(4, cols_ - 3);
+    int cursor_col_offset = utf8_cols(input_buf_.substr(0, input_cursor_));
+    int total_in_cols = utf8_cols(input_buf_);
+
+    // Horizontal scroll of input field if longer than terminal width
+    int hscroll = 0;
+    if (cursor_col_offset >= avail) {
+        hscroll = cursor_col_offset - avail + 1;
+    }
+    size_t vis_start = 0;
+    int skipped = 0;
+    while (vis_start < input_buf_.size() && skipped < hscroll) {
+        vis_start = utf8_next(input_buf_, vis_start);
+        ++skipped;
+    }
+    size_t vis_end = vis_start;
+    int taken = 0;
+    while (vis_end < input_buf_.size() && taken < avail) {
+        vis_end = utf8_next(input_buf_, vis_end);
+        ++taken;
+    }
+    (void)total_in_cols;
+
+    std::string vis_input = input_buf_.substr(vis_start, vis_end - vis_start);
+    frame << "\x1b[" << in_row << ";1H\x1b[2K\x1b[96m" << prompt << "\x1b[0m" << vis_input;
+
+    int cursor_x = 1 + 2 + (cursor_col_offset - hscroll);
+    cursor_x = std::clamp(cursor_x, 3, cols_);
+    frame << "\x1b[" << in_row << ";" << cursor_x << "H\x1b[?25h\x1b[?2026l";
+
+    write_all(STDOUT_FILENO, frame.str());
+}
+
+std::string Tui::current_input_display() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return input_buf_;
+}
+
+void Tui::insert_text_locked(const std::string& text) {
+    if (text.empty()) return;
+    for (auto& span : paste_spans_) {
+        if (span.pos >= input_cursor_) {
+            span.pos += text.size();
+        }
+    }
+    input_buf_.insert(input_cursor_, text);
+    input_cursor_ += text.size();
+    last_activity_ = std::chrono::steady_clock::now();
+}
+
+void Tui::insert_paste_locked(const std::string& content) {
+    std::string label = "[pasted: " + std::to_string(content.size()) + " bytes]";
+    for (auto& span : paste_spans_) {
+        if (span.pos >= input_cursor_) {
+            span.pos += label.size();
+        }
+    }
+    PasteSpan added{input_cursor_, label.size(), content};
+    input_buf_.insert(input_cursor_, label);
+    input_cursor_ += label.size();
+    paste_spans_.push_back(std::move(added));
+    std::sort(paste_spans_.begin(), paste_spans_.end(), [](const PasteSpan& a, const PasteSpan& b) {
+        return a.pos < b.pos;
+    });
+    last_activity_ = std::chrono::steady_clock::now();
+}
+
+std::string Tui::expand_input_locked() const {
+    if (paste_spans_.empty()) {
+        return input_buf_;
+    }
+    std::string out;
+    out.reserve(input_buf_.size());
+    size_t cur = 0;
+    for (const auto& span : paste_spans_) {
+        if (span.pos >= cur && span.pos + span.len <= input_buf_.size()) {
+            out.append(input_buf_, cur, span.pos - cur);
+            out.append(span.content);
+            cur = span.pos + span.len;
+        }
+    }
+    if (cur < input_buf_.size()) {
+        out.append(input_buf_, cur, input_buf_.size() - cur);
+    }
+    return out;
+}
+
+void Tui::commit_pasted_text(const std::string& raw_paste) {
+    std::string normalized;
+    normalized.reserve(raw_paste.size());
+    for (size_t i = 0; i < raw_paste.size(); ++i) {
+        if (raw_paste[i] == '\r') {
+            if (i + 1 < raw_paste.size() && raw_paste[i + 1] == '\n') {
+                ++i;
+            }
+            normalized.push_back('\n');
+        } else {
+            normalized.push_back(raw_paste[i]);
+        }
+    }
+    if (normalized.empty()) return;
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (normalized.find('\n') != std::string::npos || normalized.size() >= 120) {
+        insert_paste_locked(normalized);
+    } else {
+        insert_text_locked(normalized);
+    }
+}
+
+bool Tui::handle_input_byte_seq(
+    const std::string& seq,
+    const std::function<void(const std::string&)>& on_submit,
+    const std::function<void()>& on_cancel
+) {
+    if (seq.empty()) return false;
+
+    // Ctrl+C (0x03)
+    if (seq.size() == 1 && seq[0] == 3) {
+        bool was_busy = false;
+        bool has_input = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            was_busy = header_.busy;
+            has_input = !input_buf_.empty();
+        }
+        if (was_busy) {
+            if (on_cancel) on_cancel();
+        } else if (has_input) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            input_buf_.clear();
+            input_cursor_ = 0;
+            paste_spans_.clear();
+        } else {
+            quit_.store(true);
+        }
+        return true;
+    }
+
+    // Ctrl+O (0x0f): toggle expand/collapse tool outputs
+    if (seq.size() == 1 && seq[0] == 15) {
+        toggle_expand_tools();
+        return true;
+    }
+
+    // Ctrl+D (0x04) on empty input quits
+    if (seq.size() == 1 && seq[0] == 4) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (input_buf_.empty()) {
+            quit_.store(true);
+            return true;
+        }
+    }
+
+    // Enter (\r or \n)
+    if (seq.size() == 1 && (seq[0] == '\r' || seq[0] == '\n')) {
+        std::string line;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            line = expand_input_locked();
+            if (!input_buf_.empty()) {
+                history_.push_back(HistoryEntry{input_buf_, paste_spans_});
+            }
+            input_buf_.clear();
+            input_cursor_ = 0;
+            paste_spans_.clear();
+            history_idx_ = -1;
+            last_activity_ = std::chrono::steady_clock::now();
+        }
+        if (!line.empty() && on_submit) {
+            on_submit(line);
+        }
+        return true;
+    }
+
+    // Backspace (0x7f or 0x08)
+    if (seq.size() == 1 && (seq[0] == 127 || seq[0] == 8)) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (input_cursor_ > 0) {
+            bool erased_span = false;
+            for (size_t idx = 0; idx < paste_spans_.size(); ++idx) {
+                const auto& span = paste_spans_[idx];
+                if (input_cursor_ > span.pos && input_cursor_ <= span.pos + span.len) {
+                    size_t sp_pos = span.pos;
+                    size_t sp_len = span.len;
+                    input_buf_.erase(sp_pos, sp_len);
+                    paste_spans_.erase(paste_spans_.begin() + static_cast<ptrdiff_t>(idx));
+                    for (size_t j = idx; j < paste_spans_.size(); ++j) {
+                        paste_spans_[j].pos -= sp_len;
+                    }
+                    input_cursor_ = sp_pos;
+                    erased_span = true;
+                    break;
+                }
+            }
+            if (!erased_span) {
+                size_t prev = utf8_prev(input_buf_, input_cursor_);
+                size_t del_len = input_cursor_ - prev;
+                input_buf_.erase(prev, del_len);
+                for (auto& span : paste_spans_) {
+                    if (span.pos >= input_cursor_) {
+                        span.pos -= del_len;
+                    }
+                }
+                input_cursor_ = prev;
+            }
+        }
+        last_activity_ = std::chrono::steady_clock::now();
+        return true;
+    }
+
+    // Escape sequences
+    if (seq[0] == '\x1b') {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (seq == "\x1b[D") { // Left
+            bool moved = false;
+            for (const auto& span : paste_spans_) {
+                if (input_cursor_ > span.pos && input_cursor_ <= span.pos + span.len) {
+                    input_cursor_ = span.pos;
+                    moved = true;
+                    break;
+                }
+            }
+            if (!moved) {
+                input_cursor_ = utf8_prev(input_buf_, input_cursor_);
+            }
+        } else if (seq == "\x1b[C") { // Right
+            bool moved = false;
+            for (const auto& span : paste_spans_) {
+                if (input_cursor_ >= span.pos && input_cursor_ < span.pos + span.len) {
+                    input_cursor_ = span.pos + span.len;
+                    moved = true;
+                    break;
+                }
+            }
+            if (!moved) {
+                input_cursor_ = utf8_next(input_buf_, input_cursor_);
+            }
+        } else if (seq == "\x1b[H" || seq == "\x1b[1~") { // Home
+            input_cursor_ = 0;
+        } else if (seq == "\x1b[F" || seq == "\x1b[4~") { // End
+            input_cursor_ = input_buf_.size();
+        } else if (seq == "\x1b[3~") { // Delete
+            if (input_cursor_ < input_buf_.size()) {
+                bool erased_span = false;
+                for (size_t idx = 0; idx < paste_spans_.size(); ++idx) {
+                    const auto& span = paste_spans_[idx];
+                    if (input_cursor_ >= span.pos && input_cursor_ < span.pos + span.len) {
+                        size_t sp_pos = span.pos;
+                        size_t sp_len = span.len;
+                        input_buf_.erase(sp_pos, sp_len);
+                        paste_spans_.erase(paste_spans_.begin() + static_cast<ptrdiff_t>(idx));
+                        for (size_t j = idx; j < paste_spans_.size(); ++j) {
+                            paste_spans_[j].pos -= sp_len;
+                        }
+                        input_cursor_ = sp_pos;
+                        erased_span = true;
+                        break;
+                    }
+                }
+                if (!erased_span) {
+                    size_t next = utf8_next(input_buf_, input_cursor_);
+                    size_t del_len = next - input_cursor_;
+                    input_buf_.erase(input_cursor_, del_len);
+                    for (auto& span : paste_spans_) {
+                        if (span.pos >= next) {
+                            span.pos -= del_len;
+                        }
+                    }
+                }
+            }
+        } else if (seq == "\x1b[A") { // Up (history)
+            if (!history_.empty()) {
+                if (history_idx_ < 0) history_idx_ = static_cast<int>(history_.size()) - 1;
+                else if (history_idx_ > 0) --history_idx_;
+                const auto& h = history_[static_cast<size_t>(history_idx_)];
+                input_buf_ = h.display;
+                paste_spans_ = h.spans;
+                input_cursor_ = input_buf_.size();
+            }
+        } else if (seq == "\x1b[B") { // Down (history)
+            if (history_idx_ >= 0) {
+                if (history_idx_ + 1 < static_cast<int>(history_.size())) {
+                    ++history_idx_;
+                    const auto& h = history_[static_cast<size_t>(history_idx_)];
+                    input_buf_ = h.display;
+                    paste_spans_ = h.spans;
+                } else {
+                    history_idx_ = -1;
+                    input_buf_.clear();
+                    paste_spans_.clear();
+                }
+                input_cursor_ = input_buf_.size();
+            }
+        } else if (seq == "\x1b[5~") { // PageUp
+            scroll_from_bottom_ += std::max(1, (rows_ - 4) / 2);
+        } else if (seq == "\x1b[6~") { // PageDown
+            scroll_from_bottom_ = std::max(0, scroll_from_bottom_ - std::max(1, (rows_ - 4) / 2));
+        } else if (seq.rfind("\x1b[<64;", 0) == 0) { // Mouse wheel up
+            scroll_from_bottom_ += 3;
+        } else if (seq.rfind("\x1b[<65;", 0) == 0) { // Mouse wheel down
+            scroll_from_bottom_ = std::max(0, scroll_from_bottom_ - 3);
+        }
+        last_activity_ = std::chrono::steady_clock::now();
+        return true;
+    }
+
+    // Printable UTF-8 characters
+    if (static_cast<unsigned char>(seq[0]) >= 32) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        insert_text_locked(seq);
+        return true;
+    }
+    return false;
+}
+
+void Tui::feed_input_bytes(
+    const std::string& bytes,
+    const std::function<void(const std::string&)>& on_submit,
+    const std::function<void()>& on_cancel
+) {
+    if (bytes.empty()) return;
+    stdin_pending_.append(bytes);
+
+    while (!stdin_pending_.empty()) {
+        if (in_bracketed_paste_) {
+            size_t end_pos = stdin_pending_.find("\x1b[201~");
+            if (end_pos != std::string::npos) {
+                paste_buf_.append(stdin_pending_, 0, end_pos);
+                stdin_pending_.erase(0, end_pos + 6);
+                in_bracketed_paste_ = false;
+                commit_pasted_text(paste_buf_);
+                paste_buf_.clear();
+                continue;
+            }
+
+            // Preserve a partial "\x1b[201~" prefix at the tail if present
+            size_t tail_start = stdin_pending_.size() > 5 ? stdin_pending_.size() - 5 : 0;
+            size_t esc_pos = stdin_pending_.rfind('\x1b');
+            if (esc_pos != std::string::npos && esc_pos >= tail_start) {
+                std::string tail = stdin_pending_.substr(esc_pos);
+                if (std::string("\x1b[201~").rfind(tail, 0) == 0) {
+                    paste_buf_.append(stdin_pending_, 0, esc_pos);
+                    stdin_pending_.erase(0, esc_pos);
+                    break;
+                }
+            }
+
+            paste_buf_.append(stdin_pending_);
+            stdin_pending_.clear();
+            break;
+        }
+
+        if (stdin_pending_[0] == '\x1b') {
+            if (stdin_pending_.rfind("\x1b[200~", 0) == 0) {
+                stdin_pending_.erase(0, 6);
+                in_bracketed_paste_ = true;
+                paste_buf_.clear();
+                continue;
+            }
+            if (stdin_pending_.size() < 6 &&
+                std::string("\x1b[200~").rfind(stdin_pending_, 0) == 0) {
+                // Wait for remaining bytes of "\x1b[200~"
+                break;
+            }
+
+            size_t end = 1;
+            if (end < stdin_pending_.size() && stdin_pending_[end] == '[') {
+                ++end;
+                while (end < stdin_pending_.size() &&
+                       static_cast<unsigned char>(stdin_pending_[end]) >= 0x20 &&
+                       static_cast<unsigned char>(stdin_pending_[end]) <= 0x3F) {
+                    ++end;
+                }
+                if (end >= stdin_pending_.size()) {
+                    // Incomplete CSI sequence; wait for more bytes
+                    break;
+                }
+                ++end;
+            }
+            std::string seq = stdin_pending_.substr(0, end);
+            stdin_pending_.erase(0, end);
+            handle_input_byte_seq(seq, on_submit, on_cancel);
+        } else if ((static_cast<unsigned char>(stdin_pending_[0]) & 0x80) == 0) {
+            std::string seq(1, stdin_pending_[0]);
+            stdin_pending_.erase(0, 1);
+            handle_input_byte_seq(seq, on_submit, on_cancel);
+        } else {
+            unsigned char c = static_cast<unsigned char>(stdin_pending_[0]);
+            size_t len = 1;
+            if ((c & 0xE0) == 0xC0) len = 2;
+            else if ((c & 0xF0) == 0xE0) len = 3;
+            else if ((c & 0xF8) == 0xF0) len = 4;
+            if (stdin_pending_.size() < len) {
+                break;
+            }
+            std::string seq = stdin_pending_.substr(0, len);
+            stdin_pending_.erase(0, len);
+            handle_input_byte_seq(seq, on_submit, on_cancel);
+        }
+    }
+    dirty_.store(true);
+}
+
+void Tui::run(
+    const std::function<void(const std::string&)>& on_submit,
+    const std::function<void()>& on_cancel,
+    const std::function<void(int idle_seconds)>& on_idle_tick
+) {
+    render_visible();
+    auto last_idle_check = std::chrono::steady_clock::now();
+
+    while (!quit_.load()) {
+        if (g_winch_received.exchange(false)) {
+            update_terminal_size();
+            dirty_.store(true);
+        }
+        if (dirty_.exchange(false)) {
+            render_visible();
+        }
+
+        struct pollfd fds[2];
+        int nfds = 1;
+        fds[0].fd = STDIN_FILENO;
+        fds[0].events = POLLIN;
+        if (wakeup_pipe_[0] >= 0) {
+            fds[1].fd = wakeup_pipe_[0];
+            fds[1].events = POLLIN;
+            nfds = 2;
+        }
+
+        bool any_running = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (const auto& b : blocks_) {
+                if (b.kind == BlockKind::ToolAction && b.tool_running) {
+                    any_running = true;
+                    break;
+                }
+            }
+        }
+
+        int pr = poll(fds, static_cast<nfds_t>(nfds), any_running ? 75 : 150);
+        if (any_running) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++anim_frame_;
+            dirty_.store(true);
+        }
+        if (pr > 0) {
+            if (nfds == 2 && (fds[1].revents & POLLIN)) {
+                char drain[64];
+                while (read(wakeup_pipe_[0], drain, sizeof(drain)) > 0) {}
+            }
+            if (fds[0].revents & POLLIN) {
+                char buf[4096];
+                ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+                if (n > 0) {
+                    feed_input_bytes(std::string(buf, static_cast<size_t>(n)), on_submit, on_cancel);
+                }
+            }
+        }
+
+        auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration_cast<std::chrono::seconds>(now - last_idle_check).count() >= 1) {
+            last_idle_check = now;
+            int idle_sec = 0;
+            bool busy = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                busy = header_.busy;
+                idle_sec = static_cast<int>(
+                    std::chrono::duration_cast<std::chrono::seconds>(now - last_activity_).count()
+                );
+            }
+            if (!busy && on_idle_tick) {
+                on_idle_tick(idle_sec);
+            }
+        }
+    }
+}
+
+} // namespace tenso

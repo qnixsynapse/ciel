@@ -1,0 +1,153 @@
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace tenso {
+
+enum class BlockKind {
+    UserMessage,
+    AgentProse,
+    ToolAction,
+    Notice,
+    Error
+};
+
+struct VisualLine {
+    std::string prefix;
+    std::string text;
+    bool is_header = false;
+    bool is_last_tool_line = false;
+};
+
+struct DisplayBlock {
+    BlockKind kind = BlockKind::Notice;
+    std::string text;             // UserMessage, AgentProse, Notice, Error
+    std::string task_description; // ToolAction
+    std::string command;          // ToolAction
+    std::string output;           // ToolAction realtime output
+    bool tool_running = false;
+    bool tool_ok = true;
+    bool expanded = false;
+
+    int cached_width = -1;
+    std::vector<VisualLine> cached_lines;
+};
+
+struct TuiHeaderState {
+    std::string model;
+    int used_tokens = 0;
+    int max_tokens = 32768;
+    int cache_tokens = 0;
+    double predicted_tps = 0.0;
+    bool memory_reachable = false;
+    bool busy = false;
+    std::string status_text = "Idle";
+};
+
+class Tui {
+public:
+    Tui();
+    ~Tui();
+
+    Tui(const Tui&) = delete;
+    Tui& operator=(const Tui&) = delete;
+
+    bool enter_raw_mode();
+    void leave_raw_mode();
+
+    // Thread-safe block mutations
+    void add_user_message(const std::string& text);
+    size_t start_agent_prose();
+    void append_agent_prose(size_t block_idx, const std::string& delta);
+    size_t start_tool_action(const std::string& task_description, const std::string& command);
+    void update_tool_action(size_t block_idx, const std::string& task_description, const std::string& command);
+    void append_tool_output(size_t block_idx, const std::string& chunk);
+    void finish_tool_action(size_t block_idx, bool ok);
+    void add_notice(const std::string& text);
+    void add_error(const std::string& text);
+    void clear_blocks();
+    void toggle_expand_tools();
+
+    void append_transient_reasoning(const std::string& delta);
+    void clear_transient_reasoning();
+    void set_transient_status(const std::string& text);
+    void clear_transient_status();
+
+    void set_header(const TuiHeaderState& header);
+
+    // Event loop: polls stdin (and wakeup pipe) with 100ms tick.
+    // Calls on_submit(line), on_cancel(), on_idle_tick(idle_seconds).
+    void run(
+        const std::function<void(const std::string&)>& on_submit,
+        const std::function<void()>& on_cancel,
+        const std::function<void(int idle_seconds)>& on_idle_tick
+    );
+
+    void request_quit();
+    void notify_redraw();
+
+    // Exposed for unit testing visible-only slicing and wrapping
+    static std::vector<VisualLine> layout_block(const DisplayBlock& b, int width);
+    static std::string truncate_command(const std::string& cmd, int max_chars);
+
+    // Exposed for unit testing bracketed paste & input editing
+    void feed_input_bytes(const std::string& bytes,
+                          const std::function<void(const std::string&)>& on_submit,
+                          const std::function<void()>& on_cancel);
+    std::string current_input_display() const;
+
+private:
+    struct PasteSpan {
+        size_t pos = 0;
+        size_t len = 0;
+        std::string content;
+    };
+
+    struct HistoryEntry {
+        std::string display;
+        std::vector<PasteSpan> spans;
+    };
+
+    void render_visible();
+    void update_terminal_size();
+    bool handle_input_byte_seq(const std::string& seq,
+                               const std::function<void(const std::string&)>& on_submit,
+                               const std::function<void()>& on_cancel);
+    void commit_pasted_text(const std::string& raw_paste);
+    void insert_text_locked(const std::string& text);
+    void insert_paste_locked(const std::string& content);
+    std::string expand_input_locked() const;
+
+    mutable std::mutex mutex_;
+    std::vector<DisplayBlock> blocks_;
+    TuiHeaderState header_;
+
+    std::string input_buf_;
+    size_t input_cursor_ = 0; // byte offset in input_buf_
+    std::vector<PasteSpan> paste_spans_;
+    std::vector<HistoryEntry> history_;
+    int history_idx_ = -1;
+    std::string stdin_pending_;
+    bool in_bracketed_paste_ = false;
+    std::string paste_buf_;
+    int scroll_from_bottom_ = 0;
+    bool tools_expanded_default_ = false;
+    std::string transient_reasoning_;
+    std::string transient_status_;
+    int anim_frame_ = 0;
+
+    int rows_ = 24;
+    int cols_ = 80;
+    bool raw_active_ = false;
+    int wakeup_pipe_[2]{-1, -1};
+    std::atomic<bool> quit_{false};
+    std::atomic<bool> dirty_{true};
+    std::chrono::steady_clock::time_point last_activity_;
+};
+
+} // namespace tenso
