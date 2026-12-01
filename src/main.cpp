@@ -254,12 +254,8 @@ int main(int argc, char** argv) {
 
     std::thread worker([&]() {
         agent.initialize();
-        tui.add_notice("Python venv ready at " + agent.venv_dir());
         auto ms = agent.memory_status();
-        if (ms.reachable) {
-            tui.add_notice("Connected to llama-memory-server (unconsolidated: " +
-                           std::to_string(ms.unconsolidated_count) + ")");
-        } else {
+        if (!ms.reachable) {
             tui.add_notice("llama-memory-server not reachable at " + cfg.memory_url);
         }
         update_header("Idle");

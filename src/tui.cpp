@@ -566,7 +566,7 @@ void Tui::render_visible() {
         ? static_cast<int>(static_cast<double>(header_.used_tokens) * 100.0 / header_.max_tokens)
         : 0;
     std::string model_str = header_.model.empty() ? "auto" : header_.model;
-    std::string hdr_left = " tensoharness · " + model_str +
+    std::string hdr_left =  model_str +
         " · ctx " + std::to_string(pct) + "% (" +
         std::to_string(header_.used_tokens) + "/" + std::to_string(header_.max_tokens) + ")" +
         " · mem:" + (header_.memory_reachable ? "on" : "off") +
