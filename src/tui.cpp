@@ -791,7 +791,8 @@ void Tui::render_visible() {
                             frame << "\x1b[0m";
                         } else {
                             const char* dot_color = b.tool_ok ? "\x1b[92m" : "\x1b[91m";
-                            frame << dot_color << vl.prefix << "\x1b[38;5;246m" << vl.text << "\x1b[0m";
+                            const char* strike = b.tool_ok ? "" : "\x1b[9m";
+                            frame << dot_color << vl.prefix << "\x1b[38;5;246m" << strike << vl.text << "\x1b[0m";
                         }
                     } else {
                         frame << "\x1b[90m" << vl.prefix << "\x1b[0m" << vl.text;
