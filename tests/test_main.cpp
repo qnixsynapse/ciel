@@ -1,5 +1,6 @@
 #include "agent.hpp"
 #include "http_client.hpp"
+#include "markdown.hpp"
 #include "python_shell.hpp"
 #include "tui.hpp"
 
@@ -344,6 +345,136 @@ void test_tui_image_input_and_multimodal_user_msg() {
     fs::remove_all(tmp_dir, ec);
 }
 
+void test_markdown_inline_and_blocks() {
+    // Inline formatting + underscore in identifier preservation
+    auto lines = tenso::render_markdown(
+        "# Title\n\nHello **bold** *italic* `code` ~~old~~ [doc](https://example.com) and my_var_name.",
+        80);
+    assert(lines.size() >= 3);
+    assert(tenso::strip_ansi(lines[0]) == "Title");
+    std::string body = tenso::strip_ansi(lines[2]);
+    assert(body.find("bold") != std::string::npos);
+    assert(body.find("italic") != std::string::npos);
+    assert(body.find("code") != std::string::npos);
+    assert(body.find("my_var_name") != std::string::npos);
+    assert(body.find("doc (https://example.com)") != std::string::npos);
+
+    // Code block should NOT interpret markdown or LaTeX inside
+    auto code = tenso::render_markdown("```python\nx = $a + b$\n**not_bold**\n```", 60);
+    assert(code.size() == 4);
+    assert(tenso::strip_ansi(code[0]).find("python") != std::string::npos);
+    assert(tenso::strip_ansi(code[1]).find("$a + b$") != std::string::npos);
+    assert(tenso::strip_ansi(code[2]).find("**not_bold**") != std::string::npos);
+
+    // Lists (unordered, ordered, task) and hanging indent
+    auto list = tenso::render_markdown(
+        "- First item that is quite long and should wrap cleanly\n"
+        "  - Nested item\n"
+        "1. Ordered item\n"
+        "- [x] Done task\n"
+        "- [ ] Open task",
+        30);
+    assert(list.size() >= 6);
+    assert(tenso::strip_ansi(list[0]).rfind("• First", 0) == 0);
+    assert(tenso::strip_ansi(list[1]).rfind("  ", 0) == 0);
+    for (const auto& l : list) {
+        (void)l;
+        assert(tenso::visible_cols(l) <= 30);
+    }
+}
+
+void test_markdown_tables() {
+    std::string md =
+        "| Name | Expr | Score |\n"
+        "| :--- | :---: | ---: |\n"
+        "| **Alpha** | $x^2 + y^2$ | 100 |\n"
+        "| Beta | $\\alpha \\to \\beta$ | 42 |";
+    auto tbl = tenso::render_markdown(md, 60);
+    // Top border, header, header sep, 2 rows, bottom border = 6 lines
+    assert(tbl.size() == 6);
+    assert(tenso::strip_ansi(tbl[0]).rfind("┌", 0) == 0);
+    assert(tenso::strip_ansi(tbl[2]).rfind("├", 0) == 0);
+    assert(tenso::strip_ansi(tbl[5]).rfind("└", 0) == 0);
+    assert(tenso::strip_ansi(tbl[3]).find("x² + y²") != std::string::npos);
+    assert(tenso::strip_ansi(tbl[4]).find("α → β") != std::string::npos);
+    for (const auto& l : tbl) {
+        (void)l;
+        assert(tenso::visible_cols(l) <= 60);
+    }
+
+    // Narrow table should wrap cells rather than overflow max_width
+    auto narrow = tenso::render_markdown(
+        "| Column A | Column B |\n"
+        "| --- | --- |\n"
+        "| very long text inside first cell | another long value here |",
+        32);
+    assert(narrow.size() > 6);
+    for (const auto& l : narrow) {
+        (void)l;
+        assert(tenso::visible_cols(l) <= 32);
+    }
+}
+
+void test_latex_dollar_and_bracket_delimiters() {
+    // Inline Unicode LaTeX
+    assert(tenso::render_latex_inline_plain("x^2 + y_i = \\alpha") == "x² + yᵢ = α");
+    assert(tenso::render_latex_inline_plain("\\forall x \\in \\mathbb{R}, x \\geq 0") == "∀x ∈ ℝ, x ≥ 0");
+    assert(tenso::render_latex_inline_plain("\\frac{1}{2} + \\sqrt{x}") == "½ + √x");
+
+    // Currency should NOT be parsed as LaTeX
+    auto currency = tenso::render_markdown("It costs $50 and $60 total.", 80);
+    assert(tenso::strip_ansi(currency[0]) == "It costs $50 and $60 total.");
+
+    // Inline $...$ and \(...\) and \[...\]
+    auto inl = tenso::render_markdown(
+        "Given $a^2 + b^2 = c^2$ and \\(\\theta \\approx \\pi\\) and \\[E = mc^2\\].", 100);
+    std::string plain_inl = tenso::strip_ansi(inl[0]);
+    assert(plain_inl.find("a² + b² = c²") != std::string::npos);
+    assert(plain_inl.find("θ ≈ π") != std::string::npos);
+    assert(plain_inl.find("E = mc²") != std::string::npos);
+
+    // Block $$...$$ 2D fraction
+    auto disp_dollar = tenso::render_markdown("$$\n\\frac{a + b}{c + d}\n$$", 60);
+    assert(disp_dollar.size() == 3);
+    assert(tenso::strip_ansi(disp_dollar[0]).find("a + b") != std::string::npos);
+    assert(tenso::strip_ansi(disp_dollar[1]).find("─") != std::string::npos);
+    assert(tenso::strip_ansi(disp_dollar[2]).find("c + d") != std::string::npos);
+
+    // Block \[...\] 2D square root and matrix
+    auto disp_bracket = tenso::render_markdown(
+        "\\[\n\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix} + \\sqrt{x + 1}\n\\]", 60);
+    assert(disp_bracket.size() >= 2);
+    std::string joined;
+    for (const auto& l : disp_bracket) joined += tenso::strip_ansi(l) + "\n";
+    assert(joined.find("⎛") != std::string::npos);
+    assert(joined.find("√") != std::string::npos);
+
+    // Paired \left( \frac{QK^\top}{\sqrt{d_k}} \right) with tall parens and compact √dₖ
+    auto attn = tenso::render_markdown(
+        "\\[\n\\text{Attention}(Q, K, V) = \\text{softmax}\\left(\\frac{QK^\\top}{\\sqrt{d_k}}\\right)V\n\\]", 80);
+    assert(attn.size() == 3);
+    std::string attn_plain;
+    for (const auto& l : attn) attn_plain += tenso::strip_ansi(l) + "\n";
+    assert(attn_plain.find("⎛") != std::string::npos);
+    assert(attn_plain.find("⎜") != std::string::npos);
+    assert(attn_plain.find("⎝") != std::string::npos);
+    assert(attn_plain.find("QKᵀ") != std::string::npos);
+    assert(attn_plain.find("√dₖ") != std::string::npos);
+    assert(tenso::render_latex_inline_plain("\\sqrt{d_k}") == "√dₖ");
+
+    // Tui::layout_block integration for AgentProse
+    tenso::DisplayBlock prose;
+    prose.kind = tenso::BlockKind::AgentProse;
+    prose.text = "Result:\n\n| k | val |\n|---|---|\n| 1 | $\\alpha^2$ |\n\n\\[\\sum_{i=1}^{n} i\\]";
+    auto vlines = tenso::Tui::layout_block(prose, 50);
+    assert(!vlines.empty());
+    assert(vlines[0].prefix == "● ");
+    for (const auto& vl : vlines) {
+        (void)vl;
+        assert(tenso::visible_cols(vl.prefix) + tenso::visible_cols(vl.text) <= 50);
+    }
+}
+
 int main() {
     test_tool_schema();
     test_summarize_preserves_prefix();
@@ -355,6 +486,9 @@ int main() {
     test_http_post_json_cancel();
     test_agent_steering_queue();
     test_tui_image_input_and_multimodal_user_msg();
+    test_markdown_inline_and_blocks();
+    test_markdown_tables();
+    test_latex_dollar_and_bracket_delimiters();
     std::cout << "All tensoharness tests passed!\n";
     return 0;
 }

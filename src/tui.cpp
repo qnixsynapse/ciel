@@ -1,4 +1,5 @@
 #include "tui.hpp"
+#include "markdown.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -374,11 +375,11 @@ std::vector<VisualLine> Tui::layout_block(const DisplayBlock& b, int width) {
             break;
         }
         case BlockKind::AgentProse: {
-            auto wrapped = wrap_text(b.text, body_width);
-            for (size_t i = 0; i < wrapped.size(); ++i) {
+            auto rendered = render_markdown(b.text, body_width);
+            for (size_t i = 0; i < rendered.size(); ++i) {
                 lines.push_back(VisualLine{
                     i == 0 ? "● " : "  ",
-                    wrapped[i],
+                    rendered[i],
                     i == 0,
                     false
                 });
@@ -752,9 +753,9 @@ void Tui::render_visible() {
                 }
                 case BlockKind::AgentProse: {
                     if (vl.is_header) {
-                        frame << "\x1b[97m" << vl.prefix << "\x1b[0m" << vl.text;
+                        frame << "\x1b[97m" << vl.prefix << "\x1b[0m" << vl.text << "\x1b[0m";
                     } else {
-                        frame << vl.prefix << vl.text;
+                        frame << vl.prefix << vl.text << "\x1b[0m";
                     }
                     break;
                 }

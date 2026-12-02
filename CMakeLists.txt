@@ -19,6 +19,7 @@ FetchContent_MakeAvailable(nlohmann_json)
 
 add_library(tensoharness_core STATIC
     src/http_client.cpp
+    src/markdown.cpp
     src/memory_client.cpp
     src/python_shell.cpp
     src/agent.cpp
