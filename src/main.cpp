@@ -246,6 +246,7 @@ int main(int argc, char** argv) {
         enum Type { UserPrompt, Compact, Dream };
         Type type;
         std::string payload;
+        std::vector<std::string> images;
     };
     std::mutex q_mutex;
     std::condition_variable q_cv;
@@ -285,11 +286,12 @@ int main(int argc, char** argv) {
 
             if (t.type == Task::UserPrompt) {
                 running_user_turn.store(true);
-                agent.run_user_turn(t.payload);
+                agent.run_user_turn(t.payload, t.images);
                 while (!agent.is_cancelled() && agent.has_pending_steering()) {
-                    std::string leftover = agent.drain_steering_combined();
-                    if (leftover.empty()) break;
-                    agent.run_user_turn(leftover);
+                    std::vector<std::string> leftover_images;
+                    std::string leftover = agent.drain_steering_combined(leftover_images);
+                    if (leftover.empty() && leftover_images.empty()) break;
+                    agent.run_user_turn(leftover, leftover_images);
                 }
                 running_user_turn.store(false);
             } else if (t.type == Task::Compact) {
@@ -309,68 +311,88 @@ int main(int argc, char** argv) {
         }
     });
 
-    auto enqueue = [&](Task::Type type, std::string payload = "") {
+    auto enqueue = [&](Task::Type type, std::string payload = "", std::vector<std::string> images = {}) {
         {
             std::lock_guard<std::mutex> lock(q_mutex);
-            task_queue.push(Task{type, std::move(payload)});
+            task_queue.push(Task{type, std::move(payload), std::move(images)});
         }
         q_cv.notify_one();
     };
 
     tui.run(
-        [&](const std::string& input) {
-            if (input == "/quit" || input == "/exit") {
-                tui.request_quit();
-                return;
-            }
-            if (input == "/help") {
-                tui.add_notice("Commands: /help, /expand (or Ctrl+O), /models, /model <id>, /compact, /dream, /clear, /quit");
-                return;
-            }
-            if (input == "/expand") {
-                tui.toggle_expand_tools();
-                return;
-            }
-            if (input == "/models") {
-                auto models = agent.available_models();
-                std::string s = "Available models: ";
-                for (size_t i = 0; i < models.size(); ++i) {
-                    if (i > 0) s += ", ";
-                    s += models[i];
+        [&](const tenso::UserInput& input) {
+            if (input.images.empty()) {
+                if (input.text == "/quit" || input.text == "/exit") {
+                    tui.request_quit();
+                    return;
                 }
-                tui.add_notice(models.empty() ? "No models returned by llama-server" : s);
-                return;
-            }
-            if (input.rfind("/model ", 0) == 0) {
-                std::string m = input.substr(7);
-                agent.set_model(m);
-                tui.add_notice("Switched model to " + m);
-                return;
-            }
-            if (input == "/compact") {
-                if (!busy.load()) enqueue(Task::Compact, "force");
-                return;
-            }
-            if (input == "/dream") {
-                if (!busy.load()) enqueue(Task::Dream);
-                return;
-            }
-            if (input == "/clear") {
-                if (!busy.load()) {
-                    agent.reset_conversation();
-                    tui.clear_blocks();
-                    tui.add_notice("Conversation cleared.");
+                if (input.text == "/help") {
+                    tui.add_notice("Commands: /help, /expand (or Ctrl+O), /image <path> (or Ctrl+V / drag-and-drop), /models, /model <id>, /compact, /dream, /clear, /quit");
+                    return;
                 }
-                return;
+                if (input.text == "/expand") {
+                    tui.toggle_expand_tools();
+                    return;
+                }
+                if (input.text.rfind("/image ", 0) == 0 || input.text.rfind("/img ", 0) == 0) {
+                    std::string raw_path = input.text.rfind("/image ", 0) == 0
+                        ? input.text.substr(7)
+                        : input.text.substr(5);
+                    std::string resolved = tenso::Tui::extract_image_path_from_paste(raw_path);
+                    if (resolved.empty()) {
+                        // Trim quotes/spaces even if extension check didn't match so attach_image_file gives a clear error
+                        size_t s = raw_path.find_first_not_of(" \t\r\n");
+                        size_t e = raw_path.find_last_not_of(" \t\r\n");
+                        resolved = (s == std::string::npos) ? "" : raw_path.substr(s, e - s + 1);
+                        if (resolved.size() >= 2 && ((resolved.front() == '\'' && resolved.back() == '\'') ||
+                                                      (resolved.front() == '"' && resolved.back() == '"'))) {
+                            resolved = resolved.substr(1, resolved.size() - 2);
+                        }
+                    }
+                    tui.attach_image_file(resolved);
+                    return;
+                }
+                if (input.text == "/models") {
+                    auto models = agent.available_models();
+                    std::string s = "Available models: ";
+                    for (size_t i = 0; i < models.size(); ++i) {
+                        if (i > 0) s += ", ";
+                        s += models[i];
+                    }
+                    tui.add_notice(models.empty() ? "No models returned by llama-server" : s);
+                    return;
+                }
+                if (input.text.rfind("/model ", 0) == 0) {
+                    std::string m = input.text.substr(7);
+                    agent.set_model(m);
+                    tui.add_notice("Switched model to " + m);
+                    return;
+                }
+                if (input.text == "/compact") {
+                    if (!busy.load()) enqueue(Task::Compact, "force");
+                    return;
+                }
+                if (input.text == "/dream") {
+                    if (!busy.load()) enqueue(Task::Dream);
+                    return;
+                }
+                if (input.text == "/clear") {
+                    if (!busy.load()) {
+                        agent.reset_conversation();
+                        tui.clear_blocks();
+                        tui.add_notice("Conversation cleared.");
+                    }
+                    return;
+                }
             }
             if (busy.load()) {
                 if (running_user_turn.load()) {
-                    tui.add_user_message(input);
-                    agent.enqueue_steering(input);
+                    tui.add_user_message(input.display);
+                    agent.enqueue_steering(input.text, input.images);
                     tui.add_notice("Steering message queued (will be sent with next tool result).");
                 } else {
-                    tui.add_user_message(input);
-                    enqueue(Task::UserPrompt, input);
+                    tui.add_user_message(input.display);
+                    enqueue(Task::UserPrompt, input.text, input.images);
                     tui.add_notice("Message queued after current background task.");
                 }
                 return;
@@ -378,8 +400,8 @@ int main(int argc, char** argv) {
             busy.store(true);
             running_user_turn.store(true);
             compacted_this_idle.store(false);
-            tui.add_user_message(input);
-            enqueue(Task::UserPrompt, input);
+            tui.add_user_message(input.display);
+            enqueue(Task::UserPrompt, input.text, input.images);
         },
         [&]() {
             agent.request_cancel();

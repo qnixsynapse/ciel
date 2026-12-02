@@ -49,6 +49,19 @@ struct TuiHeaderState {
     std::string status_text = "Idle";
 };
 
+struct UserInput {
+    std::string text;
+    std::vector<std::string> images; // data:image/...;base64,... URIs
+    std::string display;             // text with [image #N] placeholders for UI echo
+};
+
+struct ClipboardData {
+    enum class Kind { None, Image, Text };
+    Kind kind = Kind::None;
+    std::string bytes;
+    std::string mime;
+};
+
 class Tui {
 public:
     Tui();
@@ -81,9 +94,9 @@ public:
     void set_header(const TuiHeaderState& header);
 
     // Event loop: polls stdin (and wakeup pipe) with 100ms tick.
-    // Calls on_submit(line), on_cancel(), on_idle_tick(idle_seconds).
+    // Calls on_submit(input), on_cancel(), on_idle_tick(idle_seconds).
     void run(
-        const std::function<void(const std::string&)>& on_submit,
+        const std::function<void(const UserInput&)>& on_submit,
         const std::function<void()>& on_cancel,
         const std::function<void(int idle_seconds)>& on_idle_tick
     );
@@ -91,13 +104,23 @@ public:
     void request_quit();
     void notify_redraw();
 
-    // Exposed for unit testing visible-only slicing and wrapping
+    // Image attachment helpers (thread-safe)
+    bool attach_image_file(const std::string& path);
+    bool attach_image_bytes(const std::string& raw_bytes, const std::string& mime, const std::string& label_hint = "");
+
+    using ClipboardReader = std::function<ClipboardData()>;
+    void set_clipboard_reader(ClipboardReader reader);
+
+    // Exposed for unit testing visible-only slicing, wrapping, and image helpers
     static std::vector<VisualLine> layout_block(const DisplayBlock& b, int width);
     static std::string truncate_command(const std::string& cmd, int max_chars);
+    static std::string base64_encode(const std::string& raw);
+    static std::string infer_image_mime(const std::string& raw, const std::string& path_hint = "");
+    static std::string extract_image_path_from_paste(const std::string& raw);
 
     // Exposed for unit testing bracketed paste & input editing
     void feed_input_bytes(const std::string& bytes,
-                          const std::function<void(const std::string&)>& on_submit,
+                          const std::function<void(const UserInput&)>& on_submit,
                           const std::function<void()>& on_cancel);
     std::string current_input_display() const;
 
@@ -106,6 +129,7 @@ private:
         size_t pos = 0;
         size_t len = 0;
         std::string content;
+        bool is_image = false;
     };
 
     struct HistoryEntry {
@@ -116,12 +140,14 @@ private:
     void render_visible();
     void update_terminal_size();
     bool handle_input_byte_seq(const std::string& seq,
-                               const std::function<void(const std::string&)>& on_submit,
+                               const std::function<void(const UserInput&)>& on_submit,
                                const std::function<void()>& on_cancel);
     void commit_pasted_text(const std::string& raw_paste);
+    void handle_clipboard_paste();
     void insert_text_locked(const std::string& text);
     void insert_paste_locked(const std::string& content);
-    std::string expand_input_locked() const;
+    bool insert_image_locked(const std::string& data_uri, const std::string& label_hint);
+    UserInput build_submit_locked() const;
 
     mutable std::mutex mutex_;
     std::vector<DisplayBlock> blocks_;
@@ -130,6 +156,8 @@ private:
     std::string input_buf_;
     size_t input_cursor_ = 0; // byte offset in input_buf_
     std::vector<PasteSpan> paste_spans_;
+    size_t next_image_id_ = 1;
+    ClipboardReader clipboard_reader_;
     std::vector<HistoryEntry> history_;
     int history_idx_ = -1;
     std::string stdin_pending_;

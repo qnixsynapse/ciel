@@ -5,6 +5,7 @@
 
 #include <cassert>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -115,8 +116,8 @@ void test_partial_json_extraction() {
 
 void test_tui_bracketed_paste() {
     tenso::Tui tui;
-    std::vector<std::string> submitted;
-    auto on_submit = [&](const std::string& s) { submitted.push_back(s); };
+    std::vector<tenso::UserInput> submitted;
+    auto on_submit = [&](const tenso::UserInput& s) { submitted.push_back(s); };
     auto on_cancel = [&]() {};
 
     // Split "\x1b[200~" and "\x1b[201~" across chunks with \r\n newlines
@@ -130,7 +131,8 @@ void test_tui_bracketed_paste() {
 
     tui.feed_input_bytes("\r", on_submit, on_cancel);
     assert(submitted.size() == 1);
-    assert(submitted[0] == "Run: line1\nline2\nline3 now");
+    assert(submitted[0].text == "Run: line1\nline2\nline3 now");
+    assert(submitted[0].images.empty());
     assert(tui.current_input_display().empty());
 
     // Up-arrow restores display placeholder and re-submitting expands it again
@@ -138,7 +140,7 @@ void test_tui_bracketed_paste() {
     assert(tui.current_input_display() == "Run: [pasted: 17 bytes] now");
     tui.feed_input_bytes("\r", on_submit, on_cancel);
     assert(submitted.size() == 2);
-    assert(submitted[1] == "Run: line1\nline2\nline3 now");
+    assert(submitted[1].text == "Run: line1\nline2\nline3 now");
 
     // Backspace deletes a paste token atomically
     tui.feed_input_bytes("A ", on_submit, on_cancel);
@@ -149,7 +151,7 @@ void test_tui_bracketed_paste() {
     assert(tui.current_input_display() == "A [pasted: 3 bytes] ");
     tui.feed_input_bytes("\r", on_submit, on_cancel);
     assert(submitted.size() == 3);
-    assert(submitted[2] == "A x\ny ");
+    assert(submitted[2].text == "A x\ny ");
 }
 
 void test_python_shell_images_and_multimodal_tool_msg() {
@@ -241,6 +243,105 @@ void test_agent_steering_queue() {
     assert(agent.has_pending_steering());
     agent.clear_steering();
     assert(!agent.has_pending_steering());
+
+    std::vector<std::string> img_out;
+    agent.enqueue_steering("Check this", {"data:image/png;base64,AAAA"});
+    assert(agent.has_pending_steering());
+    std::string steered_text = agent.drain_steering_combined(img_out);
+    assert(steered_text == "Check this");
+    assert(img_out.size() == 1);
+    assert(img_out[0] == "data:image/png;base64,AAAA");
+}
+
+void test_tui_image_input_and_multimodal_user_msg() {
+    fs::path tmp_dir = fs::temp_directory_path() / "tensoharness_test_tui_img";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+
+    fs::path img_path = tmp_dir / "my plot.png";
+    const std::string fake_png = std::string("\x89PNG\r\n\x1a\n", 8) + "PNGDATA";
+    {
+        std::ofstream ofs(img_path, std::ios::binary);
+        ofs.write(fake_png.data(), static_cast<std::streamsize>(fake_png.size()));
+    }
+
+    assert(tenso::Tui::infer_image_mime(fake_png) == "image/png");
+    assert(tenso::Tui::base64_encode("Man") == "TWFu");
+
+    // Quoted path & file:// URI extraction
+    assert(tenso::Tui::extract_image_path_from_paste("'" + img_path.string() + "'") == img_path.string());
+    std::string uri_path = "file://" + tmp_dir.string() + "/my%20plot.png";
+    assert(tenso::Tui::extract_image_path_from_paste(uri_path) == img_path.string());
+    assert(tenso::Tui::extract_image_path_from_paste("/nonexistent/missing.png").empty());
+
+    tenso::Tui tui;
+    std::vector<tenso::UserInput> submitted;
+    auto on_submit = [&](const tenso::UserInput& s) { submitted.push_back(s); };
+    auto on_cancel = [&]() {};
+
+    // 1. Drag-and-drop bracketed paste of quoted image path + text
+    tui.feed_input_bytes("Describe \x1b[200~'" + img_path.string() + "'\x1b[201~ please", on_submit, on_cancel);
+    assert(tui.current_input_display() == "Describe [image #1: my plot.png] please");
+
+    tui.feed_input_bytes("\r", on_submit, on_cancel);
+    assert(submitted.size() == 1);
+    assert(submitted[0].text == "Describe please");
+    assert(submitted[0].display == "Describe [image #1: my plot.png] please");
+    assert(submitted[0].images.size() == 1);
+    assert(submitted[0].images[0] == "data:image/png;base64," + tenso::Tui::base64_encode(fake_png));
+    assert(tui.current_input_display().empty());
+
+    // 2. Up-arrow restores image token from history and Backspace deletes it atomically
+    tui.feed_input_bytes("\x1b[A", on_submit, on_cancel);
+    assert(tui.current_input_display() == "Describe [image #1: my plot.png] please");
+    // Move left past " please" (7 chars) to right after the image token, then Backspace
+    for (int i = 0; i < 7; ++i) {
+        tui.feed_input_bytes("\x1b[D", on_submit, on_cancel);
+    }
+    tui.feed_input_bytes("\x7f", on_submit, on_cancel);
+    assert(tui.current_input_display() == "Describe  please");
+    tui.feed_input_bytes("\x03", on_submit, on_cancel); // Ctrl+C clears input
+    assert(tui.current_input_display().empty());
+
+    // 3. Ctrl+V (0x16) clipboard image paste
+    const std::string fake_jpeg = std::string("\xff\xd8\xff\xe0", 4) + "JPG";
+    tui.set_clipboard_reader([&]() {
+        return tenso::ClipboardData{tenso::ClipboardData::Kind::Image, fake_jpeg, "image/jpeg"};
+    });
+    tui.feed_input_bytes("\x16", on_submit, on_cancel);
+    assert(tui.current_input_display() == "[image #1]");
+    tui.feed_input_bytes("\r", on_submit, on_cancel);
+    assert(submitted.size() == 2);
+    assert(submitted[1].text.empty());
+    assert(submitted[1].display == "[image #1]");
+    assert(submitted[1].images.size() == 1);
+    assert(submitted[1].images[0] == "data:image/jpeg;base64," + tenso::Tui::base64_encode(fake_jpeg));
+
+    // 4. Agent::build_user_message multimodal formatting & token estimation
+    auto m_plain = tenso::Agent::build_user_message("hello");
+    assert(m_plain["role"] == "user");
+    assert(m_plain["content"] == "hello");
+
+    auto m_both = tenso::Agent::build_user_message("look", submitted[0].images);
+    assert(m_both["role"] == "user");
+    assert(m_both["content"].is_array());
+    assert(m_both["content"].size() == 2);
+    assert(m_both["content"][0]["type"] == "text");
+    assert(m_both["content"][0]["text"] == "look");
+    assert(m_both["content"][1]["type"] == "image_url");
+    assert(m_both["content"][1]["image_url"]["url"] == submitted[0].images[0]);
+
+    auto m_img_only = tenso::Agent::build_user_message("", submitted[1].images);
+    assert(m_img_only["content"].is_array());
+    assert(m_img_only["content"].size() == 1);
+    assert(m_img_only["content"][0]["type"] == "image_url");
+
+    int est = tenso::Agent::estimate_tokens({m_img_only});
+    assert(est > 1000 && est < 2000);
+    (void)est;
+
+    fs::remove_all(tmp_dir, ec);
 }
 
 int main() {
@@ -253,6 +354,7 @@ int main() {
     test_python_shell_images_and_multimodal_tool_msg();
     test_http_post_json_cancel();
     test_agent_steering_queue();
+    test_tui_image_input_and_multimodal_user_msg();
     std::cout << "All tensoharness tests passed!\n";
     return 0;
 }

@@ -1,12 +1,17 @@
 #include "tui.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <csignal>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
+#include <fstream>
 #include <poll.h>
 #include <sstream>
 #include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -115,6 +120,139 @@ void write_all(int fd, const std::string& data) {
         if (n <= 0) break;
         off += static_cast<size_t>(n);
     }
+}
+
+constexpr size_t kMaxImageBytes = 10 * 1024 * 1024;
+constexpr size_t kMaxImagesPerPrompt = 8;
+
+std::string to_lower_ascii(std::string s) {
+    for (char& c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+std::string trim_ascii(const std::string& s) {
+    size_t start = 0;
+    while (start < s.size() && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n')) {
+        ++start;
+    }
+    size_t end = s.size();
+    while (end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n')) {
+        --end;
+    }
+    return s.substr(start, end - start);
+}
+
+bool has_image_extension(const std::string& path) {
+    std::string ext = to_lower_ascii(std::filesystem::path(path).extension().string());
+    return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".gif";
+}
+
+bool run_clipboard_cmd(const std::vector<std::string>& args, std::string& out, size_t max_bytes) {
+    out.clear();
+    if (args.empty()) return false;
+
+    int fds[2]{-1, -1};
+    if (pipe(fds) != 0) return false;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return false;
+    }
+    if (pid == 0) {
+        dup2(fds[1], STDOUT_FILENO);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        close(fds[0]);
+        close(fds[1]);
+
+        std::vector<char*> c_args;
+        c_args.reserve(args.size() + 1);
+        for (const auto& a : args) {
+            c_args.push_back(const_cast<char*>(a.c_str()));
+        }
+        c_args.push_back(nullptr);
+        execvp(c_args[0], c_args.data());
+        _exit(127);
+    }
+
+    close(fds[1]);
+    char buf[8192];
+    bool too_large = false;
+    while (true) {
+        ssize_t n = read(fds[0], buf, sizeof(buf));
+        if (n > 0) {
+            if (out.size() + static_cast<size_t>(n) > max_bytes) {
+                too_large = true;
+                break;
+            }
+            out.append(buf, static_cast<size_t>(n));
+        } else if (n == 0) {
+            break;
+        } else if (errno != EINTR) {
+            break;
+        }
+    }
+    close(fds[0]);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    return !too_large && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+std::string pick_image_mime_from_targets(const std::string& targets_text) {
+    const char* preferred[] = {"image/png", "image/jpeg", "image/webp", "image/gif"};
+    for (const char* mime : preferred) {
+        std::istringstream iss(targets_text);
+        std::string line;
+        while (std::getline(iss, line)) {
+            if (trim_ascii(line) == mime) {
+                return mime;
+            }
+        }
+    }
+    return {};
+}
+
+ClipboardData read_system_clipboard() {
+    std::string targets;
+    std::string data;
+
+    if (std::getenv("WAYLAND_DISPLAY") != nullptr &&
+        run_clipboard_cmd({"wl-paste", "--list-types"}, targets, 64 * 1024)) {
+        std::string img_mime = pick_image_mime_from_targets(targets);
+        if (!img_mime.empty() &&
+            run_clipboard_cmd({"wl-paste", "--no-newline", "--type", img_mime}, data, kMaxImageBytes) &&
+            !data.empty()) {
+            return ClipboardData{ClipboardData::Kind::Image, std::move(data), img_mime};
+        }
+        if (run_clipboard_cmd({"wl-paste", "--no-newline"}, data, 1024 * 1024) && !data.empty()) {
+            return ClipboardData{ClipboardData::Kind::Text, std::move(data), "text/plain"};
+        }
+    }
+
+    if (std::getenv("DISPLAY") != nullptr &&
+        run_clipboard_cmd({"xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"}, targets, 64 * 1024)) {
+        std::string img_mime = pick_image_mime_from_targets(targets);
+        if (!img_mime.empty() &&
+            run_clipboard_cmd({"xclip", "-selection", "clipboard", "-t", img_mime, "-o"}, data, kMaxImageBytes) &&
+            !data.empty()) {
+            return ClipboardData{ClipboardData::Kind::Image, std::move(data), img_mime};
+        }
+        if ((run_clipboard_cmd({"xclip", "-selection", "clipboard", "-t", "UTF8_STRING", "-o"}, data, 1024 * 1024) ||
+             run_clipboard_cmd({"xclip", "-selection", "clipboard", "-o"}, data, 1024 * 1024)) &&
+            !data.empty()) {
+            return ClipboardData{ClipboardData::Kind::Text, std::move(data), "text/plain"};
+        }
+    }
+
+    return {};
 }
 
 } // namespace
@@ -701,7 +839,7 @@ void Tui::render_visible() {
     int sep_row = rows_ - 1;
     std::string sep_hint = scroll_from_bottom_ > 0
         ? (" [scrolled +" + std::to_string(scroll_from_bottom_) + " lines · PgDn to bottom] ")
-        : " [Enter: send · Ctrl+O: expand tools · Ctrl+C: cancel/quit · /help] ";
+        : " [Enter: send · Ctrl+V: image · Ctrl+O: expand · Ctrl+C: cancel/quit · /help] ";
     int dash_count = std::max(0, cols_ - utf8_cols(sep_hint));
     frame << "\x1b[" << sep_row << ";1H\x1b[90m" << sep_hint;
     for (int i = 0; i < dash_count; ++i) frame << "─";
@@ -760,6 +898,212 @@ void Tui::insert_text_locked(const std::string& text) {
     last_activity_ = std::chrono::steady_clock::now();
 }
 
+void Tui::set_clipboard_reader(ClipboardReader reader) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    clipboard_reader_ = std::move(reader);
+}
+
+std::string Tui::base64_encode(const std::string& raw) {
+    static constexpr char kTable[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((raw.size() + 2) / 3) * 4);
+    size_t i = 0;
+    while (i + 2 < raw.size()) {
+        uint32_t v = (static_cast<uint8_t>(raw[i]) << 16) |
+                     (static_cast<uint8_t>(raw[i + 1]) << 8) |
+                     static_cast<uint8_t>(raw[i + 2]);
+        out.push_back(kTable[(v >> 18) & 0x3F]);
+        out.push_back(kTable[(v >> 12) & 0x3F]);
+        out.push_back(kTable[(v >> 6) & 0x3F]);
+        out.push_back(kTable[v & 0x3F]);
+        i += 3;
+    }
+    if (i < raw.size()) {
+        uint32_t v = static_cast<uint8_t>(raw[i]) << 16;
+        bool has_second = (i + 1 < raw.size());
+        if (has_second) {
+            v |= static_cast<uint8_t>(raw[i + 1]) << 8;
+        }
+        out.push_back(kTable[(v >> 18) & 0x3F]);
+        out.push_back(kTable[(v >> 12) & 0x3F]);
+        out.push_back(has_second ? kTable[(v >> 6) & 0x3F] : '=');
+        out.push_back('=');
+    }
+    return out;
+}
+
+std::string Tui::infer_image_mime(const std::string& raw, const std::string& path_hint) {
+    if (raw.size() >= 8 && raw.compare(0, 8, "\x89PNG\r\n\x1a\n") == 0) {
+        return "image/png";
+    }
+    if (raw.size() >= 3 &&
+        static_cast<unsigned char>(raw[0]) == 0xFF &&
+        static_cast<unsigned char>(raw[1]) == 0xD8 &&
+        static_cast<unsigned char>(raw[2]) == 0xFF) {
+        return "image/jpeg";
+    }
+    if (raw.size() >= 6 &&
+        (raw.compare(0, 6, "GIF87a") == 0 || raw.compare(0, 6, "GIF89a") == 0)) {
+        return "image/gif";
+    }
+    if (raw.size() >= 12 && raw.compare(0, 4, "RIFF") == 0 && raw.compare(8, 4, "WEBP") == 0) {
+        return "image/webp";
+    }
+    std::string ext = to_lower_ascii(std::filesystem::path(path_hint).extension().string());
+    if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
+    if (ext == ".webp") return "image/webp";
+    if (ext == ".gif") return "image/gif";
+    if (ext == ".png") return "image/png";
+    return {};
+}
+
+std::string Tui::extract_image_path_from_paste(const std::string& raw) {
+    std::string s = trim_ascii(raw);
+    if (s.empty() || s.find('\n') != std::string::npos) {
+        return {};
+    }
+    bool was_quoted = false;
+    if (s.size() >= 2 && ((s.front() == '\'' && s.back() == '\'') ||
+                          (s.front() == '"' && s.back() == '"'))) {
+        s = s.substr(1, s.size() - 2);
+        was_quoted = true;
+    }
+    if (s.rfind("file://", 0) == 0) {
+        s = s.substr(7);
+        // Decode %20 (and similar basic percent-escapes) in file:// URIs
+        std::string decoded;
+        decoded.reserve(s.size());
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '%' && i + 2 < s.size() &&
+                std::isxdigit(static_cast<unsigned char>(s[i + 1])) &&
+                std::isxdigit(static_cast<unsigned char>(s[i + 2]))) {
+                int val = std::stoi(s.substr(i + 1, 2), nullptr, 16);
+                decoded.push_back(static_cast<char>(val));
+                i += 2;
+            } else {
+                decoded.push_back(s[i]);
+            }
+        }
+        s = std::move(decoded);
+    } else if (!was_quoted) {
+        std::string unescaped;
+        unescaped.reserve(s.size());
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '\\' && i + 1 < s.size() &&
+                (s[i + 1] == ' ' || s[i + 1] == '\'' || s[i + 1] == '"' || s[i + 1] == '\\')) {
+                unescaped.push_back(s[i + 1]);
+                ++i;
+            } else {
+                unescaped.push_back(s[i]);
+            }
+        }
+        s = std::move(unescaped);
+    }
+    if (s.empty() || !has_image_extension(s)) {
+        return {};
+    }
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(s, ec)) {
+        return {};
+    }
+    return s;
+}
+
+bool Tui::insert_image_locked(const std::string& data_uri, const std::string& label_hint) {
+    size_t img_count = 0;
+    for (const auto& span : paste_spans_) {
+        if (span.is_image) ++img_count;
+    }
+    if (img_count >= kMaxImagesPerPrompt) {
+        return false;
+    }
+
+    std::string label = "[image #" + std::to_string(next_image_id_++);
+    if (!label_hint.empty() && label_hint != "clipboard") {
+        std::string short_name = label_hint;
+        if (short_name.size() > 24) {
+            short_name = short_name.substr(0, 21) + "...";
+        }
+        label += ": " + short_name;
+    }
+    label += "]";
+
+    for (auto& span : paste_spans_) {
+        if (span.pos >= input_cursor_) {
+            span.pos += label.size();
+        }
+    }
+    PasteSpan added{input_cursor_, label.size(), data_uri, true};
+    input_buf_.insert(input_cursor_, label);
+    input_cursor_ += label.size();
+    paste_spans_.push_back(std::move(added));
+    std::sort(paste_spans_.begin(), paste_spans_.end(), [](const PasteSpan& a, const PasteSpan& b) {
+        return a.pos < b.pos;
+    });
+    last_activity_ = std::chrono::steady_clock::now();
+    dirty_.store(true);
+    return true;
+}
+
+bool Tui::attach_image_bytes(const std::string& raw_bytes, const std::string& mime, const std::string& label_hint) {
+    if (raw_bytes.empty()) {
+        add_notice("Image is empty; not attached.");
+        return false;
+    }
+    if (raw_bytes.size() > kMaxImageBytes) {
+        add_notice("Image exceeds 10 MB limit; not attached.");
+        return false;
+    }
+    std::string resolved_mime = mime.empty() ? infer_image_mime(raw_bytes, label_hint) : mime;
+    if (resolved_mime.empty()) {
+        add_notice("Unsupported image format (supported: PNG, JPEG, WebP, GIF).");
+        return false;
+    }
+    std::string data_uri = "data:" + resolved_mime + ";base64," + base64_encode(raw_bytes);
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ok = insert_image_locked(data_uri, label_hint);
+    }
+    if (!ok) {
+        add_notice("Maximum of 8 images per message reached.");
+        return false;
+    }
+    notify_redraw();
+    return true;
+}
+
+bool Tui::attach_image_file(const std::string& path) {
+    std::string resolved = path;
+    if (resolved.empty()) return false;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(resolved, ec)) {
+        add_notice("Image file not found: " + resolved);
+        return false;
+    }
+    auto file_size = std::filesystem::file_size(resolved, ec);
+    if (!ec && file_size > kMaxImageBytes) {
+        add_notice("Image exceeds 10 MB limit: " + resolved);
+        return false;
+    }
+    std::ifstream ifs(resolved, std::ios::binary);
+    if (!ifs) {
+        add_notice("Cannot read image file: " + resolved);
+        return false;
+    }
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    std::string raw = ss.str();
+    std::string mime = infer_image_mime(raw, resolved);
+    if (mime.empty()) {
+        add_notice("Unsupported image format: " + resolved);
+        return false;
+    }
+    std::string fname = std::filesystem::path(resolved).filename().string();
+    return attach_image_bytes(raw, mime, fname);
+}
+
 void Tui::insert_paste_locked(const std::string& content) {
     std::string label = "[pasted: " + std::to_string(content.size()) + " bytes]";
     for (auto& span : paste_spans_) {
@@ -767,7 +1111,7 @@ void Tui::insert_paste_locked(const std::string& content) {
             span.pos += label.size();
         }
     }
-    PasteSpan added{input_cursor_, label.size(), content};
+    PasteSpan added{input_cursor_, label.size(), content, false};
     input_buf_.insert(input_cursor_, label);
     input_cursor_ += label.size();
     paste_spans_.push_back(std::move(added));
@@ -777,24 +1121,43 @@ void Tui::insert_paste_locked(const std::string& content) {
     last_activity_ = std::chrono::steady_clock::now();
 }
 
-std::string Tui::expand_input_locked() const {
+UserInput Tui::build_submit_locked() const {
+    UserInput res;
     if (paste_spans_.empty()) {
-        return input_buf_;
+        res.text = input_buf_;
+        res.display = input_buf_;
+        return res;
     }
-    std::string out;
-    out.reserve(input_buf_.size());
+    res.text.reserve(input_buf_.size());
+    res.display.reserve(input_buf_.size());
     size_t cur = 0;
     for (const auto& span : paste_spans_) {
         if (span.pos >= cur && span.pos + span.len <= input_buf_.size()) {
-            out.append(input_buf_, cur, span.pos - cur);
-            out.append(span.content);
+            res.text.append(input_buf_, cur, span.pos - cur);
+            res.display.append(input_buf_, cur, span.pos - cur);
+            if (span.is_image) {
+                res.images.push_back(span.content);
+                res.display.append(input_buf_, span.pos, span.len);
+                // Avoid leaving double spaces around a removed image token
+                if (!res.text.empty() && res.text.back() == ' ' &&
+                    span.pos + span.len < input_buf_.size() && input_buf_[span.pos + span.len] == ' ') {
+                    res.text.pop_back();
+                }
+            } else {
+                res.text.append(span.content);
+                res.display.append(span.content);
+            }
             cur = span.pos + span.len;
         }
     }
     if (cur < input_buf_.size()) {
-        out.append(input_buf_, cur, input_buf_.size() - cur);
+        res.text.append(input_buf_, cur, input_buf_.size() - cur);
+        res.display.append(input_buf_, cur, input_buf_.size() - cur);
     }
-    return out;
+    if (!res.images.empty()) {
+        res.text = trim_ascii(res.text);
+    }
+    return res;
 }
 
 void Tui::commit_pasted_text(const std::string& raw_paste) {
@@ -812,6 +1175,27 @@ void Tui::commit_pasted_text(const std::string& raw_paste) {
     }
     if (normalized.empty()) return;
 
+    // Check if the pasted text is one or more image file paths (e.g. terminal drag-and-drop)
+    std::vector<std::string> image_paths;
+    std::istringstream iss(normalized);
+    std::string line;
+    bool all_lines_are_images = true;
+    while (std::getline(iss, line)) {
+        if (trim_ascii(line).empty()) continue;
+        std::string resolved = extract_image_path_from_paste(line);
+        if (resolved.empty()) {
+            all_lines_are_images = false;
+            break;
+        }
+        image_paths.push_back(std::move(resolved));
+    }
+    if (all_lines_are_images && !image_paths.empty()) {
+        for (const auto& p : image_paths) {
+            attach_image_file(p);
+        }
+        return;
+    }
+
     std::lock_guard<std::mutex> lock(mutex_);
     if (normalized.find('\n') != std::string::npos || normalized.size() >= 120) {
         insert_paste_locked(normalized);
@@ -820,9 +1204,25 @@ void Tui::commit_pasted_text(const std::string& raw_paste) {
     }
 }
 
+void Tui::handle_clipboard_paste() {
+    ClipboardReader reader;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        reader = clipboard_reader_;
+    }
+    ClipboardData cb = reader ? reader() : read_system_clipboard();
+    if (cb.kind == ClipboardData::Kind::Image) {
+        attach_image_bytes(cb.bytes, cb.mime, "clipboard");
+    } else if (cb.kind == ClipboardData::Kind::Text) {
+        commit_pasted_text(cb.bytes);
+    } else {
+        add_notice("No image or text in clipboard (wl-paste/xclip). Use /image <path> or drag-and-drop a file.");
+    }
+}
+
 bool Tui::handle_input_byte_seq(
     const std::string& seq,
-    const std::function<void(const std::string&)>& on_submit,
+    const std::function<void(const UserInput&)>& on_submit,
     const std::function<void()>& on_cancel
 ) {
     if (seq.empty()) return false;
@@ -843,9 +1243,16 @@ bool Tui::handle_input_byte_seq(
             input_buf_.clear();
             input_cursor_ = 0;
             paste_spans_.clear();
+            next_image_id_ = 1;
         } else {
             quit_.store(true);
         }
+        return true;
+    }
+
+    // Ctrl+V (0x16): paste image (or text) from clipboard
+    if (seq.size() == 1 && seq[0] == 22) {
+        handle_clipboard_paste();
         return true;
     }
 
@@ -866,21 +1273,22 @@ bool Tui::handle_input_byte_seq(
 
     // Enter (\r or \n)
     if (seq.size() == 1 && (seq[0] == '\r' || seq[0] == '\n')) {
-        std::string line;
+        UserInput submitted;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            line = expand_input_locked();
+            submitted = build_submit_locked();
             if (!input_buf_.empty()) {
                 history_.push_back(HistoryEntry{input_buf_, paste_spans_});
             }
             input_buf_.clear();
             input_cursor_ = 0;
             paste_spans_.clear();
+            next_image_id_ = 1;
             history_idx_ = -1;
             last_activity_ = std::chrono::steady_clock::now();
         }
-        if (!line.empty() && on_submit) {
-            on_submit(line);
+        if ((!submitted.text.empty() || !submitted.images.empty()) && on_submit) {
+            on_submit(submitted);
         }
         return true;
     }
@@ -1028,7 +1436,7 @@ bool Tui::handle_input_byte_seq(
 
 void Tui::feed_input_bytes(
     const std::string& bytes,
-    const std::function<void(const std::string&)>& on_submit,
+    const std::function<void(const UserInput&)>& on_submit,
     const std::function<void()>& on_cancel
 ) {
     if (bytes.empty()) return;
@@ -1115,7 +1523,7 @@ void Tui::feed_input_bytes(
 }
 
 void Tui::run(
-    const std::function<void(const std::string&)>& on_submit,
+    const std::function<void(const UserInput&)>& on_submit,
     const std::function<void()>& on_cancel,
     const std::function<void(int idle_seconds)>& on_idle_tick
 ) {

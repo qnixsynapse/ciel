@@ -96,6 +96,26 @@ json Agent::build_tool_schema() {
     });
 }
 
+json Agent::build_user_message(
+    const std::string& text,
+    const std::vector<std::string>& images
+) {
+    if (images.empty()) {
+        return {{"role", "user"}, {"content", text}};
+    }
+    json parts = json::array();
+    if (!text.empty()) {
+        parts.push_back({{"type", "text"}, {"text", text}});
+    }
+    for (const auto& img_url : images) {
+        parts.push_back({
+            {"type", "image_url"},
+            {"image_url", {{"url", img_url}}}
+        });
+    }
+    return {{"role", "user"}, {"content", std::move(parts)}};
+}
+
 json Agent::build_tool_message(
     const std::string& tool_call_id,
     const std::string& text_output,
@@ -343,10 +363,10 @@ void Agent::reset_conversation() {
     }
 }
 
-void Agent::enqueue_steering(const std::string& message) {
-    if (message.empty()) return;
+void Agent::enqueue_steering(const std::string& message, const std::vector<std::string>& images) {
+    if (message.empty() && images.empty()) return;
     std::lock_guard<std::mutex> lock(steering_mutex_);
-    steering_queue_.push_back(message);
+    steering_queue_.push_back(SteeringItem{message, images});
 }
 
 bool Agent::has_pending_steering() const {
@@ -355,16 +375,27 @@ bool Agent::has_pending_steering() const {
 }
 
 std::string Agent::drain_steering_combined() {
-    std::vector<std::string> items;
+    std::vector<std::string> unused;
+    return drain_steering_combined(unused);
+}
+
+std::string Agent::drain_steering_combined(std::vector<std::string>& out_images) {
+    out_images.clear();
+    std::vector<SteeringItem> items;
     {
         std::lock_guard<std::mutex> lock(steering_mutex_);
         if (steering_queue_.empty()) return {};
         items.swap(steering_queue_);
     }
     std::string combined;
-    for (size_t i = 0; i < items.size(); ++i) {
-        if (i > 0) combined += "\n\n";
-        combined += items[i];
+    for (const auto& item : items) {
+        if (!item.text.empty()) {
+            if (!combined.empty()) combined += "\n\n";
+            combined += item.text;
+        }
+        for (const auto& img : item.images) {
+            out_images.push_back(img);
+        }
     }
     return combined;
 }
@@ -435,7 +466,7 @@ std::string Agent::trigger_dream() {
     return res;
 }
 
-void Agent::run_user_turn(const std::string& user_input) {
+void Agent::run_user_turn(const std::string& user_input, const std::vector<std::string>& images) {
     struct BusyGuard {
         std::atomic<bool>& flag;
         explicit BusyGuard(std::atomic<bool>& f) : flag(f) { flag.store(true); }
@@ -445,7 +476,7 @@ void Agent::run_user_turn(const std::string& user_input) {
     clear_cancel();
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        messages_.push_back({{"role", "user"}, {"content", user_input}});
+        messages_.push_back(build_user_message(user_input, images));
         used_tokens_ = std::max(used_tokens_, estimate_tokens(messages_));
     }
     if (callbacks_.on_stats_updated) {
@@ -701,7 +732,7 @@ void Agent::run_user_turn(const std::string& user_input) {
                 }
                 if (stripped_any) {
                     if (callbacks_.on_notice) {
-                        callbacks_.on_notice("Active model has no vision (mmproj); retrying without tool images.");
+                        callbacks_.on_notice("Active model has no vision (mmproj); retrying without images.");
                     }
                     continue;
                 }
@@ -723,8 +754,9 @@ void Agent::run_user_turn(const std::string& user_input) {
 
         if (tool_calls.empty()) {
             std::string steering;
+            std::vector<std::string> steering_images;
             if (!is_cancelled()) {
-                steering = drain_steering_combined();
+                steering = drain_steering_combined(steering_images);
             }
             {
                 std::lock_guard<std::mutex> lock(state_mutex_);
@@ -733,10 +765,10 @@ void Agent::run_user_turn(const std::string& user_input) {
                     amsg[reasoning_key.empty() ? "reasoning_content" : reasoning_key] = reasoning_text;
                 }
                 messages_.push_back(std::move(amsg));
-                if (!steering.empty()) {
-                    messages_.push_back({{"role", "user"}, {"content", steering}});
+                if (!steering.empty() || !steering_images.empty()) {
+                    messages_.push_back(build_user_message(steering, steering_images));
                 }
-                if (last_prompt_tokens == 0 || !steering.empty()) {
+                if (last_prompt_tokens == 0 || !steering.empty() || !steering_images.empty()) {
                     used_tokens_ = std::max(used_tokens_, estimate_tokens(messages_));
                 }
             }
@@ -869,11 +901,12 @@ void Agent::run_user_turn(const std::string& user_input) {
         }
 
         if (!is_cancelled()) {
-            std::string steering = drain_steering_combined();
-            if (!steering.empty()) {
+            std::vector<std::string> steering_images;
+            std::string steering = drain_steering_combined(steering_images);
+            if (!steering.empty() || !steering_images.empty()) {
                 {
                     std::lock_guard<std::mutex> lock(state_mutex_);
-                    messages_.push_back({{"role", "user"}, {"content", steering}});
+                    messages_.push_back(build_user_message(steering, steering_images));
                     used_tokens_ = std::max(used_tokens_, estimate_tokens(messages_));
                 }
                 if (callbacks_.on_notice) {

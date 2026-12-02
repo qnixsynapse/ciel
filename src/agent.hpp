@@ -53,7 +53,7 @@ public:
     void initialize();
 
     // Runs a user turn (blocking; intended to be called from worker thread).
-    void run_user_turn(const std::string& user_input);
+    void run_user_turn(const std::string& user_input, const std::vector<std::string>& images = {});
 
     // Checks if context usage > threshold and compacts using prefix-preserving summarize request.
     // Returns true if compaction occurred.
@@ -66,9 +66,10 @@ public:
     void clear_cancel() { cancel_requested_.store(false); }
     bool is_cancelled() const { return cancel_requested_.load(); }
 
-    void enqueue_steering(const std::string& message);
+    void enqueue_steering(const std::string& message, const std::vector<std::string>& images = {});
     bool has_pending_steering() const;
     std::string drain_steering_combined();
+    std::string drain_steering_combined(std::vector<std::string>& out_images);
     void clear_steering();
 
     std::string active_model() const;
@@ -81,6 +82,10 @@ public:
 
     // Exposed for unit testing SSE delta parsing and prefix preservation
     static nlohmann::json build_tool_schema();
+    static nlohmann::json build_user_message(
+        const std::string& text,
+        const std::vector<std::string>& images = {}
+    );
     static nlohmann::json build_tool_message(
         const std::string& tool_call_id,
         const std::string& text_output,
@@ -113,8 +118,12 @@ private:
     std::string base_system_prompt_;
     std::atomic<bool> cancel_requested_{false};
     std::atomic<bool> is_busy_{false};
+    struct SteeringItem {
+        std::string text;
+        std::vector<std::string> images;
+    };
     mutable std::mutex steering_mutex_;
-    std::vector<std::string> steering_queue_;
+    std::vector<SteeringItem> steering_queue_;
 };
 
 } // namespace tenso
