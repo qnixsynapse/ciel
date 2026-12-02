@@ -3,6 +3,7 @@
 #include "http_client.hpp"
 
 #include <ctime>
+#include <functional>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -42,13 +43,22 @@ struct SearchMatch {
 };
 
 struct DreamResult {
-    std::string status; // "success", "skipped", "postponed", "busy", "partial"
+    std::string status; // "success", "skipped", "postponed", "busy", "partial", "cancelled"
     std::string message;
     std::string summary;
     std::string dream_file;
     int processed_entries = 0;
     int pruned_entries = 0;
     std::vector<std::string> updated_topics;
+};
+
+struct DreamCallbacks {
+    std::function<void(const std::string& status)> on_status;
+    std::function<void(int processed, int total, int cache)> on_prompt_progress;
+    std::function<void(const std::string& delta)> on_reasoning_delta;
+    std::function<void()> on_reasoning_clear;
+    std::function<void(const std::string& delta)> on_content_delta;
+    std::function<bool()> should_cancel;
 };
 
 class MemoryStore {
@@ -151,11 +161,16 @@ public:
     );
 
     bool should_auto_dream(std::time_t now = 0);
-    DreamResult trigger_dream(bool force = true, std::time_t now = 0);
+    DreamResult trigger_dream(
+        bool force = true,
+        std::time_t now = 0,
+        const DreamCallbacks& callbacks = {}
+    );
     std::string execute_tool(
         const std::string& name,
         const nlohmann::json& arguments,
-        bool* out_ok = nullptr
+        bool* out_ok = nullptr,
+        const DreamCallbacks& dream_callbacks = {}
     );
 
     static nlohmann::json extract_json_block(const std::string& text);

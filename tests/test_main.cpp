@@ -5,11 +5,18 @@
 #include "python_shell.hpp"
 #include "tui.hpp"
 
+#include <arpa/inet.h>
+#include <atomic>
 #include <cassert>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <netinet/in.h>
 #include <string>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -828,6 +835,171 @@ void test_dream_scheduler_and_catchup() {
     fs::remove_all(tmp_dir);
 }
 
+void test_streaming_dream_consolidation_and_cancel() {
+    int srv_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(srv_fd >= 0);
+    int opt = 1;
+    setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    assert(::bind(srv_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    assert(::listen(srv_fd, 8) == 0);
+
+    socklen_t len = sizeof(addr);
+    int gsn_rc = ::getsockname(srv_fd, reinterpret_cast<sockaddr*>(&addr), &len);
+    assert(gsn_rc == 0);
+    (void)gsn_rc;
+    int port = ntohs(addr.sin_port);
+
+    std::atomic<bool> stop_server{false};
+    std::atomic<bool> saw_stream_flag{false};
+    std::atomic<bool> saw_return_progress{false};
+    std::atomic<bool> cancel_mode{false};
+
+    std::thread srv_thread([&]() {
+        while (!stop_server.load()) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(srv_fd, &rfds);
+            timeval tv{0, 50000};
+            int r = ::select(srv_fd + 1, &rfds, nullptr, nullptr, &tv);
+            if (r <= 0) continue;
+            int cli = ::accept(srv_fd, nullptr, nullptr);
+            if (cli < 0) continue;
+
+            std::string req;
+            char buf[4096];
+            while (true) {
+                ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                req.append(buf, static_cast<size_t>(n));
+                size_t hdr_end = req.find("\r\n\r\n");
+                if (hdr_end != std::string::npos) {
+                    size_t cl_pos = req.find("Content-Length:");
+                    size_t cl = 0;
+                    if (cl_pos != std::string::npos && cl_pos < hdr_end) {
+                        cl = static_cast<size_t>(std::stoul(req.substr(cl_pos + 15)));
+                    }
+                    if (req.size() >= hdr_end + 4 + cl) break;
+                }
+            }
+
+            if (req.find("GET /v1/models ") == 0) {
+                std::string body = R"({"data":[{"id":"test-dream-model","status":{"value":"loaded"}}]})";
+                std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                   std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                ::send(cli, resp.data(), resp.size(), 0);
+            } else if (req.find("POST /v1/chat/completions ") == 0) {
+                size_t hdr_end = req.find("\r\n\r\n");
+                if (hdr_end != std::string::npos) {
+                    try {
+                        auto j = nlohmann::json::parse(req.substr(hdr_end + 4));
+                        if (j.value("stream", false)) saw_stream_flag.store(true);
+                        if (j.value("return_progress", false)) saw_return_progress.store(true);
+                    } catch (...) {}
+                }
+                std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                ::send(cli, hdr.data(), hdr.size(), 0);
+
+                auto send_sse = [&](const nlohmann::json& chunk) {
+                    std::string line = "data: " + chunk.dump() + "\n\n";
+                    ::send(cli, line.data(), line.size(), 0);
+                };
+
+                send_sse({{"prompt_progress", {{"total", 100}, {"processed", 50}, {"cache", 20}}}});
+                send_sse({{"prompt_progress", {{"total", 100}, {"processed", 100}, {"cache", 20}}}});
+                send_sse({{"choices", nlohmann::json::array({{{"index", 0}, {"delta", {{"reasoning_content", "Analyzing entries..."}}}}})}});
+                if (!cancel_mode.load()) {
+                    nlohmann::json out = {
+                        {"updated_memory_md", "# Core Agent Memory\n\n- Prefers duckduckgo-search (`ddgs`).\n"},
+                        {"topic_updates", {{"search_tools", "# Search Tools\n\nUse ddgs.\n"}}},
+                        {"pruned_count", 1},
+                        {"dream_summary", "Consolidated ddgs preference and pruned noise."}
+                    };
+                    std::string out_str = out.dump();
+                    size_t mid = out_str.size() / 2;
+                    send_sse({
+                        {"choices", nlohmann::json::array({{{"index", 0}, {"delta", {{"content", out_str.substr(0, mid)}}}}})},
+                        {"timings", {{"predicted_per_second", 42.5}}}
+                    });
+                    send_sse({
+                        {"choices", nlohmann::json::array({{{"index", 0}, {"delta", {{"content", out_str.substr(mid)}}}}})},
+                        {"timings", {{"predicted_per_second", 45.0}}}
+                    });
+                    std::string done = "data: [DONE]\n\n";
+                    ::send(cli, done.data(), done.size(), 0);
+                }
+            }
+            ::close(cli);
+        }
+    });
+
+    namespace fs = std::filesystem;
+    fs::path tmp_dir = fs::temp_directory_path() / (
+        "tensoharness_test_stream_dream_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+    );
+    fs::remove_all(tmp_dir);
+    {
+        tenso::MemoryManager mgr(tmp_dir.string(), "http://127.0.0.1:" + std::to_string(port), {"03:00"}, true);
+        mgr.record_journal("User prefers ddgs over legacy duckduckgo_search", "preference", "high");
+
+        bool saw_progress = false;
+        bool saw_reasoning = false;
+        bool saw_reasoning_clear = false;
+        bool saw_content = false;
+        std::vector<std::string> statuses;
+
+        tenso::DreamCallbacks dcb;
+        dcb.on_prompt_progress = [&](int processed, int total, int cache) {
+            if (total == 100 && processed > 0 && cache == 20) saw_progress = true;
+        };
+        dcb.on_reasoning_delta = [&](const std::string& d) {
+            if (d.find("Analyzing") != std::string::npos) saw_reasoning = true;
+        };
+        dcb.on_reasoning_clear = [&]() { saw_reasoning_clear = true; };
+        dcb.on_content_delta = [&](const std::string& d) {
+            if (!d.empty()) saw_content = true;
+        };
+        dcb.on_status = [&](const std::string& st) {
+            statuses.push_back(st);
+        };
+
+        auto res = mgr.trigger_dream(true, 0, dcb);
+        assert(saw_stream_flag.load());
+        assert(saw_return_progress.load());
+        assert(saw_progress);
+        assert(saw_reasoning);
+        assert(saw_reasoning_clear);
+        assert(saw_content);
+        assert(!statuses.empty());
+        assert(res.status == "success");
+        assert(res.processed_entries == 1);
+        assert(res.pruned_entries == 1);
+        assert(mgr.read_memory().find("ddgs") != std::string::npos);
+
+        // Now test cancellation mid-stream
+        mgr.record_journal("Another item", "fact", "normal");
+        cancel_mode.store(true);
+        std::atomic<bool> should_cancel_flag{false};
+        tenso::DreamCallbacks ccb;
+        ccb.on_reasoning_delta = [&](const std::string&) {
+            should_cancel_flag.store(true);
+        };
+        ccb.should_cancel = [&]() { return should_cancel_flag.load(); };
+        auto cres = mgr.trigger_dream(true, 0, ccb);
+        assert(cres.status == "cancelled");
+        assert(mgr.store().get_active_journal().size() == 1);
+    }
+
+    stop_server.store(true);
+    srv_thread.join();
+    ::close(srv_fd);
+    fs::remove_all(tmp_dir);
+}
+
 int main() {
     test_tool_schema();
     test_summarize_preserves_prefix();
@@ -849,6 +1021,7 @@ int main() {
     test_settings_persistence();
     test_inhouse_memory_store();
     test_dream_scheduler_and_catchup();
+    test_streaming_dream_consolidation_and_cancel();
     std::cout << "All tensoharness tests passed!\n";
     return 0;
 }

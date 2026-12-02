@@ -255,6 +255,13 @@ int main(int argc, char** argv) {
         st += ")";
         tui.set_transient_status(st);
     };
+    cbs.on_status = [&](const std::string& status) {
+        if (status.empty()) {
+            tui.clear_transient_status();
+        } else {
+            tui.set_transient_status(status);
+        }
+    };
     cbs.on_compact_start = [&](const std::string& reason) {
         tui.set_transient_status("Compacting context (" + reason + ")...");
     };
@@ -311,14 +318,17 @@ int main(int argc, char** argv) {
                 continue;
             }
 
-            if (t.type == Task::Compact) {
+            if (t.type == Task::Compact || t.type == Task::Dream) {
                 agent.clear_cancel();
             }
             busy.store(true);
             if (t.type == Task::UserPrompt) {
                 compacted_this_idle.store(false);
             }
-            update_header(t.type == Task::Compact ? "Compacting" : "Working");
+            update_header(
+                t.type == Task::Compact ? "Compacting" :
+                (t.type == Task::Dream ? "Dreaming" : "Working")
+            );
 
             if (t.type == Task::UserPrompt) {
                 running_user_turn.store(true);

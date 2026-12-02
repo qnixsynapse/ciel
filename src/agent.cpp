@@ -748,7 +748,17 @@ bool Agent::should_auto_dream() {
 }
 
 std::string Agent::trigger_dream(bool force, DreamResult* out_result) {
-    DreamResult res = memory_.trigger_dream(force);
+    DreamCallbacks dcb;
+    dcb.should_cancel = [this]() { return is_cancelled(); };
+    dcb.on_status = [this](const std::string& st) {
+        if (callbacks_.on_status) {
+            callbacks_.on_status(st.empty() ? "" : ("Dreaming: " + st));
+        }
+    };
+    DreamResult res = memory_.trigger_dream(force, 0, dcb);
+    if (callbacks_.on_status) {
+        callbacks_.on_status("");
+    }
     if (out_result) {
         *out_result = res;
     }
@@ -1315,7 +1325,27 @@ void Agent::run_user_turn(const std::string& user_input, const std::vector<std::
                     tool_output = "Error: invalid JSON arguments for " + tc.name;
                     ok = false;
                 } else {
-                    tool_output = memory_.execute_tool(tc.name, parsed_args, &ok);
+                    DreamCallbacks dcb;
+                    if (tc.name == "memory_dream") {
+                        dcb.should_cancel = [this]() { return is_cancelled(); };
+                        dcb.on_status = [&, idx, task_desc](const std::string& st) {
+                            if (callbacks_.on_tool_update && !st.empty()) {
+                                callbacks_.on_tool_update(idx, task_desc + " — " + st, command);
+                            }
+                            if (callbacks_.on_status) {
+                                callbacks_.on_status(st.empty() ? "" : ("Dreaming: " + st));
+                            }
+                        };
+                    }
+                    tool_output = memory_.execute_tool(tc.name, parsed_args, &ok, dcb);
+                    if (tc.name == "memory_dream") {
+                        if (callbacks_.on_tool_update) {
+                            callbacks_.on_tool_update(idx, task_desc, command);
+                        }
+                        if (callbacks_.on_status) {
+                            callbacks_.on_status("");
+                        }
+                    }
                     if (ok && (tc.name == "memory_record" || tc.name == "memory_update_topic" || tc.name == "memory_dream")) {
                         std::lock_guard<std::mutex> lock(state_mutex_);
                         mem_status_ = memory_.get_status();

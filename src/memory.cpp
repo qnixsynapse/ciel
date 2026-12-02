@@ -836,7 +836,30 @@ DreamResult MemoryManager::fallback_consolidation(
     return res;
 }
 
-DreamResult MemoryManager::trigger_dream(bool force, std::time_t now) {
+std::string format_dream_chars(size_t chars) {
+    if (chars < 1000) {
+        return std::to_string(chars) + " chars";
+    }
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(1) << (static_cast<double>(chars) / 1000.0) << "k chars";
+    return oss.str();
+}
+
+std::string format_dream_progress(const std::string& stage, size_t chars, double tps) {
+    std::ostringstream oss;
+    oss << stage << " (" << format_dream_chars(chars);
+    if (tps > 0.0) {
+        oss << ", " << std::fixed << std::setprecision(1) << tps << " tok/s";
+    }
+    oss << ")";
+    return oss.str();
+}
+
+DreamResult MemoryManager::trigger_dream(
+    bool force,
+    std::time_t now,
+    const DreamCallbacks& callbacks
+) {
     {
         std::lock_guard<std::mutex> lock(dream_mutex_);
         if (is_dreaming_) {
@@ -933,10 +956,125 @@ DreamResult MemoryManager::trigger_dream(bool force, std::time_t now) {
             {{"role", "user"}, {"content", user_prompt.str()}}
         })},
         {"temperature", 0.2},
-        {"max_tokens", 4096}
+        {"max_tokens", 8192},
+        {"stream", true},
+        {"return_progress", true},
+        {"stream_options", {{"include_usage", true}}}
     };
 
-    auto resp = http_.post_json(llama_url_ + "/v1/chat/completions", payload.dump(), 180000);
+    auto last_status_emit = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    auto emit_status = [&](const std::string& st, bool force_emit = false) {
+        if (!callbacks.on_status) return;
+        auto now_tp = std::chrono::steady_clock::now();
+        if (!force_emit &&
+            std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - last_status_emit).count() < 150) {
+            return;
+        }
+        last_status_emit = now_tp;
+        callbacks.on_status(st);
+    };
+
+    emit_status(
+        "sending " + std::to_string(active_entries.size()) + " journal " +
+        (active_entries.size() == 1 ? "entry" : "entries") + "...",
+        true
+    );
+
+    std::string content_buf;
+    std::string reasoning_buf;
+    bool reasoning_active = false;
+    bool content_started = false;
+    double predicted_tps = 0.0;
+
+    auto resp = http_.post_sse(
+        llama_url_ + "/v1/chat/completions",
+        payload.dump(),
+        [&](const std::string& data) {
+            if (data == "[DONE]") return;
+            try {
+                auto chunk = json::parse(data);
+                if (chunk.contains("prompt_progress") && chunk["prompt_progress"].is_object()) {
+                    const auto& pp = chunk["prompt_progress"];
+                    int total = pp.value("total", 0);
+                    int cache = pp.value("cache", 0);
+                    int processed = pp.value("processed", 0);
+                    if (total > 0) {
+                        if (callbacks.on_prompt_progress) {
+                            callbacks.on_prompt_progress(processed, total, cache);
+                        }
+                        int pct = processed * 100 / total;
+                        std::string st = "prefill " + std::to_string(pct) + "% (" +
+                                         std::to_string(processed) + "/" + std::to_string(total);
+                        if (cache > 0) st += ", kv:" + std::to_string(cache);
+                        st += ")";
+                        emit_status(st, processed >= total);
+                    }
+                }
+                if (chunk.contains("timings") && chunk["timings"].is_object()) {
+                    const auto& tm = chunk["timings"];
+                    if (tm.contains("predicted_per_second") && tm["predicted_per_second"].is_number()) {
+                        predicted_tps = tm["predicted_per_second"].get<double>();
+                    }
+                }
+                if (!chunk.contains("choices") || !chunk["choices"].is_array() || chunk["choices"].empty()) {
+                    return;
+                }
+                const auto& delta = chunk["choices"][0]["delta"];
+                for (const char* rk : {"reasoning_content", "reasoning"}) {
+                    if (delta.contains(rk) && delta[rk].is_string()) {
+                        std::string rtok = delta[rk].get<std::string>();
+                        if (!rtok.empty()) {
+                            bool first_reasoning = !reasoning_active;
+                            reasoning_active = true;
+                            reasoning_buf += rtok;
+                            if (callbacks.on_reasoning_delta) {
+                                callbacks.on_reasoning_delta(rtok);
+                            }
+                            emit_status(
+                                format_dream_progress("thinking", reasoning_buf.size(), predicted_tps),
+                                first_reasoning
+                            );
+                        }
+                    }
+                }
+                if (delta.contains("content") && delta["content"].is_string()) {
+                    std::string tok = delta["content"].get<std::string>();
+                    if (!tok.empty()) {
+                        if (reasoning_active) {
+                            reasoning_active = false;
+                            if (callbacks.on_reasoning_clear) {
+                                callbacks.on_reasoning_clear();
+                            }
+                        }
+                        bool first_content = !content_started;
+                        content_started = true;
+                        content_buf += tok;
+                        if (callbacks.on_content_delta) {
+                            callbacks.on_content_delta(tok);
+                        }
+                        emit_status(
+                            format_dream_progress("generating", content_buf.size(), predicted_tps),
+                            first_content
+                        );
+                    }
+                }
+            } catch (...) {}
+        },
+        callbacks.should_cancel,
+        /*timeout_ms=*/0
+    );
+
+    if (reasoning_active && callbacks.on_reasoning_clear) {
+        callbacks.on_reasoning_clear();
+    }
+
+    if ((callbacks.should_cancel && callbacks.should_cancel()) || resp.error == "Cancelled") {
+        DreamResult cancelled_res;
+        cancelled_res.status = "cancelled";
+        cancelled_res.message = "Dream consolidation cancelled.";
+        return cancelled_res;
+    }
+
     if (!resp.ok()) {
         std::string err = resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error;
         DreamResult fb = fallback_consolidation(active_entries, current_memory, err);
@@ -944,19 +1082,7 @@ DreamResult MemoryManager::trigger_dream(bool force, std::time_t now) {
         return fb;
     }
 
-    std::string raw_response;
-    try {
-        auto resp_json = json::parse(resp.body);
-        if (resp_json.contains("choices") && resp_json["choices"].is_array() && !resp_json["choices"].empty()) {
-            const auto& msg = resp_json["choices"][0].value("message", json::object());
-            if (msg.contains("content") && msg["content"].is_string()) {
-                raw_response = msg["content"].get<std::string>();
-            }
-            if (raw_response.empty() && msg.contains("reasoning_content") && msg["reasoning_content"].is_string()) {
-                raw_response = msg["reasoning_content"].get<std::string>();
-            }
-        }
-    } catch (...) {}
+    std::string raw_response = !content_buf.empty() ? content_buf : reasoning_buf;
 
     json parsed = extract_json_block(raw_response);
     if (!parsed.is_object() || !parsed.contains("updated_memory_md") || !parsed["updated_memory_md"].is_string()) {
@@ -964,6 +1090,8 @@ DreamResult MemoryManager::trigger_dream(bool force, std::time_t now) {
         mark_slot_done();
         return fb;
     }
+
+    emit_status("applying updates to memory.md & topics...", true);
 
     std::string new_memory_md = trim_copy(parsed["updated_memory_md"].get<std::string>());
     store_.write_memory(new_memory_md);
@@ -1011,7 +1139,8 @@ DreamResult MemoryManager::trigger_dream(bool force, std::time_t now) {
 std::string MemoryManager::execute_tool(
     const std::string& name,
     const nlohmann::json& arguments,
-    bool* out_ok
+    bool* out_ok,
+    const DreamCallbacks& dream_callbacks
 ) {
     auto set_ok = [&](bool v) {
         if (out_ok) *out_ok = v;
@@ -1094,7 +1223,11 @@ std::string MemoryManager::execute_tool(
     if (name == "memory_dream") {
         bool force = arguments.contains("force") && arguments["force"].is_boolean()
             ? arguments["force"].get<bool>() : false;
-        DreamResult res = trigger_dream(force);
+        DreamResult res = trigger_dream(force, 0, dream_callbacks);
+        if (res.status == "cancelled") {
+            set_ok(false);
+            return "Dream cancelled.";
+        }
         set_ok(res.status == "success" || res.status == "partial" || res.status == "skipped");
         if (res.status == "success") {
             return "Dreaming complete: " + res.summary + " (Processed " +
