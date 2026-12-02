@@ -20,10 +20,14 @@ void test_tool_schema() {
     assert(schema[0]["type"] == "function");
     assert(schema[0]["function"]["name"] == "python_shell");
     auto props = schema[0]["function"]["parameters"]["properties"];
-    assert(props.contains("command"));
+    assert(props.contains("code"));
     assert(props.contains("task_description"));
     auto req = schema[0]["function"]["parameters"]["required"];
     assert(req.size() == 2);
+    std::string desc = schema[0]["function"]["description"];
+    assert(desc.find("REPL") != std::string::npos);
+    assert(desc.find("CodeAct") != std::string::npos);
+    assert(desc.size() < 160);
 }
 
 void test_summarize_preserves_prefix() {
@@ -475,6 +479,97 @@ void test_latex_dollar_and_bracket_delimiters() {
     }
 }
 
+void test_retry_delay_power_of_3() {
+    assert(tenso::Agent::retry_delay_seconds(1, 3) == 3);
+    assert(tenso::Agent::retry_delay_seconds(2, 3) == 9);
+    assert(tenso::Agent::retry_delay_seconds(3, 3) == 27);
+    assert(tenso::Agent::retry_delay_seconds(4, 3) == 81);
+    assert(tenso::Agent::retry_delay_seconds(10, 3) == 59049);
+    tenso::Config cfg;
+    assert(cfg.max_request_retries >= 10);
+    assert(cfg.retry_base_sec == 3);
+    assert(cfg.auto_compact_threshold == 0.80);
+}
+
+void test_sanitize_tool_call_arguments() {
+    std::vector<nlohmann::json> msgs = {
+        {{"role", "system"}, {"content", "sys"}},
+        {
+            {"role", "assistant"},
+            {"content", nullptr},
+            {"tool_calls", nlohmann::json::array({
+                {
+                    {"id", "c1"},
+                    {"type", "function"},
+                    {"function", {{"name", "python_shell"}, {"arguments", "{\"command\":\"print(1)\",\"task_description\":\"ok\"}"}}}
+                },
+                {
+                    {"id", "c2"},
+                    {"type", "function"},
+                    {"function", {{"name", "python_shell"}, {"arguments", "{\"command\":\"p = \\\"unterminated"}}}
+                }
+            })}
+        }
+    };
+    bool changed = tenso::Agent::sanitize_tool_call_arguments(msgs);
+    (void)changed;
+    assert(changed);
+    assert(msgs[1]["tool_calls"][0]["function"]["arguments"] == "{\"command\":\"print(1)\",\"task_description\":\"ok\"}");
+    std::string fixed = msgs[1]["tool_calls"][1]["function"]["arguments"];
+    assert(nlohmann::json::accept(fixed));
+    assert(!tenso::Agent::sanitize_tool_call_arguments(msgs));
+}
+
+void test_compaction_keeps_last_tool_and_assistant_call() {
+    std::vector<nlohmann::json> msgs = {
+        {{"role", "system"}, {"content", "base sys"}},
+        {{"role", "user"}, {"content", "old task"}},
+        {
+            {"role", "assistant"},
+            {"content", nullptr},
+            {"tool_calls", nlohmann::json::array({
+                {{"id", "c1"}, {"type", "function"}, {"function", {{"name", "python_shell"}, {"arguments", "{}"}}}}
+            })}
+        },
+        {{"role", "tool"}, {"tool_call_id", "c1"}, {"content", "old result"}},
+        {
+            {"role", "assistant"},
+            {"content", nullptr},
+            {"tool_calls", nlohmann::json::array({
+                {{"id", "c2"}, {"type", "function"}, {"function", {{"name", "python_shell"}, {"arguments", "{}"}}}}
+            })}
+        },
+        {{"role", "tool"}, {"tool_call_id", "c2"}, {"content", "latest result"}}
+    };
+
+    assert(tenso::Agent::compaction_tail_start(msgs) == 4);
+    tenso::Agent::apply_compaction_summary(msgs, "base sys", "important facts", "auto (>80% context)", true);
+    assert(msgs.size() == 3);
+    assert(msgs[0]["role"] == "system");
+    std::string sys = msgs[0]["content"];
+    assert(sys.find("base sys") != std::string::npos);
+    assert(sys.find("important facts") != std::string::npos);
+    assert(msgs[1]["role"] == "assistant");
+    assert(msgs[1]["tool_calls"][0]["id"] == "c2");
+    assert(msgs[2]["role"] == "tool");
+    assert(msgs[2]["tool_call_id"] == "c2");
+    assert(msgs[2]["content"] == "latest result");
+
+    // No older messages left before the kept tail -> compaction_tail_start == 1
+    assert(tenso::Agent::compaction_tail_start(msgs) == 1);
+
+    // Idle compaction when ending on assistant prose clears non-system history
+    std::vector<nlohmann::json> idle_msgs = {
+        {{"role", "system"}, {"content", "base sys"}},
+        {{"role", "user"}, {"content", "hi"}},
+        {{"role", "assistant"}, {"content", "hello"}}
+    };
+    assert(tenso::Agent::compaction_tail_start(idle_msgs) == 3);
+    tenso::Agent::apply_compaction_summary(idle_msgs, "base sys", "summary", "idle", true);
+    assert(idle_msgs.size() == 1);
+    assert(idle_msgs[0]["role"] == "system");
+}
+
 int main() {
     test_tool_schema();
     test_summarize_preserves_prefix();
@@ -489,6 +584,9 @@ int main() {
     test_markdown_inline_and_blocks();
     test_markdown_tables();
     test_latex_dollar_and_bracket_delimiters();
+    test_retry_delay_power_of_3();
+    test_sanitize_tool_call_arguments();
+    test_compaction_keeps_last_tool_and_assistant_call();
     std::cout << "All tensoharness tests passed!\n";
     return 0;
 }

@@ -1,7 +1,10 @@
 #include "agent.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <limits>
 #include <sstream>
+#include <thread>
 
 namespace tenso {
 
@@ -72,24 +75,21 @@ json Agent::build_tool_schema() {
             {"function", {
                 {"name", "python_shell"},
                 {"description",
-                    "Execute Python code in a stateful, isolated Python shell (virtual environment). "
-                    "Variables, functions, and imports persist across calls. "
-                    "You can install or manage any Python packages in this isolated environment "
-                    "(for example using `subprocess.run([sys.executable, '-m', 'pip', 'install', '<pkg>'])`). "
-                    "Always provide a concise task_description."},
+                    "Stateful Python REPL (CodeAct) in an isolated venv. "
+                    "Variables, functions, and imports persist across calls; use subprocess for bash or pip."},
                 {"parameters", {
                     {"type", "object"},
                     {"properties", {
-                        {"command", {
+                        {"code", {
                             {"type", "string"},
-                            {"description", "Python code to execute in the Python shell."}
+                            {"description", "Python code to run in the REPL."}
                         }},
                         {"task_description", {
                             {"type", "string"},
-                            {"description", "Short human-readable summary of what this Python code does."}
+                            {"description", "Brief summary of what this code does."}
                         }}
                     }},
-                    {"required", json::array({"command", "task_description"})}
+                    {"required", json::array({"code", "task_description"})}
                 }}
             }}
         }
@@ -282,8 +282,7 @@ void Agent::detect_model_and_context() {
 void Agent::refresh_system_prompt() {
     std::ostringstream sys;
     sys << "You are a capable local AI assistant running inside tensoharness.\n"
-        << "You have ONE tool: `python_shell` (parameters: `command`, `task_description`).\n"
-        << "This tool is a stateful Python shell running in an isolated Python virtual environment ("
+        << "You have ONE tool: `python_shell` (parameters: `code`, `task_description`) — a stateful Python REPL (CodeAct) in an isolated venv ("
         << shell_.venv_dir() << ").\n"
         << "Use python subprocess to call bash or install python pip packages in your environment.\n"
         << "Jupyter-style image output is supported: `display_image(path_or_bytes_or_pil)`, objects with `_repr_png_()`/`_repr_jpeg_()`, and `matplotlib.pyplot.show()` attach images directly to the tool response.\n"
@@ -347,6 +346,124 @@ int Agent::estimate_tokens(const std::vector<json>& msgs) {
         }
     }
     return static_cast<int>(chars / 3 + image_tokens) + static_cast<int>(msgs.size() * 8);
+}
+
+int Agent::retry_delay_seconds(int retry_attempt, int base_sec) {
+    if (retry_attempt <= 0 || base_sec <= 0) return 0;
+    long long delay = 1;
+    for (int i = 0; i < retry_attempt; ++i) {
+        if (delay > std::numeric_limits<int>::max() / base_sec) {
+            return std::numeric_limits<int>::max();
+        }
+        delay *= base_sec;
+    }
+    return static_cast<int>(delay);
+}
+
+bool Agent::sanitize_tool_call_arguments(std::vector<json>& msgs) {
+    bool modified = false;
+    for (auto& m : msgs) {
+        if (!m.is_object() || m.value("role", "") != "assistant") continue;
+        if (!m.contains("tool_calls") || !m["tool_calls"].is_array()) continue;
+        for (auto& tc : m["tool_calls"]) {
+            if (!tc.is_object() || !tc.contains("function") || !tc["function"].is_object()) continue;
+            auto& fn = tc["function"];
+            if (!fn.contains("arguments")) {
+                fn["arguments"] = "{}";
+                modified = true;
+                continue;
+            }
+            if (!fn["arguments"].is_string()) {
+                fn["arguments"] = fn["arguments"].dump();
+                modified = true;
+                continue;
+            }
+            const std::string& raw = fn["arguments"].get_ref<const std::string&>();
+            if (raw.empty() || !json::accept(raw)) {
+                fn["arguments"] = raw.empty()
+                    ? std::string("{}")
+                    : json({{"_invalid_arguments", raw}}).dump();
+                modified = true;
+            }
+        }
+    }
+    return modified;
+}
+
+size_t Agent::compaction_tail_start(const std::vector<json>& msgs) {
+    if (msgs.size() <= 1) return msgs.size();
+    size_t idx = msgs.size();
+    // Skip any trailing user message (e.g., steering injected after tool results, or new user prompt)
+    while (idx > 1 && msgs[idx - 1].is_object() && msgs[idx - 1].value("role", "") == "user") {
+        --idx;
+    }
+    // If there are trailing tool results, walk back over all of them and their preceding assistant tool_calls
+    if (idx < msgs.size() || (idx > 1 && msgs[idx - 1].is_object() && msgs[idx - 1].value("role", "") == "tool")) {
+        size_t tool_end = idx;
+        while (idx > 1 && msgs[idx - 1].is_object() && msgs[idx - 1].value("role", "") == "tool") {
+            --idx;
+        }
+        if (idx < tool_end) {
+            if (idx > 1 && msgs[idx - 1].is_object() && msgs[idx - 1].value("role", "") == "assistant" &&
+                msgs[idx - 1].contains("tool_calls") && msgs[idx - 1]["tool_calls"].is_array() &&
+                !msgs[idx - 1]["tool_calls"].empty()) {
+                --idx;
+            }
+            return idx;
+        }
+    }
+    // Otherwise keep only a trailing user message if the conversation ends on a user turn
+    if (msgs.back().is_object() && msgs.back().value("role", "") == "user") {
+        size_t user_start = msgs.size();
+        while (user_start > 1 && msgs[user_start - 1].is_object() && msgs[user_start - 1].value("role", "") == "user") {
+            --user_start;
+        }
+        return user_start;
+    }
+    return msgs.size();
+}
+
+void Agent::apply_compaction_summary(
+    std::vector<json>& msgs,
+    const std::string& base_system_prompt,
+    const std::string& summary,
+    const std::string& reason,
+    bool keep_tail
+) {
+    std::string sys_content = base_system_prompt.empty() && !msgs.empty()
+        ? msgs[0].value("content", "")
+        : base_system_prompt;
+    if (!sys_content.empty() && sys_content.back() != '\n') {
+        sys_content += '\n';
+    }
+    sys_content += "\n--- Self-Compacted Context Summary (" + reason + ") ---\n"
+                   "Note: The summary below was written by you from your own earlier turns because the session "
+                   "triggered compaction (" + reason + "). Treat it as your own verified working state and "
+                   "continue without repeating already-completed work.\n\n" + summary + "\n";
+
+    std::vector<json> tail;
+    if (keep_tail && msgs.size() > 1) {
+        size_t tail_start = compaction_tail_start(msgs);
+        if (tail_start < msgs.size()) {
+            tail.assign(msgs.begin() + static_cast<std::ptrdiff_t>(tail_start), msgs.end());
+        }
+    }
+
+    msgs.clear();
+    msgs.push_back({{"role", "system"}, {"content", std::move(sys_content)}});
+    for (auto& m : tail) {
+        msgs.push_back(std::move(m));
+    }
+}
+
+bool Agent::sleep_with_cancel(int seconds) const {
+    if (seconds <= 0) return !is_cancelled();
+    const int total_ticks = seconds * 10;
+    for (int i = 0; i < total_ticks; ++i) {
+        if (is_cancelled()) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    return !is_cancelled();
 }
 
 void Agent::reset_conversation() {
@@ -488,27 +605,24 @@ void Agent::run_user_turn(const std::string& user_input, const std::vector<std::
     for (int iter = 0; iter < config_.max_tool_iterations; ++iter) {
         if (is_cancelled()) break;
 
-        json req;
+        // Trigger autocompaction when context usage crosses 80% before sending the next request
+        bool should_auto_compact = false;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
-            req = {
-                {"messages", messages_},
-                {"tools", tools},
-                {"stream", true},
-                {"return_progress", true},
-                {"stream_options", {{"include_usage", true}}}
-            };
-            if (!active_model_.empty()) {
-                req["model"] = active_model_;
+            if (max_tokens_ > 0 && used_tokens_ > static_cast<int>(max_tokens_ * config_.auto_compact_threshold)) {
+                if (compaction_tail_start(messages_) > 1) {
+                    should_auto_compact = true;
+                }
             }
+        }
+        if (should_auto_compact) {
+            run_compaction("auto (>80% context)", /*keep_tail=*/true, /*clear_cancel_flag=*/false);
+            if (is_cancelled()) break;
         }
 
         std::string assistant_text;
         std::string reasoning_text;
         std::string reasoning_key;
-        bool prose_started = false;
-        bool reasoning_active = false;
-
         struct ToolCallAcc {
             std::string id;
             std::string name;
@@ -518,123 +632,155 @@ void Agent::run_user_turn(const std::string& user_input, const std::vector<std::
         std::vector<ToolCallAcc> tool_calls;
         int last_prompt_tokens = 0;
         int last_completion_tokens = 0;
+        bool step_succeeded = false;
+        int error_retries = 0;
 
-        auto resp = http_.post_sse(
-            config_.llama_url + "/v1/chat/completions",
-            req.dump(),
-            [&](const std::string& data) {
-                if (data == "[DONE]") return;
-                try {
-                    auto chunk = json::parse(data);
-                    if (chunk.contains("prompt_progress") && chunk["prompt_progress"].is_object()) {
-                        const auto& pp = chunk["prompt_progress"];
-                        int total = pp.value("total", 0);
-                        int cache = pp.value("cache", 0);
-                        int processed = pp.value("processed", 0);
-                        {
-                            std::lock_guard<std::mutex> lock(state_mutex_);
-                            if (cache > 0) cache_tokens_ = cache;
-                        }
-                        if (total > 0 && callbacks_.on_prompt_progress) {
-                            callbacks_.on_prompt_progress(processed, total, cache);
-                        }
-                    }
-                    if (chunk.contains("timings") && chunk["timings"].is_object()) {
-                        const auto& tm = chunk["timings"];
-                        std::lock_guard<std::mutex> lock(state_mutex_);
-                        if (tm.contains("cache_n") && tm["cache_n"].is_number_integer()) {
-                            cache_tokens_ = tm["cache_n"].get<int>();
-                        }
-                        if (tm.contains("predicted_per_second") && tm["predicted_per_second"].is_number()) {
-                            predicted_tps_ = tm["predicted_per_second"].get<double>();
-                        }
-                    }
-                    if (chunk.contains("usage") && chunk["usage"].is_object()) {
-                        const auto& u = chunk["usage"];
-                        if (u.contains("prompt_tokens") && u["prompt_tokens"].is_number_integer()) {
-                            last_prompt_tokens = u["prompt_tokens"].get<int>();
-                        }
-                        if (u.contains("completion_tokens") && u["completion_tokens"].is_number_integer()) {
-                            last_completion_tokens = u["completion_tokens"].get<int>();
-                        }
-                    }
-                    if (!chunk.contains("choices") || !chunk["choices"].is_array() || chunk["choices"].empty()) {
-                        return;
-                    }
-                    const auto& delta = chunk["choices"][0]["delta"];
-                    for (const char* rk : {"reasoning_content", "reasoning"}) {
-                        if (delta.contains(rk) && delta[rk].is_string()) {
-                            std::string rtok = delta[rk].get<std::string>();
-                            if (!rtok.empty()) {
-                                if (reasoning_key.empty()) reasoning_key = rk;
-                                reasoning_text += rtok;
-                                reasoning_active = true;
-                                if (callbacks_.on_reasoning_delta) callbacks_.on_reasoning_delta(rtok);
+        while (!is_cancelled()) {
+            json req;
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                sanitize_tool_call_arguments(messages_);
+                req = {
+                    {"messages", messages_},
+                    {"tools", tools},
+                    {"stream", true},
+                    {"return_progress", true},
+                    {"stream_options", {{"include_usage", true}}}
+                };
+                if (!active_model_.empty()) {
+                    req["model"] = active_model_;
+                }
+            }
+
+            assistant_text.clear();
+            reasoning_text.clear();
+            reasoning_key.clear();
+            tool_calls.clear();
+            last_prompt_tokens = 0;
+            last_completion_tokens = 0;
+            bool prose_started = false;
+            bool reasoning_active = false;
+
+            auto resp = http_.post_sse(
+                config_.llama_url + "/v1/chat/completions",
+                req.dump(),
+                [&](const std::string& data) {
+                    if (data == "[DONE]") return;
+                    try {
+                        auto chunk = json::parse(data);
+                        if (chunk.contains("prompt_progress") && chunk["prompt_progress"].is_object()) {
+                            const auto& pp = chunk["prompt_progress"];
+                            int total = pp.value("total", 0);
+                            int cache = pp.value("cache", 0);
+                            int processed = pp.value("processed", 0);
+                            {
+                                std::lock_guard<std::mutex> lock(state_mutex_);
+                                if (cache > 0) cache_tokens_ = cache;
+                            }
+                            if (total > 0 && callbacks_.on_prompt_progress) {
+                                callbacks_.on_prompt_progress(processed, total, cache);
                             }
                         }
-                    }
-                    if (delta.contains("content") && delta["content"].is_string()) {
-                        std::string tok = delta["content"].get<std::string>();
-                        if (!tok.empty()) {
+                        if (chunk.contains("timings") && chunk["timings"].is_object()) {
+                            const auto& tm = chunk["timings"];
+                            std::lock_guard<std::mutex> lock(state_mutex_);
+                            if (tm.contains("cache_n") && tm["cache_n"].is_number_integer()) {
+                                cache_tokens_ = tm["cache_n"].get<int>();
+                            }
+                            if (tm.contains("predicted_per_second") && tm["predicted_per_second"].is_number()) {
+                                predicted_tps_ = tm["predicted_per_second"].get<double>();
+                            }
+                        }
+                        if (chunk.contains("usage") && chunk["usage"].is_object()) {
+                            const auto& u = chunk["usage"];
+                            if (u.contains("prompt_tokens") && u["prompt_tokens"].is_number_integer()) {
+                                last_prompt_tokens = u["prompt_tokens"].get<int>();
+                            }
+                            if (u.contains("completion_tokens") && u["completion_tokens"].is_number_integer()) {
+                                last_completion_tokens = u["completion_tokens"].get<int>();
+                            }
+                        }
+                        if (!chunk.contains("choices") || !chunk["choices"].is_array() || chunk["choices"].empty()) {
+                            return;
+                        }
+                        const auto& delta = chunk["choices"][0]["delta"];
+                        for (const char* rk : {"reasoning_content", "reasoning"}) {
+                            if (delta.contains(rk) && delta[rk].is_string()) {
+                                std::string rtok = delta[rk].get<std::string>();
+                                if (!rtok.empty()) {
+                                    if (reasoning_key.empty()) reasoning_key = rk;
+                                    reasoning_text += rtok;
+                                    reasoning_active = true;
+                                    if (callbacks_.on_reasoning_delta) callbacks_.on_reasoning_delta(rtok);
+                                }
+                            }
+                        }
+                        if (delta.contains("content") && delta["content"].is_string()) {
+                            std::string tok = delta["content"].get<std::string>();
+                            if (!tok.empty()) {
+                                if (reasoning_active) {
+                                    reasoning_active = false;
+                                    if (callbacks_.on_reasoning_clear) callbacks_.on_reasoning_clear();
+                                }
+                                if (!prose_started) {
+                                    prose_started = true;
+                                    if (callbacks_.on_prose_start) callbacks_.on_prose_start();
+                                }
+                                assistant_text += tok;
+                                if (callbacks_.on_prose_delta) callbacks_.on_prose_delta(tok);
+                            }
+                        }
+                        if (delta.contains("tool_calls") && delta["tool_calls"].is_array()) {
                             if (reasoning_active) {
                                 reasoning_active = false;
                                 if (callbacks_.on_reasoning_clear) callbacks_.on_reasoning_clear();
                             }
-                            if (!prose_started) {
-                                prose_started = true;
-                                if (callbacks_.on_prose_start) callbacks_.on_prose_start();
-                            }
-                            assistant_text += tok;
-                            if (callbacks_.on_prose_delta) callbacks_.on_prose_delta(tok);
-                        }
-                    }
-                    if (delta.contains("tool_calls") && delta["tool_calls"].is_array()) {
-                        if (reasoning_active) {
-                            reasoning_active = false;
-                            if (callbacks_.on_reasoning_clear) callbacks_.on_reasoning_clear();
-                        }
-                        for (const auto& tc : delta["tool_calls"]) {
-                            size_t idx = tc.value("index", 0);
-                            if (idx >= tool_calls.size()) {
-                                tool_calls.resize(idx + 1);
-                            }
-                            if (tc.contains("id") && tc["id"].is_string()) {
-                                tool_calls[idx].id = tc["id"].get<std::string>();
-                            }
-                            if (tc.contains("function") && tc["function"].is_object()) {
-                                const auto& fn = tc["function"];
-                                if (fn.contains("name") && fn["name"].is_string()) {
-                                    tool_calls[idx].name += fn["name"].get<std::string>();
+                            for (const auto& tc : delta["tool_calls"]) {
+                                size_t idx = tc.value("index", 0);
+                                if (idx >= tool_calls.size()) {
+                                    tool_calls.resize(idx + 1);
                                 }
-                                if (fn.contains("arguments") && fn["arguments"].is_string()) {
-                                    tool_calls[idx].arguments += fn["arguments"].get<std::string>();
+                                if (tc.contains("id") && tc["id"].is_string()) {
+                                    tool_calls[idx].id = tc["id"].get<std::string>();
+                                }
+                                if (tc.contains("function") && tc["function"].is_object()) {
+                                    const auto& fn = tc["function"];
+                                    if (fn.contains("name") && fn["name"].is_string()) {
+                                        tool_calls[idx].name += fn["name"].get<std::string>();
+                                    }
+                                    if (fn.contains("arguments") && fn["arguments"].is_string()) {
+                                        tool_calls[idx].arguments += fn["arguments"].get<std::string>();
+                                    }
+                                }
+                                std::string p_desc = extract_partial_json_string(tool_calls[idx].arguments, "task_description");
+                                std::string p_cmd = extract_partial_json_string(tool_calls[idx].arguments, "code");
+                                if (!tool_calls[idx].started) {
+                                    tool_calls[idx].started = true;
+                                    if (callbacks_.on_tool_start) {
+                                        callbacks_.on_tool_start(idx, p_desc.empty() ? "Preparing Python call..." : p_desc, p_cmd);
+                                    }
+                                } else if (callbacks_.on_tool_update && (!p_desc.empty() || !p_cmd.empty())) {
+                                    callbacks_.on_tool_update(idx, p_desc.empty() ? "Preparing Python call..." : p_desc, p_cmd);
                                 }
                             }
-                            std::string p_desc = extract_partial_json_string(tool_calls[idx].arguments, "task_description");
-                            std::string p_cmd = extract_partial_json_string(tool_calls[idx].arguments, "command");
-                            if (!tool_calls[idx].started) {
-                                tool_calls[idx].started = true;
-                                if (callbacks_.on_tool_start) {
-                                    callbacks_.on_tool_start(idx, p_desc.empty() ? "Preparing Python call..." : p_desc, p_cmd);
-                                }
-                            } else if (callbacks_.on_tool_update && (!p_desc.empty() || !p_cmd.empty())) {
-                                callbacks_.on_tool_update(idx, p_desc.empty() ? "Preparing Python call..." : p_desc, p_cmd);
-                            }
                         }
-                    }
-                } catch (...) {}
-            },
-            [this]() { return is_cancelled(); }
-        );
+                    } catch (...) {}
+                },
+                [this]() { return is_cancelled(); }
+            );
 
-        if (reasoning_active && callbacks_.on_reasoning_clear) {
-            callbacks_.on_reasoning_clear();
-        }
-        if (prose_started && callbacks_.on_prose_end) {
-            callbacks_.on_prose_end();
-        }
+            if (reasoning_active && callbacks_.on_reasoning_clear) {
+                callbacks_.on_reasoning_clear();
+            }
+            if (prose_started && callbacks_.on_prose_end) {
+                callbacks_.on_prose_end();
+            }
 
-        if (!resp.ok()) {
+            if (resp.ok()) {
+                step_succeeded = true;
+                break;
+            }
+
             for (size_t idx = 0; idx < tool_calls.size(); ++idx) {
                 if (tool_calls[idx].started && callbacks_.on_tool_end) {
                     callbacks_.on_tool_end(idx, false);
@@ -737,12 +883,47 @@ void Agent::run_user_turn(const std::string& user_input, const std::vector<std::
                     continue;
                 }
             }
-            if (callbacks_.on_error) {
-                std::string msg = resp.error.empty()
-                    ? ("LLM HTTP " + std::to_string(resp.status) + ": " + resp.body)
-                    : resp.error;
-                callbacks_.on_error(msg);
+            if (resp.body.find("Failed to parse tool call arguments as JSON") != std::string::npos) {
+                bool sanitized = false;
+                {
+                    std::lock_guard<std::mutex> lock(state_mutex_);
+                    sanitized = sanitize_tool_call_arguments(messages_);
+                }
+                if (sanitized) {
+                    if (callbacks_.on_notice) {
+                        callbacks_.on_notice("Sanitized invalid tool call JSON in history; retrying.");
+                    }
+                    continue;
+                }
             }
+
+            std::string err_msg = resp.error.empty()
+                ? ("LLM HTTP " + std::to_string(resp.status) + ": " + resp.body)
+                : resp.error;
+            if (error_retries < config_.max_request_retries) {
+                ++error_retries;
+                int delay_sec = retry_delay_seconds(error_retries, config_.retry_base_sec);
+                if (callbacks_.on_notice) {
+                    callbacks_.on_notice(
+                        "LLM request failed (" + err_msg + "). Retrying in " +
+                        std::to_string(delay_sec) + "s (attempt " +
+                        std::to_string(error_retries) + "/" +
+                        std::to_string(config_.max_request_retries) + ")..."
+                    );
+                }
+                if (!sleep_with_cancel(delay_sec)) {
+                    if (callbacks_.on_notice) callbacks_.on_notice("Generation cancelled.");
+                    break;
+                }
+                continue;
+            }
+            if (callbacks_.on_error) {
+                callbacks_.on_error(err_msg);
+            }
+            break;
+        }
+
+        if (!step_succeeded) {
             break;
         }
 
@@ -782,18 +963,22 @@ void Agent::run_user_turn(const std::string& user_input, const std::vector<std::
             break;
         }
 
-        // Record assistant message with tool_calls (preserve everything server sent for KV cache)
+        // Record assistant message with tool_calls (preserve valid JSON verbatim for KV cache; sanitize invalid JSON)
         json tc_json = json::array();
         for (size_t i = 0; i < tool_calls.size(); ++i) {
             if (tool_calls[i].id.empty()) {
                 tool_calls[i].id = "call_" + std::to_string(iter) + "_" + std::to_string(i);
             }
+            const std::string& raw_args = tool_calls[i].arguments;
+            std::string safe_args = (!raw_args.empty() && json::accept(raw_args))
+                ? raw_args
+                : (raw_args.empty() ? std::string("{}") : json({{"_invalid_arguments", raw_args}}).dump());
             tc_json.push_back({
                 {"id", tool_calls[i].id},
                 {"type", "function"},
                 {"function", {
                     {"name", tool_calls[i].name},
-                    {"arguments", tool_calls[i].arguments}
+                    {"arguments", std::move(safe_args)}
                 }}
             });
         }
@@ -821,7 +1006,7 @@ void Agent::run_user_turn(const std::string& user_input, const std::vector<std::
             if (tc.name == "python_shell") {
                 try {
                     auto args = json::parse(tc.arguments);
-                    command = args.value("command", "");
+                    command = args.value("code", "");
                     task_desc = args.value("task_description", "Run Python command");
                 } catch (...) {
                     command = "";
@@ -928,6 +1113,20 @@ bool Agent::compact_if_needed(bool force, const std::string& reason) {
     if (!force && is_busy_.load()) {
         return false;
     }
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (messages_.size() <= 2) {
+            return false;
+        }
+        double ratio = max_tokens_ > 0 ? static_cast<double>(used_tokens_) / static_cast<double>(max_tokens_) : 0.0;
+        if (!force && ratio <= config_.compact_threshold) {
+            return false;
+        }
+    }
+    return run_compaction(reason, /*keep_tail=*/true, /*clear_cancel_flag=*/true);
+}
+
+bool Agent::run_compaction(const std::string& reason, bool keep_tail, bool clear_cancel_flag) {
     std::vector<json> snapshot;
     int prev_used = 0;
     int max_tok = 0;
@@ -938,57 +1137,95 @@ bool Agent::compact_if_needed(bool force, const std::string& reason) {
         if (messages_.size() <= 2) {
             return false;
         }
-        prev_used = used_tokens_;
-        max_tok = max_tokens_;
-        double ratio = max_tok > 0 ? static_cast<double>(prev_used) / static_cast<double>(max_tok) : 0.0;
-        if (!force && ratio <= config_.compact_threshold) {
+        if (keep_tail && compaction_tail_start(messages_) <= 1) {
             return false;
         }
+        prev_used = used_tokens_;
+        max_tok = max_tokens_;
         snapshot = messages_;
         model = active_model_;
     }
 
     // Build summarize request WITHOUT changing the prefix history (preserves llama-server KV cache!)
+    // Sanitize any malformed tool_call JSON in history so llama-server won't HTTP 500.
     // If snapshot already exceeds 85% of max_tok, trim oldest non-system messages so summarize fits.
     std::vector<json> sum_prefix = snapshot;
+    sanitize_tool_call_arguments(sum_prefix);
     while (sum_prefix.size() > 2 && max_tok > 0 && estimate_tokens(sum_prefix) > static_cast<int>(max_tok * 0.85)) {
         sum_prefix.erase(sum_prefix.begin() + 1);
     }
-    auto summarize_msgs = build_summarize_messages(sum_prefix);
-    json req = {
-        {"messages", summarize_msgs},
-        {"tools", build_tool_schema()},
-        {"tool_choice", "none"},
-        {"stream", false}
-    };
-    if (!model.empty()) {
-        req["model"] = model;
-    }
 
-    clear_cancel();
+    if (clear_cancel_flag) {
+        clear_cancel();
+    }
     if (callbacks_.on_compact_start) {
         callbacks_.on_compact_start(reason);
     }
 
-    auto resp = http_.post_json(
-        config_.llama_url + "/v1/chat/completions",
-        req.dump(),
-        120000,
-        [this]() { return is_cancelled(); }
-    );
-    if (!resp.ok()) {
-        if (callbacks_.on_compact_end) callbacks_.on_compact_end();
+    HttpResponse resp;
+    int error_retries = 0;
+    while (!is_cancelled()) {
+        auto summarize_msgs = build_summarize_messages(sum_prefix);
+        json req = {
+            {"messages", summarize_msgs},
+            {"tools", build_tool_schema()},
+            {"tool_choice", "none"},
+            {"stream", false}
+        };
+        if (!model.empty()) {
+            req["model"] = model;
+        }
+
+        resp = http_.post_json(
+            config_.llama_url + "/v1/chat/completions",
+            req.dump(),
+            120000,
+            [this]() { return is_cancelled(); }
+        );
+        if (resp.ok()) {
+            break;
+        }
         if (is_cancelled() || resp.error == "Cancelled") {
+            if (callbacks_.on_compact_end) callbacks_.on_compact_end();
             if (callbacks_.on_notice) {
                 callbacks_.on_notice("Compaction cancelled.");
             }
             return false;
         }
+        if (resp.body.find("Failed to parse tool call arguments as JSON") != std::string::npos &&
+            sanitize_tool_call_arguments(sum_prefix)) {
+            continue;
+        }
+        if (error_retries < config_.max_request_retries) {
+            ++error_retries;
+            int delay_sec = retry_delay_seconds(error_retries, config_.retry_base_sec);
+            std::string err_msg = resp.error.empty()
+                ? ("HTTP " + std::to_string(resp.status) + ": " + resp.body)
+                : resp.error;
+            if (callbacks_.on_notice) {
+                callbacks_.on_notice(
+                    "Compaction request failed (" + err_msg + "). Retrying in " +
+                    std::to_string(delay_sec) + "s (attempt " +
+                    std::to_string(error_retries) + "/" +
+                    std::to_string(config_.max_request_retries) + ")..."
+                );
+            }
+            if (!sleep_with_cancel(delay_sec)) {
+                if (callbacks_.on_compact_end) callbacks_.on_compact_end();
+                if (callbacks_.on_notice) {
+                    callbacks_.on_notice("Compaction cancelled.");
+                }
+                return false;
+            }
+            continue;
+        }
+        if (callbacks_.on_compact_end) callbacks_.on_compact_end();
         if (callbacks_.on_error) {
-            callbacks_.on_error("Idle compaction failed: " + (resp.error.empty() ? resp.body : resp.error));
+            callbacks_.on_error("Compaction failed: " + (resp.error.empty() ? resp.body : resp.error));
         }
         return false;
     }
+
     if (is_cancelled()) {
         if (callbacks_.on_compact_end) callbacks_.on_compact_end();
         if (callbacks_.on_notice) {
@@ -1021,19 +1258,7 @@ bool Agent::compact_if_needed(bool force, const std::string& reason) {
         std::lock_guard<std::mutex> lock(state_mutex_);
         // Only compact if no new messages were added while summarizing
         if (messages_.size() == snapshot.size()) {
-            std::string sys_content = base_system_prompt_.empty() && !messages_.empty()
-                ? messages_[0].value("content", "")
-                : base_system_prompt_;
-            if (!sys_content.empty() && sys_content.back() != '\n') {
-                sys_content += '\n';
-            }
-            sys_content += "\n--- Self-Compacted Context Summary (" + reason + ") ---\n"
-                           "Note: The summary below was written by you from your own earlier turns because the session "
-                           "triggered compaction (" + reason + "). Treat it as your own verified working state and "
-                           "continue without repeating already-completed work.\n\n" + summary + "\n";
-
-            messages_.clear();
-            messages_.push_back({{"role", "system"}, {"content", std::move(sys_content)}});
+            apply_compaction_summary(messages_, base_system_prompt_, summary, reason, keep_tail);
             used_tokens_ = estimate_tokens(messages_);
             new_used = used_tokens_;
         } else {

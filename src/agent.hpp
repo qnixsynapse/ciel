@@ -94,10 +94,22 @@ public:
     static std::vector<nlohmann::json> build_summarize_messages(const std::vector<nlohmann::json>& prefix_history);
     static std::string extract_partial_json_string(const std::string& partial_json, const std::string& key);
     static int estimate_tokens(const std::vector<nlohmann::json>& msgs);
+    static int retry_delay_seconds(int retry_attempt, int base_sec = 3);
+    static bool sanitize_tool_call_arguments(std::vector<nlohmann::json>& msgs);
+    static size_t compaction_tail_start(const std::vector<nlohmann::json>& msgs);
+    static void apply_compaction_summary(
+        std::vector<nlohmann::json>& msgs,
+        const std::string& base_system_prompt,
+        const std::string& summary,
+        const std::string& reason,
+        bool keep_tail = true
+    );
 
 private:
     void detect_model_and_context();
     void refresh_system_prompt();
+    bool sleep_with_cancel(int seconds) const;
+    bool run_compaction(const std::string& reason, bool keep_tail, bool clear_cancel_flag);
 
     Config config_;
     AgentCallbacks callbacks_;
