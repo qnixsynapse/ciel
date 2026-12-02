@@ -1266,7 +1266,7 @@ void Agent::run_user_turn(const std::string& user_input, const std::vector<std::
                 try {
                     parsed_args = json::parse(tc.arguments);
                     command = parsed_args.value("code", "");
-                    task_desc = parsed_args.value("task_description", "Run Python command");
+                    task_desc = parsed_args.value("task_description", "Performed an action");
                 } catch (...) {
                     command = "";
                     task_desc = "Invalid tool arguments";
