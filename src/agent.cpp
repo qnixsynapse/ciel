@@ -62,11 +62,17 @@ bool is_embedding_model(const json& model_obj) {
 Agent::Agent(Config config, AgentCallbacks callbacks)
     : config_(std::move(config)),
       callbacks_(std::move(callbacks)),
-      memory_(config_.memory_url),
+      memory_(
+          config_.memory_dir.empty() ? default_memory_dir() : config_.memory_dir,
+          config_.llama_url,
+          config_.dream_times,
+          config_.auto_dream_enabled
+      ),
       shell_(config_.venv_dir) {
     while (!config_.llama_url.empty() && config_.llama_url.back() == '/') {
         config_.llama_url.pop_back();
     }
+    memory_.set_llama_url(config_.llama_url);
     normalize_reasoning_effort(config_.reasoning_effort, reasoning_effort_);
 }
 
@@ -155,6 +161,95 @@ json Agent::build_tool_schema() {
                         }}
                     }},
                     {"required", json::array({"code", "task_description"})}
+                }}
+            }}
+        },
+        {
+            {"type", "function"},
+            {"function", {
+                {"name", "memory_read"},
+                {"description", "Read core memory (memory.md), inspect a topic document, or search across all memory notes."},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"topic", {
+                            {"type", "string"},
+                            {"description", "Topic name to read (e.g. 'server_config'). Defaults to 'memory.md'."}
+                        }},
+                        {"query", {
+                            {"type", "string"},
+                            {"description", "Optional search terms to find relevant snippets across all memory files."}
+                        }}
+                    }}
+                }}
+            }}
+        },
+        {
+            {"type", "function"},
+            {"function", {
+                {"name", "memory_record"},
+                {"description", "Record an enduring fact, user preference, project detail, decision, or insight into the episodic journal for future dreaming consolidation."},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"content", {
+                            {"type", "string"},
+                            {"description", "The fact, preference, insight, or decision to remember for future sessions."}
+                        }},
+                        {"category", {
+                            {"type", "string"},
+                            {"enum", json::array({"fact", "preference", "project", "instruction", "insight"})},
+                            {"description", "Category of memory (default: 'fact')."}
+                        }},
+                        {"importance", {
+                            {"type", "string"},
+                            {"enum", json::array({"normal", "high", "critical"})},
+                            {"description", "Priority during dreaming consolidation (default: 'normal')."}
+                        }}
+                    }},
+                    {"required", json::array({"content"})}
+                }}
+            }}
+        },
+        {
+            {"type", "function"},
+            {"function", {
+                {"name", "memory_update_topic"},
+                {"description", "Create or update a dedicated topic markdown file in topics/<topic>.md in long-term memory."},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"topic", {
+                            {"type", "string"},
+                            {"description", "Topic slug or title (e.g. 'server_config', 'project_architecture')."}
+                        }},
+                        {"content", {
+                            {"type", "string"},
+                            {"description", "Markdown content to append or replace in the topic file."}
+                        }},
+                        {"mode", {
+                            {"type", "string"},
+                            {"enum", json::array({"append", "replace"})},
+                            {"description", "Whether to append to existing notes or replace file (default: 'append')."}
+                        }}
+                    }},
+                    {"required", json::array({"topic", "content"})}
+                }}
+            }}
+        },
+        {
+            {"type", "function"},
+            {"function", {
+                {"name", "memory_dream"},
+                {"description", "Trigger memory consolidation ('dreaming') to synthesize journal logs into memory.md and topic files, resolve conflicts, and prune noise."},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"force", {
+                            {"type", "boolean"},
+                            {"description", "Whether to force consolidation even if few entries exist (default: false)."}
+                        }}
+                    }}
                 }}
             }}
         }
@@ -273,6 +368,7 @@ void Agent::initialize() {
     }
 
     detect_model_and_context();
+    memory_.set_preferred_model(active_model());
     mem_status_ = memory_.get_status();
     if (mem_status_.reachable) {
         memory_markdown_ = memory_.read_memory();
@@ -347,26 +443,25 @@ void Agent::detect_model_and_context() {
 void Agent::refresh_system_prompt() {
     std::ostringstream sys;
     sys << "You are a capable local AI assistant running inside tensoharness.\n"
-        << "You have ONE tool: `python_shell` (parameters: `code`, `task_description`) — a stateful Python REPL (CodeAct) in an isolated venv ("
-        << shell_.venv_dir() << ").\n"
-        << "Use python subprocess to call bash or install python pip packages in your environment.\n"
-        << "Jupyter-style image output is supported: `display_image(path_or_bytes_or_pil)`, objects with `_repr_png_()`/`_repr_jpeg_()`, and `matplotlib.pyplot.show()` attach images directly to the tool response.\n"
+        << "Tools available:\n"
+        << "- `python_shell` (parameters: `code`, `task_description`): stateful Python REPL (CodeAct) in an isolated venv ("
+        << shell_.venv_dir() << "). Use python subprocess to call bash or install pip packages.\n"
+        << "- `memory_read`, `memory_record`, `memory_update_topic`, `memory_dream`: persistent long-term memory tools.\n"
+        << "Jupyter-style image output is supported in `python_shell`: `display_image(path_or_bytes_or_pil)`, objects with `_repr_png_()`/`_repr_jpeg_()`, and `matplotlib.pyplot.show()` attach images directly to the tool response.\n"
         << "Use `python_shell` whenever you need to inspect files, run computations, fetch data, or take actions. "
         << "Keep responses concise and accurate.\n";
 
     if (mem_status_.reachable) {
-        sys << "\n--- Long-Term Memory (llama-memory-server at " << config_.memory_url << ") ---\n"
-            << "You have persistent long-term memory backed by llama-memory-server. Use `python_shell` (e.g. `urllib.request`) "
-            << "to proactively store and manage memories whenever you learn enduring user preferences, project facts, "
-            << "architectural decisions, or when the user asks you to remember/update/consolidate something:\n"
-            << "- Record episodic note: POST " << config_.memory_url << "/api/record "
-            << "with JSON {\"content\": \"...\", \"category\": \"fact|preference|project\", \"importance\": \"low|normal|high\"}\n"
-            << "- Read/search or call memory tools: POST " << config_.memory_url << "/api/tool/execute "
-            << "with JSON {\"name\": \"memory_read|memory_record|memory_update_topic|memory_dream\", \"arguments\": {...}}\n"
-            << "- Update topic wiki: POST " << config_.memory_url << "/api/topics/<topic> "
-            << "with JSON {\"content\": \"...\", \"mode\": \"append|replace\"}\n"
-            << "- Update working memory.md: POST " << config_.memory_url << "/api/memory with JSON {\"content\": \"...\"}\n"
-            << "- Consolidate (dream): POST " << config_.memory_url << "/api/dream with JSON {\"force\": true}\n";
+        sys << "\n--- Long-Term Memory ---\n"
+            << "You have persistent long-term memory stored as Markdown files (`.md`) in `" << memory_.memory_dir() << "`.\n"
+            << "Proactively store facts you will need in future sessions using `memory_record` (and `memory_update_topic` for deep domain/project notes) — "
+            << "do not wait for the user to ask you to remember things. Whenever you discover or learn:\n"
+            << "- User preferences, workflows, coding style, or explicit instructions\n"
+            << "- Project structure, build commands, ports, paths, dependencies, or architectural decisions\n"
+            << "- Environment quirks, recurring gotchas, or solutions to tricky bugs\n"
+            << "Record them right away with `memory_record` (or `memory_update_topic` for detailed reference). "
+            << "Use `memory_read` to search memories or read topic wikis before asking the user to repeat information. "
+            << "Use `memory_dream` only when consolidating or explicitly requested (scheduled dreaming also runs automatically).\n";
         if (!memory_topics_.empty()) {
             sys << "Available topic wikis: ";
             for (size_t i = 0; i < memory_topics_.size(); ++i) {
@@ -378,7 +473,7 @@ void Agent::refresh_system_prompt() {
     }
 
     if (!memory_markdown_.empty()) {
-        sys << "\n--- MEMORY.md (from llama-memory-server) ---\n"
+        sys << "\n--- MEMORY.md ---\n"
             << memory_markdown_ << "\n";
     }
 
@@ -599,6 +694,7 @@ void Agent::set_model(const std::string& model) {
         active_model_ = model;
     }
     detect_model_and_context();
+    memory_.set_preferred_model(active_model());
     if (callbacks_.on_stats_updated) {
         callbacks_.on_stats_updated();
     }
@@ -647,21 +743,34 @@ MemoryStatus Agent::memory_status() const {
     return mem_status_;
 }
 
-std::string Agent::trigger_dream() {
-    std::string res = memory_.trigger_dream(true);
+bool Agent::should_auto_dream() {
+    return memory_.should_auto_dream();
+}
+
+std::string Agent::trigger_dream(bool force, DreamResult* out_result) {
+    DreamResult res = memory_.trigger_dream(force);
+    if (out_result) {
+        *out_result = res;
+    }
     mem_status_ = memory_.get_status();
+    bool should_refresh_prompt = false;
     if (mem_status_.reachable) {
         memory_markdown_ = memory_.read_memory();
-        // Only update system prompt if conversation hasn't started yet to preserve KV cache prefix
+        memory_topics_ = memory_.list_topics();
         std::lock_guard<std::mutex> lock(state_mutex_);
-        if (messages_.size() <= 1) {
-            // refresh outside lock
-        }
+        should_refresh_prompt = (messages_.size() <= 1);
+    }
+    if (should_refresh_prompt) {
+        refresh_system_prompt();
     }
     if (callbacks_.on_stats_updated) {
         callbacks_.on_stats_updated();
     }
-    return res;
+    if (res.status == "success") {
+        return res.summary + " (processed " + std::to_string(res.processed_entries) +
+               " entries, pruned " + std::to_string(res.pruned_entries) + ")";
+    }
+    return res.message.empty() ? res.status : res.message;
 }
 
 void Agent::run_user_turn(const std::string& user_input, const std::vector<std::string>& images) {
@@ -824,15 +933,37 @@ void Agent::run_user_turn(const std::string& user_input, const std::vector<std::
                                         tool_calls[idx].arguments += fn["arguments"].get<std::string>();
                                     }
                                 }
-                                std::string p_desc = extract_partial_json_string(tool_calls[idx].arguments, "task_description");
-                                std::string p_cmd = extract_partial_json_string(tool_calls[idx].arguments, "code");
+                                std::string p_desc;
+                                std::string p_cmd;
+                                if (tool_calls[idx].name == "python_shell" || tool_calls[idx].name.empty()) {
+                                    p_desc = extract_partial_json_string(tool_calls[idx].arguments, "task_description");
+                                    p_cmd = extract_partial_json_string(tool_calls[idx].arguments, "code");
+                                } else if (tool_calls[idx].name == "memory_read") {
+                                    std::string q = extract_partial_json_string(tool_calls[idx].arguments, "query");
+                                    std::string t = extract_partial_json_string(tool_calls[idx].arguments, "topic");
+                                    if (!q.empty()) p_desc = "Memory: search \"" + q + "\"";
+                                    else if (!t.empty()) p_desc = "Memory: read topic '" + t + "'";
+                                    else p_desc = "Memory: read memory.md";
+                                } else if (tool_calls[idx].name == "memory_record") {
+                                    std::string c = extract_partial_json_string(tool_calls[idx].arguments, "content");
+                                    p_desc = c.empty() ? "Memory: record note" : ("Memory: record \"" + c + "\"");
+                                    p_cmd = c;
+                                } else if (tool_calls[idx].name == "memory_update_topic") {
+                                    std::string t = extract_partial_json_string(tool_calls[idx].arguments, "topic");
+                                    p_desc = t.empty() ? "Memory: update topic" : ("Memory: update topic '" + t + "'");
+                                    p_cmd = extract_partial_json_string(tool_calls[idx].arguments, "content");
+                                } else if (tool_calls[idx].name == "memory_dream") {
+                                    p_desc = "Memory: consolidate (dream)";
+                                } else {
+                                    p_desc = tool_calls[idx].name;
+                                }
                                 if (!tool_calls[idx].started) {
                                     tool_calls[idx].started = true;
                                     if (callbacks_.on_tool_start) {
-                                        callbacks_.on_tool_start(idx, p_desc.empty() ? "Preparing Python call..." : p_desc, p_cmd);
+                                        callbacks_.on_tool_start(idx, p_desc.empty() ? "Preparing tool call..." : p_desc, p_cmd);
                                     }
                                 } else if (callbacks_.on_tool_update && (!p_desc.empty() || !p_cmd.empty())) {
-                                    callbacks_.on_tool_update(idx, p_desc.empty() ? "Preparing Python call..." : p_desc, p_cmd);
+                                    callbacks_.on_tool_update(idx, p_desc.empty() ? "Preparing tool call..." : p_desc, p_cmd);
                                 }
                             }
                         }
@@ -1068,21 +1199,70 @@ void Agent::run_user_turn(const std::string& user_input, const std::vector<std::
             messages_.push_back(std::move(amsg));
         }
 
-        // Execute each tool call (only python_shell exists)
+        // Execute each tool call
         for (size_t idx = 0; idx < tool_calls.size(); ++idx) {
             const auto& tc = tool_calls[idx];
             if (is_cancelled()) break;
 
+            auto is_memory_tool = [](const std::string& name) {
+                return name == "memory_read" || name == "memory_record" ||
+                       name == "memory_update_topic" || name == "memory_dream";
+            };
+
             std::string command;
             std::string task_desc;
+            json parsed_args = json::object();
+            bool args_valid = true;
             if (tc.name == "python_shell") {
                 try {
-                    auto args = json::parse(tc.arguments);
-                    command = args.value("code", "");
-                    task_desc = args.value("task_description", "Run Python command");
+                    parsed_args = json::parse(tc.arguments);
+                    command = parsed_args.value("code", "");
+                    task_desc = parsed_args.value("task_description", "Run Python command");
                 } catch (...) {
                     command = "";
                     task_desc = "Invalid tool arguments";
+                    args_valid = false;
+                }
+            } else if (is_memory_tool(tc.name)) {
+                task_desc = "Memory: " + tc.name;
+                try {
+                    if (!tc.arguments.empty()) {
+                        parsed_args = json::parse(tc.arguments);
+                    }
+                    if (!parsed_args.is_object()) {
+                        args_valid = false;
+                    } else if (tc.name == "memory_read") {
+                        std::string q = parsed_args.value("query", "");
+                        std::string t = parsed_args.value("topic", "");
+                        if (!q.empty()) {
+                            task_desc = "Memory: search \"" + q + "\"";
+                            command = "query=" + q;
+                        } else if (!t.empty()) {
+                            task_desc = "Memory: read topic '" + t + "'";
+                            command = "topic=" + t;
+                        } else {
+                            task_desc = "Memory: read memory.md";
+                        }
+                    } else if (tc.name == "memory_record") {
+                        std::string cat = parsed_args.value("category", "fact");
+                        std::string imp = parsed_args.value("importance", "normal");
+                        std::string content = parsed_args.value("content", "");
+                        std::string preview = content.size() > 60 ? (content.substr(0, 57) + "...") : content;
+                        task_desc = "Memory: record [" + cat + "/" + imp + "] \"" + preview + "\"";
+                        command = content;
+                    } else if (tc.name == "memory_update_topic") {
+                        std::string topic = parsed_args.value("topic", "");
+                        std::string mode = parsed_args.value("mode", "append");
+                        std::string content = parsed_args.value("content", "");
+                        task_desc = "Memory: update topic '" + topic + "' (" + mode + ")";
+                        command = content;
+                    } else if (tc.name == "memory_dream") {
+                        bool force = parsed_args.value("force", false);
+                        task_desc = force ? "Memory: consolidate (dream, force)" : "Memory: consolidate (dream)";
+                    }
+                } catch (...) {
+                    args_valid = false;
+                    task_desc = "Memory: " + tc.name + " (invalid arguments)";
                 }
             } else {
                 task_desc = "Unknown tool: " + tc.name;
@@ -1129,6 +1309,22 @@ void Agent::run_user_turn(const std::string& user_input, const std::vector<std::
                 }
                 if (tool_output.empty()) {
                     tool_output = ok ? "(no output)" : "(failed with no output)";
+                }
+            } else if (is_memory_tool(tc.name)) {
+                if (!args_valid) {
+                    tool_output = "Error: invalid JSON arguments for " + tc.name;
+                    ok = false;
+                } else {
+                    tool_output = memory_.execute_tool(tc.name, parsed_args, &ok);
+                    if (ok && (tc.name == "memory_record" || tc.name == "memory_update_topic" || tc.name == "memory_dream")) {
+                        std::lock_guard<std::mutex> lock(state_mutex_);
+                        mem_status_ = memory_.get_status();
+                        memory_markdown_ = memory_.read_memory();
+                        memory_topics_ = memory_.list_topics();
+                    }
+                }
+                if (callbacks_.on_tool_output && !tool_output.empty()) {
+                    callbacks_.on_tool_output(idx, tool_output + (tool_output.back() == '\n' ? "" : "\n"));
                 }
             } else {
                 tool_output = "Error: unsupported tool or empty command";

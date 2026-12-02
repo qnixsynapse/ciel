@@ -1,12 +1,15 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 namespace tenso {
 
 struct Config {
     std::string llama_url = "http://127.0.0.1:8912";
-    std::string memory_url = "http://127.0.0.1:8128";
+    std::string memory_dir = ""; // empty = $XDG_DATA_HOME/tensoharness/memories
+    bool auto_dream_enabled = true;
+    std::vector<std::string> dream_times = {"03:00"}; // HH:MM local time
     std::string model = "";
     std::string reasoning_effort = ""; // empty = server default; e.g. none, minimal, low, medium, high, xhigh, max
     std::string settings_path = "";    // empty = $XDG_CONFIG_HOME/tensoharness/settings.json
@@ -21,6 +24,7 @@ struct Config {
 };
 
 std::string default_settings_path();
+std::string default_memory_dir();
 bool load_settings(Config& cfg, const std::string& path = "");
 bool save_settings(const Config& cfg, const std::string& path = "");
 

@@ -1,0 +1,183 @@
+#pragma once
+
+#include "http_client.hpp"
+
+#include <ctime>
+#include <mutex>
+#include <nlohmann/json.hpp>
+#include <string>
+#include <vector>
+
+namespace tenso {
+
+struct MemoryStatus {
+    bool reachable = false;
+    std::string memory_dir;
+    std::string active_model;
+    int unconsolidated_count = 0;
+    std::string last_dream;
+};
+
+struct JournalEntry {
+    std::string id;
+    std::string timestamp;
+    std::string category = "fact";
+    std::string importance = "normal";
+    std::string content;
+};
+
+struct TopicInfo {
+    std::string name;
+    std::string filename;
+    std::string path;
+    size_t size = 0;
+    std::string updated_at;
+};
+
+struct SearchMatch {
+    std::string file;
+    int line = 0;
+    int score = 0;
+    std::string text;
+};
+
+struct DreamResult {
+    std::string status; // "success", "skipped", "postponed", "busy", "partial"
+    std::string message;
+    std::string summary;
+    std::string dream_file;
+    int processed_entries = 0;
+    int pruned_entries = 0;
+    std::vector<std::string> updated_topics;
+};
+
+class MemoryStore {
+public:
+    explicit MemoryStore(std::string memory_dir);
+
+    const std::string& memory_dir() const { return memory_dir_; }
+    bool is_initialized() const { return initialized_; }
+
+    static std::string sanitize_slug(const std::string& name);
+
+    std::string read_memory();
+    bool write_memory(const std::string& content);
+
+    bool read_topic(const std::string& topic_name, std::string& out_content);
+    std::string write_topic(const std::string& topic_name, const std::string& content, const std::string& mode = "append");
+    std::vector<TopicInfo> list_topics();
+
+    JournalEntry record_journal(
+        const std::string& content,
+        const std::string& category = "fact",
+        const std::string& importance = "normal"
+    );
+    std::vector<JournalEntry> get_active_journal();
+    std::string archive_active_journal(const std::vector<JournalEntry>& entries);
+
+    std::string save_dream(
+        const std::string& summary,
+        int processed_count,
+        int pruned_count,
+        const std::vector<std::string>& updated_topics,
+        const std::string& model,
+        const std::string& notes
+    );
+    std::string latest_dream_timestamp();
+
+    std::vector<SearchMatch> search(const std::string& query);
+
+    // Dream schedule state persistence (memories/dream_state.json)
+    std::time_t load_last_triggered_slot();
+    void save_last_triggered_slot(std::time_t slot_epoch, std::time_t dream_epoch);
+
+private:
+    void init_filesystem();
+    void ensure_topic_in_index(const std::string& slug);
+
+    std::string memory_dir_;
+    std::string topics_dir_;
+    std::string journal_dir_;
+    std::string archive_dir_;
+    std::string dreams_dir_;
+    std::string memory_file_;
+    std::string active_journal_file_;
+    std::string dream_state_file_;
+    bool initialized_ = false;
+    mutable std::recursive_mutex mutex_;
+};
+
+class DreamScheduler {
+public:
+    // Parses "HH:MM" (24h). Returns true if valid.
+    static bool parse_hhmm(const std::string& hhmm, int& out_hour, int& out_min);
+
+    // Returns the most recent scheduled slot epoch <= `now` across yesterday and today,
+    // or 0 if `dream_times` has no valid entries.
+    static std::time_t latest_passed_slot(const std::vector<std::string>& dream_times, std::time_t now);
+
+    // Returns true if a scheduled slot has passed (`latest_passed_slot > last_triggered_slot`),
+    // setting `out_slot` to that slot epoch.
+    static bool is_dream_due(
+        const std::vector<std::string>& dream_times,
+        std::time_t now,
+        std::time_t last_triggered_slot,
+        std::time_t& out_slot
+    );
+};
+
+class MemoryManager {
+public:
+    MemoryManager(
+        std::string memory_dir,
+        std::string llama_url,
+        std::vector<std::string> dream_times,
+        bool auto_dream_enabled
+    );
+
+    const std::string& memory_dir() const { return store_.memory_dir(); }
+    MemoryStore& store() { return store_; }
+
+    void set_preferred_model(std::string model);
+    void set_llama_url(std::string url);
+
+    MemoryStatus get_status();
+    std::string read_memory();
+    std::vector<std::string> list_topics();
+    bool record_journal(
+        const std::string& content,
+        const std::string& category = "session",
+        const std::string& importance = "normal"
+    );
+
+    bool should_auto_dream(std::time_t now = 0);
+    DreamResult trigger_dream(bool force = true, std::time_t now = 0);
+    std::string execute_tool(
+        const std::string& name,
+        const nlohmann::json& arguments,
+        bool* out_ok = nullptr
+    );
+
+    static nlohmann::json extract_json_block(const std::string& text);
+
+private:
+    std::string get_active_model(bool allow_unloaded);
+    bool is_model_busy(const std::string& model_name);
+    DreamResult fallback_consolidation(
+        const std::vector<JournalEntry>& entries,
+        const std::string& current_memory,
+        const std::string& reason
+    );
+
+    MemoryStore store_;
+    HttpClient http_;
+    std::string llama_url_;
+    std::string preferred_model_;
+    std::vector<std::string> dream_times_;
+    bool auto_dream_enabled_ = true;
+
+    std::mutex dream_mutex_;
+    bool is_dreaming_ = false;
+};
+
+} // namespace tenso

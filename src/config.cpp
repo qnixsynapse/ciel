@@ -31,6 +31,18 @@ std::string default_settings_path() {
     return (base / "tensoharness" / "settings.json").string();
 }
 
+std::string default_memory_dir() {
+    const char* xdg = std::getenv("XDG_DATA_HOME");
+    fs::path base;
+    if (xdg && *xdg) {
+        base = fs::path(xdg);
+    } else {
+        const char* home = std::getenv("HOME");
+        base = home ? (fs::path(home) / ".local" / "share") : fs::temp_directory_path();
+    }
+    return (base / "tensoharness" / "memories").string();
+}
+
 bool load_settings(Config& cfg, const std::string& path) {
     std::string target = resolve_settings_path(cfg, path);
     std::ifstream ifs(target);
@@ -42,6 +54,20 @@ bool load_settings(Config& cfg, const std::string& path) {
         if (!j.is_object()) return false;
         if (j.contains("reasoning_effort") && j["reasoning_effort"].is_string()) {
             cfg.reasoning_effort = j["reasoning_effort"].get<std::string>();
+        }
+        if (j.contains("auto_dream_enabled") && j["auto_dream_enabled"].is_boolean()) {
+            cfg.auto_dream_enabled = j["auto_dream_enabled"].get<bool>();
+        }
+        if (j.contains("dream_times") && j["dream_times"].is_array()) {
+            std::vector<std::string> times;
+            for (const auto& item : j["dream_times"]) {
+                if (item.is_string() && !item.get<std::string>().empty()) {
+                    times.push_back(item.get<std::string>());
+                }
+            }
+            if (!times.empty()) {
+                cfg.dream_times = std::move(times);
+            }
         }
         return true;
     } catch (...) {
@@ -69,6 +95,8 @@ bool save_settings(const Config& cfg, const std::string& path) {
             }
         }
         j["reasoning_effort"] = cfg.reasoning_effort;
+        j["auto_dream_enabled"] = cfg.auto_dream_enabled;
+        j["dream_times"] = cfg.dream_times;
 
         std::ofstream ofs(target, std::ios::trunc);
         if (!ofs.is_open()) {

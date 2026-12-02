@@ -21,7 +21,7 @@ add_library(tensoharness_core STATIC
     src/config.cpp
     src/http_client.cpp
     src/markdown.cpp
-    src/memory_client.cpp
+    src/memory.cpp
     src/python_shell.cpp
     src/agent.cpp
     src/tui.cpp

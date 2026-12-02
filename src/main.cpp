@@ -3,6 +3,7 @@
 #include "tui.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <iostream>
 #include <mutex>
@@ -20,7 +21,9 @@ void print_usage(const char* prog) {
               << "  -p, --prompt <text>        Run non-interactively with the given prompt\n"
               << "  --non-interactive          Read prompt from stdin and run non-interactively\n"
               << "  --llama-url <url>          llama-server base URL (default: http://127.0.0.1:8912)\n"
-              << "  --memory-url <url>         llama-memory-server URL (default: http://127.0.0.1:8128)\n"
+              << "  --memory-dir <path>        Memory directory (default: ~/.local/share/tensoharness/memories)\n"
+              << "  --dream-times <HH:MM,...>  Scheduled local dream times (default: 03:00)\n"
+              << "  --no-auto-dream            Disable scheduled dreaming\n"
               << "  --model <name>             Model ID to use (default: auto-detect)\n"
               << "  --effort <level>           OAI reasoning_effort (default, none, minimal, low, medium, high, xhigh, max)\n"
               << "  --venv-dir <path>          Python venv directory (default: ~/.local/share/tensoharness/venv)\n"
@@ -93,8 +96,17 @@ int main(int argc, char** argv) {
             non_interactive = true;
         } else if (arg == "--llama-url" && i + 1 < argc) {
             cfg.llama_url = argv[++i];
-        } else if (arg == "--memory-url" && i + 1 < argc) {
-            cfg.memory_url = argv[++i];
+        } else if (arg == "--memory-dir" && i + 1 < argc) {
+            cfg.memory_dir = argv[++i];
+        } else if (arg == "--dream-times" && i + 1 < argc) {
+            cfg.dream_times.clear();
+            std::stringstream ss(argv[++i]);
+            std::string item;
+            while (std::getline(ss, item, ',')) {
+                if (!item.empty()) cfg.dream_times.push_back(item);
+            }
+        } else if (arg == "--no-auto-dream") {
+            cfg.auto_dream_enabled = false;
         } else if (arg == "--model" && i + 1 < argc) {
             cfg.model = argv[++i];
         } else if ((arg == "--effort" || arg == "--reasoning-effort") && i + 1 < argc) {
@@ -146,6 +158,8 @@ int main(int argc, char** argv) {
     std::atomic<bool> busy{false};
     std::atomic<bool> running_user_turn{false};
     std::atomic<bool> compacted_this_idle{false};
+    std::atomic<bool> auto_dream_queued{false};
+    auto last_dream_check = std::chrono::steady_clock::now();
 
     size_t current_prose_idx = 0;
     std::vector<size_t> tool_block_indices;
@@ -266,9 +280,19 @@ int main(int argc, char** argv) {
         agent.initialize();
         auto ms = agent.memory_status();
         if (!ms.reachable) {
-            tui.add_notice("llama-memory-server not reachable at " + cfg.memory_url);
+            tui.add_notice("In-house memory directory unavailable: " + ms.memory_dir);
         }
         update_header("Idle");
+
+        // Trigger catch-up dream on startup if a scheduled time already passed
+        if (agent.should_auto_dream()) {
+            tenso::DreamResult dr;
+            std::string res = agent.trigger_dream(/*force=*/false, &dr);
+            if (dr.status == "success" || dr.status == "partial") {
+                tui.add_notice("Scheduled dream: " + res);
+            }
+            update_header("Idle");
+        }
 
         while (true) {
             Task t;
@@ -314,8 +338,17 @@ int main(int argc, char** argv) {
                     /*clear_cancel_flag=*/false
                 );
             } else if (t.type == Task::Dream) {
-                std::string res = agent.trigger_dream();
-                tui.add_notice("Dream result: " + res);
+                bool is_force = (t.payload != "auto");
+                tenso::DreamResult dr;
+                std::string res = agent.trigger_dream(is_force, &dr);
+                if (is_force) {
+                    tui.add_notice("Dream result: " + res);
+                } else {
+                    auto_dream_queued.store(false);
+                    if (dr.status == "success" || dr.status == "partial") {
+                        tui.add_notice("Scheduled dream: " + res);
+                    }
+                }
             }
 
             busy.store(false);
@@ -448,7 +481,18 @@ int main(int argc, char** argv) {
             agent.request_cancel();
         },
         [&](int idle_seconds) {
-            if (busy.load() || compacted_this_idle.load()) return;
+            if (busy.load()) return;
+            auto now_steady = std::chrono::steady_clock::now();
+            if (!auto_dream_queued.load() &&
+                std::chrono::duration_cast<std::chrono::seconds>(now_steady - last_dream_check).count() >= 30) {
+                last_dream_check = now_steady;
+                if (agent.should_auto_dream()) {
+                    auto_dream_queued.store(true);
+                    enqueue(Task::Dream, "auto");
+                    return;
+                }
+            }
+            if (compacted_this_idle.load()) return;
             if (idle_seconds >= cfg.idle_compact_sec) {
                 auto cs = agent.context_stats();
                 if (cs.usage_ratio() > cfg.compact_threshold) {

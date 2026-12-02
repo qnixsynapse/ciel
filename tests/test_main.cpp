@@ -1,6 +1,7 @@
 #include "agent.hpp"
 #include "http_client.hpp"
 #include "markdown.hpp"
+#include "memory.hpp"
 #include "python_shell.hpp"
 #include "tui.hpp"
 
@@ -16,7 +17,7 @@ namespace fs = std::filesystem;
 void test_tool_schema() {
     auto schema = tenso::Agent::build_tool_schema();
     assert(schema.is_array());
-    assert(schema.size() == 1);
+    assert(schema.size() == 5);
     assert(schema[0]["type"] == "function");
     assert(schema[0]["function"]["name"] == "python_shell");
     auto props = schema[0]["function"]["parameters"]["properties"];
@@ -28,6 +29,11 @@ void test_tool_schema() {
     assert(desc.find("REPL") != std::string::npos);
     assert(desc.find("CodeAct") != std::string::npos);
     assert(desc.size() < 160);
+
+    assert(schema[1]["function"]["name"] == "memory_read");
+    assert(schema[2]["function"]["name"] == "memory_record");
+    assert(schema[3]["function"]["name"] == "memory_update_topic");
+    assert(schema[4]["function"]["name"] == "memory_dream");
 }
 
 void test_summarize_preserves_prefix() {
@@ -477,6 +483,17 @@ void test_latex_dollar_and_bracket_delimiters() {
         (void)vl;
         assert(tenso::visible_cols(vl.prefix) + tenso::visible_cols(vl.text) <= 50);
     }
+
+    tenso::DisplayBlock mem_tool;
+    mem_tool.kind = tenso::BlockKind::ToolAction;
+    mem_tool.task_description = "Memory: read memory.md";
+    mem_tool.output = "Core memory contents";
+    mem_tool.expanded = true;
+    auto mem_lines = tenso::Tui::layout_block(mem_tool, 60);
+    assert(mem_lines.size() == 2);
+    assert(mem_lines[0].prefix == "  ● ");
+    assert(mem_lines[1].prefix == "    └ ");
+    (void)mem_lines;
 }
 
 void test_retry_delay_power_of_3() {
@@ -631,12 +648,18 @@ void test_settings_persistence() {
     tenso::Config cfg_save;
     cfg_save.settings_path = cfg_path;
     cfg_save.reasoning_effort = "high";
+    cfg_save.auto_dream_enabled = false;
+    cfg_save.dream_times = {"04:30", "16:45"};
     assert(tenso::save_settings(cfg_save));
 
     tenso::Config cfg_loaded;
     cfg_loaded.settings_path = cfg_path;
     assert(tenso::load_settings(cfg_loaded));
     assert(cfg_loaded.reasoning_effort == "high");
+    assert(cfg_loaded.auto_dream_enabled == false);
+    assert(cfg_loaded.dream_times.size() == 2);
+    assert(cfg_loaded.dream_times[0] == "04:30");
+    assert(cfg_loaded.dream_times[1] == "16:45");
 
     cfg_save.reasoning_effort.clear();
     assert(tenso::save_settings(cfg_save));
@@ -644,6 +667,164 @@ void test_settings_persistence() {
     assert(tenso::load_settings(cfg_reset, cfg_path));
     assert(cfg_reset.reasoning_effort.empty());
 
+    fs::remove_all(tmp_dir);
+}
+
+void test_inhouse_memory_store() {
+    namespace fs = std::filesystem;
+    fs::path tmp_dir = fs::temp_directory_path() / (
+        "tensoharness_test_mem_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+    );
+    fs::remove_all(tmp_dir);
+
+    {
+        tenso::MemoryStore store(tmp_dir.string());
+        assert(store.is_initialized());
+        assert(fs::exists(tmp_dir / "memory.md"));
+        assert(fs::exists(tmp_dir / "journal" / "active.jsonl"));
+        assert(fs::is_directory(tmp_dir / "topics"));
+        assert(fs::is_directory(tmp_dir / "dreams"));
+
+        std::string mem = store.read_memory();
+        assert(mem.find("# Core Agent Memory") != std::string::npos);
+
+        // Topic write + index update + append
+        std::string slug = store.write_topic("Server Config!", "Runs on port 8912.", "replace");
+        assert(slug == "server_config");
+        assert(fs::exists(tmp_dir / "topics" / "server_config.md"));
+        store.write_topic("server_config", "Uses Vulkan backend.", "append");
+
+        std::string topic_text;
+        assert(store.read_topic("server_config", topic_text));
+        assert(topic_text.find("Runs on port 8912.") != std::string::npos);
+        assert(topic_text.find("Uses Vulkan backend.") != std::string::npos);
+
+        mem = store.read_memory();
+        assert(mem.find("topics/server_config.md") != std::string::npos);
+
+        auto topics = store.list_topics();
+        assert(topics.size() == 1);
+        assert(topics[0].name == "server_config");
+
+        // Search across memory.md and topics/*.md
+        auto matches = store.search("Vulkan port");
+        assert(!matches.empty());
+        assert(matches[0].file == "topics/server_config.md");
+
+        // Journal record + archive
+        auto e1 = store.record_journal("User prefers dark mode", "preference", "high");
+        auto e2 = store.record_journal("Ran temporary ls", "fact", "normal");
+        auto active = store.get_active_journal();
+        assert(active.size() == 2);
+
+        std::string archive_path = store.archive_active_journal({e1});
+        assert(!archive_path.empty() && fs::exists(archive_path));
+        auto remaining = store.get_active_journal();
+        assert(remaining.size() == 1);
+        assert(remaining[0].id == e2.id);
+
+        // Dream log .md
+        std::string dream_path = store.save_dream("Learned dark mode preference.", 1, 0, {"server_config"}, "test-model", "ok");
+        assert(fs::exists(dream_path));
+        assert(fs::path(dream_path).extension() == ".md");
+        assert(!store.latest_dream_timestamp().empty());
+    }
+
+    fs::remove_all(tmp_dir);
+}
+
+void test_dream_scheduler_and_catchup() {
+    int h = -1, m = -1;
+    assert(tenso::DreamScheduler::parse_hhmm("03:00", h, m) && h == 3 && m == 0);
+    assert(tenso::DreamScheduler::parse_hhmm("23:59", h, m) && h == 23 && m == 59);
+    assert(!tenso::DreamScheduler::parse_hhmm("24:00", h, m));
+    assert(!tenso::DreamScheduler::parse_hhmm("12:60", h, m));
+    assert(!tenso::DreamScheduler::parse_hhmm("bad", h, m));
+
+    auto make_local_time = [](int year, int mon, int day, int hour, int min, int sec) -> std::time_t {
+        std::tm tm_val{};
+        tm_val.tm_year = year - 1900;
+        tm_val.tm_mon = mon - 1;
+        tm_val.tm_mday = day;
+        tm_val.tm_hour = hour;
+        tm_val.tm_min = min;
+        tm_val.tm_sec = sec;
+        tm_val.tm_isdst = -1;
+        return std::mktime(&tm_val);
+    };
+
+    std::vector<std::string> times = {"03:00", "15:00"};
+    std::time_t slot_0300 = make_local_time(2026, 12, 2, 3, 0, 0);
+    std::time_t slot_1500 = make_local_time(2026, 12, 2, 15, 0, 0);
+    std::time_t at_0300 = make_local_time(2026, 12, 2, 3, 0, 5);
+    std::time_t later_1337 = make_local_time(2026, 12, 2, 13, 37, 0);
+    std::time_t later_1600 = make_local_time(2026, 12, 2, 16, 0, 0);
+
+    std::time_t due_slot = 0;
+    // Exact time 03:00 -> due
+    assert(tenso::DreamScheduler::is_dream_due(times, at_0300, 0, due_slot));
+    assert(due_slot == slot_0300);
+
+    // Later at 13:37 if NOT triggered at 03:00 -> catch-up triggers once
+    assert(tenso::DreamScheduler::is_dream_due(times, later_1337, 0, due_slot));
+    assert(due_slot == slot_0300);
+
+    // Once 03:00 slot is recorded, 13:37 does NOT trigger again
+    assert(!tenso::DreamScheduler::is_dream_due(times, later_1337, slot_0300, due_slot));
+
+    // At 16:00, if neither ran, it triggers once for the latest passed slot (15:00)
+    assert(tenso::DreamScheduler::is_dream_due(times, later_1600, 0, due_slot));
+    assert(due_slot == slot_1500);
+    assert(!tenso::DreamScheduler::is_dream_due(times, later_1600, slot_1500, due_slot));
+
+    // JSON block extraction
+    auto j1 = tenso::MemoryManager::extract_json_block("```json\n{\"updated_memory_md\": \"hi\"}\n```");
+    assert(j1.is_object() && j1["updated_memory_md"] == "hi");
+
+    // MemoryManager should_auto_dream + skip marks slot done
+    (void)h;
+    (void)m;
+    (void)slot_0300;
+    (void)slot_1500;
+    (void)at_0300;
+    (void)later_1600;
+    (void)due_slot;
+    namespace fs = std::filesystem;
+    fs::path tmp_dir = fs::temp_directory_path() / (
+        "tensoharness_test_mgr_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+    );
+    fs::remove_all(tmp_dir);
+    {
+        tenso::MemoryManager mgr(tmp_dir.string(), "http://127.0.0.1:1", {"03:00"}, true);
+        assert(mgr.should_auto_dream(later_1337));
+        auto res = mgr.trigger_dream(false, later_1337);
+        assert(res.status == "skipped");
+        assert(!mgr.should_auto_dream(later_1337));
+
+        bool ok = false;
+        std::string rec = mgr.execute_tool(
+            "memory_record",
+            {{"content", "Project uses C++20 and CMake"}, {"category", "project"}, {"importance", "high"}},
+            &ok
+        );
+        assert(ok && rec.find("Recorded episodic memory") != std::string::npos);
+
+        std::string upd = mgr.execute_tool(
+            "memory_update_topic",
+            {{"topic", "build_system"}, {"content", "Build with cmake --build build"}, {"mode", "replace"}},
+            &ok
+        );
+        assert(ok && upd.find("topics/build_system.md") != std::string::npos);
+
+        std::string rd_topic = mgr.execute_tool("memory_read", {{"topic", "build_system"}}, &ok);
+        assert(ok && rd_topic.find("cmake --build build") != std::string::npos);
+
+        std::string rd_query = mgr.execute_tool("memory_read", {{"query", "cmake"}}, &ok);
+        assert(ok && rd_query.find("topics/build_system.md") != std::string::npos);
+
+        std::string rd_mem = mgr.execute_tool("memory_read", nlohmann::json::object(), &ok);
+        assert(ok && rd_mem.find("topics/build_system.md") != std::string::npos);
+    }
     fs::remove_all(tmp_dir);
 }
 
@@ -666,6 +847,8 @@ int main() {
     test_compaction_keeps_last_tool_and_assistant_call();
     test_reasoning_effort_and_compaction_request();
     test_settings_persistence();
+    test_inhouse_memory_store();
+    test_dream_scheduler_and_catchup();
     std::cout << "All tensoharness tests passed!\n";
     return 0;
 }

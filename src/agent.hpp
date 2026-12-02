@@ -2,7 +2,7 @@
 
 #include "config.hpp"
 #include "http_client.hpp"
-#include "memory_client.hpp"
+#include "memory.hpp"
 #include "python_shell.hpp"
 
 #include <atomic>
@@ -49,7 +49,7 @@ class Agent {
 public:
     Agent(Config config, AgentCallbacks callbacks);
 
-    // Initializes Python venv, queries llama-server models/context, and loads llama-memory-server context.
+    // Initializes Python venv, queries llama-server models/context, and loads in-house memory.
     void initialize();
 
     // Runs a user turn (blocking; intended to be called from worker thread).
@@ -83,7 +83,8 @@ public:
     std::vector<std::string> available_models();
     ContextStats context_stats() const;
     MemoryStatus memory_status() const;
-    std::string trigger_dream();
+    bool should_auto_dream();
+    std::string trigger_dream(bool force = true, DreamResult* out_result = nullptr);
     const std::string& venv_dir() const { return shell_.venv_dir(); }
 
     // Exposed for unit testing SSE delta parsing and prefix preservation
@@ -131,7 +132,7 @@ private:
     Config config_;
     AgentCallbacks callbacks_;
     HttpClient http_;
-    MemoryClient memory_;
+    MemoryManager memory_;
     PythonShell shell_;
 
     mutable std::mutex state_mutex_;

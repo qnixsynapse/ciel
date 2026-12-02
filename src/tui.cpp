@@ -387,7 +387,7 @@ std::vector<VisualLine> Tui::layout_block(const DisplayBlock& b, int width) {
             break;
         }
         case BlockKind::ToolAction: {
-            std::string desc = b.task_description.empty() ? "Python shell" : b.task_description;
+            std::string desc = b.task_description.empty() ? "Tool call" : b.task_description;
             int tool_body_width = std::max(10, width - 5);
             if (!b.expanded) {
                 auto wrapped = wrap_text(desc, tool_body_width);
@@ -405,12 +405,16 @@ std::vector<VisualLine> Tui::layout_block(const DisplayBlock& b, int width) {
             lines.push_back(VisualLine{"  ● ", truncate_command(desc, tool_body_width), true, false});
             int cmd_budget = std::max(16, width - 7);
             std::string tcmd = truncate_command(b.command, cmd_budget);
-            if (!tcmd.empty()) {
+            bool has_cmd = !tcmd.empty();
+            if (has_cmd) {
                 lines.push_back(VisualLine{"    └ ", tcmd, false, false});
             }
 
+            const char* out_last_prefix = has_cmd ? "      └ " : "    └ ";
+            const char* out_mid_prefix = has_cmd ? "      │ " : "    │ ";
+            int out_indent = has_cmd ? 7 : 5;
             if (!b.output.empty()) {
-                int out_width = std::max(10, width - 7);
+                int out_width = std::max(10, width - out_indent);
                 auto wrapped = wrap_text(b.output, out_width);
                 if (!b.output.empty() && b.output.back() == '\n' && wrapped.size() > 1 && wrapped.back().empty()) {
                     wrapped.pop_back();
@@ -418,14 +422,14 @@ std::vector<VisualLine> Tui::layout_block(const DisplayBlock& b, int width) {
                 for (size_t i = 0; i < wrapped.size(); ++i) {
                     bool is_last = (i + 1 == wrapped.size()) && !b.tool_running;
                     lines.push_back(VisualLine{
-                        is_last ? "      └ " : "      │ ",
+                        is_last ? out_last_prefix : out_mid_prefix,
                         wrapped[i],
                         false,
                         is_last
                     });
                 }
             } else if (b.tool_running) {
-                lines.push_back(VisualLine{"      └ ", "running...", false, true});
+                lines.push_back(VisualLine{out_last_prefix, "running...", false, true});
             }
             break;
         }
