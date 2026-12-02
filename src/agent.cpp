@@ -359,10 +359,7 @@ std::vector<json> Agent::build_summarize_messages(const std::vector<json>& prefi
     out.push_back({
         {"role", "user"},
         {"content",
-            "Context compaction is occurring. Write a concise, high-density self-summary addressed to your future self "
-            "so you can continue seamlessly after your prior messages are cleared. Include: the user's goal, key facts "
-            "and code/file details discovered, packages installed in the venv, actions already completed, and exact next "
-            "steps if any. Output plain text only and do not call any tools."}
+            "Context compaction is occurring. Write a concise, high-density self-summary for your future self so you can continue seamlessly after prior messages are cleared. Include: the user's goal, key facts and code/file details discovered, packages installed in the venv, actions completed, and exact next steps. Output plain text only; do not call any tools."}
     });
     return out;
 }
@@ -493,11 +490,9 @@ void Agent::detect_model_and_context() {
 
 void Agent::refresh_system_prompt() {
     std::ostringstream sys;
-    sys << "You are a capable local AI assistant running inside tensoharness.\n"
-        << "Tools available:\n"
-        << "- `python_shell` (parameters: `code`, `task_description`): stateful Python REPL (CodeAct) in an isolated venv ("
-        << shell_.venv_dir() << "). Use python subprocess to call bash or install pip packages.\n"
-        << "- `memory_read`, `memory_record`, `memory_update_topic`, `memory_dream`: persistent long-term memory tools.\n"
+    sys << "You are a capable AI agent running inside this harness.\n"
+        << "Description of the main tool:\n"
+        << "- `python_shell`: stateful Python REPL (CodeAct) in an isolated venv. Use python subprocess to call bash or install pip packages.\n"
         << "Jupyter-style image output is supported in `python_shell`: `display_image(path_or_bytes_or_pil)`, objects with `_repr_png_()`/`_repr_jpeg_()`, and `matplotlib.pyplot.show()` attach images directly to the tool response.\n"
         << "Use `python_shell` whenever you need to inspect files, run computations, fetch data, or take actions. "
         << "Keep responses concise and accurate.\n"
@@ -505,27 +500,18 @@ void Agent::refresh_system_prompt() {
 
     if (mem_status_.reachable) {
         sys << "\n--- Long-Term Memory ---\n"
-            << "You have persistent long-term memory stored as Markdown files (`.md`) in `" << memory_.memory_dir() << "`.\n"
+            << "You have persistent long-term memory stored on disk.\n"
             << "Proactively store facts you will need in future sessions using `memory_record` (and `memory_update_topic` for deep domain/project notes) — "
             << "do not wait for the user to ask you to remember things. Whenever you discover or learn:\n"
             << "- User preferences, workflows, coding style, or explicit instructions\n"
             << "- Project structure, build commands, ports, paths, dependencies, or architectural decisions\n"
             << "- Environment quirks, recurring gotchas, or solutions to tricky bugs\n"
             << "Record them right away with `memory_record` (or `memory_update_topic` for detailed reference). "
-            << "Use `memory_read` to search memories or read topic wikis before asking the user to repeat information. "
-            << "Use `memory_dream` only when consolidating or explicitly requested (scheduled dreaming also runs automatically).\n";
-        if (!memory_topics_.empty()) {
-            sys << "Available topic wikis: ";
-            for (size_t i = 0; i < memory_topics_.size(); ++i) {
-                if (i > 0) sys << ", ";
-                sys << memory_topics_[i];
-            }
-            sys << "\n";
-        }
+            << "Use `memory_read` before asking the user to repeat information; use `memory_dream` only when consolidating or explicitly requested. ";
     }
 
     if (!memory_markdown_.empty()) {
-        sys << "\n--- MEMORY.md ---\n"
+        sys << "\n--- MEMORY ---\n"
             << memory_markdown_ << "\n";
     }
 
