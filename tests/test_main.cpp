@@ -570,6 +570,83 @@ void test_compaction_keeps_last_tool_and_assistant_call() {
     assert(idle_msgs[0]["role"] == "system");
 }
 
+void test_reasoning_effort_and_compaction_request() {
+    std::string norm;
+    assert(tenso::Agent::normalize_reasoning_effort("", norm) && norm.empty());
+    assert(tenso::Agent::normalize_reasoning_effort("default", norm) && norm.empty());
+    assert(tenso::Agent::normalize_reasoning_effort("auto", norm) && norm.empty());
+    assert(tenso::Agent::normalize_reasoning_effort("  HIGH ", norm) && norm == "high");
+    assert(tenso::Agent::normalize_reasoning_effort("minimal", norm) && norm == "minimal");
+    assert(tenso::Agent::normalize_reasoning_effort("low", norm) && norm == "low");
+    assert(tenso::Agent::normalize_reasoning_effort("medium", norm) && norm == "medium");
+    assert(tenso::Agent::normalize_reasoning_effort("xhigh", norm) && norm == "xhigh");
+    assert(tenso::Agent::normalize_reasoning_effort("max", norm) && norm == "max");
+    assert(tenso::Agent::normalize_reasoning_effort("none", norm) && norm == "none");
+    assert(!tenso::Agent::normalize_reasoning_effort("bogus", norm));
+
+    std::vector<nlohmann::json> msgs = {
+        {{"role", "system"}, {"content", "sys"}},
+        {{"role", "user"}, {"content", "hi"}}
+    };
+    auto tools = tenso::Agent::build_tool_schema();
+
+    auto req_default = tenso::Agent::build_chat_request(msgs, tools, "my-model", "");
+    assert(!req_default.contains("reasoning_effort"));
+    assert(req_default["model"] == "my-model");
+    assert(req_default["stream"] == true);
+    assert(req_default["return_progress"] == true);
+
+    auto req_high = tenso::Agent::build_chat_request(msgs, tools, "my-model", "high");
+    assert(req_high["reasoning_effort"] == "high");
+
+    auto req_compact = tenso::Agent::build_compaction_request(msgs, "my-model");
+    assert(req_compact["reasoning_effort"] == "low");
+    assert(req_compact["tool_choice"] == "none");
+    assert(req_compact["stream"] == true);
+    assert(req_compact["return_progress"] == true);
+
+    tenso::Config cfg;
+    cfg.reasoning_effort = "Medium";
+    tenso::Agent agent(cfg, tenso::AgentCallbacks{});
+    assert(agent.reasoning_effort() == "medium");
+    assert(!agent.set_reasoning_effort("invalid_level"));
+    assert(agent.reasoning_effort() == "medium");
+    assert(agent.set_reasoning_effort("xhigh"));
+    assert(agent.reasoning_effort() == "xhigh");
+    assert(agent.set_reasoning_effort("default"));
+    assert(agent.reasoning_effort().empty());
+}
+
+void test_settings_persistence() {
+    namespace fs = std::filesystem;
+    fs::path tmp_dir = fs::temp_directory_path() / (
+        "tensoharness_test_cfg_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+    );
+    fs::remove_all(tmp_dir);
+    std::string cfg_path = (tmp_dir / "settings.json").string();
+
+    tenso::Config missing_cfg;
+    assert(!tenso::load_settings(missing_cfg, cfg_path));
+
+    tenso::Config cfg_save;
+    cfg_save.settings_path = cfg_path;
+    cfg_save.reasoning_effort = "high";
+    assert(tenso::save_settings(cfg_save));
+
+    tenso::Config cfg_loaded;
+    cfg_loaded.settings_path = cfg_path;
+    assert(tenso::load_settings(cfg_loaded));
+    assert(cfg_loaded.reasoning_effort == "high");
+
+    cfg_save.reasoning_effort.clear();
+    assert(tenso::save_settings(cfg_save));
+    tenso::Config cfg_reset;
+    assert(tenso::load_settings(cfg_reset, cfg_path));
+    assert(cfg_reset.reasoning_effort.empty());
+
+    fs::remove_all(tmp_dir);
+}
+
 int main() {
     test_tool_schema();
     test_summarize_preserves_prefix();
@@ -587,6 +664,8 @@ int main() {
     test_retry_delay_power_of_3();
     test_sanitize_tool_call_arguments();
     test_compaction_keeps_last_tool_and_assistant_call();
+    test_reasoning_effort_and_compaction_request();
+    test_settings_persistence();
     std::cout << "All tensoharness tests passed!\n";
     return 0;
 }

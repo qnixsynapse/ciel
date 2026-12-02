@@ -8,6 +8,8 @@ struct Config {
     std::string llama_url = "http://127.0.0.1:8912";
     std::string memory_url = "http://127.0.0.1:8128";
     std::string model = "";
+    std::string reasoning_effort = ""; // empty = server default; e.g. none, minimal, low, medium, high, xhigh, max
+    std::string settings_path = "";    // empty = $XDG_CONFIG_HOME/tensoharness/settings.json
     std::string venv_dir = "";
     int context_length = 0;       // 0 = auto-detect from llama-server
     int idle_compact_sec = 8;     // idle seconds before checking >50% compaction
@@ -17,5 +19,9 @@ struct Config {
     int max_request_retries = 10;
     int retry_base_sec = 3;
 };
+
+std::string default_settings_path();
+bool load_settings(Config& cfg, const std::string& path = "");
+bool save_settings(const Config& cfg, const std::string& path = "");
 
 } // namespace tenso

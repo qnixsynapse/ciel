@@ -57,7 +57,11 @@ public:
 
     // Checks if context usage > threshold and compacts using prefix-preserving summarize request.
     // Returns true if compaction occurred.
-    bool compact_if_needed(bool force = false, const std::string& reason = "idle efficiency (>50% context)");
+    bool compact_if_needed(
+        bool force = false,
+        const std::string& reason = "idle efficiency (>50% context)",
+        bool clear_cancel_flag = true
+    );
 
     // Clears conversation history (keeping system prompt + memory).
     void reset_conversation();
@@ -74,6 +78,8 @@ public:
 
     std::string active_model() const;
     void set_model(const std::string& model);
+    std::string reasoning_effort() const;
+    bool set_reasoning_effort(const std::string& effort);
     std::vector<std::string> available_models();
     ContextStats context_stats() const;
     MemoryStatus memory_status() const;
@@ -82,6 +88,17 @@ public:
 
     // Exposed for unit testing SSE delta parsing and prefix preservation
     static nlohmann::json build_tool_schema();
+    static bool normalize_reasoning_effort(const std::string& raw, std::string& out_normalized);
+    static nlohmann::json build_chat_request(
+        const std::vector<nlohmann::json>& messages,
+        const nlohmann::json& tools,
+        const std::string& model,
+        const std::string& reasoning_effort
+    );
+    static nlohmann::json build_compaction_request(
+        const std::vector<nlohmann::json>& summarize_messages,
+        const std::string& model
+    );
     static nlohmann::json build_user_message(
         const std::string& text,
         const std::vector<std::string>& images = {}
@@ -120,6 +137,7 @@ private:
     mutable std::mutex state_mutex_;
     std::vector<nlohmann::json> messages_;
     std::string active_model_;
+    std::string reasoning_effort_;
     int max_tokens_ = 32768;
     int used_tokens_ = 0;
     int cache_tokens_ = 0;

@@ -22,6 +22,7 @@ void print_usage(const char* prog) {
               << "  --llama-url <url>          llama-server base URL (default: http://127.0.0.1:8912)\n"
               << "  --memory-url <url>         llama-memory-server URL (default: http://127.0.0.1:8128)\n"
               << "  --model <name>             Model ID to use (default: auto-detect)\n"
+              << "  --effort <level>           OAI reasoning_effort (default, none, minimal, low, medium, high, xhigh, max)\n"
               << "  --venv-dir <path>          Python venv directory (default: ~/.local/share/tensoharness/venv)\n"
               << "  --ctx-size <tokens>        Override context size (default: auto-detect)\n"
               << "  --idle-compact-sec <sec>   Idle seconds before >50% compaction (default: 8)\n"
@@ -76,6 +77,7 @@ int run_non_interactive(const tenso::Config& cfg, const std::string& prompt) {
 
 int main(int argc, char** argv) {
     tenso::Config cfg;
+    tenso::load_settings(cfg);
     std::string cli_prompt;
     bool non_interactive = false;
 
@@ -95,6 +97,13 @@ int main(int argc, char** argv) {
             cfg.memory_url = argv[++i];
         } else if (arg == "--model" && i + 1 < argc) {
             cfg.model = argv[++i];
+        } else if ((arg == "--effort" || arg == "--reasoning-effort") && i + 1 < argc) {
+            std::string normalized;
+            if (!tenso::Agent::normalize_reasoning_effort(argv[++i], normalized)) {
+                std::cerr << "Invalid reasoning effort. Valid values: default, none, minimal, low, medium, high, xhigh, max\n";
+                return 1;
+            }
+            cfg.reasoning_effort = normalized;
         } else if (arg == "--venv-dir" && i + 1 < argc) {
             cfg.venv_dir = argv[++i];
         } else if (arg == "--ctx-size" && i + 1 < argc) {
@@ -278,6 +287,9 @@ int main(int argc, char** argv) {
                 continue;
             }
 
+            if (t.type == Task::Compact) {
+                agent.clear_cancel();
+            }
             busy.store(true);
             if (t.type == Task::UserPrompt) {
                 compacted_this_idle.store(false);
@@ -298,7 +310,8 @@ int main(int argc, char** argv) {
                 bool is_force = (t.payload == "force");
                 agent.compact_if_needed(
                     is_force,
-                    is_force ? "manual /compact" : "idle efficiency (>50% context)"
+                    is_force ? "manual /compact" : "idle efficiency (>50% context)",
+                    /*clear_cancel_flag=*/false
                 );
             } else if (t.type == Task::Dream) {
                 std::string res = agent.trigger_dream();
@@ -327,7 +340,7 @@ int main(int argc, char** argv) {
                     return;
                 }
                 if (input.text == "/help") {
-                    tui.add_notice("Commands: /help, /expand (or Ctrl+O), /image <path> (or Ctrl+V / drag-and-drop), /models, /model <id>, /compact, /dream, /clear, /quit");
+                    tui.add_notice("Commands: /help, /expand (or Ctrl+O), /image <path> (or Ctrl+V / drag-and-drop), /models, /model <id>, /efforts [level], /compact, /dream, /clear, /quit");
                     return;
                 }
                 if (input.text == "/expand") {
@@ -366,6 +379,34 @@ int main(int argc, char** argv) {
                     std::string m = input.text.substr(7);
                     agent.set_model(m);
                     tui.add_notice("Switched model to " + m);
+                    return;
+                }
+                if (input.text == "/efforts" || input.text == "/effort" ||
+                    input.text.rfind("/efforts ", 0) == 0 || input.text.rfind("/effort ", 0) == 0) {
+                    size_t sp = input.text.find(' ');
+                    if (sp == std::string::npos) {
+                        std::string cur = agent.reasoning_effort();
+                        tui.add_notice(
+                            "Reasoning effort: " + (cur.empty() ? "default (unset)" : cur) +
+                            " | Usage: /efforts <default|none|minimal|low|medium|high|xhigh|max>"
+                        );
+                    } else {
+                        std::string arg = input.text.substr(sp + 1);
+                        if (agent.set_reasoning_effort(arg)) {
+                            std::string cur = agent.reasoning_effort();
+                            cfg.reasoning_effort = cur;
+                            bool saved = tenso::save_settings(cfg);
+                            std::string msg = cur.empty()
+                                ? "Reasoning effort reset to server default."
+                                : ("Reasoning effort set to " + cur + ".");
+                            if (!saved) {
+                                msg += " (warning: failed to save settings)";
+                            }
+                            tui.add_notice(msg);
+                        } else {
+                            tui.add_notice("Invalid effort '" + arg + "'. Valid values: default, none, minimal, low, medium, high, xhigh, max");
+                        }
+                    }
                     return;
                 }
                 if (input.text == "/compact") {

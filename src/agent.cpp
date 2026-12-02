@@ -1,6 +1,7 @@
 #include "agent.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <limits>
 #include <sstream>
@@ -66,6 +67,70 @@ Agent::Agent(Config config, AgentCallbacks callbacks)
     while (!config_.llama_url.empty() && config_.llama_url.back() == '/') {
         config_.llama_url.pop_back();
     }
+    normalize_reasoning_effort(config_.reasoning_effort, reasoning_effort_);
+}
+
+bool Agent::normalize_reasoning_effort(const std::string& raw, std::string& out_normalized) {
+    size_t s = raw.find_first_not_of(" \t\r\n");
+    if (s == std::string::npos) {
+        out_normalized.clear();
+        return true;
+    }
+    size_t e = raw.find_last_not_of(" \t\r\n");
+    std::string lower = raw.substr(s, e - s + 1);
+    for (char& ch : lower) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    if (lower == "default" || lower == "auto" || lower == "unset") {
+        out_normalized.clear();
+        return true;
+    }
+    if (lower == "none" || lower == "minimal" || lower == "low" ||
+        lower == "medium" || lower == "high" || lower == "xhigh" || lower == "max") {
+        out_normalized = lower;
+        return true;
+    }
+    return false;
+}
+
+json Agent::build_chat_request(
+    const std::vector<json>& messages,
+    const json& tools,
+    const std::string& model,
+    const std::string& reasoning_effort
+) {
+    json req = {
+        {"messages", messages},
+        {"tools", tools},
+        {"stream", true},
+        {"return_progress", true},
+        {"stream_options", {{"include_usage", true}}}
+    };
+    if (!model.empty()) {
+        req["model"] = model;
+    }
+    if (!reasoning_effort.empty()) {
+        req["reasoning_effort"] = reasoning_effort;
+    }
+    return req;
+}
+
+json Agent::build_compaction_request(
+    const std::vector<json>& summarize_messages,
+    const std::string& model
+) {
+    json req = {
+        {"messages", summarize_messages},
+        {"tools", build_tool_schema()},
+        {"tool_choice", "none"},
+        {"reasoning_effort", "low"},
+        {"return_progress", true},
+        {"stream", true}
+    };
+    if (!model.empty()) {
+        req["model"] = model;
+    }
+    return req;
 }
 
 json Agent::build_tool_schema() {
@@ -539,6 +604,22 @@ void Agent::set_model(const std::string& model) {
     }
 }
 
+std::string Agent::reasoning_effort() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return reasoning_effort_;
+}
+
+bool Agent::set_reasoning_effort(const std::string& effort) {
+    std::string normalized;
+    if (!normalize_reasoning_effort(effort, normalized)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    config_.reasoning_effort = normalized;
+    reasoning_effort_ = normalized;
+    return true;
+}
+
 std::vector<std::string> Agent::available_models() {
     std::vector<std::string> models;
     auto resp = http_.get(config_.llama_url + "/v1/models", 3000);
@@ -640,16 +721,7 @@ void Agent::run_user_turn(const std::string& user_input, const std::vector<std::
             {
                 std::lock_guard<std::mutex> lock(state_mutex_);
                 sanitize_tool_call_arguments(messages_);
-                req = {
-                    {"messages", messages_},
-                    {"tools", tools},
-                    {"stream", true},
-                    {"return_progress", true},
-                    {"stream_options", {{"include_usage", true}}}
-                };
-                if (!active_model_.empty()) {
-                    req["model"] = active_model_;
-                }
+                req = build_chat_request(messages_, tools, active_model_, reasoning_effort_);
             }
 
             assistant_text.clear();
@@ -1109,7 +1181,7 @@ void Agent::run_user_turn(const std::string& user_input, const std::vector<std::
     }
 }
 
-bool Agent::compact_if_needed(bool force, const std::string& reason) {
+bool Agent::compact_if_needed(bool force, const std::string& reason, bool clear_cancel_flag) {
     if (!force && is_busy_.load()) {
         return false;
     }
@@ -1123,7 +1195,7 @@ bool Agent::compact_if_needed(bool force, const std::string& reason) {
             return false;
         }
     }
-    return run_compaction(reason, /*keep_tail=*/true, /*clear_cancel_flag=*/true);
+    return run_compaction(reason, /*keep_tail=*/true, clear_cancel_flag);
 }
 
 bool Agent::run_compaction(const std::string& reason, bool keep_tail, bool clear_cancel_flag) {
@@ -1168,15 +1240,7 @@ bool Agent::run_compaction(const std::string& reason, bool keep_tail, bool clear
     while (!is_cancelled()) {
         summary.clear();
         auto summarize_msgs = build_summarize_messages(sum_prefix);
-        json req = {
-            {"messages", summarize_msgs},
-            {"tools", build_tool_schema()},
-            {"tool_choice", "none"},
-            {"stream", true}
-        };
-        if (!model.empty()) {
-            req["model"] = model;
-        }
+        json req = build_compaction_request(summarize_msgs, model);
 
         resp = http_.post_sse(
             config_.llama_url + "/v1/chat/completions",

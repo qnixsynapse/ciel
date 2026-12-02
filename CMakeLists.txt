@@ -18,6 +18,7 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(nlohmann_json)
 
 add_library(tensoharness_core STATIC
+    src/config.cpp
     src/http_client.cpp
     src/markdown.cpp
     src/memory_client.cpp

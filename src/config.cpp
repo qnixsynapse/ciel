@@ -1,0 +1,84 @@
+#include "config.hpp"
+
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <nlohmann/json.hpp>
+
+namespace tenso {
+
+namespace fs = std::filesystem;
+
+namespace {
+
+std::string resolve_settings_path(const Config& cfg, const std::string& path) {
+    if (!path.empty()) return path;
+    if (!cfg.settings_path.empty()) return cfg.settings_path;
+    return default_settings_path();
+}
+
+} // namespace
+
+std::string default_settings_path() {
+    const char* xdg = std::getenv("XDG_CONFIG_HOME");
+    fs::path base;
+    if (xdg && *xdg) {
+        base = fs::path(xdg);
+    } else {
+        const char* home = std::getenv("HOME");
+        base = home ? (fs::path(home) / ".config") : fs::temp_directory_path();
+    }
+    return (base / "tensoharness" / "settings.json").string();
+}
+
+bool load_settings(Config& cfg, const std::string& path) {
+    std::string target = resolve_settings_path(cfg, path);
+    std::ifstream ifs(target);
+    if (!ifs.is_open()) {
+        return false;
+    }
+    try {
+        nlohmann::json j = nlohmann::json::parse(ifs);
+        if (!j.is_object()) return false;
+        if (j.contains("reasoning_effort") && j["reasoning_effort"].is_string()) {
+            cfg.reasoning_effort = j["reasoning_effort"].get<std::string>();
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool save_settings(const Config& cfg, const std::string& path) {
+    std::string target = resolve_settings_path(cfg, path);
+    try {
+        fs::path p(target);
+        if (p.has_parent_path()) {
+            fs::create_directories(p.parent_path());
+        }
+        nlohmann::json j = nlohmann::json::object();
+        {
+            std::ifstream ifs(target);
+            if (ifs.is_open()) {
+                try {
+                    auto existing = nlohmann::json::parse(ifs);
+                    if (existing.is_object()) {
+                        j = std::move(existing);
+                    }
+                } catch (...) {}
+            }
+        }
+        j["reasoning_effort"] = cfg.reasoning_effort;
+
+        std::ofstream ofs(target, std::ios::trunc);
+        if (!ofs.is_open()) {
+            return false;
+        }
+        ofs << j.dump(2) << "\n";
+        return ofs.good();
+    } catch (...) {
+        return false;
+    }
+}
+
+} // namespace tenso
