@@ -3,9 +3,14 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <ctime>
 #include <limits>
 #include <sstream>
 #include <thread>
+#include <unistd.h>
+#include <pwd.h>
+#include <sys/utsname.h>
+#include <cstring>
 
 namespace tenso {
 
@@ -57,6 +62,51 @@ bool is_embedding_model(const json& model_obj) {
     return false;
 }
 
+
+static std::string format_current_time() {
+    time_t now = time(nullptr);
+    std::tm tm_buf{};
+    localtime_r(&now, &tm_buf);
+    char date_buf[64];
+    strftime(date_buf, sizeof(date_buf), "%Y-%m-%d %H:%M:%S", &tm_buf);
+    return std::string(date_buf);
+}
+
+static std::string system_environment_info(const std::string& conversation_start_time) {
+    std::ostringstream env;
+    env << "--- System Environment ---\n";
+    struct utsname buf {};
+    if (uname(&buf) == 0) {
+        env << "OS: " << buf.sysname << " " << buf.release << " (" << buf.machine << ")\n";
+        if (strlen(buf.nodename) > 0) env << "Host: " << buf.nodename << "\n";
+    }
+    const char* user = getenv("USER");
+    if (!user || !*user) user = getenv("LOGNAME");
+    if (user && *user) {
+        env << "Username: " << user;
+        if (struct passwd* pw = getpwuid(getuid())) {
+            std::string real_name(pw->pw_gecos);
+            auto comma = real_name.find(',');
+            if (comma != std::string::npos) real_name = real_name.substr(0, comma);
+            auto b = real_name.find_first_not_of(" \t");
+            if (b != std::string::npos) {
+                auto e = real_name.find_last_not_of(" \t");
+                real_name = real_name.substr(b, e - b + 1);
+            } else {
+                real_name.clear();
+            }
+            if (!real_name.empty()) env << " (" << real_name << ")";
+        }
+        env << "\n";
+    }
+    char cwd[4096];
+    if (getcwd(cwd, sizeof(cwd))) env << "Working directory: " << cwd << "\n";
+    const char* shell_env = getenv("SHELL");
+    if (shell_env && *shell_env) env << "Shell: " << shell_env << "\n";
+    if (!conversation_start_time.empty()) env << "Conversation started: " << conversation_start_time << "\n";
+    return env.str();
+}
+
 } // namespace
 
 Agent::Agent(Config config, AgentCallbacks callbacks)
@@ -73,6 +123,7 @@ Agent::Agent(Config config, AgentCallbacks callbacks)
         config_.llama_url.pop_back();
     }
     memory_.set_llama_url(config_.llama_url);
+    conversation_start_time_ = format_current_time();
     normalize_reasoning_effort(config_.reasoning_effort, reasoning_effort_);
 }
 
@@ -449,7 +500,8 @@ void Agent::refresh_system_prompt() {
         << "- `memory_read`, `memory_record`, `memory_update_topic`, `memory_dream`: persistent long-term memory tools.\n"
         << "Jupyter-style image output is supported in `python_shell`: `display_image(path_or_bytes_or_pil)`, objects with `_repr_png_()`/`_repr_jpeg_()`, and `matplotlib.pyplot.show()` attach images directly to the tool response.\n"
         << "Use `python_shell` whenever you need to inspect files, run computations, fetch data, or take actions. "
-        << "Keep responses concise and accurate.\n";
+        << "Keep responses concise and accurate.\n"
+        << "\n" << system_environment_info(conversation_start_time_);
 
     if (mem_status_.reachable) {
         sys << "\n--- Long-Term Memory ---\n"
@@ -628,6 +680,7 @@ bool Agent::sleep_with_cancel(int seconds) const {
 
 void Agent::reset_conversation() {
     clear_steering();
+    conversation_start_time_ = format_current_time();
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         if (messages_.size() > 1) {

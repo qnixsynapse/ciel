@@ -148,6 +148,7 @@ private:
     std::string memory_markdown_;
     std::vector<std::string> memory_topics_;
     std::string base_system_prompt_;
+    std::string conversation_start_time_;
     std::atomic<bool> cancel_requested_{false};
     std::atomic<bool> is_busy_{false};
     struct SteeringItem {
