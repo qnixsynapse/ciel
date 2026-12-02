@@ -1163,23 +1163,37 @@ bool Agent::run_compaction(const std::string& reason, bool keep_tail, bool clear
     }
 
     HttpResponse resp;
+    std::string summary;
     int error_retries = 0;
     while (!is_cancelled()) {
+        summary.clear();
         auto summarize_msgs = build_summarize_messages(sum_prefix);
         json req = {
             {"messages", summarize_msgs},
             {"tools", build_tool_schema()},
             {"tool_choice", "none"},
-            {"stream", false}
+            {"stream", true}
         };
         if (!model.empty()) {
             req["model"] = model;
         }
 
-        resp = http_.post_json(
+        resp = http_.post_sse(
             config_.llama_url + "/v1/chat/completions",
             req.dump(),
-            120000,
+            [&](const std::string& data) {
+                if (data == "[DONE]") return;
+                try {
+                    auto chunk = json::parse(data);
+                    if (!chunk.contains("choices") || !chunk["choices"].is_array() || chunk["choices"].empty()) {
+                        return;
+                    }
+                    const auto& delta = chunk["choices"][0]["delta"];
+                    if (delta.contains("content") && delta["content"].is_string()) {
+                        summary += delta["content"].get<std::string>();
+                    }
+                } catch (...) {}
+            },
             [this]() { return is_cancelled(); }
         );
         if (resp.ok()) {
@@ -1233,17 +1247,6 @@ bool Agent::run_compaction(const std::string& reason, bool keep_tail, bool clear
         }
         return false;
     }
-
-    std::string summary;
-    try {
-        auto j = json::parse(resp.body);
-        if (j.contains("choices") && j["choices"].is_array() && !j["choices"].empty()) {
-            const auto& msg = j["choices"][0]["message"];
-            if (msg.contains("content") && msg["content"].is_string()) {
-                summary = msg["content"].get<std::string>();
-            }
-        }
-    } catch (...) {}
 
     if (summary.empty()) {
         if (callbacks_.on_compact_end) callbacks_.on_compact_end();
