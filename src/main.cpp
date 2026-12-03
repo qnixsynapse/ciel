@@ -28,7 +28,7 @@ void print_usage(const char* prog) {
               << "  --effort <level>           OAI reasoning_effort (default, none, minimal, low, medium, high, xhigh, max)\n"
               << "  --venv-dir <path>          Python venv directory (default: ~/.local/share/tensoharness/venv)\n"
               << "  --ctx-size <tokens>        Override context size (default: auto-detect)\n"
-              << "  --idle-compact-sec <sec>   Idle seconds before >50% compaction (default: 8)\n"
+              << "  --idle-compact-sec <sec>   Idle seconds before >50% compaction (default: 120)\n"
               << "  -h, --help                 Show this help\n";
 }
 
@@ -364,6 +364,9 @@ int main(int argc, char** argv) {
             busy.store(false);
             tui.clear_transient_status();
             update_header("Idle");
+            if (t.type == Task::UserPrompt && !agent.is_cancelled()) {
+                tui.ring_bell();
+            }
         }
     });
 

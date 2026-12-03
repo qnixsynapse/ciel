@@ -15,7 +15,7 @@ struct Config {
     std::string settings_path = "";    // empty = $XDG_CONFIG_HOME/tensoharness/settings.json
     std::string venv_dir = "";
     int context_length = 0;       // 0 = auto-detect from llama-server
-    int idle_compact_sec = 8;     // idle seconds before checking >50% compaction
+    int idle_compact_sec = 120;   // idle seconds before checking >50% compaction (2 min)
     double compact_threshold = 0.50;
     double auto_compact_threshold = 0.80;
     int max_tool_iterations = 24;

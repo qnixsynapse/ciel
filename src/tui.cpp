@@ -687,6 +687,11 @@ void Tui::notify_redraw() {
     }
 }
 
+void Tui::ring_bell() {
+    bell_pending_.store(true);
+    notify_redraw();
+}
+
 void Tui::render_visible() {
     if (!raw_active_) return;
 
@@ -1577,6 +1582,9 @@ void Tui::run(
         }
         if (dirty_.exchange(false)) {
             render_visible();
+        }
+        if (bell_pending_.exchange(false) && raw_active_) {
+            write_all(STDOUT_FILENO, "\a");
         }
 
         struct pollfd fds[2];

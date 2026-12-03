@@ -513,6 +513,9 @@ void test_retry_delay_power_of_3() {
     assert(cfg.max_request_retries >= 10);
     assert(cfg.retry_base_sec == 3);
     assert(cfg.auto_compact_threshold == 0.80);
+    assert(cfg.idle_compact_sec == 120);
+    tenso::Tui tui;
+    tui.ring_bell();
 }
 
 void test_sanitize_tool_call_arguments() {

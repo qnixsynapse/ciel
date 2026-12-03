@@ -103,6 +103,7 @@ public:
 
     void request_quit();
     void notify_redraw();
+    void ring_bell();
 
     // Image attachment helpers (thread-safe)
     bool attach_image_file(const std::string& path);
@@ -175,6 +176,7 @@ private:
     int wakeup_pipe_[2]{-1, -1};
     std::atomic<bool> quit_{false};
     std::atomic<bool> dirty_{true};
+    std::atomic<bool> bell_pending_{false};
     std::chrono::steady_clock::time_point last_activity_;
 };
 
