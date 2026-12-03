@@ -884,7 +884,9 @@ void Tui::render_visible() {
     int sep_row = rows_ - 1;
     std::string sep_hint = scroll_from_bottom_ > 0
         ? (" [scrolled +" + std::to_string(scroll_from_bottom_) + " lines · PgDn to bottom] ")
-        : " [Enter: send · Ctrl+V: image · Ctrl+O: expand · Ctrl+C: cancel/quit · /help] ";
+        : (" [Enter: send · Ctrl+V: image · Ctrl+O: " +
+           std::string(tools_expanded_default_ ? "collapse" : "expand") +
+           " · Ctrl+C: cancel/quit · /help] ");
     int dash_count = std::max(0, cols_ - utf8_cols(sep_hint));
     frame << "\x1b[" << sep_row << ";1H\x1b[90m" << sep_hint;
     for (int i = 0; i < dash_count; ++i) frame << "─";
