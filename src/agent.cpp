@@ -461,7 +461,7 @@ void Agent::initialize() {
     }
 }
 
-void Agent::detect_model_and_context() {
+void Agent::detect_model_and_context(std::string* out_error) {
     std::lock_guard<std::mutex> lock(state_mutex_);
     if (!config_.model.empty()) {
         active_model_ = config_.model;
@@ -472,6 +472,9 @@ void Agent::detect_model_and_context() {
 
     auto resp = http_.get(config_.llama_url + "/v1/models", 3000);
     if (!resp.ok()) {
+        if (out_error) {
+            *out_error = format_server_error(resp.status, resp.error, resp.body);
+        }
         return;
     }
     try {
@@ -604,6 +607,78 @@ int Agent::retry_delay_seconds(int retry_attempt, int base_sec) {
         delay *= base_sec;
     }
     return static_cast<int>(delay);
+}
+
+std::string Agent::format_server_error(
+    long status,
+    const std::string& transport_error,
+    const std::string& body
+) {
+    if (!transport_error.empty()) {
+        return transport_error;
+    }
+    std::string detail;
+    if (!body.empty()) {
+        try {
+            auto j = json::parse(body);
+            if (j.is_object()) {
+                if (j.contains("error")) {
+                    if (j["error"].is_object()) {
+                        detail = j["error"].value("message", "");
+                        if (detail.empty()) {
+                            detail = j["error"].dump();
+                        }
+                    } else if (j["error"].is_string()) {
+                        detail = j["error"].get<std::string>();
+                    }
+                }
+                if (detail.empty() && j.contains("message") && j["message"].is_string()) {
+                    detail = j["message"].get<std::string>();
+                }
+                if (detail.empty() && j.contains("detail") && j["detail"].is_string()) {
+                    detail = j["detail"].get<std::string>();
+                }
+            }
+        } catch (...) {
+            detail = body;
+        }
+        if (detail.empty()) {
+            detail = body;
+        }
+        // Trim leading/trailing whitespace and newlines
+        size_t start = detail.find_first_not_of(" \t\r\n");
+        size_t end = detail.find_last_not_of(" \t\r\n");
+        if (start == std::string::npos) {
+            detail.clear();
+        } else {
+            detail = detail.substr(start, end - start + 1);
+        }
+        if (detail.size() > 400) {
+            detail = detail.substr(0, 397) + "...";
+        }
+    }
+    std::string prefix = status > 0 ? ("LLM HTTP " + std::to_string(status)) : "LLM server error";
+    return detail.empty() ? prefix : (prefix + ": " + detail);
+}
+
+bool Agent::is_non_retryable_http_status(long status) {
+    return status == 400 || status == 401 || status == 403 || status == 404 || status == 422;
+}
+
+bool Agent::extract_sse_chunk_error(const json& chunk, long& out_status) {
+    out_status = 0;
+    if (!chunk.is_object() || !chunk.contains("error") || chunk["error"].is_null()) {
+        return false;
+    }
+    const auto& err = chunk["error"];
+    if (err.is_object()) {
+        if (err.contains("code") && err["code"].is_number_integer()) {
+            out_status = err["code"].get<long>();
+        } else if (err.contains("status") && err["status"].is_number_integer()) {
+            out_status = err["status"].get<long>();
+        }
+    }
+    return true;
 }
 
 bool Agent::sanitize_tool_call_arguments(std::vector<json>& msgs) {
@@ -844,10 +919,15 @@ bool Agent::set_reasoning_effort(const std::string& effort) {
     return true;
 }
 
-std::vector<std::string> Agent::available_models() {
+std::vector<std::string> Agent::available_models(std::string* out_error) {
     std::vector<std::string> models;
     auto resp = http_.get(config_.llama_url + "/v1/models", 3000);
-    if (!resp.ok()) return models;
+    if (!resp.ok()) {
+        if (out_error) {
+            *out_error = format_server_error(resp.status, resp.error, resp.body);
+        }
+        return models;
+    }
     try {
         auto j = json::parse(resp.body);
         if (j.contains("data") && j["data"].is_array()) {
@@ -989,6 +1069,8 @@ void Agent::run_turn_with_message(json initial_message) {
             last_completion_tokens = 0;
             bool prose_started = false;
             bool reasoning_active = false;
+            std::string sse_error_body;
+            long sse_error_status = 0;
 
             auto resp = http_.post_sse(
                 config_.llama_url + "/v1/chat/completions",
@@ -997,6 +1079,12 @@ void Agent::run_turn_with_message(json initial_message) {
                     if (data == "[DONE]") return;
                     try {
                         auto chunk = json::parse(data);
+                        long err_status = 0;
+                        if (extract_sse_chunk_error(chunk, err_status)) {
+                            sse_error_body = data;
+                            sse_error_status = err_status;
+                            return;
+                        }
                         if (chunk.contains("prompt_progress") && chunk["prompt_progress"].is_object()) {
                             const auto& pp = chunk["prompt_progress"];
                             int total = pp.value("total", 0);
@@ -1122,6 +1210,21 @@ void Agent::run_turn_with_message(json initial_message) {
             }
             if (prose_started && callbacks_.on_prose_end) {
                 callbacks_.on_prose_end();
+            }
+
+            if (!sse_error_body.empty()) {
+                resp.body = sse_error_body;
+                if (resp.status >= 200 && resp.status < 300) {
+                    resp.status = (sse_error_status >= 400) ? sse_error_status : 500;
+                }
+            } else if (resp.ok() && !resp.body.empty()) {
+                try {
+                    auto j = json::parse(resp.body);
+                    long err_status = 0;
+                    if (extract_sse_chunk_error(j, err_status)) {
+                        resp.status = (err_status >= 400) ? err_status : 500;
+                    }
+                } catch (...) {}
             }
 
             if (resp.ok()) {
@@ -1265,10 +1368,8 @@ void Agent::run_turn_with_message(json initial_message) {
                 }
             }
 
-            std::string err_msg = resp.error.empty()
-                ? ("LLM HTTP " + std::to_string(resp.status) + ": " + resp.body)
-                : resp.error;
-            if (error_retries < config_.max_request_retries) {
+            std::string err_msg = format_server_error(resp.status, resp.error, resp.body);
+            if (!is_non_retryable_http_status(resp.status) && error_retries < config_.max_request_retries) {
                 ++error_retries;
                 int delay_sec = retry_delay_seconds(error_retries, config_.retry_base_sec);
                 if (callbacks_.on_notice) {
@@ -1647,6 +1748,9 @@ bool Agent::run_compaction(const std::string& reason, bool keep_tail, bool clear
         auto summarize_msgs = build_summarize_messages(sum_prefix, use_sys_role);
         json req = build_compaction_request(summarize_msgs, model);
 
+        std::string sse_error_body;
+        long sse_error_status = 0;
+
         resp = http_.post_sse(
             config_.llama_url + "/v1/chat/completions",
             req.dump(),
@@ -1654,6 +1758,12 @@ bool Agent::run_compaction(const std::string& reason, bool keep_tail, bool clear
                 if (data == "[DONE]") return;
                 try {
                     auto chunk = json::parse(data);
+                    long err_status = 0;
+                    if (extract_sse_chunk_error(chunk, err_status)) {
+                        sse_error_body = data;
+                        sse_error_status = err_status;
+                        return;
+                    }
                     if (!chunk.contains("choices") || !chunk["choices"].is_array() || chunk["choices"].empty()) {
                         return;
                     }
@@ -1665,6 +1775,20 @@ bool Agent::run_compaction(const std::string& reason, bool keep_tail, bool clear
             },
             [this]() { return is_cancelled(); }
         );
+        if (!sse_error_body.empty()) {
+            resp.body = sse_error_body;
+            if (resp.status >= 200 && resp.status < 300) {
+                resp.status = (sse_error_status >= 400) ? sse_error_status : 500;
+            }
+        } else if (resp.ok() && !resp.body.empty()) {
+            try {
+                auto j = json::parse(resp.body);
+                long err_status = 0;
+                if (extract_sse_chunk_error(j, err_status)) {
+                    resp.status = (err_status >= 400) ? err_status : 500;
+                }
+            } catch (...) {}
+        }
         if (resp.ok()) {
             break;
         }
@@ -1692,12 +1816,10 @@ bool Agent::run_compaction(const std::string& reason, bool keep_tail, bool clear
             }
             continue;
         }
-        if (error_retries < config_.max_request_retries) {
+        std::string err_msg = format_server_error(resp.status, resp.error, resp.body);
+        if (!is_non_retryable_http_status(resp.status) && error_retries < config_.max_request_retries) {
             ++error_retries;
             int delay_sec = retry_delay_seconds(error_retries, config_.retry_base_sec);
-            std::string err_msg = resp.error.empty()
-                ? ("HTTP " + std::to_string(resp.status) + ": " + resp.body)
-                : resp.error;
             if (callbacks_.on_notice) {
                 callbacks_.on_notice(
                     "Compaction request failed (" + err_msg + "). Retrying in " +
@@ -1717,7 +1839,7 @@ bool Agent::run_compaction(const std::string& reason, bool keep_tail, bool clear
         }
         if (callbacks_.on_compact_end) callbacks_.on_compact_end();
         if (callbacks_.on_error) {
-            callbacks_.on_error("Compaction failed: " + (resp.error.empty() ? resp.body : resp.error));
+            callbacks_.on_error("Compaction failed: " + err_msg);
         }
         return false;
     }
@@ -1732,6 +1854,9 @@ bool Agent::run_compaction(const std::string& reason, bool keep_tail, bool clear
 
     if (summary.empty()) {
         if (callbacks_.on_compact_end) callbacks_.on_compact_end();
+        if (callbacks_.on_error) {
+            callbacks_.on_error("Compaction failed: server returned empty summary.");
+        }
         return false;
     }
 

@@ -19,11 +19,45 @@ size_t write_string_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
 struct SseContext {
     std::string buffer;
     std::string raw_body;
+    std::string current_event;
+    std::string sse_error;
+    bool saw_sse_data = false;
     std::function<void(const std::string&)> on_data;
     std::function<bool()> should_cancel;
     long status = 0;
     CURL* curl = nullptr;
 };
+
+void dispatch_sse_line(SseContext* ctx, std::string line) {
+    if (!line.empty() && line.back() == '\r') {
+        line.pop_back();
+    }
+    if (line.empty()) {
+        ctx->current_event.clear();
+        return;
+    }
+    if (line.rfind("event:", 0) == 0) {
+        std::string ev = line.substr(6);
+        if (!ev.empty() && ev.front() == ' ') {
+            ev.erase(0, 1);
+        }
+        ctx->current_event = std::move(ev);
+        return;
+    }
+    if (line.rfind("data:", 0) == 0) {
+        ctx->saw_sse_data = true;
+        std::string payload = line.substr(5);
+        if (!payload.empty() && payload.front() == ' ') {
+            payload.erase(0, 1);
+        }
+        if (ctx->current_event == "error" && ctx->sse_error.empty()) {
+            ctx->sse_error = payload;
+        }
+        if (ctx->on_data) {
+            ctx->on_data(payload);
+        }
+    }
+}
 
 size_t write_sse_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
     auto* ctx = static_cast<SseContext*>(userdata);
@@ -47,20 +81,8 @@ size_t write_sse_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
             break;
         }
         std::string line = ctx->buffer.substr(pos, nl - pos);
-        if (!line.empty() && line.back() == '\r') {
-            line.pop_back();
-        }
         pos = nl + 1;
-
-        if (line.rfind("data:", 0) == 0) {
-            std::string payload = line.substr(5);
-            if (!payload.empty() && payload.front() == ' ') {
-                payload.erase(0, 1);
-            }
-            if (ctx->on_data) {
-                ctx->on_data(payload);
-            }
-        }
+        dispatch_sse_line(ctx, std::move(line));
     }
     if (pos > 0) {
         ctx->buffer.erase(0, pos);
@@ -117,6 +139,10 @@ HttpResponse HttpClient::post_json(
     const std::function<bool()>& should_cancel
 ) {
     HttpResponse resp;
+    if (should_cancel && should_cancel()) {
+        resp.error = "Cancelled";
+        return resp;
+    }
     CURL* curl = curl_easy_init();
     if (!curl) {
         resp.error = "Failed to initialize CURL";
@@ -144,8 +170,7 @@ HttpResponse HttpClient::post_json(
 
     CURLcode res = curl_easy_perform(curl);
     if (res != CURLE_OK) {
-        if ((res == CURLE_ABORTED_BY_CALLBACK || res == CURLE_WRITE_ERROR) &&
-            should_cancel && should_cancel()) {
+        if (should_cancel && should_cancel()) {
             resp.error = "Cancelled";
         } else {
             resp.error = curl_easy_strerror(res);
@@ -166,6 +191,10 @@ HttpResponse HttpClient::post_sse(
     long timeout_ms
 ) {
     HttpResponse resp;
+    if (should_cancel && should_cancel()) {
+        resp.error = "Cancelled";
+        return resp;
+    }
     CURL* curl = curl_easy_init();
     if (!curl) {
         resp.error = "Failed to initialize CURL";
@@ -198,6 +227,13 @@ HttpResponse HttpClient::post_sse(
 
     CURLcode res = curl_easy_perform(curl);
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &resp.status);
+    if (res == CURLE_OK && ctx.status < 400 && !ctx.buffer.empty()) {
+        if (ctx.buffer.rfind("data:", 0) == 0 || ctx.buffer.rfind("event:", 0) == 0) {
+            dispatch_sse_line(&ctx, std::move(ctx.buffer));
+        } else if (!ctx.saw_sse_data) {
+            ctx.raw_body = std::move(ctx.buffer);
+        }
+    }
     resp.body = std::move(ctx.raw_body);
     if (res != CURLE_OK) {
         if (res == CURLE_ABORTED_BY_CALLBACK || res == CURLE_WRITE_ERROR) {
@@ -208,6 +244,13 @@ HttpResponse HttpClient::post_sse(
             }
         } else {
             resp.error = curl_easy_strerror(res);
+        }
+    } else if (!ctx.sse_error.empty()) {
+        if (resp.body.empty()) {
+            resp.body = ctx.sse_error;
+        }
+        if (resp.status >= 200 && resp.status < 300) {
+            resp.error = ctx.sse_error;
         }
     }
     curl_slist_free_all(headers);

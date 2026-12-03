@@ -90,7 +90,7 @@ public:
     void set_model(const std::string& model);
     std::string reasoning_effort() const;
     bool set_reasoning_effort(const std::string& effort);
-    std::vector<std::string> available_models();
+    std::vector<std::string> available_models(std::string* out_error = nullptr);
     ContextStats context_stats() const;
     MemoryStatus memory_status() const;
     bool should_auto_dream();
@@ -134,6 +134,13 @@ public:
     static int retry_delay_seconds(int retry_attempt, int base_sec = 3);
     static bool sanitize_tool_call_arguments(std::vector<nlohmann::json>& msgs);
     static size_t compaction_tail_start(const std::vector<nlohmann::json>& msgs);
+    static std::string format_server_error(
+        long status,
+        const std::string& transport_error,
+        const std::string& body
+    );
+    static bool is_non_retryable_http_status(long status);
+    static bool extract_sse_chunk_error(const nlohmann::json& chunk, long& out_status);
     static void apply_compaction_summary(
         std::vector<nlohmann::json>& msgs,
         const std::string& base_system_prompt,
@@ -143,7 +150,7 @@ public:
     );
 
 private:
-    void detect_model_and_context();
+    void detect_model_and_context(std::string* out_error = nullptr);
     void refresh_system_prompt();
     void run_turn_with_message(nlohmann::json initial_message);
     bool sleep_with_cancel(int seconds) const;

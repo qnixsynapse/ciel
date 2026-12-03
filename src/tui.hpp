@@ -22,6 +22,7 @@ struct VisualLine {
     std::string text;
     bool is_header = false;
     bool is_last_tool_line = false;
+    bool is_command_line = false;
 };
 
 struct DisplayBlock {

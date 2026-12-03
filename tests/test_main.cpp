@@ -13,6 +13,7 @@
 #include <fstream>
 #include <iostream>
 #include <netinet/in.h>
+#include <poll.h>
 #include <string>
 #include <sys/socket.h>
 #include <thread>
@@ -131,14 +132,24 @@ void test_tui_markers_and_truncation() {
     assert(tl_collapsed[0].prefix == "  ● ");
     assert(tl_collapsed[0].text == "Install numpy");
 
-    // Expanded: shows `  ● <task_description>`, `    └ <truncated command>`, and `      │` / `      └` output
+    // Expanded: shows `  ● <task_description>`, wrapped full command (`    └ ` / `      `), and `      │` / `      └` output
     t.expanded = true;
     auto tl_expanded = tenso::Tui::layout_block(t, 60);
-    assert(tl_expanded.size() == 4);
+    assert(tl_expanded.size() == 6);
     assert(tl_expanded[0].prefix == "  ● ");
     assert(tl_expanded[1].prefix == "    └ ");
-    assert(tl_expanded[2].prefix == "      │ ");
-    assert(tl_expanded[3].prefix == "      └ ");
+    assert(tl_expanded[1].is_command_line);
+    assert(tl_expanded[2].prefix == "      ");
+    assert(tl_expanded[2].is_command_line);
+    assert(tl_expanded[3].prefix == "      ");
+    assert(tl_expanded[3].is_command_line);
+    assert(tl_expanded[4].prefix == "      │ ");
+    assert(!tl_expanded[4].is_command_line);
+    assert(tl_expanded[5].prefix == "      └ ");
+    for (const auto& vl : tl_expanded) {
+        (void)vl;
+        assert(tenso::visible_cols(vl.prefix) + tenso::visible_cols(vl.text) <= 60);
+    }
 }
 
 void test_python_shell_isolated_venv_and_state() {
@@ -1047,10 +1058,150 @@ void test_streaming_dream_consolidation_and_cancel() {
     fs::remove_all(tmp_dir);
 }
 
+void test_tui_expanded_python_code_formatting() {
+    tenso::DisplayBlock py;
+    py.kind = tenso::BlockKind::ToolAction;
+    py.task_description = "Compute squares";
+    py.command = "def sq(x):\n\treturn x * x\n\nfor i in range(3):\n    print(sq(i))\n";
+    py.output = "0\n1\n4\n";
+    py.expanded = true;
+    py.tool_running = false;
+
+    auto lines = tenso::Tui::layout_block(py, 60);
+    // 1 desc + 5 code lines (trailing \n stripped, blank line preserved, \t -> 4 spaces) + 3 output lines
+    assert(lines.size() == 9);
+    assert(lines[0].prefix == "  ● " && lines[0].text == "Compute squares");
+    assert(lines[1].prefix == "    └ " && lines[1].text == "def sq(x):" && lines[1].is_command_line);
+    assert(lines[2].prefix == "      " && lines[2].text == "    return x * x" && lines[2].is_command_line);
+    assert(lines[3].prefix == "      " && lines[3].text.empty() && lines[3].is_command_line);
+    assert(lines[4].prefix == "      " && lines[4].text == "for i in range(3):" && lines[4].is_command_line);
+    assert(lines[5].prefix == "      " && lines[5].text == "    print(sq(i))" && lines[5].is_command_line);
+    assert(lines[6].prefix == "      │ " && lines[6].text == "0" && !lines[6].is_command_line);
+    assert(lines[7].prefix == "      │ " && lines[7].text == "1");
+    assert(lines[8].prefix == "      └ " && lines[8].text == "4");
+    for (const auto& vl : lines) {
+        (void)vl;
+        assert(tenso::visible_cols(vl.prefix) + tenso::visible_cols(vl.text) <= 60);
+    }
+
+    // Error block wrapping stays within terminal width
+    tenso::DisplayBlock err;
+    err.kind = tenso::BlockKind::Error;
+    err.text = "LLM HTTP 500: Internal server error while processing a very long error message that must wrap cleanly";
+    auto err_lines = tenso::Tui::layout_block(err, 50);
+    assert(err_lines.size() >= 2);
+    assert(err_lines[0].prefix == "└ [err] ");
+    assert(err_lines[1].prefix == "        ");
+    for (const auto& vl : err_lines) {
+        (void)vl;
+        assert(tenso::visible_cols(vl.prefix) + tenso::visible_cols(vl.text) <= 50);
+    }
+}
+
+void test_server_error_reflection() {
+    assert(tenso::Agent::format_server_error(500, "", R"({"error":{"message":"boom","type":"server_error"}})") ==
+           "LLM HTTP 500: boom");
+    assert(tenso::Agent::format_server_error(404, "", R"({"detail":"model not found"})") ==
+           "LLM HTTP 404: model not found");
+    assert(tenso::Agent::format_server_error(502, "", "") == "LLM HTTP 502");
+    assert(tenso::Agent::format_server_error(0, "Couldn't connect to server", "") == "Couldn't connect to server");
+
+    assert(tenso::Agent::is_non_retryable_http_status(400));
+    assert(tenso::Agent::is_non_retryable_http_status(404));
+    assert(!tenso::Agent::is_non_retryable_http_status(429));
+    assert(!tenso::Agent::is_non_retryable_http_status(500));
+
+    long sse_status = 0;
+    bool got_err = tenso::Agent::extract_sse_chunk_error(
+        nlohmann::json::parse(R"({"error":{"message":"bad model","code":404}})"), sse_status);
+    (void)got_err;
+    assert(got_err);
+    assert(sse_status == 404);
+    bool no_err = tenso::Agent::extract_sse_chunk_error(nlohmann::json::parse(R"({"choices":[]})"), sse_status);
+    (void)no_err;
+    assert(!no_err);
+
+    // Mock HTTP server returning:
+    // 1) 404 on /v1/models
+    // 2) HTTP 200 SSE stream with {"error":{"message":"invalid model","code":400}} on /v1/chat/completions
+    int srv_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(srv_fd >= 0);
+    int opt = 1;
+    ::setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    int bind_rc = ::bind(srv_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    (void)bind_rc;
+    assert(bind_rc == 0);
+    socklen_t alen = sizeof(addr);
+    int gsn_rc = ::getsockname(srv_fd, reinterpret_cast<sockaddr*>(&addr), &alen);
+    (void)gsn_rc;
+    assert(gsn_rc == 0);
+    int port = ntohs(addr.sin_port);
+    int listen_rc = ::listen(srv_fd, 8);
+    (void)listen_rc;
+    assert(listen_rc == 0);
+
+    std::atomic<bool> stop_server{false};
+    std::thread srv_thread([&]() {
+        while (!stop_server.load()) {
+            pollfd pfd{srv_fd, POLLIN, 0};
+            if (::poll(&pfd, 1, 50) <= 0) continue;
+            int cfd = ::accept(srv_fd, nullptr, nullptr);
+            if (cfd < 0) continue;
+            char buf[4096];
+            ssize_t n = ::read(cfd, buf, sizeof(buf) - 1);
+            std::string req(buf, n > 0 ? static_cast<size_t>(n) : 0);
+            std::string resp;
+            if (req.find("GET /v1/models") != std::string::npos) {
+                std::string body = R"({"error":{"message":"models endpoint disabled"}})";
+                resp = "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: " +
+                       std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            } else {
+                std::string sse = "data: {\"error\":{\"message\":\"invalid model\",\"code\":400}}\n\n";
+                resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " +
+                       std::to_string(sse.size()) + "\r\nConnection: close\r\n\r\n" + sse;
+            }
+            size_t off = 0;
+            while (off < resp.size()) {
+                ssize_t w = ::write(cfd, resp.data() + off, resp.size() - off);
+                if (w <= 0) break;
+                off += static_cast<size_t>(w);
+            }
+            ::close(cfd);
+        }
+    });
+
+    tenso::Config cfg;
+    cfg.llama_url = "http://127.0.0.1:" + std::to_string(port);
+    cfg.model = "missing-model";
+    std::vector<std::string> errors;
+    tenso::AgentCallbacks cbs;
+    cbs.on_error = [&](const std::string& e) { errors.push_back(e); };
+
+    tenso::Agent agent(cfg, cbs);
+    std::string models_err;
+    auto models = agent.available_models(&models_err);
+    assert(models.empty());
+    assert(models_err == "LLM HTTP 404: models endpoint disabled");
+
+    agent.run_user_turn("hello");
+    assert(errors.size() == 1);
+    assert(errors[0] == "LLM HTTP 400: invalid model");
+
+    stop_server.store(true);
+    srv_thread.join();
+    ::close(srv_fd);
+}
+
 int main() {
     test_tool_schema();
     test_summarize_preserves_prefix();
     test_tui_markers_and_truncation();
+    test_tui_expanded_python_code_formatting();
+    test_server_error_reflection();
     test_python_shell_isolated_venv_and_state();
     test_partial_json_extraction();
     test_tui_bracketed_paste();

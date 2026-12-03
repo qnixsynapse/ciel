@@ -984,6 +984,7 @@ DreamResult MemoryManager::trigger_dream(
     bool reasoning_active = false;
     bool content_started = false;
     double predicted_tps = 0.0;
+    std::string sse_error_msg;
 
     auto resp = http_.post_sse(
         llama_url_ + "/v1/chat/completions",
@@ -992,6 +993,17 @@ DreamResult MemoryManager::trigger_dream(
             if (data == "[DONE]") return;
             try {
                 auto chunk = json::parse(data);
+                if (chunk.is_object() && chunk.contains("error") && !chunk["error"].is_null()) {
+                    const auto& e = chunk["error"];
+                    if (e.is_object()) {
+                        sse_error_msg = e.value("message", e.dump());
+                    } else if (e.is_string()) {
+                        sse_error_msg = e.get<std::string>();
+                    } else {
+                        sse_error_msg = e.dump();
+                    }
+                    return;
+                }
                 if (chunk.contains("prompt_progress") && chunk["prompt_progress"].is_object()) {
                     const auto& pp = chunk["prompt_progress"];
                     int total = pp.value("total", 0);
@@ -1072,6 +1084,10 @@ DreamResult MemoryManager::trigger_dream(
         cancelled_res.status = "cancelled";
         cancelled_res.message = "Dream consolidation cancelled.";
         return cancelled_res;
+    }
+
+    if (!sse_error_msg.empty() && resp.error.empty()) {
+        resp.error = sse_error_msg;
     }
 
     if (!resp.ok()) {

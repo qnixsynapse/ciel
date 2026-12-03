@@ -443,7 +443,12 @@ int main(int argc, char** argv) {
                     return;
                 }
                 if (input.text == "/models") {
-                    auto models = agent.available_models();
+                    std::string models_err;
+                    auto models = agent.available_models(&models_err);
+                    if (!models_err.empty()) {
+                        tui.add_error("Failed to fetch models: " + models_err);
+                        return;
+                    }
                     std::string s = "Available models: ";
                     for (size_t i = 0; i < models.size(); ++i) {
                         if (i > 0) s += ", ";

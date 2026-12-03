@@ -114,6 +114,7 @@ std::vector<std::string> wrap_text(const std::string& text, int max_cols) {
             size_t start = i;
             int cols = 0;
             size_t last_space = std::string::npos;
+            bool seen_non_space = false;
             while (i < raw_line.size()) {
                 size_t next = utf8_next(raw_line, i);
                 if (cols + 1 > max_cols) {
@@ -123,7 +124,11 @@ std::vector<std::string> wrap_text(const std::string& text, int max_cols) {
                     break;
                 }
                 if (raw_line[i] == ' ') {
-                    last_space = i;
+                    if (seen_non_space) {
+                        last_space = i;
+                    }
+                } else {
+                    seen_non_space = true;
                 }
                 ++cols;
                 i = next;
@@ -421,6 +426,28 @@ std::vector<VisualLine> Tui::layout_block(const DisplayBlock& b, int width) {
             break;
         }
         case BlockKind::ToolAction: {
+            auto normalize_multiline = [](const std::string& raw) {
+                std::string out;
+                out.reserve(raw.size());
+                for (size_t i = 0; i < raw.size(); ++i) {
+                    char c = raw[i];
+                    if (c == '\r') {
+                        if (i + 1 < raw.size() && raw[i + 1] == '\n') {
+                            ++i;
+                        }
+                        out.push_back('\n');
+                    } else if (c == '\t') {
+                        out.append("    ");
+                    } else {
+                        out.push_back(c);
+                    }
+                }
+                while (!out.empty() && out.back() == '\n') {
+                    out.pop_back();
+                }
+                return out;
+            };
+
             std::string desc = b.task_description.empty() ? "Tool call" : b.task_description;
             int tool_body_width = std::max(10, width - 5);
             if (!b.expanded) {
@@ -436,23 +463,39 @@ std::vector<VisualLine> Tui::layout_block(const DisplayBlock& b, int width) {
                 break;
             }
 
-            lines.push_back(VisualLine{"  ● ", truncate_command(desc, tool_body_width), true, false});
-            int cmd_budget = std::max(16, width - 7);
-            std::string tcmd = truncate_command(b.command, cmd_budget);
-            bool has_cmd = !tcmd.empty();
+            auto desc_wrapped = wrap_text(desc, tool_body_width);
+            for (size_t i = 0; i < desc_wrapped.size(); ++i) {
+                lines.push_back(VisualLine{
+                    i == 0 ? "  ● " : "    ",
+                    desc_wrapped[i],
+                    i == 0,
+                    false
+                });
+            }
+
+            std::string norm_cmd = normalize_multiline(b.command);
+            bool has_cmd = !norm_cmd.empty();
             if (has_cmd) {
-                lines.push_back(VisualLine{"    └ ", tcmd, false, false});
+                int cmd_width = std::max(10, width - 6);
+                auto cmd_lines = wrap_text(norm_cmd, cmd_width);
+                for (size_t i = 0; i < cmd_lines.size(); ++i) {
+                    VisualLine vl;
+                    vl.prefix = (i == 0) ? "    └ " : "      ";
+                    vl.text = std::move(cmd_lines[i]);
+                    vl.is_header = false;
+                    vl.is_last_tool_line = false;
+                    vl.is_command_line = true;
+                    lines.push_back(std::move(vl));
+                }
             }
 
             const char* out_last_prefix = has_cmd ? "      └ " : "    └ ";
             const char* out_mid_prefix = has_cmd ? "      │ " : "    │ ";
-            int out_indent = has_cmd ? 7 : 5;
+            int out_indent = has_cmd ? 8 : 6;
             if (!b.output.empty()) {
                 int out_width = std::max(10, width - out_indent);
-                auto wrapped = wrap_text(b.output, out_width);
-                if (!b.output.empty() && b.output.back() == '\n' && wrapped.size() > 1 && wrapped.back().empty()) {
-                    wrapped.pop_back();
-                }
+                std::string norm_out = normalize_multiline(b.output);
+                auto wrapped = wrap_text(norm_out, out_width);
                 for (size_t i = 0; i < wrapped.size(); ++i) {
                     bool is_last = (i + 1 == wrapped.size()) && !b.tool_running;
                     lines.push_back(VisualLine{
@@ -475,7 +518,8 @@ std::vector<VisualLine> Tui::layout_block(const DisplayBlock& b, int width) {
             break;
         }
         case BlockKind::Error: {
-            auto wrapped = wrap_text(b.text, body_width);
+            int err_width = std::max(10, width - 9);
+            auto wrapped = wrap_text(b.text, err_width);
             for (size_t i = 0; i < wrapped.size(); ++i) {
                 lines.push_back(VisualLine{i == 0 ? "└ [err] " : "        ", wrapped[i], i == 0, false});
             }
@@ -833,6 +877,8 @@ void Tui::render_visible() {
                             const char* strike = b.tool_ok ? "" : "\x1b[9m";
                             frame << dot_color << vl.prefix << "\x1b[38;5;246m" << strike << vl.text << "\x1b[0m";
                         }
+                    } else if (vl.is_command_line) {
+                        frame << "\x1b[90m" << vl.prefix << "\x1b[38;5;222m" << vl.text << "\x1b[0m";
                     } else {
                         frame << "\x1b[90m" << vl.prefix << "\x1b[0m" << vl.text;
                     }
