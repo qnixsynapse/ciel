@@ -535,7 +535,6 @@ std::vector<SearchMatch> MemoryStore::search(const std::string& query) {
         }
     };
 
-    scan_text("memory.md", read_memory());
     for (const auto& t : list_topics()) {
         std::string text;
         if (read_file_text(t.path, text)) {

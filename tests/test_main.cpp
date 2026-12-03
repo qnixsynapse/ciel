@@ -762,10 +762,11 @@ void test_inhouse_memory_store() {
         assert(topics.size() == 1);
         assert(topics[0].name == "server_config");
 
-        // Search across memory.md and topics/*.md
+        // Search across topics/*.md (memory.md is excluded because it is already in the system prompt)
         auto matches = store.search("Vulkan port");
         assert(!matches.empty());
         assert(matches[0].file == "topics/server_config.md");
+        assert(store.search("Core Agent Memory").empty());
 
         // Journal record + archive
         auto e1 = store.record_journal("User prefers dark mode", "preference", "high");
