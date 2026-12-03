@@ -56,6 +56,9 @@ public:
     // Runs a user turn (blocking; intended to be called from worker thread).
     void run_user_turn(const std::string& user_input, const std::vector<std::string>& images = {});
 
+    // Runs a proactive harness/system event turn (blocking; intended to be called from worker thread).
+    void run_system_event(const std::string& event_text);
+
     // Checks if context usage > threshold and compacts using prefix-preserving summarize request.
     // Returns true if compaction occurred.
     bool compact_if_needed(
@@ -76,6 +79,12 @@ public:
     std::string drain_steering_combined();
     std::string drain_steering_combined(std::vector<std::string>& out_images);
     void clear_steering();
+
+    void enqueue_system_event(const std::string& event_text);
+    bool has_pending_system_events() const;
+    std::string drain_system_events_combined();
+    void clear_system_events();
+    bool system_events_supported() const { return system_events_supported_.load(); }
 
     std::string active_model() const;
     void set_model(const std::string& model);
@@ -105,12 +114,21 @@ public:
         const std::string& text,
         const std::vector<std::string>& images = {}
     );
+    static nlohmann::json build_system_event_message(
+        const std::string& text,
+        bool use_system_role = true,
+        const std::string& timestamp = ""
+    );
     static nlohmann::json build_tool_message(
         const std::string& tool_call_id,
         const std::string& text_output,
         const std::vector<std::string>& images = {}
     );
-    static std::vector<nlohmann::json> build_summarize_messages(const std::vector<nlohmann::json>& prefix_history);
+    static std::vector<nlohmann::json> build_summarize_messages(
+        const std::vector<nlohmann::json>& prefix_history,
+        bool use_system_role = true
+    );
+    static bool downgrade_non_initial_system_messages(std::vector<nlohmann::json>& msgs);
     static std::string extract_partial_json_string(const std::string& partial_json, const std::string& key);
     static int estimate_tokens(const std::vector<nlohmann::json>& msgs);
     static int retry_delay_seconds(int retry_attempt, int base_sec = 3);
@@ -127,6 +145,7 @@ public:
 private:
     void detect_model_and_context();
     void refresh_system_prompt();
+    void run_turn_with_message(nlohmann::json initial_message);
     bool sleep_with_cancel(int seconds) const;
     bool run_compaction(const std::string& reason, bool keep_tail, bool clear_cancel_flag);
 
@@ -151,12 +170,15 @@ private:
     std::string conversation_start_time_;
     std::atomic<bool> cancel_requested_{false};
     std::atomic<bool> is_busy_{false};
+    std::atomic<bool> system_events_supported_{true};
     struct SteeringItem {
         std::string text;
         std::vector<std::string> images;
     };
     mutable std::mutex steering_mutex_;
     std::vector<SteeringItem> steering_queue_;
+    mutable std::mutex system_event_mutex_;
+    std::vector<std::string> system_event_queue_;
 };
 
 } // namespace tenso

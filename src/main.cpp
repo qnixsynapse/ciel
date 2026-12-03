@@ -19,6 +19,7 @@ void print_usage(const char* prog) {
     std::cout << "Usage: " << prog << " [options]\n"
               << "Options:\n"
               << "  -p, --prompt <text>        Run non-interactively with the given prompt\n"
+              << "  --event <text>             Run non-interactively with a role=system event\n"
               << "  --non-interactive          Read prompt from stdin and run non-interactively\n"
               << "  --llama-url <url>          llama-server base URL (default: http://127.0.0.1:8912)\n"
               << "  --memory-dir <path>        Memory directory (default: ~/.local/share/tensoharness/memories)\n"
@@ -29,10 +30,11 @@ void print_usage(const char* prog) {
               << "  --venv-dir <path>          Python venv directory (default: ~/.local/share/tensoharness/venv)\n"
               << "  --ctx-size <tokens>        Override context size (default: auto-detect)\n"
               << "  --idle-compact-sec <sec>   Idle seconds before >50% compaction (default: 120)\n"
+              << "  --idle-event-sec <sec>     Idle seconds before proactive system event (default: 0 = off)\n"
               << "  -h, --help                 Show this help\n";
 }
 
-int run_non_interactive(const tenso::Config& cfg, const std::string& prompt) {
+int run_non_interactive(const tenso::Config& cfg, const std::string& prompt, bool is_system_event = false) {
     std::atomic<bool> had_error{false};
     std::mutex io_mutex;
     std::vector<std::string> last_desc;
@@ -72,7 +74,11 @@ int run_non_interactive(const tenso::Config& cfg, const std::string& prompt) {
 
     tenso::Agent agent(cfg, cbs);
     agent.initialize();
-    agent.run_user_turn(prompt);
+    if (is_system_event) {
+        agent.run_system_event(prompt);
+    } else {
+        agent.run_user_turn(prompt);
+    }
     return had_error.load() ? 1 : 0;
 }
 
@@ -82,6 +88,7 @@ int main(int argc, char** argv) {
     tenso::Config cfg;
     tenso::load_settings(cfg);
     std::string cli_prompt;
+    bool cli_is_system_event = false;
     bool non_interactive = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -91,6 +98,11 @@ int main(int argc, char** argv) {
             return 0;
         } else if ((arg == "-p" || arg == "--prompt") && i + 1 < argc) {
             cli_prompt = argv[++i];
+            cli_is_system_event = false;
+            non_interactive = true;
+        } else if (arg == "--event" && i + 1 < argc) {
+            cli_prompt = argv[++i];
+            cli_is_system_event = true;
             non_interactive = true;
         } else if (arg == "--non-interactive") {
             non_interactive = true;
@@ -122,6 +134,8 @@ int main(int argc, char** argv) {
             cfg.context_length = std::stoi(argv[++i]);
         } else if (arg == "--idle-compact-sec" && i + 1 < argc) {
             cfg.idle_compact_sec = std::stoi(argv[++i]);
+        } else if (arg == "--idle-event-sec" && i + 1 < argc) {
+            cfg.idle_event_sec = std::stoi(argv[++i]);
         } else {
             std::cerr << "Unknown argument: " << arg << "\n";
             print_usage(argv[0]);
@@ -146,7 +160,7 @@ int main(int argc, char** argv) {
             std::cerr << "No prompt provided for non-interactive mode.\n";
             return 1;
         }
-        return run_non_interactive(cfg, cli_prompt);
+        return run_non_interactive(cfg, cli_prompt, cli_is_system_event);
     }
 
     tenso::Tui tui;
@@ -158,6 +172,7 @@ int main(int argc, char** argv) {
     std::atomic<bool> busy{false};
     std::atomic<bool> running_user_turn{false};
     std::atomic<bool> compacted_this_idle{false};
+    std::atomic<bool> idle_event_sent_this_idle{false};
     std::atomic<bool> auto_dream_queued{false};
     auto last_dream_check = std::chrono::steady_clock::now();
 
@@ -273,7 +288,7 @@ int main(int argc, char** argv) {
     agent_ptr = &agent;
 
     struct Task {
-        enum Type { UserPrompt, Compact, Dream };
+        enum Type { UserPrompt, SystemEvent, Compact, Dream };
         Type type;
         std::string payload;
         std::vector<std::string> images;
@@ -324,20 +339,36 @@ int main(int argc, char** argv) {
             busy.store(true);
             if (t.type == Task::UserPrompt) {
                 compacted_this_idle.store(false);
+                idle_event_sent_this_idle.store(false);
             }
             update_header(
                 t.type == Task::Compact ? "Compacting" :
-                (t.type == Task::Dream ? "Dreaming" : "Working")
+                (t.type == Task::Dream ? "Dreaming" :
+                (t.type == Task::SystemEvent ? "Event" : "Working"))
             );
 
-            if (t.type == Task::UserPrompt) {
+            if (t.type == Task::UserPrompt || t.type == Task::SystemEvent) {
                 running_user_turn.store(true);
-                agent.run_user_turn(t.payload, t.images);
-                while (!agent.is_cancelled() && agent.has_pending_steering()) {
-                    std::vector<std::string> leftover_images;
-                    std::string leftover = agent.drain_steering_combined(leftover_images);
-                    if (leftover.empty() && leftover_images.empty()) break;
-                    agent.run_user_turn(leftover, leftover_images);
+                if (t.type == Task::UserPrompt) {
+                    agent.run_user_turn(t.payload, t.images);
+                } else {
+                    agent.run_system_event(t.payload);
+                }
+                while (!agent.is_cancelled() && (agent.has_pending_steering() || agent.has_pending_system_events())) {
+                    if (agent.has_pending_steering()) {
+                        std::vector<std::string> leftover_images;
+                        std::string leftover = agent.drain_steering_combined(leftover_images);
+                        if (!leftover.empty() || !leftover_images.empty()) {
+                            agent.run_user_turn(leftover, leftover_images);
+                            continue;
+                        }
+                    }
+                    if (agent.has_pending_system_events()) {
+                        std::string sys_ev = agent.drain_system_events_combined();
+                        if (!sys_ev.empty()) {
+                            agent.run_system_event(sys_ev);
+                        }
+                    }
                 }
                 running_user_turn.store(false);
             } else if (t.type == Task::Compact) {
@@ -463,6 +494,23 @@ int main(int argc, char** argv) {
                     if (!busy.load()) enqueue(Task::Dream);
                     return;
                 }
+                if (input.text.rfind("/event ", 0) == 0) {
+                    std::string ev = input.text.substr(7);
+                    if (!ev.empty()) {
+                        if (busy.load() && running_user_turn.load()) {
+                            agent.enqueue_system_event(ev);
+                            tui.add_notice("System event queued (will be injected with next tool result).");
+                        } else if (!busy.load()) {
+                            busy.store(true);
+                            running_user_turn.store(true);
+                            enqueue(Task::SystemEvent, ev);
+                        } else {
+                            enqueue(Task::SystemEvent, ev);
+                            tui.add_notice("System event queued after current background task.");
+                        }
+                    }
+                    return;
+                }
                 if (input.text == "/clear") {
                     if (!busy.load()) {
                         agent.reset_conversation();
@@ -487,6 +535,7 @@ int main(int argc, char** argv) {
             busy.store(true);
             running_user_turn.store(true);
             compacted_this_idle.store(false);
+            idle_event_sent_this_idle.store(false);
             tui.add_user_message(input.display);
             enqueue(Task::UserPrompt, input.text, input.images);
         },
@@ -505,12 +554,24 @@ int main(int argc, char** argv) {
                     return;
                 }
             }
-            if (compacted_this_idle.load()) return;
-            if (idle_seconds >= cfg.idle_compact_sec) {
+            if (!compacted_this_idle.load() && idle_seconds >= cfg.idle_compact_sec) {
                 auto cs = agent.context_stats();
                 if (cs.usage_ratio() > cfg.compact_threshold) {
                     compacted_this_idle.store(true);
                     enqueue(Task::Compact, "auto");
+                    return;
+                }
+            }
+            if (cfg.idle_event_sec > 0 && !idle_event_sent_this_idle.load() &&
+                idle_seconds >= cfg.idle_event_sec) {
+                auto cs = agent.context_stats();
+                if (cs.usage_ratio() <= cfg.compact_threshold) {
+                    idle_event_sent_this_idle.store(true);
+                    enqueue(
+                        Task::SystemEvent,
+                        "Idle check-in (" + std::to_string(idle_seconds) +
+                        "s idle): review any pending work, background state, or memory updates. Reply `[NO_OP]` if nothing needs attention."
+                    );
                 }
             }
         }

@@ -1148,42 +1148,22 @@ std::string MemoryManager::execute_tool(
 
     if (name == "memory_read") {
         std::string query = arguments.contains("query") && arguments["query"].is_string()
-            ? arguments["query"].get<std::string>() : "";
-        std::string topic = arguments.contains("topic") && arguments["topic"].is_string()
-            ? arguments["topic"].get<std::string>() : "";
-
-        if (!trim_copy(query).empty()) {
-            auto results = store_.search(query);
-            set_ok(true);
-            if (results.empty()) {
-                return "No memories found matching query '" + query + "'.";
-            }
-            std::ostringstream oss;
-            oss << "Found " << results.size() << " matches for '" << query << "':\n";
-            for (const auto& r : results) {
-                oss << "- [" << r.file << ":L" << r.line << "] " << r.text << "\n";
-            }
-            return oss.str();
-        }
-
-        if (!trim_copy(topic).empty() && topic != "memory.md" && topic != "memory") {
-            std::string content;
-            if (store_.read_topic(topic, content)) {
-                set_ok(true);
-                return content;
-            }
+            ? trim_copy(arguments["query"].get<std::string>()) : "";
+        if (query.empty()) {
             set_ok(false);
-            auto topics = list_topics();
-            std::string avail;
-            for (size_t i = 0; i < topics.size(); ++i) {
-                if (i > 0) avail += ", ";
-                avail += topics[i];
-            }
-            return "Topic '" + topic + "' not found. Available topics: " + (avail.empty() ? "None" : avail);
+            return "Error: 'query' parameter is required for memory_read.";
         }
-
+        auto results = store_.search(query);
         set_ok(true);
-        return store_.read_memory();
+        if (results.empty()) {
+            return "No memories found matching query '" + query + "'.";
+        }
+        std::ostringstream oss;
+        oss << "Found " << results.size() << " matches for '" << query << "':\n";
+        for (const auto& r : results) {
+            oss << "- [" << r.file << ":L" << r.line << "] " << r.text << "\n";
+        }
+        return oss.str();
     }
 
     if (name == "memory_record") {

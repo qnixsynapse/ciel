@@ -54,7 +54,53 @@ void test_summarize_preserves_prefix() {
     for (size_t i = 0; i < prefix.size(); ++i) {
         assert(out[i] == prefix[i]);
     }
-    assert(out.back()["role"] == "user");
+    assert(out.back()["role"] == "system");
+
+    auto fallback_out = tenso::Agent::build_summarize_messages(prefix, /*use_system_role=*/false);
+    assert(fallback_out.size() == prefix.size() + 1);
+    assert(fallback_out.back()["role"] == "user");
+    assert(fallback_out.back()["content"].get<std::string>().rfind("[SYSTEM EVENT]\n", 0) == 0);
+}
+
+void test_system_events_fallback_and_compaction_tail() {
+    auto sys_ev = tenso::Agent::build_system_event_message("timer fired", true, "2026-12-03 20:18:00");
+    assert(sys_ev["role"] == "system");
+    assert(sys_ev["content"] == "[Event @ 2026-12-03 20:18:00]\ntimer fired");
+
+    auto fb_ev = tenso::Agent::build_system_event_message("timer fired", false, "2026-12-03 20:18:00");
+    assert(fb_ev["role"] == "user");
+    assert(fb_ev["content"] == "[SYSTEM EVENT]\n[Event @ 2026-12-03 20:18:00]\ntimer fired");
+
+    std::vector<nlohmann::json> msgs = {
+        {{"role", "system"}, {"content", "base sys"}},
+        {{"role", "user"}, {"content", "hi"}},
+        {{"role", "assistant"}, {"content", "hello"}},
+        {{"role", "system"}, {"content", "idle check-in"}}
+    };
+    assert(tenso::Agent::compaction_tail_start(msgs) == 3);
+
+    // Downgrade preserves msgs[0] and converts only index > 0 system messages
+    assert(tenso::Agent::downgrade_non_initial_system_messages(msgs));
+    assert(msgs[0]["role"] == "system");
+    assert(msgs[0]["content"] == "base sys");
+    assert(msgs[3]["role"] == "user");
+    assert(msgs[3]["content"] == "[SYSTEM EVENT]\nidle check-in");
+    // Idempotent when called again
+    assert(!tenso::Agent::downgrade_non_initial_system_messages(msgs));
+
+    tenso::Agent agent(tenso::Config{}, tenso::AgentCallbacks{});
+    assert(!agent.has_pending_system_events());
+    agent.enqueue_system_event("event A");
+    agent.enqueue_system_event("event B");
+    assert(agent.has_pending_system_events());
+    std::string combined = agent.drain_system_events_combined();
+    assert(combined.find("[Event @ ") == 0);
+    assert(combined.find("]\nevent A\n\n[Event @ ") != std::string::npos);
+    assert(combined.rfind("]\nevent B") != std::string::npos);
+    assert(!agent.has_pending_system_events());
+    agent.enqueue_system_event("event C");
+    agent.clear_system_events();
+    assert(!agent.has_pending_system_events());
 }
 
 void test_tui_markers_and_truncation() {
@@ -826,14 +872,11 @@ void test_dream_scheduler_and_catchup() {
         );
         assert(ok && upd.find("topics/build_system.md") != std::string::npos);
 
-        std::string rd_topic = mgr.execute_tool("memory_read", {{"topic", "build_system"}}, &ok);
-        assert(ok && rd_topic.find("cmake --build build") != std::string::npos);
-
         std::string rd_query = mgr.execute_tool("memory_read", {{"query", "cmake"}}, &ok);
         assert(ok && rd_query.find("topics/build_system.md") != std::string::npos);
 
-        std::string rd_mem = mgr.execute_tool("memory_read", nlohmann::json::object(), &ok);
-        assert(ok && rd_mem.find("topics/build_system.md") != std::string::npos);
+        std::string rd_empty = mgr.execute_tool("memory_read", nlohmann::json::object(), &ok);
+        assert(!ok && rd_empty.find("query") != std::string::npos);
     }
     fs::remove_all(tmp_dir);
 }
@@ -1025,6 +1068,7 @@ int main() {
     test_inhouse_memory_store();
     test_dream_scheduler_and_catchup();
     test_streaming_dream_consolidation_and_cancel();
+    test_system_events_fallback_and_compaction_tail();
     std::cout << "All tensoharness tests passed!\n";
     return 0;
 }
