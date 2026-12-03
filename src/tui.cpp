@@ -59,6 +59,40 @@ size_t utf8_next(const std::string& s, size_t pos) {
     return pos;
 }
 
+
+// Flattens whitespace and keeps the MOST RECENT max_cols of text (tail),
+// prefixed with an ellipsis when truncated.
+std::string tail_truncate(const std::string& cmd, int max_cols) {
+    if (max_cols < 8) max_cols = 8;
+    std::string flat;
+    flat.reserve(cmd.size());
+    bool prev_space = false;
+    for (unsigned char c : cmd) {
+        if (c == '\n' || c == '\r' || c == '\t') {
+            if (!prev_space && !flat.empty()) {
+                flat.push_back(' ');
+                prev_space = true;
+            }
+        } else {
+            flat.push_back(static_cast<char>(c));
+            prev_space = (c == ' ');
+        }
+    }
+    while (!flat.empty() && flat.back() == ' ') flat.pop_back();
+    if (utf8_cols(flat) <= max_cols) return flat;
+    size_t byte_pos = flat.size();
+    int count = 0;
+    while (byte_pos > 0 && count < max_cols - 3) {
+        byte_pos = utf8_prev(flat, byte_pos);
+        ++count;
+    }
+    // Avoid starting mid-word when possible
+    size_t sp = flat.find(' ', byte_pos);
+    if (sp != std::string::npos && sp - byte_pos < 16) byte_pos = sp + 1;
+    if (byte_pos >= flat.size()) byte_pos = 0;
+    return "\xE2\x80\xA6 " + flat.substr(byte_pos);
+}
+
 std::vector<std::string> wrap_text(const std::string& text, int max_cols) {
     std::vector<std::string> out;
     if (max_cols < 4) max_cols = 4;
@@ -666,7 +700,7 @@ void Tui::render_visible() {
     // Row rows_: Input field
     std::vector<std::string> reasoning_lines;
     if (!transient_reasoning_.empty()) {
-        std::string flat = truncate_command(transient_reasoning_, std::max(20, (cols_ - 6) * 2));
+        std::string flat = tail_truncate(transient_reasoning_, std::max(20, (cols_ - 6) * 2));
         auto wrapped = wrap_text(flat, std::max(10, cols_ - 4));
         if (wrapped.size() > 2) {
             reasoning_lines.assign(wrapped.end() - 2, wrapped.end());
