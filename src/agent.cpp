@@ -9,6 +9,7 @@
 #include <thread>
 #include <unistd.h>
 #include <pwd.h>
+#include <filesystem>
 #include <sys/utsname.h>
 #include <cstring>
 
@@ -99,11 +100,11 @@ static std::string system_environment_info(const std::string& conversation_start
         }
         env << "\n";
     }
-    char cwd[4096];
-    if (getcwd(cwd, sizeof(cwd))) env << "Working directory: " << cwd << "\n";
-    const char* shell_env = getenv("SHELL");
-    if (shell_env && *shell_env) env << "Shell: " << shell_env << "\n";
-    if (!conversation_start_time.empty()) env << "Conversation started: " << conversation_start_time << "\n";
+    std::error_code ec;
+    auto cwd = std::filesystem::current_path(ec);
+    if (!ec)
+      env << "You are currently in " << cwd << " directory.\n";
+    if (!conversation_start_time.empty()) env << "This session started at " << conversation_start_time << ".\n";
     return env.str();
 }
 
