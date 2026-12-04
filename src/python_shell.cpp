@@ -302,17 +302,28 @@ bool PythonShell::start_worker(std::string& err) {
     }
 
     if (pid == 0) {
-        dup2(in_pipe[0], STDIN_FILENO);
-        dup2(out_pipe[1], STDOUT_FILENO);
-        dup2(out_pipe[1], STDERR_FILENO);
-        dup2(ctrl_pipe[1], 3);
+        // Move source fds above 3 so dup2 onto 0..3 never clobbers another source fd,
+        // and only close fds > 3 afterwards so fd 3 (ctrl_fd) stays open.
+        auto move_above_3 = [](int fd) {
+            if (fd > 3) return fd;
+            int nfd = fcntl(fd, F_DUPFD, 4);
+            return nfd >= 0 ? nfd : fd;
+        };
+        int in_r = move_above_3(in_pipe[0]);
+        int out_w = move_above_3(out_pipe[1]);
+        int ctrl_w = move_above_3(ctrl_pipe[1]);
 
-        close(in_pipe[0]);
-        close(in_pipe[1]);
-        close(out_pipe[0]);
-        close(out_pipe[1]);
-        close(ctrl_pipe[0]);
-        close(ctrl_pipe[1]);
+        dup2(in_r, STDIN_FILENO);
+        dup2(out_w, STDOUT_FILENO);
+        dup2(out_w, STDERR_FILENO);
+        dup2(ctrl_w, 3);
+
+        if (in_r != in_pipe[0]) close(in_r);
+        if (out_w != out_pipe[1]) close(out_w);
+        if (ctrl_w != ctrl_pipe[1]) close(ctrl_w);
+        for (int fd : {in_pipe[0], in_pipe[1], out_pipe[0], out_pipe[1], ctrl_pipe[0], ctrl_pipe[1]}) {
+            if (fd > 3) close(fd);
+        }
 
         std::string bin_dir = (fs::path(venv_dir_) / "bin").string();
         setenv("VIRTUAL_ENV", venv_dir_.c_str(), 1);

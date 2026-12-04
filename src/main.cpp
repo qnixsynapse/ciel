@@ -88,7 +88,7 @@ int run_dream_cli(const ciel::Config& cfg) {
     std::vector<std::string> last_desc;
 
     ciel::MemoryManager memory(
-        cfg.memory_dir,
+        cfg.memory_dir.empty() ? ciel::default_memory_dir() : cfg.memory_dir,
         cfg.llama_url,
         cfg.dream_times,
         cfg.auto_dream_enabled
