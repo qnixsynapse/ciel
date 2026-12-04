@@ -35,6 +35,15 @@ struct TopicInfo {
     std::string updated_at;
 };
 
+struct ThreadInfo {
+    std::string id;
+    std::string filename;
+    std::string path;
+    std::string created_at;
+    std::string updated_at;
+    size_t message_count = 0;
+};
+
 struct SearchMatch {
     std::string file;
     int line = 0;
@@ -73,6 +82,8 @@ public:
     bool is_initialized() const { return initialized_; }
 
     static std::string sanitize_slug(const std::string& name);
+    static std::string utc_iso_now(std::time_t t = 0);
+    static std::string generate_thread_id();
 
     std::string read_memory();
     bool write_memory(const std::string& content);
@@ -102,6 +113,15 @@ public:
 
     std::vector<SearchMatch> search(const std::string& query);
 
+    std::string save_thread(
+        const std::string& thread_id,
+        const std::string& created_at,
+        const std::vector<nlohmann::json>& messages,
+        const std::string& model = ""
+    );
+    bool load_thread(const std::string& thread_id_or_filename, nlohmann::json& out_thread);
+    std::vector<ThreadInfo> list_threads();
+
     // Dream schedule state persistence (memories/dream_state.json)
     std::time_t load_last_triggered_slot();
     void save_last_triggered_slot(std::time_t slot_epoch, std::time_t dream_epoch);
@@ -116,6 +136,7 @@ private:
     std::string journal_dir_;
     std::string archive_dir_;
     std::string dreams_dir_;
+    std::string threads_dir_;
     std::string memory_file_;
     std::string active_journal_file_;
     std::string dream_state_file_;

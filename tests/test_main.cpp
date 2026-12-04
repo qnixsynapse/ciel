@@ -1604,6 +1604,343 @@ void test_tui_reasoning_layout_and_header_status() {
     }
 }
 
+void test_persistent_threads_storage_and_search() {
+    namespace fs = std::filesystem;
+    fs::path tmp_dir = fs::temp_directory_path() / (
+        "ciel_test_threads_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+    );
+    fs::remove_all(tmp_dir);
+
+    {
+        ciel::MemoryStore store(tmp_dir.string());
+        assert(store.is_initialized());
+        assert(fs::is_directory(tmp_dir / "threads"));
+
+        // Empty message list should not create a thread file
+        std::string empty_path = store.save_thread("empty_test", "", {}, "test-model");
+        assert(empty_path.empty());
+        assert(store.list_threads().empty());
+
+        std::string tid1 = ciel::MemoryStore::generate_thread_id();
+        std::string created1 = ciel::MemoryStore::utc_iso_now();
+        std::vector<nlohmann::json> msgs1 = {
+            {{"role", "system"}, {"content", "# System Instructions\nCore Agent Memory"}},
+            {{"role", "user"}, {"content", "Let's configure Redis sentinel on port 26379."}},
+            {{"role", "assistant"}, {"content", "Configured Redis sentinel on port 26379."}, {"tool_calls", nlohmann::json::array({{
+                {"id", "call_1"},
+                {"type", "function"},
+                {"function", {{"name", "python_shell"}, {"arguments", R"JSON({"code":"print('ok')"})JSON"}}}
+            }})}}
+        };
+        std::string path1 = store.save_thread(tid1, created1, msgs1, "qwen-test");
+        assert(!path1.empty() && fs::exists(path1));
+
+        auto threads = store.list_threads();
+        assert(threads.size() == 1);
+        assert(threads[0].id == tid1);
+        assert(threads[0].created_at == created1);
+        assert(!threads[0].updated_at.empty());
+        assert(threads[0].message_count == 3);
+
+        nlohmann::json loaded;
+        assert(store.load_thread(tid1, loaded));
+        assert(loaded["id"] == tid1);
+        assert(loaded["model"] == "qwen-test");
+        assert(loaded["messages"].size() == 3);
+
+        // Search via MemoryStore::search and MemoryManager::execute_tool("memory_read")
+        auto matches = store.search("Redis 26379");
+        assert(!matches.empty());
+        assert(matches[0].file == "threads/" + threads[0].filename);
+        assert(matches[0].text.find(created1) != std::string::npos);
+        assert(matches[0].text.find("26379") != std::string::npos);
+
+        // Initial system prompt inside thread should be excluded from search
+        assert(store.search("Core Agent Memory").empty());
+
+        ciel::MemoryManager mgr(tmp_dir.string(), "http://127.0.0.1:1", {"03:00"}, false);
+        bool ok = false;
+        std::string tool_res = mgr.execute_tool("memory_read", {{"query", "Redis sentinel"}}, &ok);
+        assert(ok);
+        assert(tool_res.find("threads/" + threads[0].filename) != std::string::npos);
+        assert(tool_res.find("26379") != std::string::npos);
+    }
+
+    fs::remove_all(tmp_dir);
+}
+
+void test_agent_persistent_thread_lifecycle() {
+    namespace fs = std::filesystem;
+    fs::path tmp_dir = fs::temp_directory_path() / (
+        "ciel_test_agent_threads_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+    );
+    fs::remove_all(tmp_dir);
+
+    int srv_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(srv_fd >= 0);
+    int opt = 1;
+    ::setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    int bind_rc = ::bind(srv_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    (void)bind_rc;
+    assert(bind_rc == 0);
+    socklen_t alen = sizeof(addr);
+    int gsn_rc = ::getsockname(srv_fd, reinterpret_cast<sockaddr*>(&addr), &alen);
+    (void)gsn_rc;
+    assert(gsn_rc == 0);
+    int port = ntohs(addr.sin_port);
+    int listen_rc = ::listen(srv_fd, 8);
+    (void)listen_rc;
+    assert(listen_rc == 0);
+
+    std::atomic<bool> stop_server{false};
+    std::atomic<int> turn_count{0};
+    std::thread srv_thread([&]() {
+        while (!stop_server.load()) {
+            pollfd pfd{srv_fd, POLLIN, 0};
+            if (::poll(&pfd, 1, 50) <= 0) continue;
+            int cli = ::accept(srv_fd, nullptr, nullptr);
+            if (cli < 0) continue;
+
+            std::string req;
+            char buf[4096];
+            while (true) {
+                pollfd rpfd{cli, POLLIN, 0};
+                if (::poll(&rpfd, 1, 200) <= 0) break;
+                ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                req.append(buf, static_cast<size_t>(n));
+                if (req.find("\r\n\r\n") != std::string::npos) break;
+            }
+
+            std::string body;
+            std::string ctype = "application/json";
+            if (req.find("GET /v1/models") != std::string::npos) {
+                body = R"({"data":[{"id":"mock-model","status":{"value":"loaded"}}]})";
+            } else {
+                ctype = "text/event-stream";
+                int tc = turn_count.fetch_add(1);
+                std::string reply = (tc == 0)
+                    ? "Noted, Postgres will run on port 5433."
+                    : "Starting a fresh session now.";
+                body = "data: {\"choices\":[{\"delta\":{\"content\":\"" + reply + "\"}}]}\n\n"
+                       "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+                       "data: [DONE]\n\n";
+            }
+            std::string resp =
+                "HTTP/1.1 200 OK\r\nContent-Type: " + ctype +
+                "\r\nContent-Length: " + std::to_string(body.size()) +
+                "\r\nConnection: close\r\n\r\n" + body;
+            size_t sent = 0;
+            while (sent < resp.size()) {
+                ssize_t w = ::send(cli, resp.data() + sent, resp.size() - sent, 0);
+                if (w <= 0) break;
+                sent += static_cast<size_t>(w);
+            }
+            ::close(cli);
+        }
+    });
+
+    {
+        ciel::Config cfg;
+        cfg.llama_url = "http://127.0.0.1:" + std::to_string(port);
+        cfg.memory_dir = tmp_dir.string();
+        cfg.auto_dream_enabled = false;
+        cfg.max_request_retries = 1;
+
+        ciel::Agent agent(cfg, ciel::AgentCallbacks{});
+        agent.initialize();
+
+        std::string first_tid = agent.current_thread_id();
+        assert(!first_tid.empty());
+        assert(agent.current_thread_path().empty());
+
+        agent.run_user_turn("Deploy Postgres on port 5433");
+        std::string first_path = agent.current_thread_path();
+        assert(!first_path.empty() && fs::exists(first_path));
+
+        // Reset starts a new thread while preserving the first on disk
+        agent.reset_conversation();
+        std::string second_tid = agent.current_thread_id();
+        assert(!second_tid.empty() && second_tid != first_tid);
+        assert(agent.current_thread_path().empty());
+        assert(fs::exists(first_path));
+
+        agent.run_user_turn("Hello new session");
+        std::string second_path = agent.current_thread_path();
+        assert(!second_path.empty() && fs::exists(second_path));
+        assert(second_path != first_path);
+
+        ciel::MemoryStore store(tmp_dir.string());
+        auto threads = store.list_threads();
+        assert(threads.size() == 2);
+
+        nlohmann::json loaded_first;
+        assert(store.load_thread(first_tid, loaded_first));
+        assert(loaded_first["messages"].size() == 2);
+        assert(loaded_first["messages"][0]["role"] == "user");
+        assert(loaded_first["messages"][1]["role"] == "assistant");
+        assert(loaded_first["messages"][0].contains("timestamp"));
+
+        auto search_hits = store.search("Postgres 5433");
+        assert(!search_hits.empty());
+        assert(search_hits[0].file == "threads/" + fs::path(first_path).filename().string());
+    }
+
+    stop_server.store(true);
+    srv_thread.join();
+    ::close(srv_fd);
+    fs::remove_all(tmp_dir);
+}
+
+void test_agent_resume_and_continue_session() {
+    namespace fs = std::filesystem;
+    fs::path tmp_dir = fs::temp_directory_path() / (
+        "ciel_test_resume_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+    );
+    fs::remove_all(tmp_dir);
+
+    int srv_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(srv_fd >= 0);
+    int opt = 1;
+    ::setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    int bind_rc = ::bind(srv_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    (void)bind_rc;
+    assert(bind_rc == 0);
+    socklen_t alen = sizeof(addr);
+    int gsn_rc = ::getsockname(srv_fd, reinterpret_cast<sockaddr*>(&addr), &alen);
+    (void)gsn_rc;
+    assert(gsn_rc == 0);
+    int port = ntohs(addr.sin_port);
+    int listen_rc = ::listen(srv_fd, 8);
+    (void)listen_rc;
+    assert(listen_rc == 0);
+
+    std::atomic<bool> stop_server{false};
+    std::string last_seen_user_history;
+    std::mutex req_mutex;
+    std::thread srv_thread([&]() {
+        while (!stop_server.load()) {
+            pollfd pfd{srv_fd, POLLIN, 0};
+            if (::poll(&pfd, 1, 50) <= 0) continue;
+            int cli = ::accept(srv_fd, nullptr, nullptr);
+            if (cli < 0) continue;
+
+            std::string req;
+            char buf[4096];
+            while (true) {
+                pollfd rpfd{cli, POLLIN, 0};
+                if (::poll(&rpfd, 1, 200) <= 0) break;
+                ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                req.append(buf, static_cast<size_t>(n));
+                size_t hdr_end = req.find("\r\n\r\n");
+                if (hdr_end != std::string::npos) {
+                    size_t cl_pos = req.find("Content-Length:");
+                    if (cl_pos == std::string::npos) break;
+                    size_t val_start = cl_pos + 15;
+                    size_t val_end = req.find("\r\n", val_start);
+                    size_t content_len = std::stoul(req.substr(val_start, val_end - val_start));
+                    if (req.size() >= hdr_end + 4 + content_len) break;
+                }
+            }
+
+            std::string body;
+            std::string ctype = "application/json";
+            if (req.find("GET /v1/models") != std::string::npos) {
+                body = R"({"data":[{"id":"mock-model","status":{"value":"loaded"}}]})";
+            } else {
+                {
+                    std::lock_guard<std::mutex> lock(req_mutex);
+                    last_seen_user_history = req;
+                }
+                ctype = "text/event-stream";
+                body = "data: {\"choices\":[{\"delta\":{\"content\":\"Resumed reply ok.\"}}]}\n\n"
+                       "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+                       "data: [DONE]\n\n";
+            }
+            std::string resp =
+                "HTTP/1.1 200 OK\r\nContent-Type: " + ctype +
+                "\r\nContent-Length: " + std::to_string(body.size()) +
+                "\r\nConnection: close\r\n\r\n" + body;
+            size_t sent = 0;
+            while (sent < resp.size()) {
+                ssize_t w = ::send(cli, resp.data() + sent, resp.size() - sent, 0);
+                if (w <= 0) break;
+                sent += static_cast<size_t>(w);
+            }
+            ::close(cli);
+        }
+    });
+
+    {
+        ciel::Config cfg;
+        cfg.llama_url = "http://127.0.0.1:" + std::to_string(port);
+        cfg.memory_dir = tmp_dir.string();
+        cfg.auto_dream_enabled = false;
+        cfg.max_request_retries = 1;
+
+        // 1. Simulate a CLI session run
+        std::string cli_tid;
+        {
+            ciel::Agent cli_agent(cfg, ciel::AgentCallbacks{});
+            cli_agent.initialize();
+            cli_agent.run_user_turn("CLI secret token alpha-991");
+            cli_tid = cli_agent.current_thread_id();
+            assert(!cli_tid.empty());
+            assert(!cli_agent.current_thread_path().empty());
+        }
+
+        // 2. Simulate a second TUI/Agent session continuing the CLI session via -c / --continue
+        {
+            ciel::Agent tui_agent(cfg, ciel::AgentCallbacks{});
+            tui_agent.initialize();
+            std::string err;
+            assert(tui_agent.continue_latest_thread(&err));
+            assert(tui_agent.current_thread_id() == cli_tid);
+            auto history = tui_agent.thread_messages();
+            assert(history.size() == 2);
+            assert(history[0]["role"] == "user");
+
+            tui_agent.run_user_turn("Continue from CLI");
+            {
+                std::lock_guard<std::mutex> lock(req_mutex);
+                assert(last_seen_user_history.find("CLI secret token alpha-991") != std::string::npos);
+                assert(last_seen_user_history.find("Continue from CLI") != std::string::npos);
+            }
+            assert(tui_agent.thread_messages().size() == 4);
+        }
+
+        // 3. Simulate resuming by partial suffix ID (e.g. --resume <hex>)
+        {
+            ciel::Agent resume_agent(cfg, ciel::AgentCallbacks{});
+            resume_agent.initialize();
+            std::string err;
+            size_t us = cli_tid.rfind('_');
+            std::string hex_suffix = (us != std::string::npos) ? cli_tid.substr(us + 1) : cli_tid;
+            assert(resume_agent.resume_thread(hex_suffix, &err));
+            assert(resume_agent.current_thread_id() == cli_tid);
+            assert(resume_agent.thread_messages().size() == 4);
+
+            std::string missing_err;
+            assert(!resume_agent.resume_thread("nonexistent_id_xyz", &missing_err));
+            assert(!missing_err.empty());
+        }
+    }
+
+    stop_server.store(true);
+    srv_thread.join();
+    ::close(srv_fd);
+    fs::remove_all(tmp_dir);
+}
+
 int main() {
     test_tool_schema();
     test_summarize_preserves_prefix();
@@ -1632,6 +1969,9 @@ int main() {
     test_dreamer_exclusive_tools_and_housekeeping();
     test_python_shell_file_diffs_and_tui_collapsed_layout();
     test_tui_reasoning_layout_and_header_status();
+    test_persistent_threads_storage_and_search();
+    test_agent_persistent_thread_lifecycle();
+    test_agent_resume_and_continue_session();
     std::cout << "All ciel tests passed!\n";
     return 0;
 }

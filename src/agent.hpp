@@ -97,6 +97,11 @@ public:
     bool should_auto_dream();
     std::string trigger_dream(bool force = true, DreamResult* out_result = nullptr);
     const std::string& venv_dir() const { return shell_.venv_dir(); }
+    std::string current_thread_id() const;
+    std::string current_thread_path() const;
+    std::vector<nlohmann::json> thread_messages() const;
+    bool resume_thread(const std::string& thread_id_or_filename, std::string* out_error = nullptr);
+    bool continue_latest_thread(std::string* out_error = nullptr);
 
     // Exposed for unit testing SSE delta parsing and prefix preservation
     static nlohmann::json build_tool_schema();
@@ -156,6 +161,9 @@ private:
     void run_turn_with_message(nlohmann::json initial_message);
     bool sleep_with_cancel(int seconds) const;
     bool run_compaction(const std::string& reason, bool keep_tail, bool clear_cancel_flag);
+    void reset_thread_state_locked();
+    void record_thread_message_locked(const nlohmann::json& msg);
+    void persist_thread();
 
     Config config_;
     AgentCallbacks callbacks_;
@@ -176,6 +184,10 @@ private:
     std::vector<std::string> memory_topics_;
     std::string base_system_prompt_;
     std::string conversation_start_time_;
+    std::string thread_id_;
+    std::string thread_created_at_;
+    std::string current_thread_path_;
+    std::vector<nlohmann::json> thread_messages_;
     std::atomic<bool> cancel_requested_{false};
     std::atomic<bool> is_busy_{false};
     std::atomic<bool> system_events_supported_{true};

@@ -21,6 +21,8 @@ void print_usage(const char* prog) {
               << "  -p, --prompt <text>        Run non-interactively with the given prompt\n"
               << "  --event <text>             Run non-interactively with a role=system event\n"
               << "  --non-interactive          Read prompt from stdin and run non-interactively\n"
+              << "  -c, --continue             Continue the most recent conversation session\n"
+              << "  --resume <id>              Resume a specific conversation session by ID\n"
               << "  --llama-url <url>          llama-server base URL (default: http://127.0.0.1:8912)\n"
               << "  --memory-dir <path>        Memory directory (default: ~/.local/share/ciel/memories)\n"
               << "  --dream                    Run memory consolidation (dreaming) non-interactively and exit\n"
@@ -35,7 +37,13 @@ void print_usage(const char* prog) {
               << "  -h, --help                 Show this help\n";
 }
 
-int run_non_interactive(const ciel::Config& cfg, const std::string& prompt, bool is_system_event = false) {
+int run_non_interactive(
+    const ciel::Config& cfg,
+    const std::string& prompt,
+    bool is_system_event = false,
+    const std::string& resume_id = "",
+    bool continue_latest = false
+) {
     std::atomic<bool> had_error{false};
     std::mutex io_mutex;
     std::vector<std::string> last_desc;
@@ -75,12 +83,99 @@ int run_non_interactive(const ciel::Config& cfg, const std::string& prompt, bool
 
     ciel::Agent agent(cfg, cbs);
     agent.initialize();
+    if (!resume_id.empty()) {
+        std::string err;
+        if (!agent.resume_thread(resume_id, &err)) {
+            std::cerr << "Failed to resume session '" << resume_id << "': " << err << "\n";
+            return 1;
+        }
+        std::cerr << "└ Resumed session: " << agent.current_thread_id() << "\n" << std::flush;
+    } else if (continue_latest) {
+        std::string err;
+        if (!agent.continue_latest_thread(&err)) {
+            std::cerr << "Failed to continue latest session: " << err << "\n";
+            return 1;
+        }
+        std::cerr << "└ Continued session: " << agent.current_thread_id() << "\n" << std::flush;
+    }
     if (is_system_event) {
         agent.run_system_event(prompt);
     } else {
         agent.run_user_turn(prompt);
     }
+    if (!agent.current_thread_path().empty()) {
+        std::cerr << "└ Session: " << agent.current_thread_id() << "\n" << std::flush;
+    }
     return had_error.load() ? 1 : 0;
+}
+
+std::string extract_msg_display_text(const nlohmann::json& m) {
+    if (!m.contains("content")) return "";
+    if (m["content"].is_string()) return m["content"].get<std::string>();
+    if (m["content"].is_array()) {
+        std::ostringstream oss;
+        for (const auto& part : m["content"]) {
+            if (part.is_object() && part.value("type", "") == "text" &&
+                part.contains("text") && part["text"].is_string()) {
+                if (oss.tellp() > 0) oss << "\n";
+                oss << part["text"].get<std::string>();
+            }
+        }
+        return oss.str();
+    }
+    return "";
+}
+
+void replay_thread_to_tui(ciel::Tui& tui, const std::vector<nlohmann::json>& msgs) {
+    std::vector<std::pair<std::string, size_t>> pending_tools;
+    for (const auto& m : msgs) {
+        if (!m.is_object()) continue;
+        std::string role = m.value("role", "");
+        std::string text = extract_msg_display_text(m);
+        if (role == "user") {
+            if (!text.empty()) {
+                tui.add_user_message(text);
+            }
+        } else if (role == "assistant") {
+            if (!text.empty()) {
+                size_t idx = tui.start_agent_prose();
+                tui.append_agent_prose(idx, text);
+            }
+            if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
+                for (const auto& tc : m["tool_calls"]) {
+                    if (!tc.is_object()) continue;
+                    std::string id = tc.value("id", "");
+                    std::string fn = "tool";
+                    std::string args;
+                    if (tc.contains("function") && tc["function"].is_object()) {
+                        fn = tc["function"].value("name", "tool");
+                        args = tc["function"].value("arguments", "");
+                    }
+                    size_t tidx = tui.start_tool_action(fn, args);
+                    pending_tools.emplace_back(id, tidx);
+                }
+            }
+        } else if (role == "tool") {
+            std::string call_id = m.value("tool_call_id", "");
+            for (auto it = pending_tools.begin(); it != pending_tools.end(); ++it) {
+                if (it->first == call_id) {
+                    if (!text.empty()) {
+                        tui.append_tool_output(it->second, text + (text.back() == '\n' ? "" : "\n"));
+                    }
+                    tui.finish_tool_action(it->second, true);
+                    pending_tools.erase(it);
+                    break;
+                }
+            }
+        } else if (role == "system") {
+            if (!text.empty()) {
+                tui.add_notice(text);
+            }
+        }
+    }
+    for (const auto& pt : pending_tools) {
+        tui.finish_tool_action(pt.second, true);
+    }
 }
 
 int run_dream_cli(const ciel::Config& cfg) {
@@ -138,6 +233,8 @@ int main(int argc, char** argv) {
     bool cli_is_system_event = false;
     bool non_interactive = false;
     bool cli_dream = false;
+    std::string resume_id;
+    bool continue_latest = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -154,6 +251,14 @@ int main(int argc, char** argv) {
             non_interactive = true;
         } else if (arg == "--non-interactive") {
             non_interactive = true;
+        } else if (arg == "-c" || arg == "--continue") {
+            continue_latest = true;
+        } else if (arg == "--resume") {
+            if (i + 1 >= argc) {
+                std::cerr << "--resume requires a session/thread ID.\n";
+                return 1;
+            }
+            resume_id = argv[++i];
         } else if (arg == "--llama-url" && i + 1 < argc) {
             cfg.llama_url = argv[++i];
         } else if (arg == "--memory-dir" && i + 1 < argc) {
@@ -214,7 +319,7 @@ int main(int argc, char** argv) {
             std::cerr << "No prompt provided for non-interactive mode.\n";
             return 1;
         }
-        return run_non_interactive(cfg, cli_prompt, cli_is_system_event);
+        return run_non_interactive(cfg, cli_prompt, cli_is_system_event, resume_id, continue_latest);
     }
 
     ciel::Tui tui;
@@ -441,6 +546,27 @@ int main(int argc, char** argv) {
 
     std::thread worker([&]() {
         agent.initialize();
+        if (!resume_id.empty()) {
+            std::string err;
+            if (agent.resume_thread(resume_id, &err)) {
+                auto msgs = agent.thread_messages();
+                replay_thread_to_tui(tui, msgs);
+                tui.add_notice("Resumed session " + agent.current_thread_id() +
+                               " (" + std::to_string(msgs.size()) + " messages).");
+            } else {
+                tui.add_error("Failed to resume session '" + resume_id + "': " + err);
+            }
+        } else if (continue_latest) {
+            std::string err;
+            if (agent.continue_latest_thread(&err)) {
+                auto msgs = agent.thread_messages();
+                replay_thread_to_tui(tui, msgs);
+                tui.add_notice("Continued session " + agent.current_thread_id() +
+                               " (" + std::to_string(msgs.size()) + " messages).");
+            } else {
+                tui.add_notice("No previous session found; starting a new session.");
+            }
+        }
         auto ms = agent.memory_status();
         if (!ms.reachable) {
             tui.add_notice("In-house memory directory unavailable: " + ms.memory_dir);

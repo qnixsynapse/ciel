@@ -158,6 +158,7 @@ MemoryStore::MemoryStore(std::string memory_dir)
     journal_dir_ = (base / "journal").string();
     archive_dir_ = (base / "journal" / "archive").string();
     dreams_dir_ = (base / "dreams").string();
+    threads_dir_ = (base / "threads").string();
     memory_file_ = (base / "memory.md").string();
     active_journal_file_ = (base / "journal" / "active.jsonl").string();
     dream_state_file_ = (base / "dream_state.json").string();
@@ -170,6 +171,7 @@ void MemoryStore::init_filesystem() {
         fs::create_directories(topics_dir_);
         fs::create_directories(archive_dir_);
         fs::create_directories(dreams_dir_);
+        fs::create_directories(threads_dir_);
 
         if (!fs::exists(memory_file_)) {
             write_file_atomic(memory_file_, INITIAL_MEMORY_MD);
@@ -212,6 +214,14 @@ std::string MemoryStore::sanitize_slug(const std::string& name) {
     size_t e = collapsed.find_last_not_of('_');
     std::string out = collapsed.substr(s, e - s + 1);
     return out.empty() ? "general" : out;
+}
+
+std::string MemoryStore::utc_iso_now(std::time_t t) {
+    return ciel::utc_iso_now(t);
+}
+
+std::string MemoryStore::generate_thread_id() {
+    return utc_compact_ts() + "_" + random_hex_id();
 }
 
 std::string MemoryStore::read_memory() {
@@ -569,6 +579,90 @@ std::vector<SearchMatch> MemoryStore::search(const std::string& query) {
         }
     }
 
+    auto extract_message_text = [](const json& m) -> std::string {
+        std::ostringstream out;
+        if (m.contains("content")) {
+            if (m["content"].is_string()) {
+                out << m["content"].get<std::string>();
+            } else if (m["content"].is_array()) {
+                for (const auto& part : m["content"]) {
+                    if (part.is_object() && part.value("type", "") == "text" &&
+                        part.contains("text") && part["text"].is_string()) {
+                        if (out.tellp() > 0) out << "\n";
+                        out << part["text"].get<std::string>();
+                    }
+                }
+            }
+        }
+        if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
+            for (const auto& tc : m["tool_calls"]) {
+                if (!tc.is_object() || !tc.contains("function") || !tc["function"].is_object()) continue;
+                std::string fn_name = tc["function"].value("name", "");
+                std::string fn_args = tc["function"].value("arguments", "");
+                if (!fn_name.empty()) {
+                    if (out.tellp() > 0) out << "\n";
+                    out << "[tool_call: " << fn_name;
+                    if (!fn_args.empty()) out << "(" << fn_args << ")";
+                    out << "]";
+                }
+            }
+        }
+        return out.str();
+    };
+
+    for (const auto& th : list_threads()) {
+        std::string raw;
+        if (!read_file_text(th.path, raw)) continue;
+        try {
+            auto doc = json::parse(raw);
+            if (!doc.is_object() || !doc.contains("messages") || !doc["messages"].is_array()) {
+                continue;
+            }
+            std::string ts = doc.value("created_at", doc.value("updated_at", ""));
+            int msg_idx = 0;
+            for (const auto& m : doc["messages"]) {
+                ++msg_idx;
+                if (!m.is_object()) continue;
+                std::string role = m.value("role", "");
+                std::string text = extract_message_text(m);
+                if (role == "system" && msg_idx == 1 &&
+                    text.find("# System Instructions") != std::string::npos) {
+                    continue;
+                }
+                std::istringstream lines(text);
+                std::string line;
+                while (std::getline(lines, line)) {
+                    std::string trimmed = trim_copy(line);
+                    if (trimmed.empty()) continue;
+                    std::string lower_line = to_lower_copy(trimmed);
+                    int matches = 0;
+                    for (const auto& term : terms) {
+                        if (lower_line.find(term) != std::string::npos) {
+                            ++matches;
+                        }
+                    }
+                    if (matches > 0) {
+                        if (trimmed.size() > 300) {
+                            trimmed = trimmed.substr(0, 297) + "...";
+                        }
+                        std::string snippet;
+                        if (!ts.empty()) snippet += "[" + ts + "] ";
+                        if (!role.empty()) snippet += role + ": ";
+                        snippet += trimmed;
+                        results.push_back(SearchMatch{
+                            "threads/" + th.filename,
+                            msg_idx,
+                            matches,
+                            std::move(snippet)
+                        });
+                    }
+                }
+            }
+        } catch (...) {
+            continue;
+        }
+    }
+
     std::stable_sort(results.begin(), results.end(), [](const SearchMatch& a, const SearchMatch& b) {
         return a.score > b.score;
     });
@@ -576,6 +670,154 @@ std::vector<SearchMatch> MemoryStore::search(const std::string& query) {
         results.resize(20);
     }
     return results;
+}
+
+namespace {
+
+std::string resolve_thread_filename(const std::string& thread_id_or_filename) {
+    std::string s = trim_copy(thread_id_or_filename);
+    if (s.rfind("threads/", 0) == 0) {
+        s = s.substr(8);
+    }
+    if (s.size() > 5 && s.substr(s.size() - 5) == ".json") {
+        s = s.substr(0, s.size() - 5);
+    }
+    if (s.rfind("thread_", 0) == 0) {
+        s = s.substr(7);
+    }
+    std::string slug = MemoryStore::sanitize_slug(s);
+    return "thread_" + slug + ".json";
+}
+
+} // namespace
+
+std::string MemoryStore::save_thread(
+    const std::string& thread_id,
+    const std::string& created_at,
+    const std::vector<nlohmann::json>& messages,
+    const std::string& model
+) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (messages.empty()) return "";
+
+    std::string id = trim_copy(thread_id);
+    if (id.empty()) {
+        id = generate_thread_id();
+    }
+    std::string filename = resolve_thread_filename(id);
+    fs::path path = fs::path(threads_dir_) / filename;
+
+    std::string created = trim_copy(created_at);
+    if (created.empty()) {
+        created = utc_iso_now();
+    }
+    std::string updated = utc_iso_now();
+
+    json doc = {
+        {"id", id},
+        {"created_at", created},
+        {"updated_at", updated},
+        {"model", model},
+        {"message_count", messages.size()},
+        {"messages", messages}
+    };
+
+    try {
+        fs::create_directories(threads_dir_);
+    } catch (...) {
+        return "";
+    }
+    if (!write_file_atomic(path.string(), doc.dump(2) + "\n")) {
+        return "";
+    }
+    return path.string();
+}
+
+bool MemoryStore::load_thread(const std::string& thread_id_or_filename, nlohmann::json& out_thread) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    fs::path direct = fs::path(threads_dir_) / fs::path(thread_id_or_filename).filename();
+    fs::path resolved = fs::path(threads_dir_) / resolve_thread_filename(thread_id_or_filename);
+
+    std::string raw;
+    if (fs::exists(direct) && read_file_text(direct.string(), raw)) {
+        // loaded via direct filename
+    } else if (fs::exists(resolved) && read_file_text(resolved.string(), raw)) {
+        // loaded via resolved thread_<slug>.json
+    } else {
+        std::string query = trim_copy(thread_id_or_filename);
+        if (query.empty()) return false;
+        std::vector<ThreadInfo> matches;
+        for (const auto& t : list_threads()) {
+            if (t.id == query || t.filename == query) {
+                matches.clear();
+                matches.push_back(t);
+                break;
+            }
+            if (t.id.find(query) != std::string::npos || t.filename.find(query) != std::string::npos) {
+                matches.push_back(t);
+            }
+        }
+        if (matches.size() != 1 || !read_file_text(matches[0].path, raw)) {
+            return false;
+        }
+    }
+
+    try {
+        auto parsed = json::parse(raw);
+        if (!parsed.is_object()) return false;
+        out_thread = std::move(parsed);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+std::vector<ThreadInfo> MemoryStore::list_threads() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::vector<ThreadInfo> threads;
+    try {
+        if (!fs::exists(threads_dir_)) return threads;
+        std::vector<fs::path> json_files;
+        for (const auto& entry : fs::directory_iterator(threads_dir_)) {
+            if (entry.is_regular_file() && entry.path().extension() == ".json") {
+                json_files.push_back(entry.path());
+            }
+        }
+        std::sort(json_files.begin(), json_files.end(), std::greater<fs::path>());
+        for (const auto& p : json_files) {
+            ThreadInfo info;
+            info.filename = p.filename().string();
+            info.path = p.string();
+            info.id = p.stem().string();
+            if (info.id.rfind("thread_", 0) == 0) {
+                info.id = info.id.substr(7);
+            }
+            std::string raw;
+            if (read_file_text(p.string(), raw)) {
+                try {
+                    auto doc = json::parse(raw);
+                    if (doc.is_object()) {
+                        if (doc.contains("id") && doc["id"].is_string()) {
+                            info.id = doc["id"].get<std::string>();
+                        }
+                        info.created_at = doc.value("created_at", "");
+                        info.updated_at = doc.value("updated_at", "");
+                        if (doc.contains("messages") && doc["messages"].is_array()) {
+                            info.message_count = doc["messages"].size();
+                        } else {
+                            info.message_count = doc.value("message_count", size_t{0});
+                        }
+                    }
+                } catch (...) {}
+            }
+            threads.push_back(std::move(info));
+        }
+        std::sort(threads.begin(), threads.end(), [](const ThreadInfo& a, const ThreadInfo& b) {
+            if (a.updated_at != b.updated_at) return a.updated_at > b.updated_at;
+            return a.filename > b.filename;
+        });
+    } catch (...) {}
+    return threads;
 }
 
 std::time_t MemoryStore::load_last_triggered_slot() {
@@ -1065,7 +1307,7 @@ json build_dream_tools_schema() {
             {"type", "function"},
             {"function", {
                 {"name", "dream_search"},
-                {"description", "Search across memory.md, topics/, and journal/ for matching lines by keyword."},
+                {"description", "Search across topics/ and saved conversation threads/ for matching lines by keyword."},
                 {"parameters", {
                     {"type", "object"},
                     {"properties", {

@@ -108,6 +108,23 @@ static std::string system_environment_info(const std::string& conversation_start
     return env.str();
 }
 
+json sanitize_thread_message(const json& msg, const std::string& timestamp) {
+    json copy = msg;
+    if (copy.contains("content") && copy["content"].is_array()) {
+        json sanitized_parts = json::array();
+        for (const auto& part : copy["content"]) {
+            if (part.is_object() && part.value("type", "") == "image_url") {
+                sanitized_parts.push_back({{"type", "text"}, {"text", "[image]"}});
+            } else {
+                sanitized_parts.push_back(part);
+            }
+        }
+        copy["content"] = std::move(sanitized_parts);
+    }
+    copy["timestamp"] = timestamp;
+    return copy;
+}
+
 } // namespace
 
 Agent::Agent(Config config, AgentCallbacks callbacks)
@@ -125,6 +142,7 @@ Agent::Agent(Config config, AgentCallbacks callbacks)
     }
     memory_.set_llama_url(config_.llama_url);
     conversation_start_time_ = format_current_time();
+    reset_thread_state_locked();
     normalize_reasoning_effort(config_.reasoning_effort, reasoning_effort_);
 }
 
@@ -220,7 +238,7 @@ json Agent::build_tool_schema() {
             {"type", "function"},
             {"function", {
                 {"name", "memory_read"},
-                {"description", "Search across all memory notes (topics and episodic journal) by query terms. Core memory.md is already provided in the system prompt."},
+                {"description", "Search across all memory notes (topics and saved conversation threads) by query terms. Core memory.md is already provided in the system prompt."},
                 {"parameters", {
                     {"type", "object"},
                     {"properties", {
@@ -789,10 +807,130 @@ void Agent::reset_conversation() {
         if (messages_.size() > 1) {
             messages_.erase(messages_.begin() + 1, messages_.end());
         }
+        reset_thread_state_locked();
         used_tokens_ = estimate_tokens(messages_);
     }
     if (callbacks_.on_stats_updated) {
         callbacks_.on_stats_updated();
+    }
+}
+
+std::string Agent::current_thread_id() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return thread_id_;
+}
+
+std::string Agent::current_thread_path() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return current_thread_path_;
+}
+
+std::vector<json> Agent::thread_messages() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return thread_messages_;
+}
+
+bool Agent::resume_thread(const std::string& thread_id_or_filename, std::string* out_error) {
+    json doc;
+    if (!memory_.store().load_thread(thread_id_or_filename, doc)) {
+        if (out_error) *out_error = "Thread '" + thread_id_or_filename + "' not found or ambiguous.";
+        return false;
+    }
+    if (!doc.contains("messages") || !doc["messages"].is_array()) {
+        if (out_error) *out_error = "Thread file has invalid or missing 'messages' array.";
+        return false;
+    }
+
+    std::string tid = doc.value("id", "");
+    if (tid.empty()) tid = thread_id_or_filename;
+    std::string created_at = doc.value("created_at", "");
+    if (created_at.empty()) created_at = MemoryStore::utc_iso_now();
+
+    std::string resolved_path;
+    for (const auto& t : memory_.store().list_threads()) {
+        if (t.id == tid) {
+            resolved_path = t.path;
+            break;
+        }
+    }
+
+    clear_steering();
+    clear_system_events();
+    if (base_system_prompt_.empty()) {
+        refresh_system_prompt();
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (messages_.size() > 1) {
+            messages_.erase(messages_.begin() + 1, messages_.end());
+        } else if (messages_.empty()) {
+            messages_.push_back({{"role", "system"}, {"content", base_system_prompt_}});
+        }
+        thread_messages_.clear();
+        for (const auto& m : doc["messages"]) {
+            if (!m.is_object()) continue;
+            std::string role = m.value("role", "");
+            if (role == "system" && m.contains("content") && m["content"].is_string() &&
+                m["content"].get<std::string>().find("# System Instructions") != std::string::npos) {
+                continue;
+            }
+            thread_messages_.push_back(m);
+            json live = m;
+            live.erase("timestamp");
+            messages_.push_back(std::move(live));
+        }
+        thread_id_ = tid;
+        thread_created_at_ = created_at;
+        current_thread_path_ = resolved_path;
+        used_tokens_ = estimate_tokens(messages_);
+    }
+
+    if (callbacks_.on_stats_updated) {
+        callbacks_.on_stats_updated();
+    }
+    return true;
+}
+
+bool Agent::continue_latest_thread(std::string* out_error) {
+    auto threads = memory_.store().list_threads();
+    if (threads.empty()) {
+        if (out_error) *out_error = "No saved conversation threads found.";
+        return false;
+    }
+    return resume_thread(threads.front().id, out_error);
+}
+
+void Agent::reset_thread_state_locked() {
+    thread_id_ = MemoryStore::generate_thread_id();
+    thread_created_at_ = MemoryStore::utc_iso_now();
+    current_thread_path_.clear();
+    thread_messages_.clear();
+}
+
+void Agent::record_thread_message_locked(const json& msg) {
+    thread_messages_.push_back(sanitize_thread_message(msg, MemoryStore::utc_iso_now()));
+}
+
+void Agent::persist_thread() {
+    std::string tid;
+    std::string created_at;
+    std::string model;
+    std::vector<json> msgs;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (thread_messages_.empty()) return;
+        tid = thread_id_;
+        created_at = thread_created_at_;
+        model = active_model_;
+        msgs = thread_messages_;
+    }
+    std::string saved_path = memory_.store().save_thread(tid, created_at, msgs, model);
+    if (!saved_path.empty()) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (thread_id_ == tid) {
+            current_thread_path_ = std::move(saved_path);
+        }
     }
 }
 
@@ -1020,9 +1158,11 @@ void Agent::run_turn_with_message(json initial_message) {
     clear_cancel();
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
+        record_thread_message_locked(initial_message);
         messages_.push_back(std::move(initial_message));
         used_tokens_ = std::max(used_tokens_, estimate_tokens(messages_));
     }
+    persist_thread();
     if (callbacks_.on_stats_updated) {
         callbacks_.on_stats_updated();
     }
@@ -1425,17 +1565,23 @@ void Agent::run_turn_with_message(json initial_message) {
                 if (!reasoning_text.empty()) {
                     amsg[reasoning_key.empty() ? "reasoning_content" : reasoning_key] = reasoning_text;
                 }
+                record_thread_message_locked(amsg);
                 messages_.push_back(std::move(amsg));
                 if (!steering.empty() || !steering_images.empty()) {
-                    messages_.push_back(build_user_message(steering, steering_images));
+                    json smsg = build_user_message(steering, steering_images);
+                    record_thread_message_locked(smsg);
+                    messages_.push_back(std::move(smsg));
                 }
                 if (!sys_events.empty()) {
-                    messages_.push_back(build_system_event_message(sys_events, system_events_supported_.load()));
+                    json emsg = build_system_event_message(sys_events, system_events_supported_.load());
+                    record_thread_message_locked(emsg);
+                    messages_.push_back(std::move(emsg));
                 }
                 if (last_prompt_tokens == 0 || !steering.empty() || !steering_images.empty() || !sys_events.empty()) {
                     used_tokens_ = std::max(used_tokens_, estimate_tokens(messages_));
                 }
             }
+            persist_thread();
             if (callbacks_.on_stats_updated) callbacks_.on_stats_updated();
             if (!steering.empty() || !sys_events.empty()) {
                 if (callbacks_.on_notice) {
@@ -1482,8 +1628,10 @@ void Agent::run_turn_with_message(json initial_message) {
             if (!reasoning_text.empty()) {
                 amsg[reasoning_key.empty() ? "reasoning_content" : reasoning_key] = reasoning_text;
             }
+            record_thread_message_locked(amsg);
             messages_.push_back(std::move(amsg));
         }
+        persist_thread();
 
         // Execute each tool call
         for (size_t idx = 0; idx < tool_calls.size(); ++idx) {
@@ -1649,13 +1797,18 @@ void Agent::run_turn_with_message(json initial_message) {
                     tool_output.substr(tool_output.size() - 8000);
             }
 
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            messages_.push_back(build_tool_message(tc.id, tool_output, tool_images));
-            used_tokens_ = std::max(
-                used_tokens_ + static_cast<int>(tool_output.size() / 3) +
-                    static_cast<int>(tool_images.size() * 1024) + 16,
-                estimate_tokens(messages_)
-            );
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                json tmsg = build_tool_message(tc.id, tool_output, tool_images);
+                record_thread_message_locked(tmsg);
+                messages_.push_back(std::move(tmsg));
+                used_tokens_ = std::max(
+                    used_tokens_ + static_cast<int>(tool_output.size() / 3) +
+                        static_cast<int>(tool_images.size() * 1024) + 16,
+                    estimate_tokens(messages_)
+                );
+            }
+            persist_thread();
         }
 
         if (!is_cancelled()) {
@@ -1666,13 +1819,18 @@ void Agent::run_turn_with_message(json initial_message) {
                 {
                     std::lock_guard<std::mutex> lock(state_mutex_);
                     if (!steering.empty() || !steering_images.empty()) {
-                        messages_.push_back(build_user_message(steering, steering_images));
+                        json smsg = build_user_message(steering, steering_images);
+                        record_thread_message_locked(smsg);
+                        messages_.push_back(std::move(smsg));
                     }
                     if (!sys_events.empty()) {
-                        messages_.push_back(build_system_event_message(sys_events, system_events_supported_.load()));
+                        json emsg = build_system_event_message(sys_events, system_events_supported_.load());
+                        record_thread_message_locked(emsg);
+                        messages_.push_back(std::move(emsg));
                     }
                     used_tokens_ = std::max(used_tokens_, estimate_tokens(messages_));
                 }
+                persist_thread();
                 if (callbacks_.on_notice) {
                     if (!steering.empty() && !sys_events.empty()) {
                         callbacks_.on_notice("Injected queued steering and system event(s) with tool results.");
