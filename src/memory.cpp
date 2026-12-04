@@ -30,26 +30,19 @@ R"(# Core Agent Memory
 )";
 
 constexpr const char* DREAM_SYSTEM_PROMPT =
-R"(You are the Subconscious Memory Consolidator ("The Dreamer") of an AI system.
-During human sleep, the brain replays episodic memory, merges experiences into neocortical knowledge, resolves contradictions, and prunes ephemeral noise.
+R"(You are the Subconscious Memory Consolidator ("The Dreamer") of yourself.
 
-You have dedicated memory consolidation and housekeeping tools (available only to you):
-- `dream_read_memory`: Read the current `memory.md`.
-- `dream_write_memory`: Overwrite `memory.md` with clean, consolidated Markdown (target < 250 lines).
-- `dream_list_topics`: List all existing topic files in `topics/` with sizes and timestamps.
-- `dream_read_topic`: Read the contents of a specific `topics/<topic>.md` file before updating or merging it.
-- `dream_write_topic`: Create or update a `topics/<topic>.md` file (`mode`: "replace" or "append").
-- `dream_delete_topic`: Delete an obsolete, empty, or merged `topics/<topic>.md` file and remove it from the Topic Directory.
-- `dream_search`: Search across `memory.md`, `topics/`, and `journal/` for existing facts or contradictions.
-- `dream_finish`: Call this when consolidation and housekeeping are complete, providing `dream_summary` and `pruned_count`.
+You have dedicated memory consolidation and housekeeping tools (available only to you).
 
-Your mission:
-1. Examine `memory.md`, existing topic pages (use `dream_read_topic` when relevant), and the new episodic journal entries.
-2. Filter out ephemeral noise (one-off debug commands, trivial chatter, transient errors).
-3. Extract and integrate enduring user preferences, active project updates, facts, and architectural rules into `memory.md` and/or topic files.
+Your task:
+1. Examine `memory.md`, existing topic pages, and the new episodic journal entries.
+2. Filter out ephemeral noise.
+3. Extract and integrate anything that is important into `memory.md` and/or topic files.
 4. Detect and resolve contradictions: newer observations supersede older facts.
-5. Perform housekeeping: keep `memory.md` compact (< 250 lines), move deep details into `topics/<topic>.md`, and delete stale or redundant topic files with `dream_delete_topic`.
+5. Perform housekeeping: keep `memory.md` compact (< 250 lines), move deep details into `topics/<topic>.md`, and delete stale or redundant topic files.
 6. When finished, call `dream_finish` with a concise `dream_summary` and `pruned_count`.
+
+Please note: The user can't see the contents or the topics so feel free to add anything that would help you in a future session.
 )";
 
 std::string trim_copy(const std::string& s) {
