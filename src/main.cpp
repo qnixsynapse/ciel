@@ -708,7 +708,7 @@ int main(int argc, char** argv) {
                     return;
                 }
                 if (input.text == "/help") {
-                    tui.add_notice("Commands: /help, /expand (or Ctrl+O), /image <path> (or Ctrl+V / drag-and-drop), /models, /model <id>, /efforts [level], /compact, /dream, /clear, /quit");
+                    tui.add_notice("Commands: /help, /new, /expand (or Ctrl+O), /image <path> (or Ctrl+V / drag-and-drop), /models, /model [id|number|auto], /efforts [level], /compact, /dream, /clear, /quit");
                     return;
                 }
                 if (input.text == "/expand") {
@@ -748,10 +748,74 @@ int main(int argc, char** argv) {
                     tui.add_notice(models.empty() ? "No models returned by llama-server" : s);
                     return;
                 }
-                if (input.text.rfind("/model ", 0) == 0) {
-                    std::string m = input.text.substr(7);
-                    agent.set_model(m);
-                    tui.add_notice("Switched model to " + m);
+                if (input.text == "/model" || input.text.rfind("/model ", 0) == 0) {
+                    auto trim_ws = [](const std::string& str) -> std::string {
+                        size_t s = str.find_first_not_of(" \t\r\n");
+                        if (s == std::string::npos) return "";
+                        size_t e = str.find_last_not_of(" \t\r\n");
+                        return str.substr(s, e - s + 1);
+                    };
+                    std::string arg = input.text.size() > 6 ? trim_ws(input.text.substr(7)) : "";
+                    if (arg.empty()) {
+                        std::string models_err;
+                        auto models = agent.available_models(&models_err);
+                        std::string active = agent.active_model();
+                        std::ostringstream oss;
+                        oss << "Active model: " << (active.empty() ? "(none)" : active)
+                            << " | Saved default: " << (cfg.model.empty() ? "auto" : cfg.model);
+                        if (!models_err.empty()) {
+                            oss << " | Failed to fetch models: " << models_err;
+                        } else if (!models.empty()) {
+                            oss << " | Available: ";
+                            for (size_t i = 0; i < models.size(); ++i) {
+                                if (i > 0) oss << ", ";
+                                oss << "[" << (i + 1) << "] " << models[i];
+                            }
+                        }
+                        oss << " | Usage: /model <id|number|auto>";
+                        tui.add_notice(oss.str());
+                        return;
+                    }
+                    if (arg == "auto" || arg == "default" || arg == "unset") {
+                        cfg.model.clear();
+                        bool saved = ciel::save_settings(cfg);
+                        agent.set_model("");
+                        std::string active = agent.active_model();
+                        std::string msg = "Default model cleared (auto-detected: " +
+                                          (active.empty() ? "none" : active) + ").";
+                        if (!saved) {
+                            msg += " (warning: failed to save settings)";
+                        }
+                        tui.add_notice(msg);
+                        return;
+                    }
+                    std::string selected = arg;
+                    bool all_digits = !arg.empty() && std::all_of(arg.begin(), arg.end(), [](unsigned char c) {
+                        return std::isdigit(c) != 0;
+                    });
+                    if (all_digits) {
+                        std::string models_err;
+                        auto models = agent.available_models(&models_err);
+                        if (models_err.empty() && !models.empty()) {
+                            try {
+                                size_t idx = std::stoull(arg);
+                                if (idx >= 1 && idx <= models.size()) {
+                                    selected = models[idx - 1];
+                                } else {
+                                    tui.add_error("Model index " + arg + " out of range (1-" + std::to_string(models.size()) + ").");
+                                    return;
+                                }
+                            } catch (...) {}
+                        }
+                    }
+                    agent.set_model(selected);
+                    cfg.model = selected;
+                    bool saved = ciel::save_settings(cfg);
+                    std::string msg = "Default model set to " + selected + ".";
+                    if (!saved) {
+                        msg += " (warning: failed to save settings)";
+                    }
+                    tui.add_notice(msg);
                     return;
                 }
                 if (input.text == "/efforts" || input.text == "/effort" ||
@@ -809,6 +873,16 @@ int main(int argc, char** argv) {
                             tui.add_notice("System event queued after current background task.");
                         }
                     }
+                    return;
+                }
+                if (input.text == "/new") {
+                    if (busy.load()) {
+                        tui.add_notice("Busy — wait for the current turn to finish before starting a new thread.");
+                        return;
+                    }
+                    agent.reset_conversation();
+                    tui.clear_blocks();
+                    tui.add_notice("Started new thread: " + agent.current_thread_id());
                     return;
                 }
                 if (input.text == "/clear") {

@@ -111,7 +111,7 @@ public:
     );
     std::string latest_dream_timestamp();
 
-    std::vector<SearchMatch> search(const std::string& query);
+    std::vector<SearchMatch> search(const std::string& query, const std::string& exclude_thread_id = "");
 
     std::string save_thread(
         const std::string& thread_id,
@@ -197,7 +197,8 @@ public:
         const std::string& name,
         const nlohmann::json& arguments,
         bool* out_ok = nullptr,
-        const DreamCallbacks& dream_callbacks = {}
+        const DreamCallbacks& dream_callbacks = {},
+        const std::string& current_thread_id = ""
     );
 
     static nlohmann::json extract_json_block(const std::string& text);

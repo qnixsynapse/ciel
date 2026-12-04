@@ -540,7 +540,24 @@ std::string MemoryStore::latest_dream_timestamp() {
     return "";
 }
 
-std::vector<SearchMatch> MemoryStore::search(const std::string& query) {
+namespace {
+std::string resolve_thread_filename(const std::string& thread_id_or_filename) {
+    std::string s = trim_copy(thread_id_or_filename);
+    if (s.rfind("threads/", 0) == 0) {
+        s = s.substr(8);
+    }
+    if (s.size() > 5 && s.substr(s.size() - 5) == ".json") {
+        s = s.substr(0, s.size() - 5);
+    }
+    if (s.rfind("thread_", 0) == 0) {
+        s = s.substr(7);
+    }
+    std::string slug = MemoryStore::sanitize_slug(s);
+    return "thread_" + slug + ".json";
+}
+} // namespace
+
+std::vector<SearchMatch> MemoryStore::search(const std::string& query, const std::string& exclude_thread_id) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     std::vector<SearchMatch> results;
     std::vector<std::string> terms;
@@ -610,7 +627,14 @@ std::vector<SearchMatch> MemoryStore::search(const std::string& query) {
         return out.str();
     };
 
+    std::string exclude_tid = trim_copy(exclude_thread_id);
+    std::string exclude_filename = exclude_tid.empty() ? "" : resolve_thread_filename(exclude_tid);
+
     for (const auto& th : list_threads()) {
+        if (!exclude_tid.empty() &&
+            (th.id == exclude_tid || th.filename == exclude_tid || th.filename == exclude_filename)) {
+            continue;
+        }
         std::string raw;
         if (!read_file_text(th.path, raw)) continue;
         try {
@@ -672,24 +696,7 @@ std::vector<SearchMatch> MemoryStore::search(const std::string& query) {
     return results;
 }
 
-namespace {
-
-std::string resolve_thread_filename(const std::string& thread_id_or_filename) {
-    std::string s = trim_copy(thread_id_or_filename);
-    if (s.rfind("threads/", 0) == 0) {
-        s = s.substr(8);
-    }
-    if (s.size() > 5 && s.substr(s.size() - 5) == ".json") {
-        s = s.substr(0, s.size() - 5);
-    }
-    if (s.rfind("thread_", 0) == 0) {
-        s = s.substr(7);
-    }
-    std::string slug = MemoryStore::sanitize_slug(s);
-    return "thread_" + slug + ".json";
-}
-
-} // namespace
+// resolve_thread_filename defined above MemoryStore::search
 
 std::string MemoryStore::save_thread(
     const std::string& thread_id,
@@ -2016,7 +2023,8 @@ std::string MemoryManager::execute_tool(
     const std::string& name,
     const nlohmann::json& arguments,
     bool* out_ok,
-    const DreamCallbacks& dream_callbacks
+    const DreamCallbacks& dream_callbacks,
+    const std::string& current_thread_id
 ) {
     auto set_ok = [&](bool v) {
         if (out_ok) *out_ok = v;
@@ -2029,7 +2037,7 @@ std::string MemoryManager::execute_tool(
             set_ok(false);
             return "Error: 'query' parameter is required for memory_read.";
         }
-        auto results = store_.search(query);
+        auto results = store_.search(query, current_thread_id);
         set_ok(true);
         if (results.empty()) {
             return "No memories found matching query '" + query + "'.";

@@ -1760,7 +1760,7 @@ void Agent::run_turn_with_message(json initial_message) {
                             }
                         };
                     }
-                    tool_output = memory_.execute_tool(tc.name, parsed_args, &ok, dcb);
+                    tool_output = memory_.execute_tool(tc.name, parsed_args, &ok, dcb, current_thread_id());
                     if (tc.name == "memory_dream") {
                         if (callbacks_.on_tool_update) {
                             callbacks_.on_tool_update(idx, task_desc, command);
