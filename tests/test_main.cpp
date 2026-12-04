@@ -1439,6 +1439,121 @@ void test_dreamer_exclusive_tools_and_housekeeping() {
     fs::remove_all(tmp_dir);
 }
 
+void test_python_shell_file_diffs_and_tui_collapsed_layout() {
+    fs::path tmp = fs::temp_directory_path() / "ciel_test_file_diffs";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+
+    // Pre-existing file to test modification diff
+    fs::path f1 = tmp / "alpha.txt";
+    {
+        std::ofstream ofs(f1);
+        ofs << "line1\nline2\nline3\n";
+    }
+    fs::path f2 = tmp / "beta.txt";
+    {
+        std::ofstream ofs(f2);
+        ofs << "hello\n";
+    }
+
+    ciel::PythonShell shell((tmp / "venv").string());
+    assert(shell.initialize().empty());
+
+    // 1. Reading or writing identical content produces no diffs
+    std::string read_cmd =
+        "with open('" + f1.string() + "', 'r') as f:\n"
+        "    _ = f.read()\n"
+        "with open('" + f2.string() + "', 'w') as f:\n"
+        "    f.write('hello\\n')\n";
+    auto r_noop = shell.execute(read_cmd, nullptr);
+    assert(r_noop.ok);
+    assert(r_noop.file_diffs.empty());
+
+    // 2. Modifying 1 existing file produces 1 FileDiff with unified diff
+    std::string mod_one =
+        "with open('" + f1.string() + "', 'w') as f:\n"
+        "    f.write('line1\\nline2_edited\\nline3\\n')\n";
+    auto r_one = shell.execute(mod_one, nullptr);
+    assert(r_one.ok);
+    assert(r_one.file_diffs.size() == 1);
+    assert(r_one.file_diffs[0].path == f1.string() || r_one.file_diffs[0].path == "alpha.txt");
+    assert(!r_one.file_diffs[0].is_new);
+    assert(!r_one.file_diffs[0].is_deleted);
+    assert(r_one.file_diffs[0].added_lines == 1);
+    assert(r_one.file_diffs[0].removed_lines == 1);
+    assert(r_one.file_diffs[0].diff.find("-line2") != std::string::npos);
+    assert(r_one.file_diffs[0].diff.find("+line2_edited") != std::string::npos);
+
+    // 3. Modifying/creating/deleting multiple files in one call
+    fs::path f3 = tmp / "gamma.txt";
+    std::string mod_multi =
+        "from pathlib import Path\n"
+        "import os\n"
+        "Path('" + f3.string() + "').write_text('new_a\\nnew_b\\n')\n"
+        "os.remove('" + f2.string() + "')\n";
+    auto r_multi = shell.execute(mod_multi, nullptr);
+    assert(r_multi.ok);
+    assert(r_multi.file_diffs.size() == 2);
+    assert(r_multi.file_diffs[0].is_new);
+    assert(r_multi.file_diffs[0].added_lines == 2);
+    assert(r_multi.file_diffs[1].is_deleted);
+    assert(r_multi.file_diffs[1].removed_lines == 1);
+
+    shell.shutdown();
+    fs::remove_all(tmp, ec);
+
+    // 4. TUI collapsed view: 1 file changed shows diff below task description
+    ciel::DisplayBlock b1;
+    b1.kind = ciel::BlockKind::ToolAction;
+    b1.task_description = "Update alpha.txt";
+    b1.command = "open('alpha.txt', 'w').write(...)";
+    b1.expanded = false;
+    b1.file_diffs = r_one.file_diffs;
+    auto l1 = ciel::Tui::layout_block(b1, 80);
+    assert(l1.size() >= 4);
+    assert(l1[0].prefix == "  ● " && l1[0].text == "Update alpha.txt");
+    assert(l1[1].prefix == "    └ " && l1[1].diff_style == ciel::VisualLine::DiffStyle::Header);
+    bool saw_del = false, saw_add = false;
+    for (const auto& vl : l1) {
+        if (vl.diff_style == ciel::VisualLine::DiffStyle::Del && vl.text == "-line2") saw_del = true;
+        if (vl.diff_style == ciel::VisualLine::DiffStyle::Add && vl.text == "+line2_edited") saw_add = true;
+        assert(ciel::visible_cols(vl.prefix) + ciel::visible_cols(vl.text) <= 80);
+    }
+    assert(saw_del && saw_add);
+
+    // 5. TUI collapsed view: >1 files changed shows only filenames preceded by └
+    ciel::DisplayBlock b2;
+    b2.kind = ciel::BlockKind::ToolAction;
+    b2.task_description = "Update multiple files";
+    b2.expanded = false;
+    b2.file_diffs = r_multi.file_diffs;
+    auto l2 = ciel::Tui::layout_block(b2, 80);
+    assert(l2.size() == 3);
+    assert(l2[0].prefix == "  ● " && l2[0].text == "Update multiple files");
+    assert(l2[1].prefix == "    └ " && l2[1].text == r_multi.file_diffs[0].path);
+    assert(l2[2].prefix == "    └ " && l2[2].text == r_multi.file_diffs[1].path);
+
+    // 6. TUI collapsed view: 0 files changed and 1-line output shows that 1 line preceded by └
+    ciel::DisplayBlock b3;
+    b3.kind = ciel::BlockKind::ToolAction;
+    b3.task_description = "Check answer";
+    b3.output = "42\n";
+    b3.expanded = false;
+    auto l3 = ciel::Tui::layout_block(b3, 80);
+    assert(l3.size() == 2);
+    assert(l3[0].prefix == "  ● " && l3[0].text == "Check answer");
+    assert(l3[1].prefix == "    └ " && l3[1].text == "42");
+
+    // 7. TUI expanded view: shows command, output, and all diffs
+    b2.command = "print('done')";
+    b2.output = "done\n";
+    b2.expanded = true;
+    auto l2_exp = ciel::Tui::layout_block(b2, 80);
+    assert(l2_exp.size() > 5);
+    assert(l2_exp[1].is_command_line && l2_exp[1].prefix == "    └ ");
+}
+
 int main() {
     test_tool_schema();
     test_summarize_preserves_prefix();
@@ -1465,6 +1580,7 @@ int main() {
     test_streaming_dream_consolidation_and_cancel();
     test_system_events_fallback_and_compaction_tail();
     test_dreamer_exclusive_tools_and_housekeeping();
+    test_python_shell_file_diffs_and_tui_collapsed_layout();
     std::cout << "All ciel tests passed!\n";
     return 0;
 }

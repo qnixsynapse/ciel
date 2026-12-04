@@ -1,7 +1,10 @@
 #pragma once
 
+#include "python_shell.hpp"
+
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -18,11 +21,14 @@ enum class BlockKind {
 };
 
 struct VisualLine {
+    enum class DiffStyle : uint8_t { None, Header, Hunk, Add, Del, Context };
+
     std::string prefix;
     std::string text;
     bool is_header = false;
     bool is_last_tool_line = false;
     bool is_command_line = false;
+    DiffStyle diff_style = DiffStyle::None;
 };
 
 struct DisplayBlock {
@@ -31,6 +37,7 @@ struct DisplayBlock {
     std::string task_description; // ToolAction
     std::string command;          // ToolAction
     std::string output;           // ToolAction realtime output
+    std::vector<FileDiff> file_diffs; // ToolAction file changes
     bool tool_running = false;
     bool tool_ok = true;
     bool expanded = false;
@@ -81,6 +88,7 @@ public:
     size_t start_tool_action(const std::string& task_description, const std::string& command);
     void update_tool_action(size_t block_idx, const std::string& task_description, const std::string& command);
     void append_tool_output(size_t block_idx, const std::string& chunk);
+    void set_tool_diffs(size_t block_idx, const std::vector<FileDiff>& diffs);
     void finish_tool_action(size_t block_idx, bool ok);
     void add_notice(const std::string& text);
     void add_error(const std::string& text);

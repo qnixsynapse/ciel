@@ -448,6 +448,63 @@ std::vector<VisualLine> Tui::layout_block(const DisplayBlock& b, int width) {
                 return out;
             };
 
+            auto append_single_diff = [&](const FileDiff& fd) {
+                int hdr_width = std::max(10, width - 6);
+                auto hdr_wrapped = wrap_text(fd.path, hdr_width);
+                for (size_t i = 0; i < hdr_wrapped.size(); ++i) {
+                    VisualLine vl;
+                    vl.prefix = (i == 0) ? "    └ " : "      ";
+                    vl.text = std::move(hdr_wrapped[i]);
+                    vl.diff_style = VisualLine::DiffStyle::Header;
+                    lines.push_back(std::move(vl));
+                }
+                if (fd.is_binary) {
+                    VisualLine vl;
+                    vl.prefix = "      └ ";
+                    vl.text = "(binary file changed)";
+                    vl.is_last_tool_line = true;
+                    vl.diff_style = VisualLine::DiffStyle::Context;
+                    lines.push_back(std::move(vl));
+                    return;
+                }
+                std::string norm_diff = normalize_multiline(fd.diff);
+                if (norm_diff.empty()) {
+                    return;
+                }
+                std::vector<std::pair<std::string, VisualLine::DiffStyle>> raw_diff_lines;
+                size_t start = 0;
+                while (start <= norm_diff.size()) {
+                    size_t nl = norm_diff.find('\n', start);
+                    std::string dline = (nl == std::string::npos)
+                        ? norm_diff.substr(start)
+                        : norm_diff.substr(start, nl - start);
+                    VisualLine::DiffStyle st = VisualLine::DiffStyle::Context;
+                    if (dline.rfind("@@", 0) == 0) {
+                        st = VisualLine::DiffStyle::Hunk;
+                    } else if (!dline.empty() && dline[0] == '+') {
+                        st = VisualLine::DiffStyle::Add;
+                    } else if (!dline.empty() && dline[0] == '-') {
+                        st = VisualLine::DiffStyle::Del;
+                    }
+                    int d_width = std::max(10, width - 8);
+                    auto wrapped = wrap_text(dline, d_width);
+                    for (auto& wl : wrapped) {
+                        raw_diff_lines.emplace_back(std::move(wl), st);
+                    }
+                    if (nl == std::string::npos) break;
+                    start = nl + 1;
+                }
+                for (size_t i = 0; i < raw_diff_lines.size(); ++i) {
+                    bool is_last = (i + 1 == raw_diff_lines.size());
+                    VisualLine vl;
+                    vl.prefix = is_last ? "      └ " : "      │ ";
+                    vl.text = std::move(raw_diff_lines[i].first);
+                    vl.is_last_tool_line = is_last;
+                    vl.diff_style = raw_diff_lines[i].second;
+                    lines.push_back(std::move(vl));
+                }
+            };
+
             std::string desc = b.task_description.empty() ? "Tool call" : b.task_description;
             int tool_body_width = std::max(10, width - 5);
             if (!b.expanded) {
@@ -459,6 +516,36 @@ std::vector<VisualLine> Tui::layout_block(const DisplayBlock& b, int width) {
                         i == 0,
                         false
                     });
+                }
+                if (b.file_diffs.size() == 1) {
+                    append_single_diff(b.file_diffs[0]);
+                } else if (b.file_diffs.size() > 1) {
+                    int fname_width = std::max(10, width - 6);
+                    for (size_t fi = 0; fi < b.file_diffs.size(); ++fi) {
+                        auto fwrapped = wrap_text(b.file_diffs[fi].path, fname_width);
+                        for (size_t i = 0; i < fwrapped.size(); ++i) {
+                            VisualLine vl;
+                            vl.prefix = (i == 0) ? "    └ " : "      ";
+                            vl.text = std::move(fwrapped[i]);
+                            vl.is_last_tool_line = (fi + 1 == b.file_diffs.size()) && (i + 1 == fwrapped.size());
+                            vl.diff_style = VisualLine::DiffStyle::Header;
+                            lines.push_back(std::move(vl));
+                        }
+                    }
+                } else if (!b.output.empty()) {
+                    std::string norm_out = normalize_multiline(b.output);
+                    if (!norm_out.empty() && norm_out.find('\n') == std::string::npos) {
+                        int out_width = std::max(10, width - 6);
+                        auto out_wrapped = wrap_text(norm_out, out_width);
+                        for (size_t i = 0; i < out_wrapped.size(); ++i) {
+                            lines.push_back(VisualLine{
+                                i == 0 ? "    └ " : "      ",
+                                out_wrapped[i],
+                                false,
+                                i + 1 == out_wrapped.size()
+                            });
+                        }
+                    }
                 }
                 break;
             }
@@ -497,7 +584,7 @@ std::vector<VisualLine> Tui::layout_block(const DisplayBlock& b, int width) {
                 std::string norm_out = normalize_multiline(b.output);
                 auto wrapped = wrap_text(norm_out, out_width);
                 for (size_t i = 0; i < wrapped.size(); ++i) {
-                    bool is_last = (i + 1 == wrapped.size()) && !b.tool_running;
+                    bool is_last = (i + 1 == wrapped.size()) && !b.tool_running && b.file_diffs.empty();
                     lines.push_back(VisualLine{
                         is_last ? out_last_prefix : out_mid_prefix,
                         wrapped[i],
@@ -507,6 +594,9 @@ std::vector<VisualLine> Tui::layout_block(const DisplayBlock& b, int width) {
                 }
             } else if (b.tool_running) {
                 lines.push_back(VisualLine{out_last_prefix, "running...", false, true});
+            }
+            for (const auto& fd : b.file_diffs) {
+                append_single_diff(fd);
             }
             break;
         }
@@ -604,6 +694,18 @@ void Tui::append_tool_output(size_t block_idx, const std::string& chunk) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (block_idx < blocks_.size()) {
             blocks_[block_idx].output += chunk;
+            blocks_[block_idx].cached_width = -1;
+            last_activity_ = std::chrono::steady_clock::now();
+        }
+    }
+    notify_redraw();
+}
+
+void Tui::set_tool_diffs(size_t block_idx, const std::vector<FileDiff>& diffs) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (block_idx < blocks_.size()) {
+            blocks_[block_idx].file_diffs = diffs;
             blocks_[block_idx].cached_width = -1;
             last_activity_ = std::chrono::steady_clock::now();
         }
@@ -877,6 +979,17 @@ void Tui::render_visible() {
                             const char* strike = b.tool_ok ? "" : "\x1b[9m";
                             frame << dot_color << vl.prefix << "\x1b[38;5;246m" << strike << vl.text << "\x1b[0m";
                         }
+                    } else if (vl.diff_style != VisualLine::DiffStyle::None) {
+                        const char* color = "\x1b[0m";
+                        switch (vl.diff_style) {
+                            case VisualLine::DiffStyle::Header:  color = "\x1b[1;36m"; break;
+                            case VisualLine::DiffStyle::Hunk:    color = "\x1b[36m"; break;
+                            case VisualLine::DiffStyle::Add:     color = "\x1b[32m"; break;
+                            case VisualLine::DiffStyle::Del:     color = "\x1b[31m"; break;
+                            case VisualLine::DiffStyle::Context: color = "\x1b[90m"; break;
+                            case VisualLine::DiffStyle::None:    break;
+                        }
+                        frame << "\x1b[90m" << vl.prefix << color << vl.text << "\x1b[0m";
                     } else if (vl.is_command_line) {
                         frame << "\x1b[90m" << vl.prefix << "\x1b[38;5;222m" << vl.text << "\x1b[0m";
                     } else {

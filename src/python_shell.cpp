@@ -22,6 +22,8 @@ namespace {
 const char* kWorkerScript = R"PY(
 import ast
 import base64
+import builtins
+import difflib
 import io
 import json
 import os
@@ -35,6 +37,174 @@ ctrl_fd = 3
 _pending_images = []
 _MAX_IMAGES = 8
 _MAX_IMAGE_BYTES = 10 * 1024 * 1024
+_MAX_DIFF_FILE_BYTES = 2 * 1024 * 1024
+_SKIP_BACKUP = object()
+_diff_tracking_active = False
+_touched_backups = {}
+_touched_order = []
+
+_real_open = builtins.open
+_real_io_open = io.open
+_real_os_open = os.open
+_real_os_replace = os.replace
+_real_os_rename = os.rename
+_real_os_remove = os.remove
+_real_os_unlink = os.unlink
+
+def _should_track_path(abs_path: str) -> bool:
+    return not (
+        abs_path.startswith("/dev/")
+        or abs_path.startswith("/proc/")
+        or abs_path.startswith("/sys/")
+    )
+
+def _backup_file(path_like):
+    if not _diff_tracking_active:
+        return
+    try:
+        path = os.fspath(path_like)
+        if isinstance(path, bytes):
+            path = os.fsdecode(path)
+        if not isinstance(path, str):
+            return
+        abs_path = os.path.abspath(path)
+    except (TypeError, ValueError):
+        return
+    if not _should_track_path(abs_path) or abs_path in _touched_backups:
+        return
+    try:
+        if os.path.exists(abs_path):
+            if not os.path.isfile(abs_path):
+                _touched_backups[abs_path] = _SKIP_BACKUP
+                return
+            if os.path.getsize(abs_path) > _MAX_DIFF_FILE_BYTES:
+                _touched_backups[abs_path] = _SKIP_BACKUP
+                return
+            with _real_open(abs_path, "rb") as f:
+                _touched_backups[abs_path] = f.read()
+        else:
+            _touched_backups[abs_path] = None
+        _touched_order.append(abs_path)
+    except OSError:
+        pass
+
+def _tracked_open(file, mode="r", *args, **kwargs):
+    m = kwargs.get("mode", mode) if isinstance(mode, str) else mode
+    if isinstance(m, str) and any(ch in m for ch in ("w", "a", "x", "+")):
+        _backup_file(file)
+    return _real_open(file, mode, *args, **kwargs)
+
+def _tracked_io_open(file, mode="r", *args, **kwargs):
+    m = kwargs.get("mode", mode) if isinstance(mode, str) else mode
+    if isinstance(m, str) and any(ch in m for ch in ("w", "a", "x", "+")):
+        _backup_file(file)
+    return _real_io_open(file, mode, *args, **kwargs)
+
+def _tracked_os_open(path, flags, *args, **kwargs):
+    write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | getattr(os, "O_APPEND", 0)
+    if flags & write_flags:
+        _backup_file(path)
+    return _real_os_open(path, flags, *args, **kwargs)
+
+def _tracked_os_replace(src, dst, *args, **kwargs):
+    _backup_file(src)
+    _backup_file(dst)
+    return _real_os_replace(src, dst, *args, **kwargs)
+
+def _tracked_os_rename(src, dst, *args, **kwargs):
+    _backup_file(src)
+    _backup_file(dst)
+    return _real_os_rename(src, dst, *args, **kwargs)
+
+def _tracked_os_remove(path, *args, **kwargs):
+    _backup_file(path)
+    return _real_os_remove(path, *args, **kwargs)
+
+def _tracked_os_unlink(path, *args, **kwargs):
+    _backup_file(path)
+    return _real_os_unlink(path, *args, **kwargs)
+
+builtins.open = _tracked_open
+io.open = _tracked_io_open
+os.open = _tracked_os_open
+os.replace = _tracked_os_replace
+os.rename = _tracked_os_rename
+os.remove = _tracked_os_remove
+os.unlink = _tracked_os_unlink
+
+def _compute_file_diffs():
+    diffs = []
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = ""
+    for abs_path in _touched_order:
+        old_bytes = _touched_backups.get(abs_path)
+        if old_bytes is _SKIP_BACKUP:
+            continue
+        new_bytes = None
+        if os.path.isfile(abs_path):
+            try:
+                if os.path.getsize(abs_path) <= _MAX_DIFF_FILE_BYTES:
+                    with _real_open(abs_path, "rb") as f:
+                        new_bytes = f.read()
+                else:
+                    continue
+            except OSError:
+                continue
+        if old_bytes == new_bytes:
+            continue
+        display_path = abs_path
+        if cwd:
+            try:
+                rel = os.path.relpath(abs_path, cwd)
+                if not rel.startswith(".."):
+                    display_path = rel
+            except ValueError:
+                pass
+        is_new = (old_bytes is None and new_bytes is not None)
+        is_deleted = (old_bytes is not None and new_bytes is None)
+        old_b = old_bytes or b""
+        new_b = new_bytes or b""
+        is_binary = (b"\x00" in old_b) or (b"\x00" in new_b)
+        diff_text = ""
+        added = 0
+        removed = 0
+        if not is_binary:
+            try:
+                old_lines = old_b.decode("utf-8").splitlines(keepends=True)
+                new_lines = new_b.decode("utf-8").splitlines(keepends=True)
+                udiff = list(difflib.unified_diff(
+                    old_lines,
+                    new_lines,
+                    fromfile="a/" + display_path if not is_new else "/dev/null",
+                    tofile="b/" + display_path if not is_deleted else "/dev/null",
+                    n=3,
+                ))
+                filtered = []
+                for line in udiff:
+                    if line.startswith("--- ") or line.startswith("+++ "):
+                        continue
+                    if line.startswith("+"):
+                        added += 1
+                    elif line.startswith("-"):
+                        removed += 1
+                    if not line.endswith("\n"):
+                        line += "\n"
+                    filtered.append(line)
+                diff_text = "".join(filtered)
+            except UnicodeDecodeError:
+                is_binary = True
+        diffs.append({
+            "path": display_path,
+            "diff": diff_text,
+            "is_new": is_new,
+            "is_deleted": is_deleted,
+            "is_binary": is_binary,
+            "added": added,
+            "removed": removed,
+        })
+    return diffs
 
 def _infer_mime(data: bytes, path: str = "") -> str:
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -183,7 +353,10 @@ while True:
     if not raw:
         continue
     _pending_images.clear()
+    _touched_backups.clear()
+    _touched_order.clear()
     ok = False
+    _diff_tracking_active = True
     try:
         req = json.loads(raw)
         code = req.get("code", "")
@@ -192,12 +365,19 @@ while True:
         traceback.print_exc()
         sys.stderr.flush()
         ok = False
+    finally:
+        _diff_tracking_active = False
     _collect_matplotlib_figures()
+    _file_diffs = _compute_file_diffs()
+    _touched_backups.clear()
+    _touched_order.clear()
     sys.stdout.flush()
     sys.stderr.flush()
     payload = {"ok": ok}
     if _pending_images:
         payload["images"] = list(_pending_images)
+    if _file_diffs:
+        payload["file_diffs"] = _file_diffs
     os.write(ctrl_fd, (json.dumps(payload) + "\n").encode("utf-8"))
 )PY";
 
@@ -478,6 +658,22 @@ ShellResult PythonShell::execute(
                                 for (const auto& img : j["images"]) {
                                     if (img.is_string()) {
                                         result.images.push_back(img.get<std::string>());
+                                    }
+                                }
+                            }
+                            if (j.contains("file_diffs") && j["file_diffs"].is_array()) {
+                                for (const auto& fd_json : j["file_diffs"]) {
+                                    if (!fd_json.is_object()) continue;
+                                    FileDiff fd;
+                                    fd.path = fd_json.value("path", "");
+                                    fd.diff = fd_json.value("diff", "");
+                                    fd.is_new = fd_json.value("is_new", false);
+                                    fd.is_deleted = fd_json.value("is_deleted", false);
+                                    fd.is_binary = fd_json.value("is_binary", false);
+                                    fd.added_lines = fd_json.value("added", 0);
+                                    fd.removed_lines = fd_json.value("removed", 0);
+                                    if (!fd.path.empty()) {
+                                        result.file_diffs.push_back(std::move(fd));
                                     }
                                 }
                             }

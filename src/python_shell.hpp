@@ -7,11 +7,22 @@
 
 namespace ciel {
 
+struct FileDiff {
+    std::string path;
+    std::string diff;
+    bool is_new = false;
+    bool is_deleted = false;
+    bool is_binary = false;
+    int added_lines = 0;
+    int removed_lines = 0;
+};
+
 struct ShellResult {
     bool ok = false;
     std::string output;
     std::string error;
     std::vector<std::string> images; // data:image/...;base64,... URIs
+    std::vector<FileDiff> file_diffs;
 };
 
 class PythonShell {

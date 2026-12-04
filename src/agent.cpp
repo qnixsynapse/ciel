@@ -1573,6 +1573,9 @@ void Agent::run_turn_with_message(json initial_message) {
                 ok = res.ok;
                 tool_output = res.output;
                 tool_images = std::move(res.images);
+                if (!res.file_diffs.empty() && callbacks_.on_tool_diffs) {
+                    callbacks_.on_tool_diffs(idx, res.file_diffs);
+                }
                 if (!res.error.empty()) {
                     if (!tool_output.empty() && tool_output.back() != '\n') tool_output += '\n';
                     tool_output += "[error] " + res.error;

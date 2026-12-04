@@ -25,6 +25,7 @@ struct AgentCallbacks {
     std::function<void(size_t call_idx, const std::string& task_description, const std::string& command)> on_tool_start;
     std::function<void(size_t call_idx, const std::string& task_description, const std::string& command)> on_tool_update;
     std::function<void(size_t call_idx, const std::string& chunk)> on_tool_output;
+    std::function<void(size_t call_idx, const std::vector<FileDiff>& diffs)> on_tool_diffs;
     std::function<void(size_t call_idx, bool ok)> on_tool_end;
 
     std::function<void(const std::string& notice)> on_notice;

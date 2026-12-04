@@ -291,6 +291,12 @@ int main(int argc, char** argv) {
             tui.append_tool_output(tool_block_indices[call_idx], chunk);
         }
     };
+    cbs.on_tool_diffs = [&](size_t call_idx, const std::vector<ciel::FileDiff>& diffs) {
+        std::lock_guard<std::mutex> lock(cb_mutex);
+        if (call_idx < tool_block_indices.size()) {
+            tui.set_tool_diffs(tool_block_indices[call_idx], diffs);
+        }
+    };
     cbs.on_tool_end = [&](size_t call_idx, bool ok) {
         std::lock_guard<std::mutex> lock(cb_mutex);
         if (call_idx < tool_block_indices.size()) {
