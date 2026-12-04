@@ -3,7 +3,7 @@
 #include <string>
 #include <vector>
 
-namespace tenso {
+namespace ciel {
 
 // Counts visible display columns in a UTF-8 string, ignoring ANSI CSI (\x1b[...m) sequences.
 int visible_cols(const std::string& s);
@@ -30,4 +30,4 @@ std::vector<std::string> render_latex_display(const std::string& latex, int max_
 // wrapped/fitted to max_width visible columns.
 std::vector<std::string> render_markdown(const std::string& md, int max_width);
 
-} // namespace tenso
+} // namespace ciel

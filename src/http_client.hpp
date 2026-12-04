@@ -3,7 +3,7 @@
 #include <functional>
 #include <string>
 
-namespace tenso {
+namespace ciel {
 
 struct HttpResponse {
     long status = 0;
@@ -40,4 +40,4 @@ public:
     );
 };
 
-} // namespace tenso
+} // namespace ciel

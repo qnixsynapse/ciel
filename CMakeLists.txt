@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(tensoharness VERSION 0.1.0 LANGUAGES CXX)
+project(ciel VERSION 0.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -17,7 +17,7 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(nlohmann_json)
 
-add_library(tensoharness_core STATIC
+add_library(ciel_core STATIC
     src/config.cpp
     src/http_client.cpp
     src/markdown.cpp
@@ -27,33 +27,33 @@ add_library(tensoharness_core STATIC
     src/tui.cpp
 )
 
-target_include_directories(tensoharness_core
+target_include_directories(ciel_core
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-target_link_libraries(tensoharness_core
+target_link_libraries(ciel_core
     PUBLIC
         CURL::libcurl
         Threads::Threads
         nlohmann_json::nlohmann_json
 )
 
-target_compile_options(tensoharness_core PRIVATE
+target_compile_options(ciel_core PRIVATE
     -Wall -Wextra -Wpedantic
 )
 
-add_executable(tensoharness
+add_executable(ciel
     src/main.cpp
 )
 
-target_link_libraries(tensoharness PRIVATE tensoharness_core)
-target_compile_options(tensoharness PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(ciel PRIVATE ciel_core)
+target_compile_options(ciel PRIVATE -Wall -Wextra -Wpedantic)
 
 enable_testing()
-add_executable(tensoharness_tests
+add_executable(ciel_tests
     tests/test_main.cpp
 )
-target_link_libraries(tensoharness_tests PRIVATE tensoharness_core)
-target_compile_options(tensoharness_tests PRIVATE -Wall -Wextra -Wpedantic)
-add_test(NAME tensoharness_tests COMMAND tensoharness_tests)
+target_link_libraries(ciel_tests PRIVATE ciel_core)
+target_compile_options(ciel_tests PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME ciel_tests COMMAND ciel_tests)

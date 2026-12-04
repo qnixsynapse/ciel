@@ -10,7 +10,7 @@
 #include <random>
 #include <sstream>
 
-namespace tenso {
+namespace ciel {
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
@@ -1245,4 +1245,4 @@ std::string MemoryManager::execute_tool(
     return "Unknown memory tool: '" + name + "'.";
 }
 
-} // namespace tenso
+} // namespace ciel

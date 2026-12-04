@@ -16,7 +16,7 @@
 #include <termios.h>
 #include <unistd.h>
 
-namespace tenso {
+namespace ciel {
 
 namespace {
 
@@ -1695,4 +1695,4 @@ void Tui::run(
     }
 }
 
-} // namespace tenso
+} // namespace ciel

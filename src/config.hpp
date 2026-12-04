@@ -3,16 +3,16 @@
 #include <string>
 #include <vector>
 
-namespace tenso {
+namespace ciel {
 
 struct Config {
     std::string llama_url = "http://127.0.0.1:8912";
-    std::string memory_dir = ""; // empty = $XDG_DATA_HOME/tensoharness/memories
+    std::string memory_dir = ""; // empty = $XDG_DATA_HOME/ciel/memories
     bool auto_dream_enabled = true;
     std::vector<std::string> dream_times = {"03:00"}; // HH:MM local time
     std::string model = "";
     std::string reasoning_effort = ""; // empty = server default; e.g. none, minimal, low, medium, high, xhigh, max
-    std::string settings_path = "";    // empty = $XDG_CONFIG_HOME/tensoharness/settings.json
+    std::string settings_path = "";    // empty = $XDG_CONFIG_HOME/ciel/settings.json
     std::string venv_dir = "";
     int context_length = 0;       // 0 = auto-detect from llama-server
     int idle_compact_sec = 120;   // idle seconds before checking >50% compaction (2 min)
@@ -29,4 +29,4 @@ std::string default_memory_dir();
 bool load_settings(Config& cfg, const std::string& path = "");
 bool save_settings(const Config& cfg, const std::string& path = "");
 
-} // namespace tenso
+} // namespace ciel

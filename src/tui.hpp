@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-namespace tenso {
+namespace ciel {
 
 enum class BlockKind {
     UserMessage,
@@ -181,4 +181,4 @@ private:
     std::chrono::steady_clock::time_point last_activity_;
 };
 
-} // namespace tenso
+} // namespace ciel

@@ -1,4 +1,4 @@
-# tensoharness
+# Ciel
 
 A C++20 agent harness for running LLM agents against a local `llama-server`
 (OpenAI-compatible API). It provides an interactive TUI, non-interactive mode,
@@ -30,22 +30,22 @@ cmake --build build -j
 ```
 
 Artifacts:
-- `build/tensoharness` — CLI executable
-- `build/tensoharness_core` — static library
-- `build/tensoharness_tests` — tests (`ctest` / `./build/tensoharness_tests`)
+- `build/ciel` — CLI executable
+- `build/ciel_core` — static library
+- `build/ciel_tests` — tests (`ctest` / `./build/ciel_tests`)
 
 ## Usage
 
 ```sh
 # Interactive
-./build/tensoharness
+./build/ciel
 
 # Non-interactive
-./build/tensoharness -p "Summarize this repo"
-./build/tensoharness --non-interactive < prompt.txt
+./build/ciel -p "Summarize this repo"
+./build/ciel --non-interactive < prompt.txt
 
 # Options
-./build/tensoharness --help
+./build/ciel --help
 ```
 
 Key options: `--llama-url`, `--model`, `--effort`, `--venv-dir`,

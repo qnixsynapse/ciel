@@ -12,7 +12,7 @@
 #include <sys/utsname.h>
 #include <cstring>
 
-namespace tenso {
+namespace ciel {
 
 using json = nlohmann::json;
 
@@ -1893,4 +1893,4 @@ bool Agent::run_compaction(const std::string& reason, bool keep_tail, bool clear
     return true;
 }
 
-} // namespace tenso
+} // namespace ciel

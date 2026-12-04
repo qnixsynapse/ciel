@@ -5,7 +5,7 @@
 #include <fstream>
 #include <nlohmann/json.hpp>
 
-namespace tenso {
+namespace ciel {
 
 namespace fs = std::filesystem;
 
@@ -28,7 +28,7 @@ std::string default_settings_path() {
         const char* home = std::getenv("HOME");
         base = home ? (fs::path(home) / ".config") : fs::temp_directory_path();
     }
-    return (base / "tensoharness" / "settings.json").string();
+    return (base / "ciel" / "settings.json").string();
 }
 
 std::string default_memory_dir() {
@@ -40,7 +40,7 @@ std::string default_memory_dir() {
         const char* home = std::getenv("HOME");
         base = home ? (fs::path(home) / ".local" / "share") : fs::temp_directory_path();
     }
-    return (base / "tensoharness" / "memories").string();
+    return (base / "ciel" / "memories").string();
 }
 
 bool load_settings(Config& cfg, const std::string& path) {
@@ -109,4 +109,4 @@ bool save_settings(const Config& cfg, const std::string& path) {
     }
 }
 
-} // namespace tenso
+} // namespace ciel

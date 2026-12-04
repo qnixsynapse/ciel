@@ -22,24 +22,24 @@ void print_usage(const char* prog) {
               << "  --event <text>             Run non-interactively with a role=system event\n"
               << "  --non-interactive          Read prompt from stdin and run non-interactively\n"
               << "  --llama-url <url>          llama-server base URL (default: http://127.0.0.1:8912)\n"
-              << "  --memory-dir <path>        Memory directory (default: ~/.local/share/tensoharness/memories)\n"
+              << "  --memory-dir <path>        Memory directory (default: ~/.local/share/ciel/memories)\n"
               << "  --dream-times <HH:MM,...>  Scheduled local dream times (default: 03:00)\n"
               << "  --no-auto-dream            Disable scheduled dreaming\n"
               << "  --model <name>             Model ID to use (default: auto-detect)\n"
               << "  --effort <level>           OAI reasoning_effort (default, none, minimal, low, medium, high, xhigh, max)\n"
-              << "  --venv-dir <path>          Python venv directory (default: ~/.local/share/tensoharness/venv)\n"
+              << "  --venv-dir <path>          Python venv directory (default: ~/.local/share/ciel/venv)\n"
               << "  --ctx-size <tokens>        Override context size (default: auto-detect)\n"
               << "  --idle-compact-sec <sec>   Idle seconds before >50% compaction (default: 120)\n"
               << "  --idle-event-sec <sec>     Idle seconds before proactive system event (default: 0 = off)\n"
               << "  -h, --help                 Show this help\n";
 }
 
-int run_non_interactive(const tenso::Config& cfg, const std::string& prompt, bool is_system_event = false) {
+int run_non_interactive(const ciel::Config& cfg, const std::string& prompt, bool is_system_event = false) {
     std::atomic<bool> had_error{false};
     std::mutex io_mutex;
     std::vector<std::string> last_desc;
 
-    tenso::AgentCallbacks cbs;
+    ciel::AgentCallbacks cbs;
     cbs.on_prose_delta = [&](const std::string& delta) {
         std::lock_guard<std::mutex> lock(io_mutex);
         std::cout << delta << std::flush;
@@ -72,7 +72,7 @@ int run_non_interactive(const tenso::Config& cfg, const std::string& prompt, boo
         std::cerr << "└ [err] " << err << "\n" << std::flush;
     };
 
-    tenso::Agent agent(cfg, cbs);
+    ciel::Agent agent(cfg, cbs);
     agent.initialize();
     if (is_system_event) {
         agent.run_system_event(prompt);
@@ -85,8 +85,8 @@ int run_non_interactive(const tenso::Config& cfg, const std::string& prompt, boo
 } // namespace
 
 int main(int argc, char** argv) {
-    tenso::Config cfg;
-    tenso::load_settings(cfg);
+    ciel::Config cfg;
+    ciel::load_settings(cfg);
     std::string cli_prompt;
     bool cli_is_system_event = false;
     bool non_interactive = false;
@@ -123,7 +123,7 @@ int main(int argc, char** argv) {
             cfg.model = argv[++i];
         } else if ((arg == "--effort" || arg == "--reasoning-effort") && i + 1 < argc) {
             std::string normalized;
-            if (!tenso::Agent::normalize_reasoning_effort(argv[++i], normalized)) {
+            if (!ciel::Agent::normalize_reasoning_effort(argv[++i], normalized)) {
                 std::cerr << "Invalid reasoning effort. Valid values: default, none, minimal, low, medium, high, xhigh, max\n";
                 return 1;
             }
@@ -163,9 +163,9 @@ int main(int argc, char** argv) {
         return run_non_interactive(cfg, cli_prompt, cli_is_system_event);
     }
 
-    tenso::Tui tui;
+    ciel::Tui tui;
     if (!tui.enter_raw_mode()) {
-        std::cerr << "tensoharness requires an interactive terminal (TTY).\n";
+        std::cerr << "ciel requires an interactive terminal (TTY).\n";
         return 1;
     }
 
@@ -180,13 +180,13 @@ int main(int argc, char** argv) {
     std::vector<size_t> tool_block_indices;
     std::mutex cb_mutex;
 
-    tenso::Agent* agent_ptr = nullptr;
+    ciel::Agent* agent_ptr = nullptr;
 
     auto update_header = [&](const std::string& status_text) {
         if (!agent_ptr) return;
         auto cs = agent_ptr->context_stats();
         auto ms = agent_ptr->memory_status();
-        tenso::TuiHeaderState hdr;
+        ciel::TuiHeaderState hdr;
         hdr.model = agent_ptr->active_model();
         hdr.used_tokens = cs.used_tokens;
         hdr.max_tokens = cs.max_tokens;
@@ -198,7 +198,7 @@ int main(int argc, char** argv) {
         tui.set_header(hdr);
     };
 
-    tenso::AgentCallbacks cbs;
+    ciel::AgentCallbacks cbs;
     cbs.on_prose_start = [&]() {
         tui.clear_transient_status();
         std::lock_guard<std::mutex> lock(cb_mutex);
@@ -284,7 +284,7 @@ int main(int argc, char** argv) {
         tui.clear_transient_status();
     };
 
-    tenso::Agent agent(cfg, cbs);
+    ciel::Agent agent(cfg, cbs);
     agent_ptr = &agent;
 
     struct Task {
@@ -308,7 +308,7 @@ int main(int argc, char** argv) {
 
         // Trigger catch-up dream on startup if a scheduled time already passed
         if (agent.should_auto_dream()) {
-            tenso::DreamResult dr;
+            ciel::DreamResult dr;
             std::string res = agent.trigger_dream(/*force=*/false, &dr);
             if (dr.status == "success" || dr.status == "partial") {
                 tui.add_notice("Scheduled dream: " + res);
@@ -380,7 +380,7 @@ int main(int argc, char** argv) {
                 );
             } else if (t.type == Task::Dream) {
                 bool is_force = (t.payload != "auto");
-                tenso::DreamResult dr;
+                ciel::DreamResult dr;
                 std::string res = agent.trigger_dream(is_force, &dr);
                 if (is_force) {
                     tui.add_notice("Dream result: " + res);
@@ -410,7 +410,7 @@ int main(int argc, char** argv) {
     };
 
     tui.run(
-        [&](const tenso::UserInput& input) {
+        [&](const ciel::UserInput& input) {
             if (input.images.empty()) {
                 if (input.text == "/quit" || input.text == "/exit") {
                     tui.request_quit();
@@ -428,7 +428,7 @@ int main(int argc, char** argv) {
                     std::string raw_path = input.text.rfind("/image ", 0) == 0
                         ? input.text.substr(7)
                         : input.text.substr(5);
-                    std::string resolved = tenso::Tui::extract_image_path_from_paste(raw_path);
+                    std::string resolved = ciel::Tui::extract_image_path_from_paste(raw_path);
                     if (resolved.empty()) {
                         // Trim quotes/spaces even if extension check didn't match so attach_image_file gives a clear error
                         size_t s = raw_path.find_first_not_of(" \t\r\n");
@@ -477,7 +477,7 @@ int main(int argc, char** argv) {
                         if (agent.set_reasoning_effort(arg)) {
                             std::string cur = agent.reasoning_effort();
                             cfg.reasoning_effort = cur;
-                            bool saved = tenso::save_settings(cfg);
+                            bool saved = ciel::save_settings(cfg);
                             std::string msg = cur.empty()
                                 ? "Reasoning effort reset to server default."
                                 : ("Reasoning effort set to " + cur + ".");

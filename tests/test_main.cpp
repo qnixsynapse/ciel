@@ -23,7 +23,7 @@
 namespace fs = std::filesystem;
 
 void test_tool_schema() {
-    auto schema = tenso::Agent::build_tool_schema();
+    auto schema = ciel::Agent::build_tool_schema();
     assert(schema.is_array());
     assert(schema.size() == 5);
     assert(schema[0]["type"] == "function");
@@ -50,25 +50,25 @@ void test_summarize_preserves_prefix() {
         {{"role", "user"}, {"content", "hello"}},
         {{"role", "assistant"}, {"content", "hi there"}}
     };
-    auto out = tenso::Agent::build_summarize_messages(prefix);
+    auto out = ciel::Agent::build_summarize_messages(prefix);
     assert(out.size() == prefix.size() + 1);
     for (size_t i = 0; i < prefix.size(); ++i) {
         assert(out[i] == prefix[i]);
     }
     assert(out.back()["role"] == "system");
 
-    auto fallback_out = tenso::Agent::build_summarize_messages(prefix, /*use_system_role=*/false);
+    auto fallback_out = ciel::Agent::build_summarize_messages(prefix, /*use_system_role=*/false);
     assert(fallback_out.size() == prefix.size() + 1);
     assert(fallback_out.back()["role"] == "user");
     assert(fallback_out.back()["content"].get<std::string>().rfind("[SYSTEM EVENT]\n", 0) == 0);
 }
 
 void test_system_events_fallback_and_compaction_tail() {
-    auto sys_ev = tenso::Agent::build_system_event_message("timer fired", true, "2026-12-03 20:18:00");
+    auto sys_ev = ciel::Agent::build_system_event_message("timer fired", true, "2026-12-03 20:18:00");
     assert(sys_ev["role"] == "system");
     assert(sys_ev["content"] == "[Event @ 2026-12-03 20:18:00]\ntimer fired");
 
-    auto fb_ev = tenso::Agent::build_system_event_message("timer fired", false, "2026-12-03 20:18:00");
+    auto fb_ev = ciel::Agent::build_system_event_message("timer fired", false, "2026-12-03 20:18:00");
     assert(fb_ev["role"] == "user");
     assert(fb_ev["content"] == "[SYSTEM EVENT]\n[Event @ 2026-12-03 20:18:00]\ntimer fired");
 
@@ -78,18 +78,18 @@ void test_system_events_fallback_and_compaction_tail() {
         {{"role", "assistant"}, {"content", "hello"}},
         {{"role", "system"}, {"content", "idle check-in"}}
     };
-    assert(tenso::Agent::compaction_tail_start(msgs) == 3);
+    assert(ciel::Agent::compaction_tail_start(msgs) == 3);
 
     // Downgrade preserves msgs[0] and converts only index > 0 system messages
-    assert(tenso::Agent::downgrade_non_initial_system_messages(msgs));
+    assert(ciel::Agent::downgrade_non_initial_system_messages(msgs));
     assert(msgs[0]["role"] == "system");
     assert(msgs[0]["content"] == "base sys");
     assert(msgs[3]["role"] == "user");
     assert(msgs[3]["content"] == "[SYSTEM EVENT]\nidle check-in");
     // Idempotent when called again
-    assert(!tenso::Agent::downgrade_non_initial_system_messages(msgs));
+    assert(!ciel::Agent::downgrade_non_initial_system_messages(msgs));
 
-    tenso::Agent agent(tenso::Config{}, tenso::AgentCallbacks{});
+    ciel::Agent agent(ciel::Config{}, ciel::AgentCallbacks{});
     assert(!agent.has_pending_system_events());
     agent.enqueue_system_event("event A");
     agent.enqueue_system_event("event B");
@@ -105,36 +105,36 @@ void test_system_events_fallback_and_compaction_tail() {
 }
 
 void test_tui_markers_and_truncation() {
-    tenso::DisplayBlock u;
-    u.kind = tenso::BlockKind::UserMessage;
+    ciel::DisplayBlock u;
+    u.kind = ciel::BlockKind::UserMessage;
     u.text = "hello world";
-    auto ul = tenso::Tui::layout_block(u, 80);
+    auto ul = ciel::Tui::layout_block(u, 80);
     assert(!ul.empty());
     assert(ul[0].prefix == "> ");
 
-    tenso::DisplayBlock a;
-    a.kind = tenso::BlockKind::AgentProse;
+    ciel::DisplayBlock a;
+    a.kind = ciel::BlockKind::AgentProse;
     a.text = "thinking about it";
-    auto al = tenso::Tui::layout_block(a, 80);
+    auto al = ciel::Tui::layout_block(a, 80);
     assert(!al.empty());
     assert(al[0].prefix == "● ");
 
-    tenso::DisplayBlock t;
-    t.kind = tenso::BlockKind::ToolAction;
+    ciel::DisplayBlock t;
+    t.kind = ciel::BlockKind::ToolAction;
     t.task_description = "Install numpy";
     t.command = "import subprocess, sys; subprocess.run([sys.executable, '-m', 'pip', 'install', 'numpy'])";
     t.output = "line1\nline2\n";
     t.tool_running = false;
 
     // Collapsed by default: shows only indented `  ● <task_description>`
-    auto tl_collapsed = tenso::Tui::layout_block(t, 60);
+    auto tl_collapsed = ciel::Tui::layout_block(t, 60);
     assert(tl_collapsed.size() == 1);
     assert(tl_collapsed[0].prefix == "  ● ");
     assert(tl_collapsed[0].text == "Install numpy");
 
     // Expanded: shows `  ● <task_description>`, wrapped full command (`    └ ` / `      `), and `      │` / `      └` output
     t.expanded = true;
-    auto tl_expanded = tenso::Tui::layout_block(t, 60);
+    auto tl_expanded = ciel::Tui::layout_block(t, 60);
     assert(tl_expanded.size() == 6);
     assert(tl_expanded[0].prefix == "  ● ");
     assert(tl_expanded[1].prefix == "    └ ");
@@ -148,16 +148,16 @@ void test_tui_markers_and_truncation() {
     assert(tl_expanded[5].prefix == "      └ ");
     for (const auto& vl : tl_expanded) {
         (void)vl;
-        assert(tenso::visible_cols(vl.prefix) + tenso::visible_cols(vl.text) <= 60);
+        assert(ciel::visible_cols(vl.prefix) + ciel::visible_cols(vl.text) <= 60);
     }
 }
 
 void test_python_shell_isolated_venv_and_state() {
-    fs::path tmp = fs::temp_directory_path() / "tensoharness_test_venv";
+    fs::path tmp = fs::temp_directory_path() / "ciel_test_venv";
     std::error_code ec;
     fs::remove_all(tmp, ec);
 
-    tenso::PythonShell shell(tmp.string());
+    ciel::PythonShell shell(tmp.string());
     std::string init_err = shell.initialize();
     assert(init_err.empty());
     assert(fs::exists(tmp / "bin" / "python"));
@@ -181,18 +181,18 @@ void test_python_shell_isolated_venv_and_state() {
 
 void test_partial_json_extraction() {
     std::string p1 = R"({"task_description": "Inspect work)";
-    assert(tenso::Agent::extract_partial_json_string(p1, "task_description") == "Inspect work");
-    assert(tenso::Agent::extract_partial_json_string(p1, "command").empty());
+    assert(ciel::Agent::extract_partial_json_string(p1, "task_description") == "Inspect work");
+    assert(ciel::Agent::extract_partial_json_string(p1, "command").empty());
 
     std::string p2 = R"({"task_description": "Run \"ls\"", "command": "import os\nprint(os.get)";
-    assert(tenso::Agent::extract_partial_json_string(p2, "task_description") == "Run \"ls\"");
-    assert(tenso::Agent::extract_partial_json_string(p2, "command") == "import os\nprint(os.get");
+    assert(ciel::Agent::extract_partial_json_string(p2, "task_description") == "Run \"ls\"");
+    assert(ciel::Agent::extract_partial_json_string(p2, "command") == "import os\nprint(os.get");
 }
 
 void test_tui_bracketed_paste() {
-    tenso::Tui tui;
-    std::vector<tenso::UserInput> submitted;
-    auto on_submit = [&](const tenso::UserInput& s) { submitted.push_back(s); };
+    ciel::Tui tui;
+    std::vector<ciel::UserInput> submitted;
+    auto on_submit = [&](const ciel::UserInput& s) { submitted.push_back(s); };
     auto on_cancel = [&]() {};
 
     // Split "\x1b[200~" and "\x1b[201~" across chunks with \r\n newlines
@@ -230,11 +230,11 @@ void test_tui_bracketed_paste() {
 }
 
 void test_python_shell_images_and_multimodal_tool_msg() {
-    fs::path tmp = fs::temp_directory_path() / "tensoharness_test_venv_img";
+    fs::path tmp = fs::temp_directory_path() / "ciel_test_venv_img";
     std::error_code ec;
     fs::remove_all(tmp, ec);
 
-    tenso::PythonShell shell(tmp.string());
+    ciel::PythonShell shell(tmp.string());
     std::string init_err = shell.initialize();
     assert(init_err.empty());
 
@@ -254,12 +254,12 @@ void test_python_shell_images_and_multimodal_tool_msg() {
     assert(r1.images[1].rfind("data:image/png;base64,", 0) == 0);
 
     // 2. Agent::build_tool_message produces OpenAI/llama-server multimodal content array
-    auto m_text = tenso::Agent::build_tool_message("call_1", "plain ok");
+    auto m_text = ciel::Agent::build_tool_message("call_1", "plain ok");
     assert(m_text["role"] == "tool");
     assert(m_text["content"].is_string());
     assert(m_text["content"] == "plain ok");
 
-    auto m_img = tenso::Agent::build_tool_message("call_2", "plot done", r1.images);
+    auto m_img = ciel::Agent::build_tool_message("call_2", "plot done", r1.images);
     assert(m_img["role"] == "tool");
     assert(m_img["tool_call_id"] == "call_2");
     assert(m_img["content"].is_array());
@@ -273,8 +273,8 @@ void test_python_shell_images_and_multimodal_tool_msg() {
 
     // 3. estimate_tokens does not inflate huge base64 strings as raw text tokens
     std::string big_b64(60000, 'A');
-    auto m_big = tenso::Agent::build_tool_message("call_3", "ok", {"data:image/png;base64," + big_b64});
-    int est = tenso::Agent::estimate_tokens({m_big});
+    auto m_big = ciel::Agent::build_tool_message("call_3", "ok", {"data:image/png;base64," + big_b64});
+    int est = ciel::Agent::estimate_tokens({m_big});
     assert(est > 1000 && est < 2000);
     (void)est;
 
@@ -283,7 +283,7 @@ void test_python_shell_images_and_multimodal_tool_msg() {
 }
 
 void test_http_post_json_cancel() {
-    tenso::HttpClient http;
+    ciel::HttpClient http;
     auto resp = http.post_json(
         "http://127.0.0.1:1/v1/chat/completions",
         "{}",
@@ -295,9 +295,9 @@ void test_http_post_json_cancel() {
 }
 
 void test_agent_steering_queue() {
-    tenso::Config cfg;
-    tenso::AgentCallbacks cbs;
-    tenso::Agent agent(cfg, cbs);
+    ciel::Config cfg;
+    ciel::AgentCallbacks cbs;
+    ciel::Agent agent(cfg, cbs);
 
     assert(!agent.has_pending_steering());
     assert(agent.drain_steering_combined().empty());
@@ -329,7 +329,7 @@ void test_agent_steering_queue() {
 }
 
 void test_tui_image_input_and_multimodal_user_msg() {
-    fs::path tmp_dir = fs::temp_directory_path() / "tensoharness_test_tui_img";
+    fs::path tmp_dir = fs::temp_directory_path() / "ciel_test_tui_img";
     std::error_code ec;
     fs::remove_all(tmp_dir, ec);
     fs::create_directories(tmp_dir, ec);
@@ -341,18 +341,18 @@ void test_tui_image_input_and_multimodal_user_msg() {
         ofs.write(fake_png.data(), static_cast<std::streamsize>(fake_png.size()));
     }
 
-    assert(tenso::Tui::infer_image_mime(fake_png) == "image/png");
-    assert(tenso::Tui::base64_encode("Man") == "TWFu");
+    assert(ciel::Tui::infer_image_mime(fake_png) == "image/png");
+    assert(ciel::Tui::base64_encode("Man") == "TWFu");
 
     // Quoted path & file:// URI extraction
-    assert(tenso::Tui::extract_image_path_from_paste("'" + img_path.string() + "'") == img_path.string());
+    assert(ciel::Tui::extract_image_path_from_paste("'" + img_path.string() + "'") == img_path.string());
     std::string uri_path = "file://" + tmp_dir.string() + "/my%20plot.png";
-    assert(tenso::Tui::extract_image_path_from_paste(uri_path) == img_path.string());
-    assert(tenso::Tui::extract_image_path_from_paste("/nonexistent/missing.png").empty());
+    assert(ciel::Tui::extract_image_path_from_paste(uri_path) == img_path.string());
+    assert(ciel::Tui::extract_image_path_from_paste("/nonexistent/missing.png").empty());
 
-    tenso::Tui tui;
-    std::vector<tenso::UserInput> submitted;
-    auto on_submit = [&](const tenso::UserInput& s) { submitted.push_back(s); };
+    ciel::Tui tui;
+    std::vector<ciel::UserInput> submitted;
+    auto on_submit = [&](const ciel::UserInput& s) { submitted.push_back(s); };
     auto on_cancel = [&]() {};
 
     // 1. Drag-and-drop bracketed paste of quoted image path + text
@@ -364,7 +364,7 @@ void test_tui_image_input_and_multimodal_user_msg() {
     assert(submitted[0].text == "Describe please");
     assert(submitted[0].display == "Describe [image #1: my plot.png] please");
     assert(submitted[0].images.size() == 1);
-    assert(submitted[0].images[0] == "data:image/png;base64," + tenso::Tui::base64_encode(fake_png));
+    assert(submitted[0].images[0] == "data:image/png;base64," + ciel::Tui::base64_encode(fake_png));
     assert(tui.current_input_display().empty());
 
     // 2. Up-arrow restores image token from history and Backspace deletes it atomically
@@ -382,7 +382,7 @@ void test_tui_image_input_and_multimodal_user_msg() {
     // 3. Ctrl+V (0x16) clipboard image paste
     const std::string fake_jpeg = std::string("\xff\xd8\xff\xe0", 4) + "JPG";
     tui.set_clipboard_reader([&]() {
-        return tenso::ClipboardData{tenso::ClipboardData::Kind::Image, fake_jpeg, "image/jpeg"};
+        return ciel::ClipboardData{ciel::ClipboardData::Kind::Image, fake_jpeg, "image/jpeg"};
     });
     tui.feed_input_bytes("\x16", on_submit, on_cancel);
     assert(tui.current_input_display() == "[image #1]");
@@ -391,14 +391,14 @@ void test_tui_image_input_and_multimodal_user_msg() {
     assert(submitted[1].text.empty());
     assert(submitted[1].display == "[image #1]");
     assert(submitted[1].images.size() == 1);
-    assert(submitted[1].images[0] == "data:image/jpeg;base64," + tenso::Tui::base64_encode(fake_jpeg));
+    assert(submitted[1].images[0] == "data:image/jpeg;base64," + ciel::Tui::base64_encode(fake_jpeg));
 
     // 4. Agent::build_user_message multimodal formatting & token estimation
-    auto m_plain = tenso::Agent::build_user_message("hello");
+    auto m_plain = ciel::Agent::build_user_message("hello");
     assert(m_plain["role"] == "user");
     assert(m_plain["content"] == "hello");
 
-    auto m_both = tenso::Agent::build_user_message("look", submitted[0].images);
+    auto m_both = ciel::Agent::build_user_message("look", submitted[0].images);
     assert(m_both["role"] == "user");
     assert(m_both["content"].is_array());
     assert(m_both["content"].size() == 2);
@@ -407,12 +407,12 @@ void test_tui_image_input_and_multimodal_user_msg() {
     assert(m_both["content"][1]["type"] == "image_url");
     assert(m_both["content"][1]["image_url"]["url"] == submitted[0].images[0]);
 
-    auto m_img_only = tenso::Agent::build_user_message("", submitted[1].images);
+    auto m_img_only = ciel::Agent::build_user_message("", submitted[1].images);
     assert(m_img_only["content"].is_array());
     assert(m_img_only["content"].size() == 1);
     assert(m_img_only["content"][0]["type"] == "image_url");
 
-    int est = tenso::Agent::estimate_tokens({m_img_only});
+    int est = ciel::Agent::estimate_tokens({m_img_only});
     assert(est > 1000 && est < 2000);
     (void)est;
 
@@ -421,12 +421,12 @@ void test_tui_image_input_and_multimodal_user_msg() {
 
 void test_markdown_inline_and_blocks() {
     // Inline formatting + underscore in identifier preservation
-    auto lines = tenso::render_markdown(
+    auto lines = ciel::render_markdown(
         "# Title\n\nHello **bold** *italic* `code` ~~old~~ [doc](https://example.com) and my_var_name.",
         80);
     assert(lines.size() >= 3);
-    assert(tenso::strip_ansi(lines[0]) == "Title");
-    std::string body = tenso::strip_ansi(lines[2]);
+    assert(ciel::strip_ansi(lines[0]) == "Title");
+    std::string body = ciel::strip_ansi(lines[2]);
     assert(body.find("bold") != std::string::npos);
     assert(body.find("italic") != std::string::npos);
     assert(body.find("code") != std::string::npos);
@@ -434,14 +434,14 @@ void test_markdown_inline_and_blocks() {
     assert(body.find("doc (https://example.com)") != std::string::npos);
 
     // Code block should NOT interpret markdown or LaTeX inside
-    auto code = tenso::render_markdown("```python\nx = $a + b$\n**not_bold**\n```", 60);
+    auto code = ciel::render_markdown("```python\nx = $a + b$\n**not_bold**\n```", 60);
     assert(code.size() == 4);
-    assert(tenso::strip_ansi(code[0]).find("python") != std::string::npos);
-    assert(tenso::strip_ansi(code[1]).find("$a + b$") != std::string::npos);
-    assert(tenso::strip_ansi(code[2]).find("**not_bold**") != std::string::npos);
+    assert(ciel::strip_ansi(code[0]).find("python") != std::string::npos);
+    assert(ciel::strip_ansi(code[1]).find("$a + b$") != std::string::npos);
+    assert(ciel::strip_ansi(code[2]).find("**not_bold**") != std::string::npos);
 
     // Lists (unordered, ordered, task) and hanging indent
-    auto list = tenso::render_markdown(
+    auto list = ciel::render_markdown(
         "- First item that is quite long and should wrap cleanly\n"
         "  - Nested item\n"
         "1. Ordered item\n"
@@ -449,11 +449,11 @@ void test_markdown_inline_and_blocks() {
         "- [ ] Open task",
         30);
     assert(list.size() >= 6);
-    assert(tenso::strip_ansi(list[0]).rfind("• First", 0) == 0);
-    assert(tenso::strip_ansi(list[1]).rfind("  ", 0) == 0);
+    assert(ciel::strip_ansi(list[0]).rfind("• First", 0) == 0);
+    assert(ciel::strip_ansi(list[1]).rfind("  ", 0) == 0);
     for (const auto& l : list) {
         (void)l;
-        assert(tenso::visible_cols(l) <= 30);
+        assert(ciel::visible_cols(l) <= 30);
     }
 }
 
@@ -463,21 +463,21 @@ void test_markdown_tables() {
         "| :--- | :---: | ---: |\n"
         "| **Alpha** | $x^2 + y^2$ | 100 |\n"
         "| Beta | $\\alpha \\to \\beta$ | 42 |";
-    auto tbl = tenso::render_markdown(md, 60);
+    auto tbl = ciel::render_markdown(md, 60);
     // Top border, header, header sep, 2 rows, bottom border = 6 lines
     assert(tbl.size() == 6);
-    assert(tenso::strip_ansi(tbl[0]).rfind("┌", 0) == 0);
-    assert(tenso::strip_ansi(tbl[2]).rfind("├", 0) == 0);
-    assert(tenso::strip_ansi(tbl[5]).rfind("└", 0) == 0);
-    assert(tenso::strip_ansi(tbl[3]).find("x² + y²") != std::string::npos);
-    assert(tenso::strip_ansi(tbl[4]).find("α → β") != std::string::npos);
+    assert(ciel::strip_ansi(tbl[0]).rfind("┌", 0) == 0);
+    assert(ciel::strip_ansi(tbl[2]).rfind("├", 0) == 0);
+    assert(ciel::strip_ansi(tbl[5]).rfind("└", 0) == 0);
+    assert(ciel::strip_ansi(tbl[3]).find("x² + y²") != std::string::npos);
+    assert(ciel::strip_ansi(tbl[4]).find("α → β") != std::string::npos);
     for (const auto& l : tbl) {
         (void)l;
-        assert(tenso::visible_cols(l) <= 60);
+        assert(ciel::visible_cols(l) <= 60);
     }
 
     // Narrow table should wrap cells rather than overflow max_width
-    auto narrow = tenso::render_markdown(
+    auto narrow = ciel::render_markdown(
         "| Column A | Column B |\n"
         "| --- | --- |\n"
         "| very long text inside first cell | another long value here |",
@@ -485,75 +485,75 @@ void test_markdown_tables() {
     assert(narrow.size() > 6);
     for (const auto& l : narrow) {
         (void)l;
-        assert(tenso::visible_cols(l) <= 32);
+        assert(ciel::visible_cols(l) <= 32);
     }
 }
 
 void test_latex_dollar_and_bracket_delimiters() {
     // Inline Unicode LaTeX
-    assert(tenso::render_latex_inline_plain("x^2 + y_i = \\alpha") == "x² + yᵢ = α");
-    assert(tenso::render_latex_inline_plain("\\forall x \\in \\mathbb{R}, x \\geq 0") == "∀x ∈ ℝ, x ≥ 0");
-    assert(tenso::render_latex_inline_plain("\\frac{1}{2} + \\sqrt{x}") == "½ + √x");
+    assert(ciel::render_latex_inline_plain("x^2 + y_i = \\alpha") == "x² + yᵢ = α");
+    assert(ciel::render_latex_inline_plain("\\forall x \\in \\mathbb{R}, x \\geq 0") == "∀x ∈ ℝ, x ≥ 0");
+    assert(ciel::render_latex_inline_plain("\\frac{1}{2} + \\sqrt{x}") == "½ + √x");
 
     // Currency should NOT be parsed as LaTeX
-    auto currency = tenso::render_markdown("It costs $50 and $60 total.", 80);
-    assert(tenso::strip_ansi(currency[0]) == "It costs $50 and $60 total.");
+    auto currency = ciel::render_markdown("It costs $50 and $60 total.", 80);
+    assert(ciel::strip_ansi(currency[0]) == "It costs $50 and $60 total.");
 
     // Inline $...$ and \(...\) and \[...\]
-    auto inl = tenso::render_markdown(
+    auto inl = ciel::render_markdown(
         "Given $a^2 + b^2 = c^2$ and \\(\\theta \\approx \\pi\\) and \\[E = mc^2\\].", 100);
-    std::string plain_inl = tenso::strip_ansi(inl[0]);
+    std::string plain_inl = ciel::strip_ansi(inl[0]);
     assert(plain_inl.find("a² + b² = c²") != std::string::npos);
     assert(plain_inl.find("θ ≈ π") != std::string::npos);
     assert(plain_inl.find("E = mc²") != std::string::npos);
 
     // Block $$...$$ 2D fraction
-    auto disp_dollar = tenso::render_markdown("$$\n\\frac{a + b}{c + d}\n$$", 60);
+    auto disp_dollar = ciel::render_markdown("$$\n\\frac{a + b}{c + d}\n$$", 60);
     assert(disp_dollar.size() == 3);
-    assert(tenso::strip_ansi(disp_dollar[0]).find("a + b") != std::string::npos);
-    assert(tenso::strip_ansi(disp_dollar[1]).find("─") != std::string::npos);
-    assert(tenso::strip_ansi(disp_dollar[2]).find("c + d") != std::string::npos);
+    assert(ciel::strip_ansi(disp_dollar[0]).find("a + b") != std::string::npos);
+    assert(ciel::strip_ansi(disp_dollar[1]).find("─") != std::string::npos);
+    assert(ciel::strip_ansi(disp_dollar[2]).find("c + d") != std::string::npos);
 
     // Block \[...\] 2D square root and matrix
-    auto disp_bracket = tenso::render_markdown(
+    auto disp_bracket = ciel::render_markdown(
         "\\[\n\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix} + \\sqrt{x + 1}\n\\]", 60);
     assert(disp_bracket.size() >= 2);
     std::string joined;
-    for (const auto& l : disp_bracket) joined += tenso::strip_ansi(l) + "\n";
+    for (const auto& l : disp_bracket) joined += ciel::strip_ansi(l) + "\n";
     assert(joined.find("⎛") != std::string::npos);
     assert(joined.find("√") != std::string::npos);
 
     // Paired \left( \frac{QK^\top}{\sqrt{d_k}} \right) with tall parens and compact √dₖ
-    auto attn = tenso::render_markdown(
+    auto attn = ciel::render_markdown(
         "\\[\n\\text{Attention}(Q, K, V) = \\text{softmax}\\left(\\frac{QK^\\top}{\\sqrt{d_k}}\\right)V\n\\]", 80);
     assert(attn.size() == 3);
     std::string attn_plain;
-    for (const auto& l : attn) attn_plain += tenso::strip_ansi(l) + "\n";
+    for (const auto& l : attn) attn_plain += ciel::strip_ansi(l) + "\n";
     assert(attn_plain.find("⎛") != std::string::npos);
     assert(attn_plain.find("⎜") != std::string::npos);
     assert(attn_plain.find("⎝") != std::string::npos);
     assert(attn_plain.find("QKᵀ") != std::string::npos);
     assert(attn_plain.find("√dₖ") != std::string::npos);
-    assert(tenso::render_latex_inline_plain("\\sqrt{d_k}") == "√dₖ");
+    assert(ciel::render_latex_inline_plain("\\sqrt{d_k}") == "√dₖ");
 
     // Tui::layout_block integration for AgentProse
-    tenso::DisplayBlock prose;
-    prose.kind = tenso::BlockKind::AgentProse;
+    ciel::DisplayBlock prose;
+    prose.kind = ciel::BlockKind::AgentProse;
     prose.text = "Result:\n\n| k | val |\n|---|---|\n| 1 | $\\alpha^2$ |\n\n\\[\\sum_{i=1}^{n} i\\]";
-    auto vlines = tenso::Tui::layout_block(prose, 50);
+    auto vlines = ciel::Tui::layout_block(prose, 50);
     assert(!vlines.empty());
     assert(vlines[0].prefix == "● ");
     for (const auto& vl : vlines) {
         (void)vl;
-        assert(tenso::visible_cols(vl.prefix) + tenso::visible_cols(vl.text) <= 50);
+        assert(ciel::visible_cols(vl.prefix) + ciel::visible_cols(vl.text) <= 50);
     }
 
-    tenso::DisplayBlock mem_tool;
-    mem_tool.kind = tenso::BlockKind::ToolAction;
+    ciel::DisplayBlock mem_tool;
+    mem_tool.kind = ciel::BlockKind::ToolAction;
     mem_tool.task_description = "Memory: read memory.md";
     mem_tool.output = "Core memory contents";
     mem_tool.expanded = true;
-    auto mem_lines = tenso::Tui::layout_block(mem_tool, 60);
+    auto mem_lines = ciel::Tui::layout_block(mem_tool, 60);
     assert(mem_lines.size() == 2);
     assert(mem_lines[0].prefix == "  ● ");
     assert(mem_lines[1].prefix == "    └ ");
@@ -561,17 +561,17 @@ void test_latex_dollar_and_bracket_delimiters() {
 }
 
 void test_retry_delay_power_of_3() {
-    assert(tenso::Agent::retry_delay_seconds(1, 3) == 3);
-    assert(tenso::Agent::retry_delay_seconds(2, 3) == 9);
-    assert(tenso::Agent::retry_delay_seconds(3, 3) == 27);
-    assert(tenso::Agent::retry_delay_seconds(4, 3) == 81);
-    assert(tenso::Agent::retry_delay_seconds(10, 3) == 59049);
-    tenso::Config cfg;
+    assert(ciel::Agent::retry_delay_seconds(1, 3) == 3);
+    assert(ciel::Agent::retry_delay_seconds(2, 3) == 9);
+    assert(ciel::Agent::retry_delay_seconds(3, 3) == 27);
+    assert(ciel::Agent::retry_delay_seconds(4, 3) == 81);
+    assert(ciel::Agent::retry_delay_seconds(10, 3) == 59049);
+    ciel::Config cfg;
     assert(cfg.max_request_retries >= 10);
     assert(cfg.retry_base_sec == 3);
     assert(cfg.auto_compact_threshold == 0.80);
     assert(cfg.idle_compact_sec == 120);
-    tenso::Tui tui;
+    ciel::Tui tui;
     tui.ring_bell();
 }
 
@@ -595,13 +595,13 @@ void test_sanitize_tool_call_arguments() {
             })}
         }
     };
-    bool changed = tenso::Agent::sanitize_tool_call_arguments(msgs);
+    bool changed = ciel::Agent::sanitize_tool_call_arguments(msgs);
     (void)changed;
     assert(changed);
     assert(msgs[1]["tool_calls"][0]["function"]["arguments"] == "{\"command\":\"print(1)\",\"task_description\":\"ok\"}");
     std::string fixed = msgs[1]["tool_calls"][1]["function"]["arguments"];
     assert(nlohmann::json::accept(fixed));
-    assert(!tenso::Agent::sanitize_tool_call_arguments(msgs));
+    assert(!ciel::Agent::sanitize_tool_call_arguments(msgs));
 }
 
 void test_compaction_keeps_last_tool_and_assistant_call() {
@@ -626,8 +626,8 @@ void test_compaction_keeps_last_tool_and_assistant_call() {
         {{"role", "tool"}, {"tool_call_id", "c2"}, {"content", "latest result"}}
     };
 
-    assert(tenso::Agent::compaction_tail_start(msgs) == 4);
-    tenso::Agent::apply_compaction_summary(msgs, "base sys", "important facts", "auto (>80% context)", true);
+    assert(ciel::Agent::compaction_tail_start(msgs) == 4);
+    ciel::Agent::apply_compaction_summary(msgs, "base sys", "important facts", "auto (>80% context)", true);
     assert(msgs.size() == 3);
     assert(msgs[0]["role"] == "system");
     std::string sys = msgs[0]["content"];
@@ -640,7 +640,7 @@ void test_compaction_keeps_last_tool_and_assistant_call() {
     assert(msgs[2]["content"] == "latest result");
 
     // No older messages left before the kept tail -> compaction_tail_start == 1
-    assert(tenso::Agent::compaction_tail_start(msgs) == 1);
+    assert(ciel::Agent::compaction_tail_start(msgs) == 1);
 
     // Idle compaction when ending on assistant prose clears non-system history
     std::vector<nlohmann::json> idle_msgs = {
@@ -648,50 +648,50 @@ void test_compaction_keeps_last_tool_and_assistant_call() {
         {{"role", "user"}, {"content", "hi"}},
         {{"role", "assistant"}, {"content", "hello"}}
     };
-    assert(tenso::Agent::compaction_tail_start(idle_msgs) == 3);
-    tenso::Agent::apply_compaction_summary(idle_msgs, "base sys", "summary", "idle", true);
+    assert(ciel::Agent::compaction_tail_start(idle_msgs) == 3);
+    ciel::Agent::apply_compaction_summary(idle_msgs, "base sys", "summary", "idle", true);
     assert(idle_msgs.size() == 1);
     assert(idle_msgs[0]["role"] == "system");
 }
 
 void test_reasoning_effort_and_compaction_request() {
     std::string norm;
-    assert(tenso::Agent::normalize_reasoning_effort("", norm) && norm.empty());
-    assert(tenso::Agent::normalize_reasoning_effort("default", norm) && norm.empty());
-    assert(tenso::Agent::normalize_reasoning_effort("auto", norm) && norm.empty());
-    assert(tenso::Agent::normalize_reasoning_effort("  HIGH ", norm) && norm == "high");
-    assert(tenso::Agent::normalize_reasoning_effort("minimal", norm) && norm == "minimal");
-    assert(tenso::Agent::normalize_reasoning_effort("low", norm) && norm == "low");
-    assert(tenso::Agent::normalize_reasoning_effort("medium", norm) && norm == "medium");
-    assert(tenso::Agent::normalize_reasoning_effort("xhigh", norm) && norm == "xhigh");
-    assert(tenso::Agent::normalize_reasoning_effort("max", norm) && norm == "max");
-    assert(tenso::Agent::normalize_reasoning_effort("none", norm) && norm == "none");
-    assert(!tenso::Agent::normalize_reasoning_effort("bogus", norm));
+    assert(ciel::Agent::normalize_reasoning_effort("", norm) && norm.empty());
+    assert(ciel::Agent::normalize_reasoning_effort("default", norm) && norm.empty());
+    assert(ciel::Agent::normalize_reasoning_effort("auto", norm) && norm.empty());
+    assert(ciel::Agent::normalize_reasoning_effort("  HIGH ", norm) && norm == "high");
+    assert(ciel::Agent::normalize_reasoning_effort("minimal", norm) && norm == "minimal");
+    assert(ciel::Agent::normalize_reasoning_effort("low", norm) && norm == "low");
+    assert(ciel::Agent::normalize_reasoning_effort("medium", norm) && norm == "medium");
+    assert(ciel::Agent::normalize_reasoning_effort("xhigh", norm) && norm == "xhigh");
+    assert(ciel::Agent::normalize_reasoning_effort("max", norm) && norm == "max");
+    assert(ciel::Agent::normalize_reasoning_effort("none", norm) && norm == "none");
+    assert(!ciel::Agent::normalize_reasoning_effort("bogus", norm));
 
     std::vector<nlohmann::json> msgs = {
         {{"role", "system"}, {"content", "sys"}},
         {{"role", "user"}, {"content", "hi"}}
     };
-    auto tools = tenso::Agent::build_tool_schema();
+    auto tools = ciel::Agent::build_tool_schema();
 
-    auto req_default = tenso::Agent::build_chat_request(msgs, tools, "my-model", "");
+    auto req_default = ciel::Agent::build_chat_request(msgs, tools, "my-model", "");
     assert(!req_default.contains("reasoning_effort"));
     assert(req_default["model"] == "my-model");
     assert(req_default["stream"] == true);
     assert(req_default["return_progress"] == true);
 
-    auto req_high = tenso::Agent::build_chat_request(msgs, tools, "my-model", "high");
+    auto req_high = ciel::Agent::build_chat_request(msgs, tools, "my-model", "high");
     assert(req_high["reasoning_effort"] == "high");
 
-    auto req_compact = tenso::Agent::build_compaction_request(msgs, "my-model");
+    auto req_compact = ciel::Agent::build_compaction_request(msgs, "my-model");
     assert(req_compact["reasoning_effort"] == "low");
     assert(req_compact["tool_choice"] == "none");
     assert(req_compact["stream"] == true);
     assert(req_compact["return_progress"] == true);
 
-    tenso::Config cfg;
+    ciel::Config cfg;
     cfg.reasoning_effort = "Medium";
-    tenso::Agent agent(cfg, tenso::AgentCallbacks{});
+    ciel::Agent agent(cfg, ciel::AgentCallbacks{});
     assert(agent.reasoning_effort() == "medium");
     assert(!agent.set_reasoning_effort("invalid_level"));
     assert(agent.reasoning_effort() == "medium");
@@ -704,24 +704,24 @@ void test_reasoning_effort_and_compaction_request() {
 void test_settings_persistence() {
     namespace fs = std::filesystem;
     fs::path tmp_dir = fs::temp_directory_path() / (
-        "tensoharness_test_cfg_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+        "ciel_test_cfg_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
     );
     fs::remove_all(tmp_dir);
     std::string cfg_path = (tmp_dir / "settings.json").string();
 
-    tenso::Config missing_cfg;
-    assert(!tenso::load_settings(missing_cfg, cfg_path));
+    ciel::Config missing_cfg;
+    assert(!ciel::load_settings(missing_cfg, cfg_path));
 
-    tenso::Config cfg_save;
+    ciel::Config cfg_save;
     cfg_save.settings_path = cfg_path;
     cfg_save.reasoning_effort = "high";
     cfg_save.auto_dream_enabled = false;
     cfg_save.dream_times = {"04:30", "16:45"};
-    assert(tenso::save_settings(cfg_save));
+    assert(ciel::save_settings(cfg_save));
 
-    tenso::Config cfg_loaded;
+    ciel::Config cfg_loaded;
     cfg_loaded.settings_path = cfg_path;
-    assert(tenso::load_settings(cfg_loaded));
+    assert(ciel::load_settings(cfg_loaded));
     assert(cfg_loaded.reasoning_effort == "high");
     assert(cfg_loaded.auto_dream_enabled == false);
     assert(cfg_loaded.dream_times.size() == 2);
@@ -729,9 +729,9 @@ void test_settings_persistence() {
     assert(cfg_loaded.dream_times[1] == "16:45");
 
     cfg_save.reasoning_effort.clear();
-    assert(tenso::save_settings(cfg_save));
-    tenso::Config cfg_reset;
-    assert(tenso::load_settings(cfg_reset, cfg_path));
+    assert(ciel::save_settings(cfg_save));
+    ciel::Config cfg_reset;
+    assert(ciel::load_settings(cfg_reset, cfg_path));
     assert(cfg_reset.reasoning_effort.empty());
 
     fs::remove_all(tmp_dir);
@@ -740,12 +740,12 @@ void test_settings_persistence() {
 void test_inhouse_memory_store() {
     namespace fs = std::filesystem;
     fs::path tmp_dir = fs::temp_directory_path() / (
-        "tensoharness_test_mem_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+        "ciel_test_mem_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
     );
     fs::remove_all(tmp_dir);
 
     {
-        tenso::MemoryStore store(tmp_dir.string());
+        ciel::MemoryStore store(tmp_dir.string());
         assert(store.is_initialized());
         assert(fs::exists(tmp_dir / "memory.md"));
         assert(fs::exists(tmp_dir / "journal" / "active.jsonl"));
@@ -803,11 +803,11 @@ void test_inhouse_memory_store() {
 
 void test_dream_scheduler_and_catchup() {
     int h = -1, m = -1;
-    assert(tenso::DreamScheduler::parse_hhmm("03:00", h, m) && h == 3 && m == 0);
-    assert(tenso::DreamScheduler::parse_hhmm("23:59", h, m) && h == 23 && m == 59);
-    assert(!tenso::DreamScheduler::parse_hhmm("24:00", h, m));
-    assert(!tenso::DreamScheduler::parse_hhmm("12:60", h, m));
-    assert(!tenso::DreamScheduler::parse_hhmm("bad", h, m));
+    assert(ciel::DreamScheduler::parse_hhmm("03:00", h, m) && h == 3 && m == 0);
+    assert(ciel::DreamScheduler::parse_hhmm("23:59", h, m) && h == 23 && m == 59);
+    assert(!ciel::DreamScheduler::parse_hhmm("24:00", h, m));
+    assert(!ciel::DreamScheduler::parse_hhmm("12:60", h, m));
+    assert(!ciel::DreamScheduler::parse_hhmm("bad", h, m));
 
     auto make_local_time = [](int year, int mon, int day, int hour, int min, int sec) -> std::time_t {
         std::tm tm_val{};
@@ -830,23 +830,23 @@ void test_dream_scheduler_and_catchup() {
 
     std::time_t due_slot = 0;
     // Exact time 03:00 -> due
-    assert(tenso::DreamScheduler::is_dream_due(times, at_0300, 0, due_slot));
+    assert(ciel::DreamScheduler::is_dream_due(times, at_0300, 0, due_slot));
     assert(due_slot == slot_0300);
 
     // Later at 13:37 if NOT triggered at 03:00 -> catch-up triggers once
-    assert(tenso::DreamScheduler::is_dream_due(times, later_1337, 0, due_slot));
+    assert(ciel::DreamScheduler::is_dream_due(times, later_1337, 0, due_slot));
     assert(due_slot == slot_0300);
 
     // Once 03:00 slot is recorded, 13:37 does NOT trigger again
-    assert(!tenso::DreamScheduler::is_dream_due(times, later_1337, slot_0300, due_slot));
+    assert(!ciel::DreamScheduler::is_dream_due(times, later_1337, slot_0300, due_slot));
 
     // At 16:00, if neither ran, it triggers once for the latest passed slot (15:00)
-    assert(tenso::DreamScheduler::is_dream_due(times, later_1600, 0, due_slot));
+    assert(ciel::DreamScheduler::is_dream_due(times, later_1600, 0, due_slot));
     assert(due_slot == slot_1500);
-    assert(!tenso::DreamScheduler::is_dream_due(times, later_1600, slot_1500, due_slot));
+    assert(!ciel::DreamScheduler::is_dream_due(times, later_1600, slot_1500, due_slot));
 
     // JSON block extraction
-    auto j1 = tenso::MemoryManager::extract_json_block("```json\n{\"updated_memory_md\": \"hi\"}\n```");
+    auto j1 = ciel::MemoryManager::extract_json_block("```json\n{\"updated_memory_md\": \"hi\"}\n```");
     assert(j1.is_object() && j1["updated_memory_md"] == "hi");
 
     // MemoryManager should_auto_dream + skip marks slot done
@@ -859,11 +859,11 @@ void test_dream_scheduler_and_catchup() {
     (void)due_slot;
     namespace fs = std::filesystem;
     fs::path tmp_dir = fs::temp_directory_path() / (
-        "tensoharness_test_mgr_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+        "ciel_test_mgr_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
     );
     fs::remove_all(tmp_dir);
     {
-        tenso::MemoryManager mgr(tmp_dir.string(), "http://127.0.0.1:1", {"03:00"}, true);
+        ciel::MemoryManager mgr(tmp_dir.string(), "http://127.0.0.1:1", {"03:00"}, true);
         assert(mgr.should_auto_dream(later_1337));
         auto res = mgr.trigger_dream(false, later_1337);
         assert(res.status == "skipped");
@@ -997,11 +997,11 @@ void test_streaming_dream_consolidation_and_cancel() {
 
     namespace fs = std::filesystem;
     fs::path tmp_dir = fs::temp_directory_path() / (
-        "tensoharness_test_stream_dream_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+        "ciel_test_stream_dream_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
     );
     fs::remove_all(tmp_dir);
     {
-        tenso::MemoryManager mgr(tmp_dir.string(), "http://127.0.0.1:" + std::to_string(port), {"03:00"}, true);
+        ciel::MemoryManager mgr(tmp_dir.string(), "http://127.0.0.1:" + std::to_string(port), {"03:00"}, true);
         mgr.record_journal("User prefers ddgs over legacy duckduckgo_search", "preference", "high");
 
         bool saw_progress = false;
@@ -1010,7 +1010,7 @@ void test_streaming_dream_consolidation_and_cancel() {
         bool saw_content = false;
         std::vector<std::string> statuses;
 
-        tenso::DreamCallbacks dcb;
+        ciel::DreamCallbacks dcb;
         dcb.on_prompt_progress = [&](int processed, int total, int cache) {
             if (total == 100 && processed > 0 && cache == 20) saw_progress = true;
         };
@@ -1042,7 +1042,7 @@ void test_streaming_dream_consolidation_and_cancel() {
         mgr.record_journal("Another item", "fact", "normal");
         cancel_mode.store(true);
         std::atomic<bool> should_cancel_flag{false};
-        tenso::DreamCallbacks ccb;
+        ciel::DreamCallbacks ccb;
         ccb.on_reasoning_delta = [&](const std::string&) {
             should_cancel_flag.store(true);
         };
@@ -1059,15 +1059,15 @@ void test_streaming_dream_consolidation_and_cancel() {
 }
 
 void test_tui_expanded_python_code_formatting() {
-    tenso::DisplayBlock py;
-    py.kind = tenso::BlockKind::ToolAction;
+    ciel::DisplayBlock py;
+    py.kind = ciel::BlockKind::ToolAction;
     py.task_description = "Compute squares";
     py.command = "def sq(x):\n\treturn x * x\n\nfor i in range(3):\n    print(sq(i))\n";
     py.output = "0\n1\n4\n";
     py.expanded = true;
     py.tool_running = false;
 
-    auto lines = tenso::Tui::layout_block(py, 60);
+    auto lines = ciel::Tui::layout_block(py, 60);
     // 1 desc + 5 code lines (trailing \n stripped, blank line preserved, \t -> 4 spaces) + 3 output lines
     assert(lines.size() == 9);
     assert(lines[0].prefix == "  ● " && lines[0].text == "Compute squares");
@@ -1081,43 +1081,43 @@ void test_tui_expanded_python_code_formatting() {
     assert(lines[8].prefix == "      └ " && lines[8].text == "4");
     for (const auto& vl : lines) {
         (void)vl;
-        assert(tenso::visible_cols(vl.prefix) + tenso::visible_cols(vl.text) <= 60);
+        assert(ciel::visible_cols(vl.prefix) + ciel::visible_cols(vl.text) <= 60);
     }
 
     // Error block wrapping stays within terminal width
-    tenso::DisplayBlock err;
-    err.kind = tenso::BlockKind::Error;
+    ciel::DisplayBlock err;
+    err.kind = ciel::BlockKind::Error;
     err.text = "LLM HTTP 500: Internal server error while processing a very long error message that must wrap cleanly";
-    auto err_lines = tenso::Tui::layout_block(err, 50);
+    auto err_lines = ciel::Tui::layout_block(err, 50);
     assert(err_lines.size() >= 2);
     assert(err_lines[0].prefix == "└ [err] ");
     assert(err_lines[1].prefix == "        ");
     for (const auto& vl : err_lines) {
         (void)vl;
-        assert(tenso::visible_cols(vl.prefix) + tenso::visible_cols(vl.text) <= 50);
+        assert(ciel::visible_cols(vl.prefix) + ciel::visible_cols(vl.text) <= 50);
     }
 }
 
 void test_server_error_reflection() {
-    assert(tenso::Agent::format_server_error(500, "", R"({"error":{"message":"boom","type":"server_error"}})") ==
+    assert(ciel::Agent::format_server_error(500, "", R"({"error":{"message":"boom","type":"server_error"}})") ==
            "LLM HTTP 500: boom");
-    assert(tenso::Agent::format_server_error(404, "", R"({"detail":"model not found"})") ==
+    assert(ciel::Agent::format_server_error(404, "", R"({"detail":"model not found"})") ==
            "LLM HTTP 404: model not found");
-    assert(tenso::Agent::format_server_error(502, "", "") == "LLM HTTP 502");
-    assert(tenso::Agent::format_server_error(0, "Couldn't connect to server", "") == "Couldn't connect to server");
+    assert(ciel::Agent::format_server_error(502, "", "") == "LLM HTTP 502");
+    assert(ciel::Agent::format_server_error(0, "Couldn't connect to server", "") == "Couldn't connect to server");
 
-    assert(tenso::Agent::is_non_retryable_http_status(400));
-    assert(tenso::Agent::is_non_retryable_http_status(404));
-    assert(!tenso::Agent::is_non_retryable_http_status(429));
-    assert(!tenso::Agent::is_non_retryable_http_status(500));
+    assert(ciel::Agent::is_non_retryable_http_status(400));
+    assert(ciel::Agent::is_non_retryable_http_status(404));
+    assert(!ciel::Agent::is_non_retryable_http_status(429));
+    assert(!ciel::Agent::is_non_retryable_http_status(500));
 
     long sse_status = 0;
-    bool got_err = tenso::Agent::extract_sse_chunk_error(
+    bool got_err = ciel::Agent::extract_sse_chunk_error(
         nlohmann::json::parse(R"({"error":{"message":"bad model","code":404}})"), sse_status);
     (void)got_err;
     assert(got_err);
     assert(sse_status == 404);
-    bool no_err = tenso::Agent::extract_sse_chunk_error(nlohmann::json::parse(R"({"choices":[]})"), sse_status);
+    bool no_err = ciel::Agent::extract_sse_chunk_error(nlohmann::json::parse(R"({"choices":[]})"), sse_status);
     (void)no_err;
     assert(!no_err);
 
@@ -1174,14 +1174,14 @@ void test_server_error_reflection() {
         }
     });
 
-    tenso::Config cfg;
+    ciel::Config cfg;
     cfg.llama_url = "http://127.0.0.1:" + std::to_string(port);
     cfg.model = "missing-model";
     std::vector<std::string> errors;
-    tenso::AgentCallbacks cbs;
+    ciel::AgentCallbacks cbs;
     cbs.on_error = [&](const std::string& e) { errors.push_back(e); };
 
-    tenso::Agent agent(cfg, cbs);
+    ciel::Agent agent(cfg, cbs);
     std::string models_err;
     auto models = agent.available_models(&models_err);
     assert(models.empty());
@@ -1221,6 +1221,6 @@ int main() {
     test_dream_scheduler_and_catchup();
     test_streaming_dream_consolidation_and_cancel();
     test_system_events_fallback_and_compaction_tail();
-    std::cout << "All tensoharness tests passed!\n";
+    std::cout << "All ciel tests passed!\n";
     return 0;
 }

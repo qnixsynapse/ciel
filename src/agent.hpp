@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-namespace tenso {
+namespace ciel {
 
 struct AgentCallbacks {
     std::function<void()> on_prose_start;
@@ -188,4 +188,4 @@ private:
     std::vector<std::string> system_event_queue_;
 };
 
-} // namespace tenso
+} // namespace ciel

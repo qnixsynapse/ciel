@@ -3,7 +3,7 @@
 #include <curl/curl.h>
 #include <mutex>
 
-namespace tenso {
+namespace ciel {
 
 namespace {
 
@@ -258,4 +258,4 @@ HttpResponse HttpClient::post_sse(
     return resp;
 }
 
-} // namespace tenso
+} // namespace ciel

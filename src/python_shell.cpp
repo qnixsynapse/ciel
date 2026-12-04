@@ -12,7 +12,7 @@
 #include <unistd.h>
 #include <vector>
 
-namespace tenso {
+namespace ciel {
 
 using json = nlohmann::json;
 namespace fs = std::filesystem;
@@ -210,7 +210,7 @@ std::string default_venv_dir() {
         const char* home = std::getenv("HOME");
         base = home ? (fs::path(home) / ".local" / "share") : fs::temp_directory_path();
     }
-    return (base / "tensoharness" / "venv").string();
+    return (base / "ciel" / "venv").string();
 }
 
 void set_nonblocking(int fd) {
@@ -495,4 +495,4 @@ ShellResult PythonShell::execute(
     return result;
 }
 
-} // namespace tenso
+} // namespace ciel

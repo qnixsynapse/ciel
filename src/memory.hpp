@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace tenso {
+namespace ciel {
 
 struct MemoryStatus {
     bool reachable = false;
@@ -195,4 +195,4 @@ private:
     bool is_dreaming_ = false;
 };
 
-} // namespace tenso
+} // namespace ciel

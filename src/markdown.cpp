@@ -6,7 +6,7 @@
 #include <sstream>
 #include <unordered_map>
 
-namespace tenso {
+namespace ciel {
 
 namespace {
 
@@ -1778,4 +1778,4 @@ std::vector<std::string> render_markdown(const std::string& md, int max_width) {
     return out;
 }
 
-} // namespace tenso
+} // namespace ciel

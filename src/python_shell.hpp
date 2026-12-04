@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-namespace tenso {
+namespace ciel {
 
 struct ShellResult {
     bool ok = false;
@@ -49,4 +49,4 @@ private:
     int ctrl_fd_ = -1;
 };
 
-} // namespace tenso
+} // namespace ciel
