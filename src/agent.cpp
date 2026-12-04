@@ -948,7 +948,7 @@ std::string Agent::trigger_dream(bool force, DreamResult* out_result) {
     dcb.should_cancel = [this]() { return is_cancelled(); };
     dcb.on_status = [this](const std::string& st) {
         if (callbacks_.on_status) {
-            callbacks_.on_status(st.empty() ? "" : ("Dreaming: " + st));
+            callbacks_.on_status(st);
         }
     };
     dcb.on_reasoning_delta = [this](const std::string& delta) {
@@ -1608,7 +1608,7 @@ void Agent::run_turn_with_message(json initial_message) {
                                 callbacks_.on_tool_update(idx, task_desc + " — " + st, command);
                             }
                             if (callbacks_.on_status) {
-                                callbacks_.on_status(st.empty() ? "" : ("Dreaming: " + st));
+                                callbacks_.on_status(st);
                             }
                         };
                     }

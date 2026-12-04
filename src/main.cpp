@@ -234,6 +234,10 @@ int main(int argc, char** argv) {
     size_t current_prose_idx = 0;
     std::vector<size_t> tool_block_indices;
     std::mutex cb_mutex;
+    std::mutex status_mutex;
+    std::string current_header_status = "Idle";
+    std::string base_header_status = "Working";
+    int active_tool_count = 0;
 
     ciel::Agent* agent_ptr = nullptr;
 
@@ -253,18 +257,53 @@ int main(int argc, char** argv) {
         tui.set_header(hdr);
     };
 
+    auto set_header_status = [&](const std::string& status_text) {
+        {
+            std::lock_guard<std::mutex> lock(status_mutex);
+            current_header_status = status_text;
+        }
+        update_header(status_text);
+    };
+
+    auto restore_base_status = [&]() {
+        std::string target;
+        {
+            std::lock_guard<std::mutex> lock(status_mutex);
+            if (!busy.load()) {
+                target = "Idle";
+            } else if (active_tool_count > 0) {
+                target = "Tool";
+            } else {
+                target = base_header_status;
+            }
+            current_header_status = target;
+        }
+        update_header(target);
+    };
+
     ciel::AgentCallbacks cbs;
     cbs.on_prose_start = [&]() {
         tui.clear_transient_status();
-        std::lock_guard<std::mutex> lock(cb_mutex);
-        current_prose_idx = tui.start_agent_prose();
+        {
+            std::lock_guard<std::mutex> lock(cb_mutex);
+            current_prose_idx = tui.start_agent_prose();
+        }
+        set_header_status("Responding");
     };
     cbs.on_prose_delta = [&](const std::string& delta) {
         std::lock_guard<std::mutex> lock(cb_mutex);
         tui.append_agent_prose(current_prose_idx, delta);
     };
-    cbs.on_prose_end = [&]() {};
+    cbs.on_prose_end = [&]() {
+        restore_base_status();
+    };
     cbs.on_reasoning_delta = [&](const std::string& delta) {
+        {
+            std::lock_guard<std::mutex> lock(status_mutex);
+            if (current_header_status == "Reading") {
+                current_header_status = base_header_status;
+            }
+        }
         tui.clear_transient_status();
         tui.append_transient_reasoning(delta);
     };
@@ -273,11 +312,19 @@ int main(int argc, char** argv) {
     };
     cbs.on_tool_start = [&](size_t call_idx, const std::string& desc, const std::string& cmd) {
         tui.clear_transient_status();
-        std::lock_guard<std::mutex> lock(cb_mutex);
-        if (call_idx >= tool_block_indices.size()) {
-            tool_block_indices.resize(call_idx + 1, 0);
+        {
+            std::lock_guard<std::mutex> lock(cb_mutex);
+            if (call_idx >= tool_block_indices.size()) {
+                tool_block_indices.resize(call_idx + 1, 0);
+            }
+            tool_block_indices[call_idx] = tui.start_tool_action(desc, cmd);
         }
-        tool_block_indices[call_idx] = tui.start_tool_action(desc, cmd);
+        {
+            std::lock_guard<std::mutex> lock(status_mutex);
+            ++active_tool_count;
+            current_header_status = "Tool";
+        }
+        update_header("Tool");
     };
     cbs.on_tool_update = [&](size_t call_idx, const std::string& desc, const std::string& cmd) {
         std::lock_guard<std::mutex> lock(cb_mutex);
@@ -298,10 +345,17 @@ int main(int argc, char** argv) {
         }
     };
     cbs.on_tool_end = [&](size_t call_idx, bool ok) {
-        std::lock_guard<std::mutex> lock(cb_mutex);
-        if (call_idx < tool_block_indices.size()) {
-            tui.finish_tool_action(tool_block_indices[call_idx], ok);
+        {
+            std::lock_guard<std::mutex> lock(cb_mutex);
+            if (call_idx < tool_block_indices.size()) {
+                tui.finish_tool_action(tool_block_indices[call_idx], ok);
+            }
         }
+        {
+            std::lock_guard<std::mutex> lock(status_mutex);
+            if (active_tool_count > 0) --active_tool_count;
+        }
+        restore_base_status();
     };
     cbs.on_notice = [&](const std::string& msg) {
         tui.add_notice(msg);
@@ -312,14 +366,27 @@ int main(int argc, char** argv) {
     cbs.on_stats_updated = [&]() {
         if (!busy.load()) {
             tui.clear_transient_status();
-            update_header("Idle");
-        } else {
-            update_header("Working");
+            set_header_status("Idle");
+            return;
         }
+        std::string st;
+        {
+            std::lock_guard<std::mutex> lock(status_mutex);
+            st = current_header_status;
+        }
+        update_header(st);
     };
     cbs.on_prompt_progress = [&](int processed, int total, int cache) {
         if (total <= 0 || processed >= total) {
             tui.clear_transient_status();
+            bool was_reading = false;
+            {
+                std::lock_guard<std::mutex> lock(status_mutex);
+                was_reading = (current_header_status == "Reading");
+            }
+            if (was_reading) {
+                restore_base_status();
+            }
             return;
         }
         int pct = processed * 100 / total;
@@ -330,6 +397,17 @@ int main(int argc, char** argv) {
         }
         st += ")";
         tui.set_transient_status(st);
+        bool should_set_reading = false;
+        {
+            std::lock_guard<std::mutex> lock(status_mutex);
+            if (busy.load() && current_header_status != "Compacting" && current_header_status != "Reading") {
+                current_header_status = "Reading";
+                should_set_reading = true;
+            }
+        }
+        if (should_set_reading) {
+            update_header("Reading");
+        }
     };
     cbs.on_status = [&](const std::string& status) {
         if (status.empty()) {
@@ -340,9 +418,11 @@ int main(int argc, char** argv) {
     };
     cbs.on_compact_start = [&](const std::string& reason) {
         tui.set_transient_status("Compacting context (" + reason + ")...");
+        set_header_status("Compacting");
     };
     cbs.on_compact_end = [&]() {
         tui.clear_transient_status();
+        restore_base_status();
     };
 
     ciel::Agent agent(cfg, cbs);
@@ -365,13 +445,18 @@ int main(int argc, char** argv) {
         if (!ms.reachable) {
             tui.add_notice("In-house memory directory unavailable: " + ms.memory_dir);
         }
-        update_header("Idle");
+        set_header_status("Idle");
 
         // Trigger catch-up dream on startup if a scheduled time already passed
         if (agent.should_auto_dream()) {
             busy.store(true);
             dreaming_active.store(true);
-            update_header("Dreaming");
+            {
+                std::lock_guard<std::mutex> lock(status_mutex);
+                base_header_status = "Dreaming";
+                active_tool_count = 0;
+            }
+            set_header_status("Dreaming");
             ciel::DreamResult dr;
             std::string res = agent.trigger_dream(/*force=*/false, &dr);
             dreaming_active.store(false);
@@ -380,7 +465,7 @@ int main(int argc, char** argv) {
             if (dr.status == "success" || dr.status == "partial") {
                 tui.add_notice("Scheduled dream: " + res);
             }
-            update_header("Idle");
+            set_header_status("Idle");
         }
 
         while (true) {
@@ -408,11 +493,16 @@ int main(int argc, char** argv) {
                 compacted_this_idle.store(false);
                 idle_event_sent_this_idle.store(false);
             }
-            update_header(
+            std::string initial_status =
                 t.type == Task::Compact ? "Compacting" :
                 (t.type == Task::Dream ? "Dreaming" :
-                (t.type == Task::SystemEvent ? "Event" : "Working"))
-            );
+                (t.type == Task::SystemEvent ? "Event" : "Working"));
+            {
+                std::lock_guard<std::mutex> lock(status_mutex);
+                base_header_status = initial_status;
+                active_tool_count = 0;
+            }
+            set_header_status(initial_status);
 
             if (t.type == Task::UserPrompt || t.type == Task::SystemEvent) {
                 running_user_turn.store(true);
@@ -464,8 +554,12 @@ int main(int argc, char** argv) {
             }
 
             busy.store(false);
+            {
+                std::lock_guard<std::mutex> lock(status_mutex);
+                active_tool_count = 0;
+            }
             tui.clear_transient_status();
-            update_header("Idle");
+            set_header_status("Idle");
             if (t.type == Task::UserPrompt && !agent.is_cancelled()) {
                 tui.ring_bell();
             }

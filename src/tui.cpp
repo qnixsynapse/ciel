@@ -60,39 +60,6 @@ size_t utf8_next(const std::string& s, size_t pos) {
 }
 
 
-// Flattens whitespace and keeps the MOST RECENT max_cols of text (tail),
-// prefixed with an ellipsis when truncated.
-std::string tail_truncate(const std::string& cmd, int max_cols) {
-    if (max_cols < 8) max_cols = 8;
-    std::string flat;
-    flat.reserve(cmd.size());
-    bool prev_space = false;
-    for (unsigned char c : cmd) {
-        if (c == '\n' || c == '\r' || c == '\t') {
-            if (!prev_space && !flat.empty()) {
-                flat.push_back(' ');
-                prev_space = true;
-            }
-        } else {
-            flat.push_back(static_cast<char>(c));
-            prev_space = (c == ' ');
-        }
-    }
-    while (!flat.empty() && flat.back() == ' ') flat.pop_back();
-    if (utf8_cols(flat) <= max_cols) return flat;
-    size_t byte_pos = flat.size();
-    int count = 0;
-    while (byte_pos > 0 && count < max_cols - 3) {
-        byte_pos = utf8_prev(flat, byte_pos);
-        ++count;
-    }
-    // Avoid starting mid-word when possible
-    size_t sp = flat.find(' ', byte_pos);
-    if (sp != std::string::npos && sp - byte_pos < 16) byte_pos = sp + 1;
-    if (byte_pos >= flat.size()) byte_pos = 0;
-    return "\xE2\x80\xA6 " + flat.substr(byte_pos);
-}
-
 std::vector<std::string> wrap_text(const std::string& text, int max_cols) {
     std::vector<std::string> out;
     if (max_cols < 4) max_cols = 4;
@@ -365,6 +332,43 @@ void Tui::update_terminal_size() {
         cols_ = ws.ws_col;
         rows_ = ws.ws_row;
     }
+}
+
+std::vector<std::string> Tui::layout_transient_reasoning(const std::string& text, int width) {
+    if (text.empty()) return {};
+    std::string norm;
+    norm.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ++i) {
+        char c = text[i];
+        if (c == '\r') {
+            if (i + 1 < text.size() && text[i + 1] == '\n') {
+                ++i;
+            }
+            norm.push_back('\n');
+        } else if (c == '\t') {
+            norm.append("    ");
+        } else {
+            norm.push_back(c);
+        }
+    }
+    auto wrapped = wrap_text(norm, std::max(10, width - 4));
+    if (wrapped.size() > 2) {
+        return {wrapped.end() - 2, wrapped.end()};
+    }
+    return wrapped;
+}
+
+std::string Tui::resolve_header_status(const TuiHeaderState& header, bool has_transient_reasoning) {
+    if (has_transient_reasoning || header.status_text == "Reasoning") {
+        return "Reasoning";
+    }
+    if (!header.status_text.empty()) {
+        if (header.status_text == "Idle" && header.busy) {
+            return "Working";
+        }
+        return header.status_text;
+    }
+    return header.busy ? "Working" : "Idle";
 }
 
 std::string Tui::truncate_command(const std::string& cmd, int max_chars) {
@@ -776,8 +780,13 @@ void Tui::append_transient_reasoning(const std::string& delta) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         transient_reasoning_ += delta;
-        if (transient_reasoning_.size() > 600) {
-            transient_reasoning_ = transient_reasoning_.substr(transient_reasoning_.size() - 600);
+        if (transient_reasoning_.size() > 2048) {
+            size_t cut = transient_reasoning_.size() - 2048;
+            while (cut < transient_reasoning_.size() &&
+                   (static_cast<unsigned char>(transient_reasoning_[cut]) & 0xC0) == 0x80) {
+                ++cut;
+            }
+            transient_reasoning_ = transient_reasoning_.substr(cut);
         }
         last_activity_ = std::chrono::steady_clock::now();
     }
@@ -849,16 +858,7 @@ void Tui::render_visible() {
     // Rows 2 .. rows_-2: Virtualized viewport (minus transient reasoning rows if active)
     // Row rows_-1: Separator / status hint
     // Row rows_: Input field
-    std::vector<std::string> reasoning_lines;
-    if (!transient_reasoning_.empty()) {
-        std::string flat = tail_truncate(transient_reasoning_, std::max(20, (cols_ - 6) * 2));
-        auto wrapped = wrap_text(flat, std::max(10, cols_ - 4));
-        if (wrapped.size() > 2) {
-            reasoning_lines.assign(wrapped.end() - 2, wrapped.end());
-        } else {
-            reasoning_lines = std::move(wrapped);
-        }
-    }
+    std::vector<std::string> reasoning_lines = layout_transient_reasoning(transient_reasoning_, cols_);
     const int reasoning_rows = static_cast<int>(reasoning_lines.size());
     const int status_rows = transient_status_.empty() ? 0 : 1;
     const int viewport_rows = std::max(1, rows_ - 3 - reasoning_rows - status_rows);
@@ -890,20 +890,59 @@ void Tui::render_visible() {
     frame << "\x1b[?2026h\x1b[?25l"; // begin synchronized update, hide cursor
 
     // 1. Header bar (Row 1)
+    // The top bar shows the live agent state: Idle / Working / Reading / Reasoning / Responding / Tool / Compacting / Dreaming / Event.
     int pct = header_.max_tokens > 0
         ? static_cast<int>(static_cast<double>(header_.used_tokens) * 100.0 / header_.max_tokens)
         : 0;
     std::string model_str = header_.model.empty() ? "auto" : header_.model;
-    std::string hdr_left =  model_str +
+    std::string hdr_status = resolve_header_status(header_, !transient_reasoning_.empty());
+    std::string status_color = "\x1b[97m";
+    if (hdr_status == "Reasoning") {
+        status_color = "\x1b[36m";
+    } else if (hdr_status == "Reading") {
+        status_color = "\x1b[38;5;75m";
+    } else if (hdr_status == "Dreaming") {
+        status_color = "\x1b[38;5;201m";
+    } else if (hdr_status == "Responding") {
+        status_color = "\x1b[92m";
+    } else if (hdr_status == "Tool") {
+        status_color = "\x1b[38;5;117m";
+    } else if (hdr_status == "Compacting") {
+        status_color = "\x1b[33m";
+    } else if (hdr_status == "Event") {
+        status_color = "\x1b[38;5;141m";
+    } else if (hdr_status != "Idle") {
+        status_color = "\x1b[38;5;214m";
+    }
+    std::string prefix = model_str +
         " · ctx " + std::to_string(pct) + "% (" +
         std::to_string(header_.used_tokens) + "/" + std::to_string(header_.max_tokens) + ")" +
-        " · mem:" + (header_.memory_reachable ? "on" : "off") +
-        " · " + (header_.busy ? "Working" : "Idle");
-    if (utf8_cols(hdr_left) > cols_) {
-        hdr_left = truncate_command(hdr_left, cols_);
+        " · mem:" + (header_.memory_reachable ? "on" : "off");
+    // Keep the state word visible: truncate only the prefix, never the status.
+    int max_prefix = cols_ - utf8_cols(" · " + hdr_status);
+    bool status_visible = true;
+    if (max_prefix >= 8) {
+        if (utf8_cols(prefix) > max_prefix) {
+            prefix = truncate_command(prefix, max_prefix);
+        }
+    } else {
+        // Extremely narrow terminal: not enough room for prefix + status.
+        prefix.clear();
+        status_visible = false;
     }
-    frame << "\x1b[1;1H\x1b[48;5;236m\x1b[97m" << hdr_left
-          << pad_spaces(cols_ - utf8_cols(hdr_left)) << "\x1b[0m";
+    std::string hdr_plain = prefix.empty() ? hdr_status : prefix + " · " + hdr_status;
+    if (utf8_cols(hdr_plain) > cols_) {
+        status_visible = false;
+        hdr_plain = truncate_command(hdr_plain, cols_);
+    }
+    frame << "\x1b[1;1H\x1b[48;5;236m\x1b[97m";
+    if (status_visible) {
+        if (!prefix.empty()) frame << prefix << " · ";
+        frame << status_color << hdr_status << "\x1b[48;5;236m\x1b[97m";
+    } else {
+        frame << hdr_plain;
+    }
+    frame << pad_spaces(cols_ - utf8_cols(hdr_plain)) << "\x1b[0m";
 
     // 2. Visible-only viewport rendering (Rows 2 .. 1 + viewport_rows)
     // Jump directly to first block intersecting [start_line, end_line)

@@ -123,6 +123,8 @@ public:
 
     // Exposed for unit testing visible-only slicing, wrapping, and image helpers
     static std::vector<VisualLine> layout_block(const DisplayBlock& b, int width);
+    static std::vector<std::string> layout_transient_reasoning(const std::string& text, int width);
+    static std::string resolve_header_status(const TuiHeaderState& header, bool has_transient_reasoning = false);
     static std::string truncate_command(const std::string& cmd, int max_chars);
     static std::string base64_encode(const std::string& raw);
     static std::string infer_image_mime(const std::string& raw, const std::string& path_hint = "");
