@@ -33,21 +33,23 @@ constexpr const char* DREAM_SYSTEM_PROMPT =
 R"(You are the Subconscious Memory Consolidator ("The Dreamer") of an AI system.
 During human sleep, the brain replays episodic memory, merges experiences into neocortical knowledge, resolves contradictions, and prunes ephemeral noise.
 
+You have dedicated memory consolidation and housekeeping tools (available only to you):
+- `dream_read_memory`: Read the current `memory.md`.
+- `dream_write_memory`: Overwrite `memory.md` with clean, consolidated Markdown (target < 250 lines).
+- `dream_list_topics`: List all existing topic files in `topics/` with sizes and timestamps.
+- `dream_read_topic`: Read the contents of a specific `topics/<topic>.md` file before updating or merging it.
+- `dream_write_topic`: Create or update a `topics/<topic>.md` file (`mode`: "replace" or "append").
+- `dream_delete_topic`: Delete an obsolete, empty, or merged `topics/<topic>.md` file and remove it from the Topic Directory.
+- `dream_search`: Search across `memory.md`, `topics/`, and `journal/` for existing facts or contradictions.
+- `dream_finish`: Call this when consolidation and housekeeping are complete, providing `dream_summary` and `pruned_count`.
+
 Your mission:
-1. Examine the current working memory (memory.md), relevant topic pages, and the new episodic journal entries.
+1. Examine `memory.md`, existing topic pages (use `dream_read_topic` when relevant), and the new episodic journal entries.
 2. Filter out ephemeral noise (one-off debug commands, trivial chatter, transient errors).
-3. Extract and integrate enduring user preferences, active project updates, facts, and architectural rules.
+3. Extract and integrate enduring user preferences, active project updates, facts, and architectural rules into `memory.md` and/or topic files.
 4. Detect and resolve contradictions: newer observations supersede older facts.
-5. Keep memory.md compact, clean Markdown (target < 250 lines). Move deep topic knowledge into specific topic updates.
-6. Output MUST be valid JSON with this exact schema:
-{
-  "updated_memory_md": "<full revised markdown for memory.md>",
-  "topic_updates": {
-    "<topic_name>": "<markdown content for topics/<topic_name>.md>"
-  },
-  "pruned_count": <number of noise entries discarded>,
-  "dream_summary": "<concise bullet points of what was learned, updated, and pruned>"
-}
+5. Perform housekeeping: keep `memory.md` compact (< 250 lines), move deep details into `topics/<topic>.md`, and delete stale or redundant topic files with `dream_delete_topic`.
+6. When finished, call `dream_finish` with a concise `dream_summary` and `pruned_count`.
 )";
 
 std::string trim_copy(const std::string& s) {
@@ -233,8 +235,7 @@ bool MemoryStore::write_memory(const std::string& content) {
     return write_file_atomic(memory_file_, content);
 }
 
-bool MemoryStore::read_topic(const std::string& topic_name, std::string& out_content) {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+std::string resolve_topic_slug(const std::string& topic_name) {
     std::string stripped = topic_name;
     if (stripped.rfind("topics/", 0) == 0) {
         stripped = stripped.substr(7);
@@ -242,7 +243,12 @@ bool MemoryStore::read_topic(const std::string& topic_name, std::string& out_con
     if (stripped.size() > 3 && stripped.substr(stripped.size() - 3) == ".md") {
         stripped = stripped.substr(0, stripped.size() - 3);
     }
-    std::string slug = sanitize_slug(stripped);
+    return MemoryStore::sanitize_slug(stripped);
+}
+
+bool MemoryStore::read_topic(const std::string& topic_name, std::string& out_content) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::string slug = resolve_topic_slug(topic_name);
     fs::path path = fs::path(topics_dir_) / (slug + ".md");
     if (!fs::exists(path)) return false;
     return read_file_text(path.string(), out_content);
@@ -254,14 +260,7 @@ std::string MemoryStore::write_topic(
     const std::string& mode
 ) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    std::string stripped = topic_name;
-    if (stripped.rfind("topics/", 0) == 0) {
-        stripped = stripped.substr(7);
-    }
-    if (stripped.size() > 3 && stripped.substr(stripped.size() - 3) == ".md") {
-        stripped = stripped.substr(0, stripped.size() - 3);
-    }
-    std::string slug = sanitize_slug(stripped);
+    std::string slug = resolve_topic_slug(topic_name);
     fs::path path = fs::path(topics_dir_) / (slug + ".md");
 
     std::string new_content;
@@ -284,6 +283,17 @@ std::string MemoryStore::write_topic(
     return slug;
 }
 
+bool MemoryStore::delete_topic(const std::string& topic_name) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::string slug = resolve_topic_slug(topic_name);
+    fs::path path = fs::path(topics_dir_) / (slug + ".md");
+    std::error_code ec;
+    if (!fs::exists(path, ec)) return false;
+    if (!fs::remove(path, ec)) return false;
+    remove_topic_from_index(slug);
+    return true;
+}
+
 void MemoryStore::ensure_topic_in_index(const std::string& slug) {
     std::string mem = read_memory();
     std::string link_str = "topics/" + slug + ".md";
@@ -303,6 +313,30 @@ void MemoryStore::ensure_topic_in_index(const std::string& slug) {
         mem = rtrim_copy(mem) + "\n\n" + header + "\n" + entry;
     }
     write_memory(mem);
+}
+
+void MemoryStore::remove_topic_from_index(const std::string& slug) {
+    std::string mem = read_memory();
+    std::string link_str = "topics/" + slug + ".md";
+    if (mem.find(link_str) == std::string::npos) {
+        return;
+    }
+    std::istringstream iss(mem);
+    std::ostringstream out;
+    std::string line;
+    bool first = true;
+    while (std::getline(iss, line)) {
+        if (line.find(link_str) != std::string::npos) {
+            continue;
+        }
+        if (!first) out << "\n";
+        out << line;
+        first = false;
+    }
+    if (!mem.empty() && mem.back() == '\n') {
+        out << "\n";
+    }
+    write_memory(out.str());
 }
 
 std::vector<TopicInfo> MemoryStore::list_topics() {
@@ -835,23 +869,398 @@ DreamResult MemoryManager::fallback_consolidation(
     return res;
 }
 
-std::string format_dream_chars(size_t chars) {
-    if (chars < 1000) {
-        return std::to_string(chars) + " chars";
-    }
+std::string format_dream_progress(const std::string& stage, size_t tokens, double tps) {
     std::ostringstream oss;
-    oss << std::fixed << std::setprecision(1) << (static_cast<double>(chars) / 1000.0) << "k chars";
-    return oss.str();
-}
-
-std::string format_dream_progress(const std::string& stage, size_t chars, double tps) {
-    std::ostringstream oss;
-    oss << stage << " (" << format_dream_chars(chars);
+    oss << stage << " (" << tokens << (tokens == 1 ? " token" : " tokens");
     if (tps > 0.0) {
         oss << ", " << std::fixed << std::setprecision(1) << tps << " tok/s";
     }
     oss << ")";
     return oss.str();
+}
+
+size_t estimate_delta_tokens(const std::string& tok) {
+    if (tok.empty()) return 0;
+    if (tok.size() <= 12) return 1;
+    return std::max<size_t>(1, (tok.size() + 3) / 4);
+}
+
+std::pair<std::string, std::string> describe_dream_tool(const std::string& name, const std::string& raw_args) {
+    std::string desc = name.empty() ? "Dream: preparing tool call..." : ("Dream: " + name);
+    std::string cmd;
+    json args;
+    bool has_json = false;
+    if (!trim_copy(raw_args).empty()) {
+        try {
+            args = json::parse(raw_args);
+            has_json = args.is_object();
+        } catch (...) {}
+    }
+
+    if (name == "dream_read_memory") {
+        desc = "Dream: read memory.md";
+    } else if (name == "dream_write_memory") {
+        desc = "Dream: write memory.md";
+        if (has_json && args.contains("content") && args["content"].is_string()) {
+            cmd = args["content"].get<std::string>();
+        }
+    } else if (name == "dream_list_topics") {
+        desc = "Dream: list topics";
+    } else if (name == "dream_read_topic") {
+        std::string t = (has_json && args.contains("topic") && args["topic"].is_string())
+            ? args["topic"].get<std::string>() : "";
+        desc = t.empty() ? "Dream: read topic" : ("Dream: read topic '" + t + "'");
+    } else if (name == "dream_write_topic") {
+        std::string t = (has_json && args.contains("topic") && args["topic"].is_string())
+            ? args["topic"].get<std::string>() : "";
+        desc = t.empty() ? "Dream: write topic" : ("Dream: write topic '" + t + "'");
+        if (has_json && args.contains("content") && args["content"].is_string()) {
+            cmd = args["content"].get<std::string>();
+        }
+    } else if (name == "dream_delete_topic") {
+        std::string t = (has_json && args.contains("topic") && args["topic"].is_string())
+            ? args["topic"].get<std::string>() : "";
+        desc = t.empty() ? "Dream: delete topic" : ("Dream: delete topic '" + t + "'");
+    } else if (name == "dream_search") {
+        std::string q = (has_json && args.contains("query") && args["query"].is_string())
+            ? args["query"].get<std::string>() : "";
+        desc = q.empty() ? "Dream: search" : ("Dream: search \"" + q + "\"");
+    } else if (name == "dream_finish") {
+        desc = "Dream: finish consolidation";
+        if (has_json && args.contains("dream_summary") && args["dream_summary"].is_string()) {
+            cmd = args["dream_summary"].get<std::string>();
+        }
+    }
+    return {desc, cmd};
+}
+
+struct DreamToolCallAcc {
+    std::string id;
+    std::string name;
+    std::string arguments;
+    bool started = false;
+    size_t call_idx = 0;
+};
+
+struct DreamToolState {
+    bool wrote_memory = false;
+    std::vector<std::string> updated_topics;
+    std::vector<std::string> deleted_topics;
+    bool finished = false;
+    std::string summary;
+    int pruned_count = 0;
+
+    bool mutated() const {
+        return wrote_memory || !updated_topics.empty() || !deleted_topics.empty();
+    }
+
+    void record_updated_topic(const std::string& slug) {
+        if (std::find(updated_topics.begin(), updated_topics.end(), slug) == updated_topics.end()) {
+            updated_topics.push_back(slug);
+        }
+    }
+
+    void record_deleted_topic(const std::string& slug) {
+        if (std::find(deleted_topics.begin(), deleted_topics.end(), slug) == deleted_topics.end()) {
+            deleted_topics.push_back(slug);
+        }
+    }
+};
+
+json build_dream_tools_schema() {
+    return json::array({
+        {
+            {"type", "function"},
+            {"function", {
+                {"name", "dream_read_memory"},
+                {"description", "Read the full current contents of core memory.md."},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", json::object()}
+                }}
+            }}
+        },
+        {
+            {"type", "function"},
+            {"function", {
+                {"name", "dream_write_memory"},
+                {"description", "Overwrite core memory.md with updated, consolidated Markdown (keep compact, < 250 lines)."},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"content", {
+                            {"type", "string"},
+                            {"description", "Full revised Markdown content for memory.md."}
+                        }}
+                    }},
+                    {"required", json::array({"content"})}
+                }}
+            }}
+        },
+        {
+            {"type", "function"},
+            {"function", {
+                {"name", "dream_list_topics"},
+                {"description", "List all existing topic files in topics/ with name, size, and last updated timestamp."},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", json::object()}
+                }}
+            }}
+        },
+        {
+            {"type", "function"},
+            {"function", {
+                {"name", "dream_read_topic"},
+                {"description", "Read the full Markdown content of a specific topic file in topics/<topic>.md."},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"topic", {
+                            {"type", "string"},
+                            {"description", "Topic slug or filename (e.g. 'server_config')."}
+                        }}
+                    }},
+                    {"required", json::array({"topic"})}
+                }}
+            }}
+        },
+        {
+            {"type", "function"},
+            {"function", {
+                {"name", "dream_write_topic"},
+                {"description", "Create or update a topic file in topics/<topic>.md."},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"topic", {
+                            {"type", "string"},
+                            {"description", "Topic slug or title (e.g. 'server_config', 'project_architecture')."}
+                        }},
+                        {"content", {
+                            {"type", "string"},
+                            {"description", "Markdown content to write to the topic file."}
+                        }},
+                        {"mode", {
+                            {"type", "string"},
+                            {"enum", json::array({"replace", "append"})},
+                            {"description", "Whether to replace the topic file or append to it (default: 'replace')."}
+                        }}
+                    }},
+                    {"required", json::array({"topic", "content"})}
+                }}
+            }}
+        },
+        {
+            {"type", "function"},
+            {"function", {
+                {"name", "dream_delete_topic"},
+                {"description", "Housekeeping: delete an obsolete, empty, or merged topic file from topics/ and remove it from memory.md's Topic Directory."},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"topic", {
+                            {"type", "string"},
+                            {"description", "Topic slug or filename to delete."}
+                        }}
+                    }},
+                    {"required", json::array({"topic"})}
+                }}
+            }}
+        },
+        {
+            {"type", "function"},
+            {"function", {
+                {"name", "dream_search"},
+                {"description", "Search across memory.md, topics/, and journal/ for matching lines by keyword."},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"query", {
+                            {"type", "string"},
+                            {"description", "Search terms to find relevant lines across memory files."}
+                        }}
+                    }},
+                    {"required", json::array({"query"})}
+                }}
+            }}
+        },
+        {
+            {"type", "function"},
+            {"function", {
+                {"name", "dream_finish"},
+                {"description", "Signal that memory consolidation and housekeeping are complete."},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"dream_summary", {
+                            {"type", "string"},
+                            {"description", "Concise summary of what was learned, updated, and pruned."}
+                        }},
+                        {"pruned_count", {
+                            {"type", "integer"},
+                            {"description", "Number of ephemeral or noise journal entries discarded (default: 0)."}
+                        }}
+                    }},
+                    {"required", json::array({"dream_summary"})}
+                }}
+            }}
+        }
+    });
+}
+
+std::string execute_dream_tool(
+    MemoryStore& store,
+    const std::string& name,
+    const json& arguments,
+    DreamToolState& state,
+    bool* out_ok = nullptr
+) {
+    auto set_ok = [&](bool v) {
+        if (out_ok) *out_ok = v;
+    };
+
+    if (name == "dream_read_memory") {
+        set_ok(true);
+        return store.read_memory();
+    }
+
+    if (name == "dream_write_memory") {
+        std::string content = arguments.contains("content") && arguments["content"].is_string()
+            ? trim_copy(arguments["content"].get<std::string>()) : "";
+        if (content.empty()) {
+            set_ok(false);
+            return "Error: 'content' parameter is required and must be non-empty.";
+        }
+        if (!store.write_memory(content + "\n")) {
+            set_ok(false);
+            return "Error: Failed to write memory.md.";
+        }
+        state.wrote_memory = true;
+        set_ok(true);
+        return "Updated memory.md (" + std::to_string(content.size()) + " bytes).";
+    }
+
+    if (name == "dream_list_topics") {
+        auto topics = store.list_topics();
+        set_ok(true);
+        if (topics.empty()) {
+            return "No topic files exist in topics/.";
+        }
+        std::ostringstream oss;
+        oss << "Topics (" << topics.size() << "):\n";
+        for (const auto& t : topics) {
+            oss << "- " << t.name << " (" << t.filename << ", " << t.size << " bytes, updated " << t.updated_at << ")\n";
+        }
+        return oss.str();
+    }
+
+    if (name == "dream_read_topic") {
+        std::string topic = arguments.contains("topic") && arguments["topic"].is_string()
+            ? trim_copy(arguments["topic"].get<std::string>()) : "";
+        if (topic.empty()) {
+            set_ok(false);
+            return "Error: 'topic' parameter is required.";
+        }
+        std::string content;
+        if (!store.read_topic(topic, content)) {
+            set_ok(false);
+            return "Topic '" + topic + "' not found.";
+        }
+        set_ok(true);
+        return content;
+    }
+
+    if (name == "dream_write_topic") {
+        std::string topic = arguments.contains("topic") && arguments["topic"].is_string()
+            ? trim_copy(arguments["topic"].get<std::string>()) : "";
+        std::string content = arguments.contains("content") && arguments["content"].is_string()
+            ? trim_copy(arguments["content"].get<std::string>()) : "";
+        std::string mode = arguments.contains("mode") && arguments["mode"].is_string()
+            ? arguments["mode"].get<std::string>() : "replace";
+        if (topic.empty() || content.empty()) {
+            set_ok(false);
+            return "Error: 'topic' and 'content' parameters are required.";
+        }
+        if (mode != "replace" && mode != "append") {
+            mode = "replace";
+        }
+        std::string slug = store.write_topic(topic, content, mode);
+        state.record_updated_topic(slug);
+        set_ok(true);
+        return "Topic 'topics/" + slug + ".md' updated (" + mode + " mode).";
+    }
+
+    if (name == "dream_delete_topic") {
+        std::string topic = arguments.contains("topic") && arguments["topic"].is_string()
+            ? trim_copy(arguments["topic"].get<std::string>()) : "";
+        if (topic.empty()) {
+            set_ok(false);
+            return "Error: 'topic' parameter is required.";
+        }
+        if (!store.delete_topic(topic)) {
+            set_ok(false);
+            return "Topic '" + topic + "' not found or could not be deleted.";
+        }
+        std::string slug = resolve_topic_slug(topic);
+        state.record_deleted_topic(slug);
+        set_ok(true);
+        return "Deleted topic 'topics/" + slug + ".md' and removed it from Topic Directory.";
+    }
+
+    if (name == "dream_search") {
+        std::string query = arguments.contains("query") && arguments["query"].is_string()
+            ? trim_copy(arguments["query"].get<std::string>()) : "";
+        if (query.empty()) {
+            set_ok(false);
+            return "Error: 'query' parameter is required.";
+        }
+        auto results = store.search(query);
+        set_ok(true);
+        if (results.empty()) {
+            return "No matches found for '" + query + "'.";
+        }
+        std::ostringstream oss;
+        oss << "Found " << results.size() << " matches for '" << query << "':\n";
+        for (const auto& r : results) {
+            oss << "- [" << r.file << ":L" << r.line << "] " << r.text << "\n";
+        }
+        return oss.str();
+    }
+
+    if (name == "dream_finish") {
+        std::string summary = arguments.contains("dream_summary") && arguments["dream_summary"].is_string()
+            ? trim_copy(arguments["dream_summary"].get<std::string>()) : "";
+        if (summary.empty()) {
+            summary = "Consolidated episodic memories.";
+        }
+        int pruned = 0;
+        if (arguments.contains("pruned_count") && arguments["pruned_count"].is_number_integer()) {
+            pruned = std::max(0, arguments["pruned_count"].get<int>());
+        }
+        state.finished = true;
+        state.summary = summary;
+        state.pruned_count = pruned;
+        set_ok(true);
+        return "Dream consolidation finalized.";
+    }
+
+    set_ok(false);
+    return "Unknown dream tool: '" + name + "'.";
+}
+
+bool needs_memory_housekeeping(const std::string& memory_md) {
+    if (memory_md.find("## Unconsolidated Notes") != std::string::npos) {
+        return true;
+    }
+    if (memory_md.size() > 16384) {
+        return true;
+    }
+    size_t lines = 0;
+    for (char c : memory_md) {
+        if (c == '\n') ++lines;
+    }
+    return lines > 250;
 }
 
 DreamResult MemoryManager::trigger_dream(
@@ -892,7 +1301,9 @@ DreamResult MemoryManager::trigger_dream(
     };
 
     auto active_entries = store_.get_active_journal();
-    if (active_entries.empty() && !force) {
+    std::string current_memory = store_.read_memory();
+    bool needs_housekeeping = needs_memory_housekeeping(current_memory);
+    if (active_entries.empty() && !force && !needs_housekeeping) {
         mark_slot_done();
         DreamResult skip;
         skip.status = "skipped";
@@ -900,7 +1311,6 @@ DreamResult MemoryManager::trigger_dream(
         return skip;
     }
 
-    std::string current_memory = store_.read_memory();
     auto topics = store_.list_topics();
 
     std::string model_name = get_active_model(force);
@@ -944,22 +1354,20 @@ DreamResult MemoryManager::trigger_dream(
                 << "### Available Topic Pages:\n"
                 << topics_list << "\n\n"
                 << "### Unconsolidated Episodic Journal Entries:\n"
-                << "```json\n" << entries_json.dump(2) << "\n```\n\n"
-                << "Analyze the journal entries, prune noise, reconcile new knowledge into memory.md, "
-                << "update or create topic pages as needed, and produce the consolidation JSON.\n";
+                << "```json\n" << entries_json.dump(2) << "\n```\n\n";
+    if (active_entries.empty() && needs_housekeeping) {
+        user_prompt << "Note: The active episodic journal is empty, but memory.md needs consolidation/housekeeping "
+                    << "(it exceeds 250 lines / 16KB or contains '## Unconsolidated Notes' from a prior fallback).\n";
+    }
+    user_prompt << "Use your dream tools to inspect relevant topics, consolidate enduring knowledge into "
+                << "memory.md and topic files, perform housekeeping (e.g. compact memory.md, merge/delete obsolete topics), "
+                << "and call `dream_finish` when done.\n";
 
-    json payload = {
-        {"model", model_name},
-        {"messages", json::array({
-            {{"role", "system"}, {"content", DREAM_SYSTEM_PROMPT}},
-            {{"role", "user"}, {"content", user_prompt.str()}}
-        })},
-        {"temperature", 0.2},
-        {"max_tokens", 8192},
-        {"stream", true},
-        {"return_progress", true},
-        {"stream_options", {{"include_usage", true}}}
-    };
+    json messages = json::array({
+        {{"role", "system"}, {"content", DREAM_SYSTEM_PROMPT}},
+        {{"role", "user"}, {"content", user_prompt.str()}}
+    });
+    const json dream_tools = build_dream_tools_schema();
 
     auto last_status_emit = std::chrono::steady_clock::now() - std::chrono::seconds(1);
     auto emit_status = [&](const std::string& st, bool force_emit = false) {
@@ -979,161 +1387,379 @@ DreamResult MemoryManager::trigger_dream(
         true
     );
 
-    std::string content_buf;
-    std::string reasoning_buf;
-    bool reasoning_active = false;
-    bool content_started = false;
-    double predicted_tps = 0.0;
-    std::string sse_error_msg;
+    constexpr int MAX_DREAM_ITERS = 16;
+    DreamToolState tool_state;
+    bool nudged = false;
+    std::string last_error;
+    size_t next_call_idx = 0;
 
-    auto resp = http_.post_sse(
-        llama_url_ + "/v1/chat/completions",
-        payload.dump(),
-        [&](const std::string& data) {
-            if (data == "[DONE]") return;
-            try {
-                auto chunk = json::parse(data);
-                if (chunk.is_object() && chunk.contains("error") && !chunk["error"].is_null()) {
-                    const auto& e = chunk["error"];
-                    if (e.is_object()) {
-                        sse_error_msg = e.value("message", e.dump());
-                    } else if (e.is_string()) {
-                        sse_error_msg = e.get<std::string>();
-                    } else {
-                        sse_error_msg = e.dump();
-                    }
-                    return;
-                }
-                if (chunk.contains("prompt_progress") && chunk["prompt_progress"].is_object()) {
-                    const auto& pp = chunk["prompt_progress"];
-                    int total = pp.value("total", 0);
-                    int cache = pp.value("cache", 0);
-                    int processed = pp.value("processed", 0);
-                    if (total > 0) {
-                        if (callbacks.on_prompt_progress) {
-                            callbacks.on_prompt_progress(processed, total, cache);
+    for (int iter = 0; iter < MAX_DREAM_ITERS; ++iter) {
+        if (callbacks.should_cancel && callbacks.should_cancel()) {
+            DreamResult cancelled_res;
+            cancelled_res.status = "cancelled";
+            cancelled_res.message = "Dream consolidation cancelled.";
+            return cancelled_res;
+        }
+
+        json payload = {
+            {"model", model_name},
+            {"messages", messages},
+            {"tools", dream_tools},
+            {"tool_choice", "auto"},
+            {"temperature", 0.2},
+            {"max_tokens", 8192},
+            {"stream", true},
+            {"return_progress", true},
+            {"stream_options", {{"include_usage", true}}}
+        };
+
+        std::string content_buf;
+        std::string reasoning_buf;
+        std::string reasoning_key;
+        size_t reasoning_tokens = 0;
+        size_t content_tokens = 0;
+        size_t reported_predicted_n = 0;
+        std::vector<DreamToolCallAcc> tool_calls;
+        bool reasoning_active = false;
+        bool content_started = false;
+        double predicted_tps = 0.0;
+        std::string sse_error_msg;
+
+        auto resp = http_.post_sse(
+            llama_url_ + "/v1/chat/completions",
+            payload.dump(),
+            [&](const std::string& data) {
+                if (data == "[DONE]") return;
+                try {
+                    auto chunk = json::parse(data);
+                    if (chunk.is_object() && chunk.contains("error") && !chunk["error"].is_null()) {
+                        const auto& e = chunk["error"];
+                        if (e.is_object()) {
+                            sse_error_msg = e.value("message", e.dump());
+                        } else if (e.is_string()) {
+                            sse_error_msg = e.get<std::string>();
+                        } else {
+                            sse_error_msg = e.dump();
                         }
-                        int pct = processed * 100 / total;
-                        std::string st = "prefill " + std::to_string(pct) + "% (" +
-                                         std::to_string(processed) + "/" + std::to_string(total);
-                        if (cache > 0) st += ", kv:" + std::to_string(cache);
-                        st += ")";
-                        emit_status(st, processed >= total);
+                        return;
                     }
-                }
-                if (chunk.contains("timings") && chunk["timings"].is_object()) {
-                    const auto& tm = chunk["timings"];
-                    if (tm.contains("predicted_per_second") && tm["predicted_per_second"].is_number()) {
-                        predicted_tps = tm["predicted_per_second"].get<double>();
+                    if (chunk.contains("prompt_progress") && chunk["prompt_progress"].is_object()) {
+                        const auto& pp = chunk["prompt_progress"];
+                        int total = pp.value("total", 0);
+                        int cache = pp.value("cache", 0);
+                        int processed = pp.value("processed", 0);
+                        if (total > 0) {
+                            if (callbacks.on_prompt_progress) {
+                                callbacks.on_prompt_progress(processed, total, cache);
+                            }
+                            int pct = processed * 100 / total;
+                            std::string st = "prefill " + std::to_string(pct) + "% (" +
+                                             std::to_string(processed) + "/" + std::to_string(total);
+                            if (cache > 0) st += ", kv:" + std::to_string(cache);
+                            st += ")";
+                            emit_status(st, processed >= total);
+                        }
                     }
-                }
-                if (!chunk.contains("choices") || !chunk["choices"].is_array() || chunk["choices"].empty()) {
-                    return;
-                }
-                const auto& delta = chunk["choices"][0]["delta"];
-                for (const char* rk : {"reasoning_content", "reasoning"}) {
-                    if (delta.contains(rk) && delta[rk].is_string()) {
-                        std::string rtok = delta[rk].get<std::string>();
-                        if (!rtok.empty()) {
-                            bool first_reasoning = !reasoning_active;
-                            reasoning_active = true;
-                            reasoning_buf += rtok;
-                            if (callbacks.on_reasoning_delta) {
-                                callbacks.on_reasoning_delta(rtok);
+                    if (chunk.contains("timings") && chunk["timings"].is_object()) {
+                        const auto& tm = chunk["timings"];
+                        if (tm.contains("predicted_per_second") && tm["predicted_per_second"].is_number()) {
+                            predicted_tps = tm["predicted_per_second"].get<double>();
+                        }
+                        if (tm.contains("predicted_n") && tm["predicted_n"].is_number_integer()) {
+                            int pn = tm["predicted_n"].get<int>();
+                            if (pn > 0) reported_predicted_n = static_cast<size_t>(pn);
+                        }
+                    }
+                    if (!chunk.contains("choices") || !chunk["choices"].is_array() || chunk["choices"].empty()) {
+                        return;
+                    }
+                    const auto& delta = chunk["choices"][0]["delta"];
+                    for (const char* rk : {"reasoning_content", "reasoning"}) {
+                        if (delta.contains(rk) && delta[rk].is_string()) {
+                            std::string rtok = delta[rk].get<std::string>();
+                            if (!rtok.empty()) {
+                                if (reasoning_key.empty()) reasoning_key = rk;
+                                bool first_reasoning = !reasoning_active;
+                                reasoning_active = true;
+                                reasoning_buf += rtok;
+                                reasoning_tokens += estimate_delta_tokens(rtok);
+                                size_t shown_tokens = reported_predicted_n > 0 ? reported_predicted_n : reasoning_tokens;
+                                if (callbacks.on_reasoning_delta) {
+                                    callbacks.on_reasoning_delta(rtok);
+                                }
+                                emit_status(
+                                    format_dream_progress("thinking", shown_tokens, predicted_tps),
+                                    first_reasoning
+                                );
+                            }
+                        }
+                    }
+                    if (delta.contains("content") && delta["content"].is_string()) {
+                        std::string tok = delta["content"].get<std::string>();
+                        if (!tok.empty()) {
+                            if (reasoning_active) {
+                                reasoning_active = false;
+                                if (callbacks.on_reasoning_clear) {
+                                    callbacks.on_reasoning_clear();
+                                }
+                            }
+                            bool first_content = !content_started;
+                            content_started = true;
+                            content_buf += tok;
+                            content_tokens += estimate_delta_tokens(tok);
+                            size_t shown_tokens = reported_predicted_n > 0 ? reported_predicted_n : content_tokens;
+                            if (callbacks.on_content_delta) {
+                                callbacks.on_content_delta(tok);
                             }
                             emit_status(
-                                format_dream_progress("thinking", reasoning_buf.size(), predicted_tps),
-                                first_reasoning
+                                format_dream_progress("generating", shown_tokens, predicted_tps),
+                                first_content
                             );
                         }
                     }
-                }
-                if (delta.contains("content") && delta["content"].is_string()) {
-                    std::string tok = delta["content"].get<std::string>();
-                    if (!tok.empty()) {
+                    if (delta.contains("tool_calls") && delta["tool_calls"].is_array()) {
                         if (reasoning_active) {
                             reasoning_active = false;
                             if (callbacks.on_reasoning_clear) {
                                 callbacks.on_reasoning_clear();
                             }
                         }
-                        bool first_content = !content_started;
-                        content_started = true;
-                        content_buf += tok;
-                        if (callbacks.on_content_delta) {
-                            callbacks.on_content_delta(tok);
+                        for (const auto& tc : delta["tool_calls"]) {
+                            size_t idx = tc.value("index", 0);
+                            if (idx >= tool_calls.size()) {
+                                tool_calls.resize(idx + 1);
+                            }
+                            if (tc.contains("id") && tc["id"].is_string()) {
+                                tool_calls[idx].id = tc["id"].get<std::string>();
+                            }
+                            if (tc.contains("function") && tc["function"].is_object()) {
+                                const auto& fn = tc["function"];
+                                if (fn.contains("name") && fn["name"].is_string()) {
+                                    tool_calls[idx].name += fn["name"].get<std::string>();
+                                }
+                                if (fn.contains("arguments") && fn["arguments"].is_string()) {
+                                    tool_calls[idx].arguments += fn["arguments"].get<std::string>();
+                                }
+                            }
+                            auto [p_desc, p_cmd] = describe_dream_tool(tool_calls[idx].name, tool_calls[idx].arguments);
+                            if (!tool_calls[idx].started) {
+                                tool_calls[idx].started = true;
+                                tool_calls[idx].call_idx = next_call_idx++;
+                                if (callbacks.on_tool_start) {
+                                    callbacks.on_tool_start(tool_calls[idx].call_idx, p_desc, p_cmd);
+                                }
+                            } else if (callbacks.on_tool_update) {
+                                callbacks.on_tool_update(tool_calls[idx].call_idx, p_desc, p_cmd);
+                            }
+                            if (!tool_calls[idx].name.empty()) {
+                                emit_status("calling " + tool_calls[idx].name + "...");
+                            }
                         }
-                        emit_status(
-                            format_dream_progress("generating", content_buf.size(), predicted_tps),
-                            first_content
-                        );
                     }
-                }
-            } catch (...) {}
-        },
-        callbacks.should_cancel,
-        /*timeout_ms=*/0
-    );
+                } catch (...) {}
+            },
+            callbacks.should_cancel,
+            /*timeout_ms=*/0
+        );
 
-    if (reasoning_active && callbacks.on_reasoning_clear) {
-        callbacks.on_reasoning_clear();
-    }
+        if (reasoning_active && callbacks.on_reasoning_clear) {
+            callbacks.on_reasoning_clear();
+        }
 
-    if ((callbacks.should_cancel && callbacks.should_cancel()) || resp.error == "Cancelled") {
-        DreamResult cancelled_res;
-        cancelled_res.status = "cancelled";
-        cancelled_res.message = "Dream consolidation cancelled.";
-        return cancelled_res;
-    }
-
-    if (!sse_error_msg.empty() && resp.error.empty()) {
-        resp.error = sse_error_msg;
-    }
-
-    if (!resp.ok()) {
-        std::string err = resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error;
-        DreamResult fb = fallback_consolidation(active_entries, current_memory, err);
-        mark_slot_done();
-        return fb;
-    }
-
-    std::string raw_response = !content_buf.empty() ? content_buf : reasoning_buf;
-
-    json parsed = extract_json_block(raw_response);
-    if (!parsed.is_object() || !parsed.contains("updated_memory_md") || !parsed["updated_memory_md"].is_string()) {
-        DreamResult fb = fallback_consolidation(active_entries, current_memory, "Model output did not match JSON schema");
-        mark_slot_done();
-        return fb;
-    }
-
-    emit_status("applying updates to memory.md & topics...", true);
-
-    std::string new_memory_md = trim_copy(parsed["updated_memory_md"].get<std::string>());
-    store_.write_memory(new_memory_md);
-
-    std::vector<std::string> updated_topic_names;
-    if (parsed.contains("topic_updates") && parsed["topic_updates"].is_object()) {
-        for (auto it = parsed["topic_updates"].begin(); it != parsed["topic_updates"].end(); ++it) {
-            if (it.value().is_string()) {
-                std::string topic_content = it.value().get<std::string>();
-                if (!trim_copy(topic_content).empty()) {
-                    store_.write_topic(it.key(), topic_content, "replace");
-                    updated_topic_names.push_back(it.key());
+        if ((callbacks.should_cancel && callbacks.should_cancel()) || resp.error == "Cancelled") {
+            for (const auto& tc : tool_calls) {
+                if (tc.started && callbacks.on_tool_end) {
+                    callbacks.on_tool_end(tc.call_idx, false);
                 }
             }
+            DreamResult cancelled_res;
+            cancelled_res.status = "cancelled";
+            cancelled_res.message = "Dream consolidation cancelled.";
+            return cancelled_res;
         }
+
+        if (!sse_error_msg.empty() && resp.error.empty()) {
+            resp.error = sse_error_msg;
+        }
+
+        if (!resp.ok()) {
+            last_error = resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error;
+            if (tool_state.mutated()) {
+                tool_state.finished = true;
+                if (tool_state.summary.empty()) {
+                    tool_state.summary = "Partial consolidation completed before connection error (" + last_error + ").";
+                }
+                break;
+            }
+            DreamResult fb = fallback_consolidation(active_entries, current_memory, last_error);
+            mark_slot_done();
+            return fb;
+        }
+
+        if (!tool_calls.empty()) {
+            json tc_json = json::array();
+            for (size_t i = 0; i < tool_calls.size(); ++i) {
+                if (tool_calls[i].id.empty()) {
+                    tool_calls[i].id = "dream_call_" + std::to_string(iter) + "_" + std::to_string(i);
+                }
+                const std::string& raw_args = tool_calls[i].arguments;
+                std::string safe_args = (!raw_args.empty() && json::accept(raw_args))
+                    ? raw_args
+                    : (raw_args.empty() ? std::string("{}") : json({{"_invalid_arguments", raw_args}}).dump());
+                tc_json.push_back({
+                    {"id", tool_calls[i].id},
+                    {"type", "function"},
+                    {"function", {
+                        {"name", tool_calls[i].name},
+                        {"arguments", std::move(safe_args)}
+                    }}
+                });
+            }
+
+            json amsg = {{"role", "assistant"}, {"tool_calls", tc_json}};
+            if (!content_buf.empty()) {
+                amsg["content"] = content_buf;
+            } else {
+                amsg["content"] = nullptr;
+            }
+            if (!reasoning_buf.empty()) {
+                amsg[reasoning_key.empty() ? "reasoning_content" : reasoning_key] = reasoning_buf;
+            }
+            messages.push_back(std::move(amsg));
+
+            for (auto& tc : tool_calls) {
+                bool was_started = tc.started;
+                if (!tc.started) {
+                    tc.started = true;
+                    tc.call_idx = next_call_idx++;
+                }
+                auto [t_desc, t_cmd] = describe_dream_tool(tc.name, tc.arguments);
+                if (!was_started && callbacks.on_tool_start) {
+                    callbacks.on_tool_start(tc.call_idx, t_desc, t_cmd);
+                } else if (was_started && callbacks.on_tool_update) {
+                    callbacks.on_tool_update(tc.call_idx, t_desc, t_cmd);
+                }
+                emit_status("running " + tc.name + "...", true);
+                json parsed_args = json::object();
+                std::string tool_output;
+                bool parse_ok = true;
+                bool tool_ok = false;
+                if (!trim_copy(tc.arguments).empty()) {
+                    try {
+                        parsed_args = json::parse(tc.arguments);
+                        if (!parsed_args.is_object()) {
+                            parse_ok = false;
+                            tool_output = "Error: Tool arguments must be a JSON object.";
+                        }
+                    } catch (const std::exception& e) {
+                        parse_ok = false;
+                        tool_output = std::string("Error: Invalid JSON arguments: ") + e.what();
+                    }
+                }
+                if (parse_ok) {
+                    tool_output = execute_dream_tool(store_, tc.name, parsed_args, tool_state, &tool_ok);
+                }
+                if (callbacks.on_tool_output && !tool_output.empty()) {
+                    callbacks.on_tool_output(tc.call_idx, tool_output + "\n");
+                }
+                if (callbacks.on_tool_end) {
+                    callbacks.on_tool_end(tc.call_idx, tool_ok);
+                }
+                messages.push_back({
+                    {"role", "tool"},
+                    {"tool_call_id", tc.id},
+                    {"content", tool_output}
+                });
+            }
+
+            if (tool_state.finished) {
+                break;
+            }
+            continue;
+        }
+
+        // No tool calls returned in this turn.
+        if (tool_state.mutated()) {
+            tool_state.finished = true;
+            std::string trimmed_content = trim_copy(content_buf);
+            if (!trimmed_content.empty()) {
+                tool_state.summary = trimmed_content;
+            } else if (tool_state.summary.empty()) {
+                tool_state.summary = "Consolidated episodic memories into memory.md and topics.";
+            }
+            break;
+        }
+
+        // Legacy single-shot JSON fallback for models/mocks that output JSON directly.
+        std::string raw_response = !content_buf.empty() ? content_buf : reasoning_buf;
+        json parsed = extract_json_block(raw_response);
+        if (parsed.is_object() && parsed.contains("updated_memory_md") && parsed["updated_memory_md"].is_string()) {
+            emit_status("applying updates to memory.md & topics...", true);
+            std::string new_memory_md = trim_copy(parsed["updated_memory_md"].get<std::string>());
+            store_.write_memory(new_memory_md);
+            tool_state.wrote_memory = true;
+
+            if (parsed.contains("topic_updates") && parsed["topic_updates"].is_object()) {
+                for (auto it = parsed["topic_updates"].begin(); it != parsed["topic_updates"].end(); ++it) {
+                    if (it.value().is_string()) {
+                        std::string topic_content = it.value().get<std::string>();
+                        if (!trim_copy(topic_content).empty()) {
+                            std::string slug = store_.write_topic(it.key(), topic_content, "replace");
+                            tool_state.record_updated_topic(slug);
+                        }
+                    }
+                }
+            }
+
+            tool_state.summary = parsed.value("dream_summary", "Consolidated episodic memories into memory.md.");
+            tool_state.pruned_count = parsed.value("pruned_count", 0);
+            tool_state.finished = true;
+            break;
+        }
+
+        if (!nudged && iter + 1 < MAX_DREAM_ITERS) {
+            nudged = true;
+            if (!content_buf.empty()) {
+                messages.push_back({{"role", "assistant"}, {"content", content_buf}});
+            }
+            messages.push_back({
+                {"role", "user"},
+                {"content", "Please use your dream tools (dream_write_memory, dream_write_topic, dream_delete_topic, etc.) to consolidate memory and then call dream_finish."}
+            });
+            continue;
+        }
+
+        DreamResult fb = fallback_consolidation(active_entries, current_memory, "Model output did not use dream tools or match JSON schema");
+        mark_slot_done();
+        return fb;
     }
 
+    if (!tool_state.finished && !tool_state.mutated()) {
+        DreamResult fb = fallback_consolidation(active_entries, current_memory, "Dream loop reached max iterations without updates");
+        mark_slot_done();
+        return fb;
+    }
+
+    emit_status("archiving journal & saving dream log...", true);
+
     std::string archive_path = store_.archive_active_journal(active_entries);
-    std::string summary = parsed.value("dream_summary", "Consolidated episodic memories into memory.md.");
-    int pruned_count = parsed.value("pruned_count", 0);
+    std::string summary = tool_state.summary.empty()
+        ? "Consolidated episodic memories into memory.md."
+        : tool_state.summary;
+    int pruned_count = tool_state.pruned_count;
 
     std::string notes = "Archived to " + archive_path + "\n\nSummary:\n" + summary;
+    if (!tool_state.deleted_topics.empty()) {
+        notes += "\n\nDeleted topics:";
+        for (const auto& dt : tool_state.deleted_topics) {
+            notes += " " + dt;
+        }
+    }
     std::string dream_file = store_.save_dream(
         summary,
         static_cast<int>(active_entries.size()),
         pruned_count,
-        updated_topic_names,
+        tool_state.updated_topics,
         model_name,
         notes
     );
@@ -1147,7 +1773,7 @@ DreamResult MemoryManager::trigger_dream(
     ok_res.dream_file = dream_file;
     ok_res.processed_entries = static_cast<int>(active_entries.size());
     ok_res.pruned_entries = pruned_count;
-    ok_res.updated_topics = std::move(updated_topic_names);
+    ok_res.updated_topics = std::move(tool_state.updated_topics);
     return ok_res;
 }
 

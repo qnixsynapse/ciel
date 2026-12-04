@@ -23,6 +23,7 @@ void print_usage(const char* prog) {
               << "  --non-interactive          Read prompt from stdin and run non-interactively\n"
               << "  --llama-url <url>          llama-server base URL (default: http://127.0.0.1:8912)\n"
               << "  --memory-dir <path>        Memory directory (default: ~/.local/share/ciel/memories)\n"
+              << "  --dream                    Run memory consolidation (dreaming) non-interactively and exit\n"
               << "  --dream-times <HH:MM,...>  Scheduled local dream times (default: 03:00)\n"
               << "  --no-auto-dream            Disable scheduled dreaming\n"
               << "  --model <name>             Model ID to use (default: auto-detect)\n"
@@ -82,6 +83,52 @@ int run_non_interactive(const ciel::Config& cfg, const std::string& prompt, bool
     return had_error.load() ? 1 : 0;
 }
 
+int run_dream_cli(const ciel::Config& cfg) {
+    std::mutex io_mutex;
+    std::vector<std::string> last_desc;
+
+    ciel::MemoryManager memory(
+        cfg.memory_dir,
+        cfg.llama_url,
+        cfg.dream_times,
+        cfg.auto_dream_enabled
+    );
+    if (!cfg.model.empty()) {
+        memory.set_preferred_model(cfg.model);
+    }
+
+    auto ms = memory.get_status();
+    if (!ms.reachable) {
+        std::cerr << "Memory directory unavailable: " << ms.memory_dir << "\n";
+        return 1;
+    }
+
+    ciel::DreamCallbacks dcb;
+    dcb.on_tool_start = [&](size_t call_idx, const std::string& desc, const std::string&) {
+        std::lock_guard<std::mutex> lock(io_mutex);
+        if (call_idx >= last_desc.size()) last_desc.resize(call_idx + 1);
+        last_desc[call_idx] = desc;
+    };
+    dcb.on_tool_update = [&](size_t call_idx, const std::string& desc, const std::string&) {
+        std::lock_guard<std::mutex> lock(io_mutex);
+        if (call_idx < last_desc.size()) last_desc[call_idx] = desc;
+    };
+    dcb.on_tool_end = [&](size_t call_idx, bool ok) {
+        std::lock_guard<std::mutex> lock(io_mutex);
+        std::string desc = call_idx < last_desc.size() ? last_desc[call_idx] : "Dream tool";
+        std::cerr << (ok ? "● " : "● [err] ") << desc << "\n" << std::flush;
+    };
+
+    ciel::DreamResult dr = memory.trigger_dream(/*force=*/false, 0, dcb);
+    std::cout << (dr.message.empty() ? dr.status : dr.message) << "\n" << std::flush;
+
+    if (dr.status == "success" || dr.status == "partial" ||
+        dr.status == "skipped" || dr.status == "postponed") {
+        return 0;
+    }
+    return 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -90,6 +137,7 @@ int main(int argc, char** argv) {
     std::string cli_prompt;
     bool cli_is_system_event = false;
     bool non_interactive = false;
+    bool cli_dream = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -110,6 +158,8 @@ int main(int argc, char** argv) {
             cfg.llama_url = argv[++i];
         } else if (arg == "--memory-dir" && i + 1 < argc) {
             cfg.memory_dir = argv[++i];
+        } else if (arg == "--dream") {
+            cli_dream = true;
         } else if (arg == "--dream-times" && i + 1 < argc) {
             cfg.dream_times.clear();
             std::stringstream ss(argv[++i]);
@@ -143,6 +193,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (cli_dream) {
+        return run_dream_cli(cfg);
+    }
+
     if (!non_interactive && !isatty(STDIN_FILENO)) {
         non_interactive = true;
     }
@@ -171,6 +225,7 @@ int main(int argc, char** argv) {
 
     std::atomic<bool> busy{false};
     std::atomic<bool> running_user_turn{false};
+    std::atomic<bool> dreaming_active{false};
     std::atomic<bool> compacted_this_idle{false};
     std::atomic<bool> idle_event_sent_this_idle{false};
     std::atomic<bool> auto_dream_queued{false};
@@ -308,8 +363,14 @@ int main(int argc, char** argv) {
 
         // Trigger catch-up dream on startup if a scheduled time already passed
         if (agent.should_auto_dream()) {
+            busy.store(true);
+            dreaming_active.store(true);
+            update_header("Dreaming");
             ciel::DreamResult dr;
             std::string res = agent.trigger_dream(/*force=*/false, &dr);
+            dreaming_active.store(false);
+            busy.store(false);
+            tui.clear_transient_status();
             if (dr.status == "success" || dr.status == "partial") {
                 tui.add_notice("Scheduled dream: " + res);
             }
@@ -380,10 +441,14 @@ int main(int argc, char** argv) {
                 );
             } else if (t.type == Task::Dream) {
                 bool is_force = (t.payload != "auto");
+                dreaming_active.store(true);
                 ciel::DreamResult dr;
                 std::string res = agent.trigger_dream(is_force, &dr);
+                dreaming_active.store(false);
                 if (is_force) {
-                    tui.add_notice("Dream result: " + res);
+                    if (dr.status != "cancelled") {
+                        tui.add_notice("Dream result: " + res);
+                    }
                 } else {
                     auto_dream_queued.store(false);
                     if (dr.status == "success" || dr.status == "partial") {
@@ -509,6 +574,10 @@ int main(int argc, char** argv) {
                             busy.store(true);
                             running_user_turn.store(true);
                             enqueue(Task::SystemEvent, ev);
+                        } else if (dreaming_active.load()) {
+                            enqueue(Task::SystemEvent, ev);
+                            agent.request_cancel();
+                            tui.add_notice("Paused background dreaming to handle system event.");
                         } else {
                             enqueue(Task::SystemEvent, ev);
                             tui.add_notice("System event queued after current background task.");
@@ -530,6 +599,11 @@ int main(int argc, char** argv) {
                     tui.add_user_message(input.display);
                     agent.enqueue_steering(input.text, input.images);
                     tui.add_notice("Steering message queued (will be sent with next tool result).");
+                } else if (dreaming_active.load()) {
+                    tui.add_user_message(input.display);
+                    enqueue(Task::UserPrompt, input.text, input.images);
+                    agent.request_cancel();
+                    tui.add_notice("Paused background dreaming to handle your message.");
                 } else {
                     tui.add_user_message(input.display);
                     enqueue(Task::UserPrompt, input.text, input.images);

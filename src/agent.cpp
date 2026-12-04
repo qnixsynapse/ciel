@@ -963,7 +963,28 @@ std::string Agent::trigger_dream(bool force, DreamResult* out_result) {
             callbacks_.on_status(st.empty() ? "" : ("Dreaming: " + st));
         }
     };
+    dcb.on_reasoning_delta = [this](const std::string& delta) {
+        if (callbacks_.on_reasoning_delta) callbacks_.on_reasoning_delta(delta);
+    };
+    dcb.on_reasoning_clear = [this]() {
+        if (callbacks_.on_reasoning_clear) callbacks_.on_reasoning_clear();
+    };
+    dcb.on_tool_start = [this](size_t call_idx, const std::string& desc, const std::string& cmd) {
+        if (callbacks_.on_tool_start) callbacks_.on_tool_start(call_idx, desc, cmd);
+    };
+    dcb.on_tool_update = [this](size_t call_idx, const std::string& desc, const std::string& cmd) {
+        if (callbacks_.on_tool_update) callbacks_.on_tool_update(call_idx, desc, cmd);
+    };
+    dcb.on_tool_output = [this](size_t call_idx, const std::string& chunk) {
+        if (callbacks_.on_tool_output) callbacks_.on_tool_output(call_idx, chunk);
+    };
+    dcb.on_tool_end = [this](size_t call_idx, bool ok) {
+        if (callbacks_.on_tool_end) callbacks_.on_tool_end(call_idx, ok);
+    };
     DreamResult res = memory_.trigger_dream(force, 0, dcb);
+    if (callbacks_.on_reasoning_clear) {
+        callbacks_.on_reasoning_clear();
+    }
     if (callbacks_.on_status) {
         callbacks_.on_status("");
     }

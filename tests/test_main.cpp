@@ -1033,6 +1033,13 @@ void test_streaming_dream_consolidation_and_cancel() {
         assert(saw_reasoning_clear);
         assert(saw_content);
         assert(!statuses.empty());
+        bool saw_token_status = false;
+        for (const auto& st : statuses) {
+            assert(st.find("chars") == std::string::npos);
+            if (st.find("token") != std::string::npos) saw_token_status = true;
+        }
+        assert(saw_token_status);
+        (void)saw_token_status;
         assert(res.status == "success");
         assert(res.processed_entries == 1);
         assert(res.pruned_entries == 1);
@@ -1196,6 +1203,242 @@ void test_server_error_reflection() {
     ::close(srv_fd);
 }
 
+void test_dreamer_exclusive_tools_and_housekeeping() {
+    // 1. Main agent schema and execute_tool must NOT expose dream_* tools
+    auto agent_schema = ciel::Agent::build_tool_schema();
+    for (const auto& t : agent_schema) {
+        std::string name = t["function"]["name"].get<std::string>();
+        assert(name.rfind("dream_", 0) != 0);
+    }
+
+    int srv_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(srv_fd >= 0);
+    int opt = 1;
+    setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    assert(::bind(srv_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    assert(::listen(srv_fd, 8) == 0);
+
+    socklen_t len = sizeof(addr);
+    int gsn_rc = ::getsockname(srv_fd, reinterpret_cast<sockaddr*>(&addr), &len);
+    assert(gsn_rc == 0);
+    (void)gsn_rc;
+    int port = ntohs(addr.sin_port);
+
+    std::atomic<bool> stop_server{false};
+    std::atomic<int> chat_turn{0};
+    std::atomic<bool> saw_all_dream_tools{false};
+    std::atomic<bool> saw_tool_results_in_turn2{false};
+
+    std::thread srv_thread([&]() {
+        while (!stop_server.load()) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(srv_fd, &rfds);
+            timeval tv{0, 50000};
+            int r = ::select(srv_fd + 1, &rfds, nullptr, nullptr, &tv);
+            if (r <= 0) continue;
+            int cli = ::accept(srv_fd, nullptr, nullptr);
+            if (cli < 0) continue;
+
+            std::string req;
+            char buf[4096];
+            while (true) {
+                ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                req.append(buf, static_cast<size_t>(n));
+                size_t hdr_end = req.find("\r\n\r\n");
+                if (hdr_end != std::string::npos) {
+                    size_t cl_pos = req.find("Content-Length:");
+                    size_t cl = 0;
+                    if (cl_pos != std::string::npos && cl_pos < hdr_end) {
+                        cl = static_cast<size_t>(std::stoul(req.substr(cl_pos + 15)));
+                    }
+                    if (req.size() >= hdr_end + 4 + cl) break;
+                }
+            }
+
+            if (req.find("GET /v1/models ") == 0) {
+                std::string body = R"({"data":[{"id":"test-dream-model","status":{"value":"loaded"}}]})";
+                std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                   std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                ::send(cli, resp.data(), resp.size(), 0);
+            } else if (req.find("POST /v1/chat/completions ") == 0) {
+                int turn = chat_turn.fetch_add(1);
+                size_t hdr_end = req.find("\r\n\r\n");
+                nlohmann::json j = nlohmann::json::parse(req.substr(hdr_end + 4));
+
+                if (turn == 0 && j.contains("tools") && j["tools"].is_array()) {
+                    std::vector<std::string> names;
+                    for (const auto& t : j["tools"]) {
+                        names.push_back(t["function"]["name"].get<std::string>());
+                    }
+                    auto has = [&](const std::string& n) {
+                        return std::find(names.begin(), names.end(), n) != names.end();
+                    };
+                    if (has("dream_read_memory") && has("dream_write_memory") &&
+                        has("dream_list_topics") && has("dream_read_topic") &&
+                        has("dream_write_topic") && has("dream_delete_topic") &&
+                        has("dream_search") && has("dream_finish")) {
+                        saw_all_dream_tools.store(true);
+                    }
+                }
+
+                std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                ::send(cli, hdr.data(), hdr.size(), 0);
+                auto send_sse = [&](const nlohmann::json& chunk) {
+                    std::string line = "data: " + chunk.dump() + "\n\n";
+                    ::send(cli, line.data(), line.size(), 0);
+                };
+
+                if (turn == 0) {
+                    auto make_tc = [](int idx, const std::string& id, const std::string& name, const std::string& args) {
+                        return nlohmann::json{
+                            {"index", idx},
+                            {"id", id},
+                            {"type", "function"},
+                            {"function", {{"name", name}, {"arguments", args}}}
+                        };
+                    };
+                    nlohmann::json tcs = nlohmann::json::array({
+                        make_tc(0, "dc_0", "dream_list_topics", "{}"),
+                        make_tc(1, "dc_1", "dream_read_topic", R"({"topic":"old_notes"})"),
+                        make_tc(2, "dc_2", "dream_search", R"({"query":"PostgreSQL"})")
+                    });
+                    send_sse({{"choices", nlohmann::json::array({{
+                        {"index", 0},
+                        {"delta", {{"tool_calls", tcs}}}
+                    }})}});
+                    std::string done = "data: [DONE]\n\n";
+                    ::send(cli, done.data(), done.size(), 0);
+                } else {
+                    std::string dump_msgs = j["messages"].dump();
+                    if (dump_msgs.find("Legacy scratchpad") != std::string::npos &&
+                        dump_msgs.find("PostgreSQL") != std::string::npos) {
+                        saw_tool_results_in_turn2.store(true);
+                    }
+                    auto make_tc = [](int idx, const std::string& id, const std::string& name, const std::string& args) {
+                        return nlohmann::json{
+                            {"index", idx},
+                            {"id", id},
+                            {"type", "function"},
+                            {"function", {{"name", name}, {"arguments", args}}}
+                        };
+                    };
+                    nlohmann::json tcs = nlohmann::json::array({
+                        make_tc(0, "dc_3", "dream_write_memory",
+                                nlohmann::json({{"content", "# Core Agent Memory\n\n## Knowledge & Decisions\n- Database: PostgreSQL 16\n\n## Topic Directory\n- [database](topics/database.md)\n"}}).dump()),
+                        make_tc(1, "dc_4", "dream_write_topic",
+                                nlohmann::json({{"topic", "database"}, {"content", "# Database\n\nPostgreSQL 16 is primary.\n"}, {"mode", "replace"}}).dump()),
+                        make_tc(2, "dc_5", "dream_delete_topic", R"({"topic":"old_notes"})"),
+                        make_tc(3, "dc_6", "dream_finish",
+                                nlohmann::json({{"dream_summary", "Consolidated PostgreSQL 16 decision and deleted obsolete old_notes topic."}, {"pruned_count", 1}}).dump())
+                    });
+                    send_sse({{"choices", nlohmann::json::array({{
+                        {"index", 0},
+                        {"delta", {{"tool_calls", tcs}}}
+                    }})}});
+                    std::string done = "data: [DONE]\n\n";
+                    ::send(cli, done.data(), done.size(), 0);
+                }
+            }
+            ::close(cli);
+        }
+    });
+
+    namespace fs = std::filesystem;
+    fs::path tmp_dir = fs::temp_directory_path() / (
+        "ciel_test_dreamer_tools_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+    );
+    fs::remove_all(tmp_dir);
+    {
+        ciel::MemoryManager mgr(tmp_dir.string(), "http://127.0.0.1:" + std::to_string(port), {"03:00"}, true);
+
+        // Verify main agent's execute_tool rejects dreamer-only tools
+        for (const char* dt : {"dream_read_memory", "dream_write_memory", "dream_list_topics",
+                               "dream_read_topic", "dream_write_topic", "dream_delete_topic",
+                               "dream_search", "dream_finish"}) {
+            bool ok = true;
+            std::string out = mgr.execute_tool(dt, nlohmann::json::object(), &ok);
+            assert(!ok);
+            assert(out.find("Unknown memory tool") != std::string::npos);
+        }
+
+        mgr.store().write_topic("old_notes", "Legacy scratchpad to be deleted.", "replace");
+        mgr.record_journal("Decided on PostgreSQL 16 as primary DB", "fact", "high");
+        mgr.record_journal("echo hello", "fact", "normal");
+
+        std::vector<std::string> started_descs;
+        std::vector<size_t> ended_indices;
+        size_t output_count = 0;
+        ciel::DreamCallbacks dcb;
+        dcb.on_tool_start = [&](size_t call_idx, const std::string& desc, const std::string&) {
+            assert(call_idx == started_descs.size());
+            (void)call_idx;
+            started_descs.push_back(desc);
+        };
+        dcb.on_tool_output = [&](size_t, const std::string& chunk) {
+            if (!chunk.empty()) ++output_count;
+        };
+        dcb.on_tool_end = [&](size_t call_idx, bool ok) {
+            assert(ok);
+            (void)ok;
+            ended_indices.push_back(call_idx);
+        };
+
+        auto res = mgr.trigger_dream(true, 0, dcb);
+        assert(started_descs.size() == 7);
+        assert(ended_indices.size() == 7);
+        assert(output_count == 7);
+        assert(started_descs[0] == "Dream: list topics");
+        assert(started_descs[1].find("read topic 'old_notes'") != std::string::npos);
+        assert(started_descs[5].find("delete topic 'old_notes'") != std::string::npos);
+        assert(started_descs[6] == "Dream: finish consolidation");
+        assert(saw_all_dream_tools.load());
+        assert(saw_tool_results_in_turn2.load());
+        assert(chat_turn.load() == 2);
+        assert(res.status == "success");
+        assert(res.processed_entries == 2);
+        assert(res.pruned_entries == 1);
+        assert(res.summary.find("PostgreSQL 16") != std::string::npos);
+        assert(mgr.read_memory().find("PostgreSQL 16") != std::string::npos);
+        assert(mgr.read_memory().find("old_notes") == std::string::npos);
+        assert(!fs::exists(tmp_dir / "topics" / "old_notes.md"));
+        assert(fs::exists(tmp_dir / "topics" / "database.md"));
+        assert(mgr.store().get_active_journal().empty());
+        assert(fs::exists(res.dream_file));
+
+        // Now active_journal is empty and memory.md is clean/compact -> trigger_dream(false) should skip
+        auto skip_res = mgr.trigger_dream(false, 0);
+        assert(skip_res.status == "skipped");
+
+        // Simulate bloated memory.md (> 250 lines) with empty active_journal -> trigger_dream(false) should retrigger!
+        std::string bloated = "# Core Agent Memory\n";
+        for (int i = 0; i < 260; ++i) {
+            bloated += "- Line " + std::to_string(i) + "\n";
+        }
+        mgr.store().write_memory(bloated);
+        auto retrigger_res = mgr.trigger_dream(false, 0);
+        assert(retrigger_res.status == "success");
+        assert(mgr.read_memory().find("PostgreSQL 16") != std::string::npos);
+
+        // Simulate fallback_consolidation marker (## Unconsolidated Notes) with empty active_journal -> should retrigger!
+        mgr.store().write_memory("# Core Agent Memory\n\n## Unconsolidated Notes (Heuristic Backup)\n- [fact] Needs cleanup\n");
+        auto fallback_retrigger = mgr.trigger_dream(false, 0);
+        assert(fallback_retrigger.status == "success");
+        assert(mgr.read_memory().find("## Unconsolidated Notes") == std::string::npos);
+    }
+
+    stop_server.store(true);
+    srv_thread.join();
+    ::close(srv_fd);
+    fs::remove_all(tmp_dir);
+}
+
 int main() {
     test_tool_schema();
     test_summarize_preserves_prefix();
@@ -1221,6 +1464,7 @@ int main() {
     test_dream_scheduler_and_catchup();
     test_streaming_dream_consolidation_and_cancel();
     test_system_events_fallback_and_compaction_tail();
+    test_dreamer_exclusive_tools_and_housekeeping();
     std::cout << "All ciel tests passed!\n";
     return 0;
 }

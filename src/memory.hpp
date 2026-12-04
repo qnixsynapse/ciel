@@ -58,6 +58,10 @@ struct DreamCallbacks {
     std::function<void(const std::string& delta)> on_reasoning_delta;
     std::function<void()> on_reasoning_clear;
     std::function<void(const std::string& delta)> on_content_delta;
+    std::function<void(size_t call_idx, const std::string& desc, const std::string& command)> on_tool_start;
+    std::function<void(size_t call_idx, const std::string& desc, const std::string& command)> on_tool_update;
+    std::function<void(size_t call_idx, const std::string& chunk)> on_tool_output;
+    std::function<void(size_t call_idx, bool ok)> on_tool_end;
     std::function<bool()> should_cancel;
 };
 
@@ -75,6 +79,7 @@ public:
 
     bool read_topic(const std::string& topic_name, std::string& out_content);
     std::string write_topic(const std::string& topic_name, const std::string& content, const std::string& mode = "append");
+    bool delete_topic(const std::string& topic_name);
     std::vector<TopicInfo> list_topics();
 
     JournalEntry record_journal(
@@ -104,6 +109,7 @@ public:
 private:
     void init_filesystem();
     void ensure_topic_in_index(const std::string& slug);
+    void remove_topic_from_index(const std::string& slug);
 
     std::string memory_dir_;
     std::string topics_dir_;
