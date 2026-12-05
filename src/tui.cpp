@@ -409,7 +409,7 @@ std::vector<VisualLine> Tui::layout_block(const DisplayBlock& b, int width) {
             auto wrapped = wrap_text(b.text, body_width);
             for (size_t i = 0; i < wrapped.size(); ++i) {
                 lines.push_back(VisualLine{
-                    i == 0 ? "> " : "  ",
+                    i == 0 ? "❯ " : "  ",
                     wrapped[i],
                     i == 0,
                     false
@@ -1092,7 +1092,7 @@ void Tui::render_visible() {
 
     // 4. Input field (rows_)
     int in_row = rows_;
-    std::string prompt = "> ";
+    std::string prompt = "❯ ";
     int avail = std::max(4, cols_ - 3);
     int cursor_col_offset = utf8_cols(input_buf_.substr(0, input_cursor_));
     int total_in_cols = utf8_cols(input_buf_);
