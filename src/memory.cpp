@@ -38,6 +38,8 @@ Your task:
 1. Examine `memory.md`, existing topic pages, and the new episodic journal entries.
 2. Filter out ephemeral noise.
 3. Extract and integrate anything that is important into `memory.md` and/or topic files.
+   - Prefer `dream_edit_memory` and `dream_edit_topic` (`old_string` -> `new_string`) for targeted edits to existing files instead of rewriting them from scratch.
+   - Use `dream_write_topic` to create a new topic file (or `dream_write_memory` / `dream_write_topic` only when a full structural rewrite is needed).
 4. Detect and resolve contradictions: newer observations supersede older facts.
 5. Perform housekeeping: keep `memory.md` compact (< 250 lines), move deep details into `topics/<topic>.md`, and delete stale or redundant topic files.
 6. When finished, call `dream_finish` with a concise `dream_summary` and `pruned_count`.
@@ -238,6 +240,87 @@ bool MemoryStore::write_memory(const std::string& content) {
     return write_file_atomic(memory_file_, content);
 }
 
+bool apply_string_edit(
+    const std::string& original,
+    const std::string& old_string,
+    const std::string& new_string,
+    bool replace_all,
+    const std::string& target_label,
+    std::string& out_updated,
+    std::string& out_error,
+    size_t* out_replacements = nullptr
+) {
+    if (old_string.empty()) {
+        out_error = "Error: 'old_string' parameter is required and must be non-empty.";
+        return false;
+    }
+    if (old_string == new_string) {
+        out_error = "Error: 'new_string' must differ from 'old_string'.";
+        return false;
+    }
+
+    std::vector<size_t> positions;
+    size_t pos = 0;
+    while ((pos = original.find(old_string, pos)) != std::string::npos) {
+        positions.push_back(pos);
+        pos += old_string.size();
+    }
+
+    if (positions.empty()) {
+        out_error = "Error: 'old_string' not found in " + target_label + ".";
+        return false;
+    }
+    if (positions.size() > 1 && !replace_all) {
+        out_error = "Error: 'old_string' matched " + std::to_string(positions.size()) +
+                    " times in " + target_label +
+                    "; provide more surrounding context to make it unique, or set replace_all=true.";
+        return false;
+    }
+
+    std::string updated;
+    updated.reserve(
+        original.size() +
+        positions.size() * (new_string.size() > old_string.size() ? new_string.size() - old_string.size() : 0)
+    );
+    size_t cursor = 0;
+    for (size_t match_pos : positions) {
+        updated.append(original, cursor, match_pos - cursor);
+        updated.append(new_string);
+        cursor = match_pos + old_string.size();
+    }
+    updated.append(original, cursor, original.size() - cursor);
+
+    out_updated = std::move(updated);
+    if (out_replacements) {
+        *out_replacements = positions.size();
+    }
+    return true;
+}
+
+bool MemoryStore::edit_memory(
+    const std::string& old_string,
+    const std::string& new_string,
+    bool replace_all,
+    std::string& out_error,
+    size_t* out_replacements
+) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::string current;
+    if (!read_file_text(memory_file_, current)) {
+        out_error = "Error: memory.md not found.";
+        return false;
+    }
+    std::string updated;
+    if (!apply_string_edit(current, old_string, new_string, replace_all, "memory.md", updated, out_error, out_replacements)) {
+        return false;
+    }
+    if (!write_file_atomic(memory_file_, updated)) {
+        out_error = "Error: Failed to write memory.md.";
+        return false;
+    }
+    return true;
+}
+
 std::string resolve_topic_slug(const std::string& topic_name) {
     std::string stripped = topic_name;
     if (stripped.rfind("topics/", 0) == 0) {
@@ -284,6 +367,36 @@ std::string MemoryStore::write_topic(
     write_file_atomic(path.string(), new_content);
     ensure_topic_in_index(slug);
     return slug;
+}
+
+bool MemoryStore::edit_topic(
+    const std::string& topic_name,
+    const std::string& old_string,
+    const std::string& new_string,
+    bool replace_all,
+    std::string& out_slug,
+    std::string& out_error,
+    size_t* out_replacements
+) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    out_slug = resolve_topic_slug(topic_name);
+    fs::path path = fs::path(topics_dir_) / (out_slug + ".md");
+    std::string current;
+    if (!fs::exists(path) || !read_file_text(path.string(), current)) {
+        out_error = "Topic '" + topic_name + "' not found.";
+        return false;
+    }
+    std::string updated;
+    std::string label = "topics/" + out_slug + ".md";
+    if (!apply_string_edit(current, old_string, new_string, replace_all, label, updated, out_error, out_replacements)) {
+        return false;
+    }
+    if (!write_file_atomic(path.string(), updated)) {
+        out_error = "Error: Failed to write " + label + ".";
+        return false;
+    }
+    ensure_topic_in_index(out_slug);
+    return true;
 }
 
 bool MemoryStore::delete_topic(const std::string& topic_name) {
@@ -1146,6 +1259,11 @@ std::pair<std::string, std::string> describe_dream_tool(const std::string& name,
         if (has_json && args.contains("content") && args["content"].is_string()) {
             cmd = args["content"].get<std::string>();
         }
+    } else if (name == "dream_edit_memory") {
+        desc = "Dream: edit memory.md";
+        if (has_json && args.contains("new_string") && args["new_string"].is_string()) {
+            cmd = args["new_string"].get<std::string>();
+        }
     } else if (name == "dream_list_topics") {
         desc = "Dream: list topics";
     } else if (name == "dream_read_topic") {
@@ -1158,6 +1276,13 @@ std::pair<std::string, std::string> describe_dream_tool(const std::string& name,
         desc = t.empty() ? "Dream: write topic" : ("Dream: write topic '" + t + "'");
         if (has_json && args.contains("content") && args["content"].is_string()) {
             cmd = args["content"].get<std::string>();
+        }
+    } else if (name == "dream_edit_topic") {
+        std::string t = (has_json && args.contains("topic") && args["topic"].is_string())
+            ? args["topic"].get<std::string>() : "";
+        desc = t.empty() ? "Dream: edit topic" : ("Dream: edit topic '" + t + "'");
+        if (has_json && args.contains("new_string") && args["new_string"].is_string()) {
+            cmd = args["new_string"].get<std::string>();
         }
     } else if (name == "dream_delete_topic") {
         std::string t = (has_json && args.contains("topic") && args["topic"].is_string())
@@ -1226,7 +1351,7 @@ json build_dream_tools_schema() {
             {"type", "function"},
             {"function", {
                 {"name", "dream_write_memory"},
-                {"description", "Overwrite core memory.md with updated, consolidated Markdown (keep compact, < 250 lines)."},
+                {"description", "Overwrite core memory.md with updated, consolidated Markdown (keep compact, < 250 lines). Prefer dream_edit_memory for incremental edits."},
                 {"parameters", {
                     {"type", "object"},
                     {"properties", {
@@ -1236,6 +1361,31 @@ json build_dream_tools_schema() {
                         }}
                     }},
                     {"required", json::array({"content"})}
+                }}
+            }}
+        },
+        {
+            {"type", "function"},
+            {"function", {
+                {"name", "dream_edit_memory"},
+                {"description", "Edit core memory.md in place by replacing an exact old_string with new_string (preferred over rewriting the whole file)."},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"old_string", {
+                            {"type", "string"},
+                            {"description", "Exact existing text in memory.md to replace (include enough surrounding context to be unique)."}
+                        }},
+                        {"new_string", {
+                            {"type", "string"},
+                            {"description", "Replacement text (use empty string to delete old_string)."}
+                        }},
+                        {"replace_all", {
+                            {"type", "boolean"},
+                            {"description", "Replace all occurrences of old_string instead of requiring a unique match (default: false)."}
+                        }}
+                    }},
+                    {"required", json::array({"old_string", "new_string"})}
                 }}
             }}
         },
@@ -1271,7 +1421,7 @@ json build_dream_tools_schema() {
             {"type", "function"},
             {"function", {
                 {"name", "dream_write_topic"},
-                {"description", "Create or update a topic file in topics/<topic>.md."},
+                {"description", "Create or overwrite/append a topic file in topics/<topic>.md. Prefer dream_edit_topic for targeted edits to existing topics."},
                 {"parameters", {
                     {"type", "object"},
                     {"properties", {
@@ -1290,6 +1440,35 @@ json build_dream_tools_schema() {
                         }}
                     }},
                     {"required", json::array({"topic", "content"})}
+                }}
+            }}
+        },
+        {
+            {"type", "function"},
+            {"function", {
+                {"name", "dream_edit_topic"},
+                {"description", "Edit an existing topic file in topics/<topic>.md in place by replacing an exact old_string with new_string (preferred over rewriting the whole file)."},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"topic", {
+                            {"type", "string"},
+                            {"description", "Topic slug or filename (e.g. 'server_config', 'topics/server_config.md')."}
+                        }},
+                        {"old_string", {
+                            {"type", "string"},
+                            {"description", "Exact existing text in the topic file to replace (include enough surrounding context to be unique)."}
+                        }},
+                        {"new_string", {
+                            {"type", "string"},
+                            {"description", "Replacement text (use empty string to delete old_string)."}
+                        }},
+                        {"replace_all", {
+                            {"type", "boolean"},
+                            {"description", "Replace all occurrences of old_string instead of requiring a unique match (default: false)."}
+                        }}
+                    }},
+                    {"required", json::array({"topic", "old_string", "new_string"})}
                 }}
             }}
         },
@@ -1383,6 +1562,28 @@ std::string execute_dream_tool(
         return "Updated memory.md (" + std::to_string(content.size()) + " bytes).";
     }
 
+    if (name == "dream_edit_memory") {
+        if (!arguments.contains("old_string") || !arguments["old_string"].is_string() ||
+            !arguments.contains("new_string") || !arguments["new_string"].is_string()) {
+            set_ok(false);
+            return "Error: 'old_string' and 'new_string' string parameters are required.";
+        }
+        std::string old_str = arguments["old_string"].get<std::string>();
+        std::string new_str = arguments["new_string"].get<std::string>();
+        bool replace_all = arguments.contains("replace_all") && arguments["replace_all"].is_boolean()
+            ? arguments["replace_all"].get<bool>() : false;
+
+        std::string err;
+        size_t count = 0;
+        if (!store.edit_memory(old_str, new_str, replace_all, err, &count)) {
+            set_ok(false);
+            return err;
+        }
+        state.wrote_memory = true;
+        set_ok(true);
+        return "Edited memory.md (" + std::to_string(count) + " replacement(s)).";
+    }
+
     if (name == "dream_list_topics") {
         auto topics = store.list_topics();
         set_ok(true);
@@ -1431,6 +1632,35 @@ std::string execute_dream_tool(
         state.record_updated_topic(slug);
         set_ok(true);
         return "Topic 'topics/" + slug + ".md' updated (" + mode + " mode).";
+    }
+
+    if (name == "dream_edit_topic") {
+        std::string topic = arguments.contains("topic") && arguments["topic"].is_string()
+            ? trim_copy(arguments["topic"].get<std::string>()) : "";
+        if (topic.empty()) {
+            set_ok(false);
+            return "Error: 'topic' parameter is required.";
+        }
+        if (!arguments.contains("old_string") || !arguments["old_string"].is_string() ||
+            !arguments.contains("new_string") || !arguments["new_string"].is_string()) {
+            set_ok(false);
+            return "Error: 'old_string' and 'new_string' string parameters are required.";
+        }
+        std::string old_str = arguments["old_string"].get<std::string>();
+        std::string new_str = arguments["new_string"].get<std::string>();
+        bool replace_all = arguments.contains("replace_all") && arguments["replace_all"].is_boolean()
+            ? arguments["replace_all"].get<bool>() : false;
+
+        std::string slug;
+        std::string err;
+        size_t count = 0;
+        if (!store.edit_topic(topic, old_str, new_str, replace_all, slug, err, &count)) {
+            set_ok(false);
+            return err;
+        }
+        state.record_updated_topic(slug);
+        set_ok(true);
+        return "Edited topic 'topics/" + slug + ".md' (" + std::to_string(count) + " replacement(s)).";
     }
 
     if (name == "dream_delete_topic") {
@@ -1966,7 +2196,7 @@ DreamResult MemoryManager::trigger_dream(
             }
             messages.push_back({
                 {"role", "user"},
-                {"content", "Please use your dream tools (dream_write_memory, dream_write_topic, dream_delete_topic, etc.) to consolidate memory and then call dream_finish."}
+                {"content", "Please use your dream tools (dream_edit_memory, dream_edit_topic, dream_write_memory, dream_write_topic, dream_delete_topic, etc.) to consolidate memory and then call dream_finish."}
             });
             continue;
         }

@@ -87,9 +87,25 @@ public:
 
     std::string read_memory();
     bool write_memory(const std::string& content);
+    bool edit_memory(
+        const std::string& old_string,
+        const std::string& new_string,
+        bool replace_all,
+        std::string& out_error,
+        size_t* out_replacements = nullptr
+    );
 
     bool read_topic(const std::string& topic_name, std::string& out_content);
     std::string write_topic(const std::string& topic_name, const std::string& content, const std::string& mode = "append");
+    bool edit_topic(
+        const std::string& topic_name,
+        const std::string& old_string,
+        const std::string& new_string,
+        bool replace_all,
+        std::string& out_slug,
+        std::string& out_error,
+        size_t* out_replacements = nullptr
+    );
     bool delete_topic(const std::string& topic_name);
     std::vector<TopicInfo> list_topics();
 
