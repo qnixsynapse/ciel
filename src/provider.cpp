@@ -1,0 +1,361 @@
+#include "provider.hpp"
+#include "provider/llama-provider.hpp"
+
+#include <algorithm>
+#include <cctype>
+
+namespace ciel {
+
+namespace {
+
+std::string normalize_base_url(std::string url) {
+    while (!url.empty() && url.back() == '/') {
+        url.pop_back();
+    }
+    return url;
+}
+
+std::string to_lower_copy(std::string s) {
+    for (char& ch : s) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return s;
+}
+
+} // namespace
+
+Provider::Provider(std::string base_url)
+    : base_url_(normalize_base_url(std::move(base_url))) {}
+
+void Provider::set_base_url(std::string url) {
+    base_url_ = normalize_base_url(std::move(url));
+}
+
+ProviderCapabilities Provider::capabilities() const {
+    return ProviderCapabilities{};
+}
+
+std::string Provider::format_prefill_status(int /*processed*/, int /*total*/, int /*cache*/) const {
+    return "";
+}
+
+bool Provider::is_embedding_model_json(const nlohmann::json& m) {
+    if (!m.is_object()) return false;
+    std::string id = to_lower_copy(m.value("id", ""));
+    if (id.find("embed") != std::string::npos || id.find("bge-") != std::string::npos) {
+        return true;
+    }
+    if (m.contains("meta") && m["meta"].is_object()) {
+        std::string arch = to_lower_copy(m["meta"].value("arch", ""));
+        if (arch.find("bert") != std::string::npos || arch.find("nomic") != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<ProviderModelInfo> Provider::list_models(
+    HttpClient& http,
+    int timeout_ms,
+    std::string* out_error
+) const {
+    std::vector<ProviderModelInfo> out;
+    if (base_url_.empty()) return out;
+
+    auto resp = http.get(base_url_ + "/v1/models", timeout_ms);
+    if (!resp.ok()) {
+        if (out_error) {
+            *out_error = format_server_error(resp.status, resp.error, resp.body);
+        }
+        return out;
+    }
+    try {
+        auto j = nlohmann::json::parse(resp.body);
+        if (!j.contains("data") || !j["data"].is_array()) return out;
+        for (const auto& m : j["data"]) {
+            if (!m.is_object()) continue;
+            std::string id = m.value("id", "");
+            if (id.empty()) continue;
+            ProviderModelInfo info;
+            info.id = std::move(id);
+            info.is_embedding = is_embedding_model_json(m);
+            if (m.contains("context_length") && m["context_length"].is_number_integer()) {
+                info.context_length = m["context_length"].get<int>();
+            }
+            if (m.contains("status") && m["status"].is_object()) {
+                info.is_loaded = (m["status"].value("value", "") == "loaded");
+            }
+            out.push_back(std::move(info));
+        }
+    } catch (...) {}
+    return out;
+}
+
+bool Provider::is_model_busy(HttpClient& /*http*/, const std::string& /*model_name*/) const {
+    return false;
+}
+
+nlohmann::json Provider::build_chat_request(
+    const std::vector<nlohmann::json>& messages,
+    const nlohmann::json& tools,
+    const std::string& model,
+    const std::string& reasoning_effort
+) const {
+    nlohmann::json req = {
+        {"messages", messages},
+        {"tools", tools},
+        {"stream", true},
+        {"stream_options", {{"include_usage", true}}}
+    };
+    if (!model.empty()) {
+        req["model"] = model;
+    }
+    if (!reasoning_effort.empty() && capabilities().supports_reasoning_effort) {
+        req["reasoning_effort"] = reasoning_effort;
+    }
+    return req;
+}
+
+nlohmann::json Provider::build_compaction_request(
+    const std::vector<nlohmann::json>& summarize_messages,
+    const nlohmann::json& tools,
+    const std::string& model
+) const {
+    nlohmann::json req = {
+        {"messages", summarize_messages},
+        {"tools", tools},
+        {"tool_choice", "none"},
+        {"stream", true},
+        {"stream_options", {{"include_usage", true}}}
+    };
+    if (!model.empty()) {
+        req["model"] = model;
+    }
+    return req;
+}
+
+bool Provider::extract_sse_chunk_error(
+    const nlohmann::json& chunk,
+    long& out_status,
+    std::string* out_message
+) {
+    out_status = 0;
+    if (!chunk.is_object() || !chunk.contains("error") || chunk["error"].is_null()) {
+        return false;
+    }
+    const auto& err = chunk["error"];
+    if (err.is_object()) {
+        if (err.contains("code") && err["code"].is_number_integer()) {
+            out_status = err["code"].get<long>();
+        } else if (err.contains("status") && err["status"].is_number_integer()) {
+            out_status = err["status"].get<long>();
+        }
+        if (out_message) {
+            *out_message = err.value("message", err.dump());
+        }
+    } else if (err.is_string()) {
+        if (out_message) {
+            *out_message = err.get<std::string>();
+        }
+    } else if (out_message) {
+        *out_message = err.dump();
+    }
+    if (out_status <= 0) {
+        out_status = 500;
+    }
+    return true;
+}
+
+std::string Provider::format_server_error(
+    long status,
+    const std::string& transport_error,
+    const std::string& body
+) {
+    if (!transport_error.empty()) {
+        return transport_error;
+    }
+    std::string detail;
+    if (!body.empty()) {
+        try {
+            auto j = nlohmann::json::parse(body);
+            if (j.is_object()) {
+                if (j.contains("error")) {
+                    if (j["error"].is_object()) {
+                        detail = j["error"].value("message", "");
+                        if (detail.empty()) {
+                            detail = j["error"].dump();
+                        }
+                    } else if (j["error"].is_string()) {
+                        detail = j["error"].get<std::string>();
+                    }
+                }
+                if (detail.empty() && j.contains("message") && j["message"].is_string()) {
+                    detail = j["message"].get<std::string>();
+                }
+                if (detail.empty() && j.contains("detail") && j["detail"].is_string()) {
+                    detail = j["detail"].get<std::string>();
+                }
+            }
+        } catch (...) {
+            detail = body;
+        }
+        if (detail.empty()) {
+            detail = body;
+        }
+        size_t start = detail.find_first_not_of(" \t\r\n");
+        size_t end = detail.find_last_not_of(" \t\r\n");
+        if (start == std::string::npos) {
+            detail.clear();
+        } else {
+            detail = detail.substr(start, end - start + 1);
+        }
+        if (detail.size() > 400) {
+            detail = detail.substr(0, 397) + "...";
+        }
+    }
+    std::string prefix = status > 0 ? ("LLM HTTP " + std::to_string(status)) : "LLM server error";
+    return detail.empty() ? prefix : (prefix + ": " + detail);
+}
+
+void Provider::parse_provider_chunk(
+    const nlohmann::json& /*chunk*/,
+    const ProviderStreamCallbacks& /*callbacks*/,
+    ChatStreamResult& /*result*/
+) const {
+    // Base OpenAI-compatible provider has no custom chunk fields.
+}
+
+ChatStreamResult Provider::stream_chat_completion(
+    HttpClient& http,
+    const nlohmann::json& request,
+    const ProviderStreamCallbacks& callbacks,
+    const std::function<bool()>& should_cancel
+) const {
+    ChatStreamResult result;
+    result.response = http.post_sse(
+        base_url_ + "/v1/chat/completions",
+        request.dump(),
+        [&](const std::string& data) {
+            if (data == "[DONE]") return;
+            try {
+                auto chunk = nlohmann::json::parse(data);
+                long err_status = 0;
+                std::string err_msg;
+                if (extract_sse_chunk_error(chunk, err_status, &err_msg)) {
+                    result.sse_error_body = data;
+                    result.sse_error_status = err_status;
+                    result.sse_error_message = std::move(err_msg);
+                    return;
+                }
+
+                parse_provider_chunk(chunk, callbacks, result);
+
+                if (chunk.contains("usage") && chunk["usage"].is_object()) {
+                    const auto& u = chunk["usage"];
+                    if (u.contains("prompt_tokens") && u["prompt_tokens"].is_number_integer()) {
+                        result.prompt_tokens = u["prompt_tokens"].get<int>();
+                    }
+                    if (u.contains("completion_tokens") && u["completion_tokens"].is_number_integer()) {
+                        result.completion_tokens = u["completion_tokens"].get<int>();
+                    }
+                }
+                if (!chunk.contains("choices") || !chunk["choices"].is_array() || chunk["choices"].empty()) {
+                    return;
+                }
+                const auto& choice = chunk["choices"][0];
+                if (choice.contains("finish_reason") && choice["finish_reason"].is_string()) {
+                    result.finish_reason = choice["finish_reason"].get<std::string>();
+                }
+                if (!choice.contains("delta") || !choice["delta"].is_object()) {
+                    return;
+                }
+                const auto& delta = choice["delta"];
+                for (const char* rk : {"reasoning_content", "reasoning"}) {
+                    if (delta.contains(rk) && delta[rk].is_string()) {
+                        std::string rtok = delta[rk].get<std::string>();
+                        if (!rtok.empty() && callbacks.on_reasoning_delta) {
+                            callbacks.on_reasoning_delta(rk, rtok);
+                        }
+                    }
+                }
+                if (delta.contains("content") && delta["content"].is_string()) {
+                    std::string tok = delta["content"].get<std::string>();
+                    if (!tok.empty() && callbacks.on_content_delta) {
+                        callbacks.on_content_delta(tok);
+                    }
+                }
+                if (delta.contains("tool_calls") && delta["tool_calls"].is_array() && callbacks.on_tool_call_delta) {
+                    for (const auto& tc : delta["tool_calls"]) {
+                        size_t idx = tc.value("index", 0);
+                        std::string id = (tc.contains("id") && tc["id"].is_string()) ? tc["id"].get<std::string>() : "";
+                        std::string name;
+                        std::string args;
+                        if (tc.contains("function") && tc["function"].is_object()) {
+                            const auto& fn = tc["function"];
+                            if (fn.contains("name") && fn["name"].is_string()) {
+                                name = fn["name"].get<std::string>();
+                            }
+                            if (fn.contains("arguments") && fn["arguments"].is_string()) {
+                                args = fn["arguments"].get<std::string>();
+                            }
+                        }
+                        callbacks.on_tool_call_delta(idx, id, name, args);
+                    }
+                }
+            } catch (...) {}
+        },
+        should_cancel
+    );
+
+    if (!result.sse_error_body.empty()) {
+        result.response.body = result.sse_error_body;
+        if (result.response.status >= 200 && result.response.status < 300) {
+            result.response.status = (result.sse_error_status >= 400) ? result.sse_error_status : 500;
+        }
+    } else if (result.response.ok() && !result.response.body.empty()) {
+        try {
+            auto j = nlohmann::json::parse(result.response.body);
+            long err_status = 0;
+            std::string err_msg;
+            if (extract_sse_chunk_error(j, err_status, &err_msg)) {
+                result.response.status = (err_status >= 400) ? err_status : 500;
+                result.sse_error_message = std::move(err_msg);
+            }
+        } catch (...) {}
+    }
+
+    return result;
+}
+
+bool Provider::is_context_exceeded_error(const HttpResponse& resp, int* out_server_ctx) const {
+    if (out_server_ctx) *out_server_ctx = 0;
+    return resp.status == 400 &&
+           (resp.body.find("exceed_context_size_error") != std::string::npos ||
+            resp.body.find("context_length_exceeded") != std::string::npos);
+}
+
+bool Provider::is_vision_unsupported_error(const HttpResponse& resp) const {
+    return resp.body.find("image input is not supported") != std::string::npos ||
+           resp.body.find("does not support image") != std::string::npos;
+}
+
+bool Provider::is_invalid_tool_json_error(const HttpResponse& resp) const {
+    return resp.body.find("Failed to parse tool call arguments as JSON") != std::string::npos;
+}
+
+bool Provider::is_mid_system_role_error(const HttpResponse& resp) const {
+    return resp.status == 400 || resp.status == 500;
+}
+
+std::unique_ptr<Provider> Provider::create(
+    const std::string& base_url,
+    const std::string& provider_name
+) {
+    std::string lower = to_lower_copy(provider_name);
+    if (lower.empty() || lower == "auto" || lower == "llama" || lower == "llama-cpp" || lower == "llamacpp" || lower == "llama-server") {
+        return std::make_unique<LlamaProvider>(base_url);
+    }
+    return std::make_unique<Provider>(base_url);
+}
+
+} // namespace ciel

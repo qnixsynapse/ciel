@@ -70,6 +70,20 @@ struct ClipboardData {
     std::string mime;
 };
 
+struct ModelPickerItem {
+    std::string provider;
+    std::string model_id; // empty = auto-detect
+    std::string label;
+    std::string detail;
+    bool is_active = false;
+};
+
+struct ModelPickerRow {
+    bool is_group_header = false;
+    std::string text;
+    int item_index = -1; // >= 0 for selectable item rows
+};
+
 class Tui {
 public:
     Tui();
@@ -101,6 +115,15 @@ public:
     void clear_transient_status();
 
     void set_header(const TuiHeaderState& header);
+
+    // Scrollable, provider-grouped model picker overlay
+    void open_model_picker(
+        std::vector<ModelPickerItem> items,
+        std::function<void(const ModelPickerItem&)> on_select
+    );
+    void close_model_picker();
+    bool is_model_picker_open() const;
+    static std::vector<ModelPickerRow> build_model_picker_rows(const std::vector<ModelPickerItem>& items);
 
     // Event loop: polls stdin (and wakeup pipe) with 100ms tick.
     // Calls on_submit(input), on_cancel(), on_idle_tick(idle_seconds).
@@ -161,9 +184,23 @@ private:
     bool insert_image_locked(const std::string& data_uri, const std::string& label_hint);
     UserInput build_submit_locked() const;
 
+    bool handle_picker_key_locked(
+        const std::string& seq,
+        std::function<void(const ModelPickerItem&)>& out_cb,
+        ModelPickerItem& out_item,
+        bool& out_selected
+    );
+
     mutable std::mutex mutex_;
     std::vector<DisplayBlock> blocks_;
     TuiHeaderState header_;
+
+    bool picker_open_ = false;
+    std::vector<ModelPickerItem> picker_items_;
+    std::vector<ModelPickerRow> picker_rows_;
+    int picker_selected_idx_ = 0; // index into picker_items_
+    int picker_scroll_ = 0;       // top row index in picker_rows_
+    std::function<void(const ModelPickerItem&)> picker_on_select_;
 
     std::string input_buf_;
     size_t input_cursor_ = 0; // byte offset in input_buf_

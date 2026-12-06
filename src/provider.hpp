@@ -1,0 +1,119 @@
+#pragma once
+
+#include "http_client.hpp"
+
+#include <functional>
+#include <memory>
+#include <nlohmann/json.hpp>
+#include <string>
+#include <vector>
+
+namespace ciel {
+
+struct ProviderCapabilities {
+    bool supports_prefill_progress = false;
+    bool supports_timings = false;
+    bool supports_slots = false;
+    bool supports_reasoning_effort = true;
+    bool supports_mid_system_role = true;
+};
+
+struct ProviderModelInfo {
+    std::string id;
+    int context_length = 0;
+    bool is_loaded = false;
+    bool is_embedding = false;
+};
+
+struct ProviderStreamCallbacks {
+    std::function<void(const std::string& delta)> on_content_delta;
+    std::function<void(const std::string& key, const std::string& delta)> on_reasoning_delta;
+    std::function<void(size_t index, const std::string& id, const std::string& name, const std::string& args_delta)> on_tool_call_delta;
+    std::function<void(int processed, int total, int cache)> on_prefill_progress;
+    std::function<void(int cache_tokens, double predicted_tps, int predicted_n)> on_timings;
+};
+
+struct ChatStreamResult {
+    HttpResponse response;
+    int prompt_tokens = 0;
+    int completion_tokens = 0;
+    int cache_tokens = 0;
+    double predicted_tps = 0.0;
+    int predicted_n = 0;
+    std::string finish_reason;
+    std::string sse_error_body;
+    std::string sse_error_message;
+    long sse_error_status = 0;
+};
+
+class Provider {
+public:
+    explicit Provider(std::string base_url);
+    virtual ~Provider() = default;
+
+    const std::string& base_url() const { return base_url_; }
+    void set_base_url(std::string url);
+
+    virtual std::string name() const { return "openai"; }
+    virtual ProviderCapabilities capabilities() const;
+
+    // Formats provider-specific prefill progress text (empty if unsupported or total <= 0).
+    virtual std::string format_prefill_status(int processed, int total, int cache) const;
+
+    virtual std::vector<ProviderModelInfo> list_models(
+        HttpClient& http,
+        int timeout_ms = 3000,
+        std::string* out_error = nullptr
+    ) const;
+
+    virtual bool is_model_busy(HttpClient& http, const std::string& model_name) const;
+
+    virtual nlohmann::json build_chat_request(
+        const std::vector<nlohmann::json>& messages,
+        const nlohmann::json& tools,
+        const std::string& model,
+        const std::string& reasoning_effort
+    ) const;
+
+    virtual nlohmann::json build_compaction_request(
+        const std::vector<nlohmann::json>& summarize_messages,
+        const nlohmann::json& tools,
+        const std::string& model
+    ) const;
+
+    virtual ChatStreamResult stream_chat_completion(
+        HttpClient& http,
+        const nlohmann::json& request,
+        const ProviderStreamCallbacks& callbacks,
+        const std::function<bool()>& should_cancel
+    ) const;
+
+    virtual bool is_context_exceeded_error(const HttpResponse& resp, int* out_server_ctx = nullptr) const;
+    virtual bool is_vision_unsupported_error(const HttpResponse& resp) const;
+    virtual bool is_invalid_tool_json_error(const HttpResponse& resp) const;
+    virtual bool is_mid_system_role_error(const HttpResponse& resp) const;
+
+    static bool extract_sse_chunk_error(const nlohmann::json& chunk, long& out_status, std::string* out_message = nullptr);
+    static std::string format_server_error(
+        long status,
+        const std::string& transport_error,
+        const std::string& body
+    );
+    static bool is_embedding_model_json(const nlohmann::json& model_obj);
+
+    static std::unique_ptr<Provider> create(
+        const std::string& base_url,
+        const std::string& provider_name = "llama"
+    );
+
+protected:
+    virtual void parse_provider_chunk(
+        const nlohmann::json& chunk,
+        const ProviderStreamCallbacks& callbacks,
+        ChatStreamResult& result
+    ) const;
+
+    std::string base_url_;
+};
+
+} // namespace ciel

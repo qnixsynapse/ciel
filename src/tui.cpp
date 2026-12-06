@@ -1119,9 +1119,102 @@ void Tui::render_visible() {
     std::string vis_input = input_buf_.substr(vis_start, vis_end - vis_start);
     frame << "\x1b[" << in_row << ";1H\x1b[2K\x1b[96m" << prompt << "\x1b[0m" << vis_input;
 
-    int cursor_x = 1 + 2 + (cursor_col_offset - hscroll);
-    cursor_x = std::clamp(cursor_x, 3, cols_);
-    frame << "\x1b[" << in_row << ";" << cursor_x << "H\x1b[?25h\x1b[?2026l";
+    if (picker_open_ && rows_ >= 8 && cols_ >= 24) {
+        int box_w = std::min(cols_ - 4, 78);
+        int box_h = std::min(rows_ - 4, std::max(7, static_cast<int>(picker_rows_.size()) + 4));
+        int body_h = std::max(1, box_h - 3);
+        int top_row = std::max(2, (rows_ - box_h) / 2 + 1);
+        int left_col = std::max(1, (cols_ - box_w) / 2 + 1);
+        int inner_w = std::max(10, box_w - 2);
+
+        // Keep selected row visible in scroll window
+        int sel_row = 0;
+        for (int r = 0; r < static_cast<int>(picker_rows_.size()); ++r) {
+            if (picker_rows_[static_cast<size_t>(r)].item_index == picker_selected_idx_) {
+                sel_row = r;
+                break;
+            }
+        }
+        if (sel_row < picker_scroll_) {
+            picker_scroll_ = sel_row;
+            if (picker_scroll_ > 0 && picker_rows_[static_cast<size_t>(picker_scroll_ - 1)].is_group_header) {
+                --picker_scroll_;
+            }
+        } else if (sel_row >= picker_scroll_ + body_h) {
+            picker_scroll_ = sel_row - body_h + 1;
+        }
+        int max_scroll = std::max(0, static_cast<int>(picker_rows_.size()) - body_h);
+        picker_scroll_ = std::clamp(picker_scroll_, 0, max_scroll);
+
+        auto pad_or_clip = [](const std::string& s, int w) {
+            std::string t = truncate_command(s, w);
+            int len = utf8_cols(t);
+            if (len < w) t.append(static_cast<size_t>(w - len), ' ');
+            return t;
+        };
+
+        std::string title = " Models (" + std::to_string(picker_items_.size()) + ") ";
+        if (max_scroll > 0) {
+            title += "[" + std::to_string(picker_scroll_ + 1) + "-" +
+                     std::to_string(std::min(static_cast<int>(picker_rows_.size()), picker_scroll_ + body_h)) +
+                     "/" + std::to_string(picker_rows_.size()) + "] ";
+        }
+        std::string top_title = truncate_command(title, inner_w);
+        int top_dashes = std::max(0, inner_w - utf8_cols(top_title));
+        frame << "\x1b[" << top_row << ";" << left_col << "H\x1b[36m┌─"
+              << "\x1b[1m" << top_title << "\x1b[0;36m";
+        for (int i = 0; i < top_dashes - 1; ++i) frame << "─";
+        if (top_dashes >= 1) frame << "┐";
+        else frame << "┐";
+        frame << "\x1b[0m";
+
+        for (int i = 0; i < body_h; ++i) {
+            int r_idx = picker_scroll_ + i;
+            int scr_r = top_row + 1 + i;
+            frame << "\x1b[" << scr_r << ";" << left_col << "H\x1b[36m│\x1b[0m";
+            if (r_idx < static_cast<int>(picker_rows_.size())) {
+                const auto& pr = picker_rows_[static_cast<size_t>(r_idx)];
+                if (pr.is_group_header) {
+                    std::string hdr = " [" + pr.text + "]";
+                    frame << "\x1b[1;33m" << pad_or_clip(hdr, inner_w) << "\x1b[0m";
+                } else {
+                    const auto& item = picker_items_[static_cast<size_t>(pr.item_index)];
+                    bool selected = (pr.item_index == picker_selected_idx_);
+                    std::string line = std::string(selected ? " ❯ " : "   ") +
+                                       (item.is_active ? "● " : "  ") +
+                                       item.label;
+                    if (!item.detail.empty()) {
+                        line += "  (" + item.detail + ")";
+                    }
+                    if (selected) {
+                        frame << "\x1b[7;36m" << pad_or_clip(line, inner_w) << "\x1b[0m";
+                    } else if (item.is_active) {
+                        frame << "\x1b[32m" << pad_or_clip(line, inner_w) << "\x1b[0m";
+                    } else {
+                        frame << pad_or_clip(line, inner_w);
+                    }
+                }
+            } else {
+                frame << std::string(static_cast<size_t>(inner_w), ' ');
+            }
+            frame << "\x1b[36m│\x1b[0m";
+        }
+
+        int bot_row = top_row + 1 + body_h;
+        std::string hint = " ↑/↓:move · PgUp/Dn:scroll · Enter:select · Esc:close ";
+        std::string clipped_hint = truncate_command(hint, inner_w);
+        int bot_dashes = std::max(0, inner_w - utf8_cols(clipped_hint));
+        frame << "\x1b[" << bot_row << ";" << left_col << "H\x1b[36m└\x1b[90m"
+              << clipped_hint << "\x1b[36m";
+        for (int i = 0; i < bot_dashes; ++i) frame << "─";
+        frame << "┘\x1b[0m";
+
+        frame << "\x1b[?25l\x1b[?2026l";
+    } else {
+        int cursor_x = 1 + 2 + (cursor_col_offset - hscroll);
+        cursor_x = std::clamp(cursor_x, 3, cols_);
+        frame << "\x1b[" << in_row << ";" << cursor_x << "H\x1b[?25h\x1b[?2026l";
+    }
 
     write_all(STDOUT_FILENO, frame.str());
 }
@@ -1146,6 +1239,180 @@ void Tui::insert_text_locked(const std::string& text) {
 void Tui::set_clipboard_reader(ClipboardReader reader) {
     std::lock_guard<std::mutex> lock(mutex_);
     clipboard_reader_ = std::move(reader);
+}
+
+std::vector<ModelPickerRow> Tui::build_model_picker_rows(const std::vector<ModelPickerItem>& items) {
+    std::vector<ModelPickerRow> rows;
+    std::vector<std::string> providers;
+    for (const auto& item : items) {
+        std::string prov = item.provider.empty() ? "default" : item.provider;
+        if (std::find(providers.begin(), providers.end(), prov) == providers.end()) {
+            providers.push_back(prov);
+        }
+    }
+    for (const auto& prov : providers) {
+        rows.push_back(ModelPickerRow{true, prov, -1});
+        for (int i = 0; i < static_cast<int>(items.size()); ++i) {
+            std::string item_prov = items[static_cast<size_t>(i)].provider.empty()
+                ? "default"
+                : items[static_cast<size_t>(i)].provider;
+            if (item_prov == prov) {
+                rows.push_back(ModelPickerRow{false, items[static_cast<size_t>(i)].label, i});
+            }
+        }
+    }
+    return rows;
+}
+
+void Tui::open_model_picker(
+    std::vector<ModelPickerItem> items,
+    std::function<void(const ModelPickerItem&)> on_select
+) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        picker_items_ = std::move(items);
+        picker_rows_ = build_model_picker_rows(picker_items_);
+        picker_on_select_ = std::move(on_select);
+        picker_selected_idx_ = 0;
+        for (int i = 0; i < static_cast<int>(picker_items_.size()); ++i) {
+            if (picker_items_[static_cast<size_t>(i)].is_active) {
+                picker_selected_idx_ = i;
+                break;
+            }
+        }
+        picker_scroll_ = 0;
+        picker_open_ = !picker_items_.empty();
+    }
+    notify_redraw();
+}
+
+void Tui::close_model_picker() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        picker_open_ = false;
+        picker_items_.clear();
+        picker_rows_.clear();
+        picker_on_select_ = nullptr;
+        picker_selected_idx_ = 0;
+        picker_scroll_ = 0;
+    }
+    notify_redraw();
+}
+
+bool Tui::is_model_picker_open() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return picker_open_;
+}
+
+bool Tui::handle_picker_key_locked(
+    const std::string& seq,
+    std::function<void(const ModelPickerItem&)>& out_cb,
+    ModelPickerItem& out_item,
+    bool& out_selected
+) {
+    out_selected = false;
+    if (!picker_open_) return false;
+    const int n = static_cast<int>(picker_items_.size());
+    if (n <= 0) {
+        picker_open_ = false;
+        return true;
+    }
+
+    auto find_row_for_item = [&](int item_idx) -> int {
+        for (int r = 0; r < static_cast<int>(picker_rows_.size()); ++r) {
+            if (picker_rows_[static_cast<size_t>(r)].item_index == item_idx) {
+                return r;
+            }
+        }
+        return 0;
+    };
+
+    auto move_to_row = [&](int target_row, int dir) {
+        int r = std::clamp(target_row, 0, static_cast<int>(picker_rows_.size()) - 1);
+        while (r >= 0 && r < static_cast<int>(picker_rows_.size()) && picker_rows_[static_cast<size_t>(r)].is_group_header) {
+            r += (dir >= 0 ? 1 : -1);
+        }
+        if (r >= 0 && r < static_cast<int>(picker_rows_.size()) && picker_rows_[static_cast<size_t>(r)].item_index >= 0) {
+            picker_selected_idx_ = picker_rows_[static_cast<size_t>(r)].item_index;
+        }
+    };
+
+    if (seq == "\x1b" || seq == "q" || seq == "Q" || (seq.size() == 1 && seq[0] == 3)) {
+        picker_open_ = false;
+        picker_items_.clear();
+        picker_rows_.clear();
+        picker_on_select_ = nullptr;
+        return true;
+    }
+    if (seq.size() == 1 && (seq[0] == '\r' || seq[0] == '\n')) {
+        out_item = picker_items_[static_cast<size_t>(std::clamp(picker_selected_idx_, 0, n - 1))];
+        out_cb = picker_on_select_;
+        out_selected = true;
+        picker_open_ = false;
+        picker_items_.clear();
+        picker_rows_.clear();
+        picker_on_select_ = nullptr;
+        return true;
+    }
+    if (seq == "\x1b[A" || seq == "k" || seq == "K") {
+        int cur_row = find_row_for_item(picker_selected_idx_);
+        int prev_row = cur_row - 1;
+        while (prev_row >= 0 && picker_rows_[static_cast<size_t>(prev_row)].is_group_header) {
+            --prev_row;
+        }
+        if (prev_row >= 0) {
+            picker_selected_idx_ = picker_rows_[static_cast<size_t>(prev_row)].item_index;
+        } else {
+            // Wrap to last selectable item
+            for (int r = static_cast<int>(picker_rows_.size()) - 1; r >= 0; --r) {
+                if (!picker_rows_[static_cast<size_t>(r)].is_group_header) {
+                    picker_selected_idx_ = picker_rows_[static_cast<size_t>(r)].item_index;
+                    break;
+                }
+            }
+        }
+        return true;
+    }
+    if (seq == "\x1b[B" || seq == "j" || seq == "J") {
+        int cur_row = find_row_for_item(picker_selected_idx_);
+        int next_row = cur_row + 1;
+        while (next_row < static_cast<int>(picker_rows_.size()) && picker_rows_[static_cast<size_t>(next_row)].is_group_header) {
+            ++next_row;
+        }
+        if (next_row < static_cast<int>(picker_rows_.size())) {
+            picker_selected_idx_ = picker_rows_[static_cast<size_t>(next_row)].item_index;
+        } else {
+            // Wrap to first selectable item
+            for (int r = 0; r < static_cast<int>(picker_rows_.size()); ++r) {
+                if (!picker_rows_[static_cast<size_t>(r)].is_group_header) {
+                    picker_selected_idx_ = picker_rows_[static_cast<size_t>(r)].item_index;
+                    break;
+                }
+            }
+        }
+        return true;
+    }
+    if (seq == "\x1b[5~" || seq.rfind("\x1b[<64;", 0) == 0) {
+        int step = (seq == "\x1b[5~") ? std::max(1, rows_ - 8) : 3;
+        int cur_row = find_row_for_item(picker_selected_idx_);
+        move_to_row(cur_row - step, -1);
+        return true;
+    }
+    if (seq == "\x1b[6~" || seq.rfind("\x1b[<65;", 0) == 0) {
+        int step = (seq == "\x1b[6~") ? std::max(1, rows_ - 8) : 3;
+        int cur_row = find_row_for_item(picker_selected_idx_);
+        move_to_row(cur_row + step, +1);
+        return true;
+    }
+    if (seq == "\x1b[H" || seq == "\x1b[1~") {
+        move_to_row(0, +1);
+        return true;
+    }
+    if (seq == "\x1b[F" || seq == "\x1b[4~") {
+        move_to_row(static_cast<int>(picker_rows_.size()) - 1, -1);
+        return true;
+    }
+    return true;
 }
 
 std::string Tui::base64_encode(const std::string& raw) {
@@ -1471,6 +1738,25 @@ bool Tui::handle_input_byte_seq(
     const std::function<void()>& on_cancel
 ) {
     if (seq.empty()) return false;
+
+    {
+        std::function<void(const ModelPickerItem&)> on_select_cb;
+        ModelPickerItem selected_item;
+        bool did_select = false;
+        bool handled_picker = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (picker_open_) {
+                handled_picker = handle_picker_key_locked(seq, on_select_cb, selected_item, did_select);
+            }
+        }
+        if (did_select && on_select_cb) {
+            on_select_cb(selected_item);
+        }
+        if (handled_picker) {
+            return true;
+        }
+    }
 
     // Ctrl+C (0x03)
     if (seq.size() == 1 && seq[0] == 3) {

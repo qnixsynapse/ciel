@@ -1,4 +1,5 @@
 #include "agent.hpp"
+#include "provider/llama-provider.hpp"
 #include "http_client.hpp"
 #include "markdown.hpp"
 #include "memory.hpp"
@@ -628,21 +629,31 @@ void test_compaction_keeps_last_tool_and_assistant_call() {
 
     assert(ciel::Agent::compaction_tail_start(msgs) == 4);
     ciel::Agent::apply_compaction_summary(msgs, "base sys", "important facts", "auto (>80% context)", true);
-    assert(msgs.size() == 3);
+    assert(msgs.size() == 5);
     assert(msgs[0]["role"] == "system");
-    std::string sys = msgs[0]["content"];
-    assert(sys.find("base sys") != std::string::npos);
+    assert(msgs[0]["content"] == "base sys");
+    assert(msgs[1]["role"] == "user");
+    assert(msgs[1]["content"] == "old task");
+    assert(msgs[2]["role"] == "system");
+    std::string sys = msgs[2]["content"];
     assert(sys.find("important facts") != std::string::npos);
-    assert(msgs[1]["role"] == "assistant");
-    assert(msgs[1]["tool_calls"][0]["id"] == "c2");
-    assert(msgs[2]["role"] == "tool");
-    assert(msgs[2]["tool_call_id"] == "c2");
-    assert(msgs[2]["content"] == "latest result");
+    assert(msgs[3]["role"] == "assistant");
+    assert(msgs[3]["tool_calls"][0]["id"] == "c2");
+    assert(msgs[4]["role"] == "tool");
+    assert(msgs[4]["tool_call_id"] == "c2");
+    assert(msgs[4]["content"] == "latest result");
 
-    // No older messages left before the kept tail -> compaction_tail_start == 1
-    assert(ciel::Agent::compaction_tail_start(msgs) == 1);
+    // Subsequent compaction can still summarize [user, system(summary)] before the tail
+    assert(ciel::Agent::compaction_tail_start(msgs) == 3);
 
-    // Idle compaction when ending on assistant prose clears non-system history
+    // Fallback mode uses [SYSTEM EVENT] user message for the compaction summary
+    std::vector<nlohmann::json> fb_msgs = msgs;
+    ciel::Agent::apply_compaction_summary(fb_msgs, "base sys", "more facts", "auto", true, /*use_system_role=*/false);
+    assert(fb_msgs.size() == 5);
+    assert(fb_msgs[2]["role"] == "user");
+    assert(fb_msgs[2]["content"].get<std::string>().rfind("[SYSTEM EVENT]\n", 0) == 0);
+
+    // Idle compaction when ending on assistant prose clears non-system history into [base, summary]
     std::vector<nlohmann::json> idle_msgs = {
         {{"role", "system"}, {"content", "base sys"}},
         {{"role", "user"}, {"content", "hi"}},
@@ -650,8 +661,11 @@ void test_compaction_keeps_last_tool_and_assistant_call() {
     };
     assert(ciel::Agent::compaction_tail_start(idle_msgs) == 3);
     ciel::Agent::apply_compaction_summary(idle_msgs, "base sys", "summary", "idle", true);
-    assert(idle_msgs.size() == 1);
+    assert(idle_msgs.size() == 2);
     assert(idle_msgs[0]["role"] == "system");
+    assert(idle_msgs[0]["content"] == "base sys");
+    assert(idle_msgs[1]["role"] == "system");
+    assert(idle_msgs[1]["content"].get<std::string>().find("summary") != std::string::npos);
 }
 
 void test_reasoning_effort_and_compaction_request() {
@@ -2318,6 +2332,84 @@ int main() {
     test_agent_persistent_thread_lifecycle();
     test_agent_resume_and_continue_session();
     test_agent_memory_read_excludes_current_thread();
+
+    {
+        auto llama = ciel::Provider::create("http://127.0.0.1:8912/", "llama");
+        assert(llama->name() == "llama");
+        assert(llama->base_url() == "http://127.0.0.1:8912");
+        auto lcaps = llama->capabilities();
+        assert(lcaps.supports_prefill_progress);
+        assert(lcaps.supports_timings);
+        assert(lcaps.supports_slots);
+        assert(llama->format_prefill_status(50, 100, 25) == "prefill 50% (50/100, kv:25)");
+        assert(llama->format_prefill_status(50, 100, 0) == "prefill 50% (50/100)");
+        assert(llama->format_prefill_status(0, 0, 0).empty());
+
+        nlohmann::json args = nlohmann::json::array({"--model", "foo.gguf", "--ctx-size", "65536"});
+        assert(ciel::LlamaProvider::parse_ctx_from_args(args) == 65536);
+
+        ciel::HttpResponse ctx_err;
+        ctx_err.status = 400;
+        ctx_err.body = R"({"error":{"type":"exceed_context_size_error","n_ctx":32768}})";
+        int server_ctx = 0;
+        assert(llama->is_context_exceeded_error(ctx_err, &server_ctx));
+        assert(server_ctx == 32768);
+
+        ciel::HttpResponse mmproj_err;
+        mmproj_err.status = 500;
+        mmproj_err.body = "missing mmproj";
+        assert(llama->is_vision_unsupported_error(mmproj_err));
+
+        auto oai = ciel::Provider::create("https://api.example.com/v1/", "openai");
+        assert(oai->name() == "openai");
+        assert(oai->base_url() == "https://api.example.com/v1");
+        auto ocaps = oai->capabilities();
+        assert(!ocaps.supports_prefill_progress);
+        assert(!ocaps.supports_timings);
+        assert(!ocaps.supports_slots);
+        assert(oai->format_prefill_status(50, 100, 25).empty());
+    }
+
+    {
+        // Grouped model picker rows & keyboard navigation/selection
+        std::vector<ciel::ModelPickerItem> items = {
+            {"llama", "m1", "m1", "loaded", false},
+            {"openai", "gpt-4o", "gpt-4o", "", false},
+            {"llama", "m2", "m2", "32k ctx", true},
+        };
+        auto rows = ciel::Tui::build_model_picker_rows(items);
+        // Group "llama" (header + m1 + m2) then group "openai" (header + gpt-4o)
+        assert(rows.size() == 5);
+        assert(rows[0].is_group_header && rows[0].text == "llama" && rows[0].item_index == -1);
+        assert(!rows[1].is_group_header && rows[1].item_index == 0);
+        assert(!rows[2].is_group_header && rows[2].item_index == 2);
+        assert(rows[3].is_group_header && rows[3].text == "openai" && rows[3].item_index == -1);
+        assert(!rows[4].is_group_header && rows[4].item_index == 1);
+
+        ciel::Tui tui;
+        ciel::ModelPickerItem chosen;
+        bool selected = false;
+        tui.open_model_picker(items, [&](const ciel::ModelPickerItem& it) {
+            chosen = it;
+            selected = true;
+        });
+        assert(tui.is_model_picker_open());
+        // Starts on active item (index 2: m2); Down skips "openai" header and lands on gpt-4o (index 1); Enter selects
+        tui.feed_input_bytes("\x1b[B\r", nullptr, nullptr);
+        assert(!tui.is_model_picker_open());
+        assert(selected);
+        assert(chosen.provider == "openai");
+        assert(chosen.model_id == "gpt-4o");
+
+        // 'q' closes without selecting
+        selected = false;
+        tui.open_model_picker(items, [&](const ciel::ModelPickerItem&) { selected = true; });
+        assert(tui.is_model_picker_open());
+        tui.feed_input_bytes("q", nullptr, nullptr);
+        assert(!tui.is_model_picker_open());
+        assert(!selected);
+    }
+
     std::cout << "All ciel tests passed!\n";
     return 0;
 }

@@ -1,0 +1,50 @@
+#pragma once
+
+#include "provider.hpp"
+
+namespace ciel {
+
+class LlamaProvider final : public Provider {
+public:
+    explicit LlamaProvider(std::string base_url);
+
+    std::string name() const override { return "llama"; }
+    ProviderCapabilities capabilities() const override;
+
+    std::string format_prefill_status(int processed, int total, int cache) const override;
+
+    std::vector<ProviderModelInfo> list_models(
+        HttpClient& http,
+        int timeout_ms = 3000,
+        std::string* out_error = nullptr
+    ) const override;
+
+    bool is_model_busy(HttpClient& http, const std::string& model_name) const override;
+
+    nlohmann::json build_chat_request(
+        const std::vector<nlohmann::json>& messages,
+        const nlohmann::json& tools,
+        const std::string& model,
+        const std::string& reasoning_effort
+    ) const override;
+
+    nlohmann::json build_compaction_request(
+        const std::vector<nlohmann::json>& summarize_messages,
+        const nlohmann::json& tools,
+        const std::string& model
+    ) const override;
+
+    bool is_context_exceeded_error(const HttpResponse& resp, int* out_server_ctx = nullptr) const override;
+    bool is_vision_unsupported_error(const HttpResponse& resp) const override;
+
+    static int parse_ctx_from_args(const nlohmann::json& args);
+
+protected:
+    void parse_provider_chunk(
+        const nlohmann::json& chunk,
+        const ProviderStreamCallbacks& callbacks,
+        ChatStreamResult& result
+    ) const override;
+};
+
+} // namespace ciel

@@ -134,20 +134,6 @@ bool write_file_atomic(const std::string& path, const std::string& content) {
     }
 }
 
-std::string url_encode(const std::string& value) {
-    std::ostringstream escaped;
-    escaped.fill('0');
-    escaped << std::hex;
-    for (unsigned char c : value) {
-        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
-            escaped << c;
-        } else {
-            escaped << std::uppercase << '%' << std::setw(2) << int(c) << std::nouppercase;
-        }
-    }
-    return escaped.str();
-}
-
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -1050,6 +1036,7 @@ MemoryManager::MemoryManager(
     while (!llama_url_.empty() && llama_url_.back() == '/') {
         llama_url_.pop_back();
     }
+    provider_ = Provider::create(llama_url_, "llama");
 }
 
 void MemoryManager::set_preferred_model(std::string model) {
@@ -1061,6 +1048,13 @@ void MemoryManager::set_llama_url(std::string url) {
     while (!llama_url_.empty() && llama_url_.back() == '/') {
         llama_url_.pop_back();
     }
+    if (provider_) {
+        provider_->set_base_url(llama_url_);
+    }
+}
+
+void MemoryManager::set_provider(std::string provider_name) {
+    provider_ = Provider::create(llama_url_, provider_name);
 }
 
 MemoryStatus MemoryManager::get_status() {
@@ -1108,49 +1102,29 @@ bool MemoryManager::should_auto_dream(std::time_t now) {
 }
 
 std::string MemoryManager::get_active_model(bool allow_unloaded) {
-    if (llama_url_.empty()) return "";
-    auto resp = http_.get(llama_url_ + "/v1/models", 5000);
-    if (!resp.ok()) {
+    if (llama_url_.empty() || !provider_) return "";
+    std::string err;
+    auto models = provider_->list_models(http_, 5000, &err);
+    if (models.empty() && !err.empty()) {
         return allow_unloaded ? preferred_model_ : "";
     }
-    try {
-        auto j = json::parse(resp.body);
-        if (!j.contains("data") || !j["data"].is_array()) {
-            return allow_unloaded ? preferred_model_ : "";
+    for (const auto& m : models) {
+        if (m.is_loaded && !m.id.empty()) {
+            return m.id;
         }
-        const auto& models = j["data"];
+    }
+    if (allow_unloaded) {
+        if (!preferred_model_.empty()) return preferred_model_;
         for (const auto& m : models) {
-            if (m.contains("status") && m["status"].value("value", "") == "loaded") {
-                std::string id = m.value("id", "");
-                if (!id.empty()) return id;
-            }
+            if (!m.id.empty()) return m.id;
         }
-        if (allow_unloaded) {
-            if (!preferred_model_.empty()) return preferred_model_;
-            for (const auto& m : models) {
-                std::string id = m.value("id", "");
-                if (!id.empty()) return id;
-            }
-        }
-    } catch (...) {}
+    }
     return "";
 }
 
 bool MemoryManager::is_model_busy(const std::string& model_name) {
-    if (llama_url_.empty() || model_name.empty()) return false;
-    auto resp = http_.get(llama_url_ + "/slots?model=" + url_encode(model_name), 3000);
-    if (!resp.ok()) return false;
-    try {
-        auto j = json::parse(resp.body);
-        if (j.is_array()) {
-            for (const auto& slot : j) {
-                if (slot.is_object() && slot.value("is_processing", false)) {
-                    return true;
-                }
-            }
-        }
-    } catch (...) {}
-    return false;
+    if (llama_url_.empty() || model_name.empty() || !provider_) return false;
+    return provider_->is_model_busy(http_, model_name);
 }
 
 json MemoryManager::extract_json_block(const std::string& text) {
@@ -1882,9 +1856,11 @@ DreamResult MemoryManager::trigger_dream(
             {"temperature", 0.2},
             {"max_tokens", 8192},
             {"stream", true},
-            {"return_progress", true},
             {"stream_options", {{"include_usage", true}}}
         };
+        if (provider_ && provider_->capabilities().supports_prefill_progress) {
+            payload["return_progress"] = true;
+        }
 
         std::string content_buf;
         std::string reasoning_buf;
@@ -1896,144 +1872,94 @@ DreamResult MemoryManager::trigger_dream(
         bool reasoning_active = false;
         bool content_started = false;
         double predicted_tps = 0.0;
-        std::string sse_error_msg;
 
-        auto resp = http_.post_sse(
-            llama_url_ + "/v1/chat/completions",
-            payload.dump(),
-            [&](const std::string& data) {
-                if (data == "[DONE]") return;
-                try {
-                    auto chunk = json::parse(data);
-                    if (chunk.is_object() && chunk.contains("error") && !chunk["error"].is_null()) {
-                        const auto& e = chunk["error"];
-                        if (e.is_object()) {
-                            sse_error_msg = e.value("message", e.dump());
-                        } else if (e.is_string()) {
-                            sse_error_msg = e.get<std::string>();
-                        } else {
-                            sse_error_msg = e.dump();
-                        }
-                        return;
-                    }
-                    if (chunk.contains("prompt_progress") && chunk["prompt_progress"].is_object()) {
-                        const auto& pp = chunk["prompt_progress"];
-                        int total = pp.value("total", 0);
-                        int cache = pp.value("cache", 0);
-                        int processed = pp.value("processed", 0);
-                        if (total > 0) {
-                            if (callbacks.on_prompt_progress) {
-                                callbacks.on_prompt_progress(processed, total, cache);
-                            }
-                            int pct = processed * 100 / total;
-                            std::string st = "prefill " + std::to_string(pct) + "% (" +
-                                             std::to_string(processed) + "/" + std::to_string(total);
-                            if (cache > 0) st += ", kv:" + std::to_string(cache);
-                            st += ")";
-                            emit_status(st, processed >= total);
-                        }
-                    }
-                    if (chunk.contains("timings") && chunk["timings"].is_object()) {
-                        const auto& tm = chunk["timings"];
-                        if (tm.contains("predicted_per_second") && tm["predicted_per_second"].is_number()) {
-                            predicted_tps = tm["predicted_per_second"].get<double>();
-                        }
-                        if (tm.contains("predicted_n") && tm["predicted_n"].is_number_integer()) {
-                            int pn = tm["predicted_n"].get<int>();
-                            if (pn > 0) reported_predicted_n = static_cast<size_t>(pn);
-                        }
-                    }
-                    if (!chunk.contains("choices") || !chunk["choices"].is_array() || chunk["choices"].empty()) {
-                        return;
-                    }
-                    const auto& delta = chunk["choices"][0]["delta"];
-                    for (const char* rk : {"reasoning_content", "reasoning"}) {
-                        if (delta.contains(rk) && delta[rk].is_string()) {
-                            std::string rtok = delta[rk].get<std::string>();
-                            if (!rtok.empty()) {
-                                if (reasoning_key.empty()) reasoning_key = rk;
-                                bool first_reasoning = !reasoning_active;
-                                reasoning_active = true;
-                                reasoning_buf += rtok;
-                                reasoning_tokens += estimate_delta_tokens(rtok);
-                                size_t shown_tokens = reported_predicted_n > 0 ? reported_predicted_n : reasoning_tokens;
-                                if (callbacks.on_reasoning_delta) {
-                                    callbacks.on_reasoning_delta(rtok);
-                                }
-                                emit_status(
-                                    format_dream_progress("thinking", shown_tokens, predicted_tps),
-                                    first_reasoning
-                                );
-                            }
-                        }
-                    }
-                    if (delta.contains("content") && delta["content"].is_string()) {
-                        std::string tok = delta["content"].get<std::string>();
-                        if (!tok.empty()) {
-                            if (reasoning_active) {
-                                reasoning_active = false;
-                                if (callbacks.on_reasoning_clear) {
-                                    callbacks.on_reasoning_clear();
-                                }
-                            }
-                            bool first_content = !content_started;
-                            content_started = true;
-                            content_buf += tok;
-                            content_tokens += estimate_delta_tokens(tok);
-                            size_t shown_tokens = reported_predicted_n > 0 ? reported_predicted_n : content_tokens;
-                            if (callbacks.on_content_delta) {
-                                callbacks.on_content_delta(tok);
-                            }
-                            emit_status(
-                                format_dream_progress("generating", shown_tokens, predicted_tps),
-                                first_content
-                            );
-                        }
-                    }
-                    if (delta.contains("tool_calls") && delta["tool_calls"].is_array()) {
-                        if (reasoning_active) {
-                            reasoning_active = false;
-                            if (callbacks.on_reasoning_clear) {
-                                callbacks.on_reasoning_clear();
-                            }
-                        }
-                        for (const auto& tc : delta["tool_calls"]) {
-                            size_t idx = tc.value("index", 0);
-                            if (idx >= tool_calls.size()) {
-                                tool_calls.resize(idx + 1);
-                            }
-                            if (tc.contains("id") && tc["id"].is_string()) {
-                                tool_calls[idx].id = tc["id"].get<std::string>();
-                            }
-                            if (tc.contains("function") && tc["function"].is_object()) {
-                                const auto& fn = tc["function"];
-                                if (fn.contains("name") && fn["name"].is_string()) {
-                                    tool_calls[idx].name += fn["name"].get<std::string>();
-                                }
-                                if (fn.contains("arguments") && fn["arguments"].is_string()) {
-                                    tool_calls[idx].arguments += fn["arguments"].get<std::string>();
-                                }
-                            }
-                            auto [p_desc, p_cmd] = describe_dream_tool(tool_calls[idx].name, tool_calls[idx].arguments);
-                            if (!tool_calls[idx].started) {
-                                tool_calls[idx].started = true;
-                                tool_calls[idx].call_idx = next_call_idx++;
-                                if (callbacks.on_tool_start) {
-                                    callbacks.on_tool_start(tool_calls[idx].call_idx, p_desc, p_cmd);
-                                }
-                            } else if (callbacks.on_tool_update) {
-                                callbacks.on_tool_update(tool_calls[idx].call_idx, p_desc, p_cmd);
-                            }
-                            if (!tool_calls[idx].name.empty()) {
-                                emit_status("calling " + tool_calls[idx].name + "...");
-                            }
-                        }
-                    }
-                } catch (...) {}
-            },
-            callbacks.should_cancel,
-            /*timeout_ms=*/0
+        ProviderStreamCallbacks stream_cbs;
+        stream_cbs.on_prefill_progress = [&](int processed, int total, int cache) {
+            if (total > 0) {
+                if (callbacks.on_prompt_progress) {
+                    callbacks.on_prompt_progress(processed, total, cache);
+                }
+                std::string st = provider_->format_prefill_status(processed, total, cache);
+                if (!st.empty()) {
+                    emit_status(st, processed >= total);
+                }
+            }
+        };
+        stream_cbs.on_timings = [&](int /*cache*/, double tps, int pn) {
+            if (tps > 0.0) predicted_tps = tps;
+            if (pn > 0) reported_predicted_n = static_cast<size_t>(pn);
+        };
+        stream_cbs.on_reasoning_delta = [&](const std::string& rk, const std::string& rtok) {
+            if (reasoning_key.empty()) reasoning_key = rk;
+            bool first_reasoning = !reasoning_active;
+            reasoning_active = true;
+            reasoning_buf += rtok;
+            reasoning_tokens += estimate_delta_tokens(rtok);
+            size_t shown_tokens = reported_predicted_n > 0 ? reported_predicted_n : reasoning_tokens;
+            if (callbacks.on_reasoning_delta) {
+                callbacks.on_reasoning_delta(rtok);
+            }
+            emit_status(
+                format_dream_progress("thinking", shown_tokens, predicted_tps),
+                first_reasoning
+            );
+        };
+        stream_cbs.on_content_delta = [&](const std::string& tok) {
+            if (reasoning_active) {
+                reasoning_active = false;
+                if (callbacks.on_reasoning_clear) {
+                    callbacks.on_reasoning_clear();
+                }
+            }
+            bool first_content = !content_started;
+            content_started = true;
+            content_buf += tok;
+            content_tokens += estimate_delta_tokens(tok);
+            size_t shown_tokens = reported_predicted_n > 0 ? reported_predicted_n : content_tokens;
+            if (callbacks.on_content_delta) {
+                callbacks.on_content_delta(tok);
+            }
+            emit_status(
+                format_dream_progress("generating", shown_tokens, predicted_tps),
+                first_content
+            );
+        };
+        stream_cbs.on_tool_call_delta = [&](size_t idx, const std::string& id, const std::string& name, const std::string& args) {
+            if (reasoning_active) {
+                reasoning_active = false;
+                if (callbacks.on_reasoning_clear) {
+                    callbacks.on_reasoning_clear();
+                }
+            }
+            if (idx >= tool_calls.size()) {
+                tool_calls.resize(idx + 1);
+            }
+            if (!id.empty()) tool_calls[idx].id = id;
+            if (!name.empty()) tool_calls[idx].name += name;
+            if (!args.empty()) tool_calls[idx].arguments += args;
+            auto [p_desc, p_cmd] = describe_dream_tool(tool_calls[idx].name, tool_calls[idx].arguments);
+            if (!tool_calls[idx].started) {
+                tool_calls[idx].started = true;
+                tool_calls[idx].call_idx = next_call_idx++;
+                if (callbacks.on_tool_start) {
+                    callbacks.on_tool_start(tool_calls[idx].call_idx, p_desc, p_cmd);
+                }
+            } else if (callbacks.on_tool_update) {
+                callbacks.on_tool_update(tool_calls[idx].call_idx, p_desc, p_cmd);
+            }
+            if (!tool_calls[idx].name.empty()) {
+                emit_status("calling " + tool_calls[idx].name + "...");
+            }
+        };
+
+        auto stream_res = provider_->stream_chat_completion(
+            http_,
+            payload,
+            stream_cbs,
+            callbacks.should_cancel
         );
+        HttpResponse resp = std::move(stream_res.response);
+        std::string sse_error_msg = stream_res.sse_error_message;
 
         if (reasoning_active && callbacks.on_reasoning_clear) {
             callbacks.on_reasoning_clear();

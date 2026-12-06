@@ -3,10 +3,12 @@
 #include "config.hpp"
 #include "http_client.hpp"
 #include "memory.hpp"
+#include "provider.hpp"
 #include "python_shell.hpp"
 
 #include <atomic>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -89,14 +91,17 @@ public:
 
     std::string active_model() const;
     void set_model(const std::string& model);
+    void set_provider(const std::string& provider_name);
     std::string reasoning_effort() const;
     bool set_reasoning_effort(const std::string& effort);
     std::vector<std::string> available_models(std::string* out_error = nullptr);
+    std::vector<ProviderModelInfo> available_model_infos(std::string* out_error = nullptr);
     ContextStats context_stats() const;
     MemoryStatus memory_status() const;
     bool should_auto_dream();
     std::string trigger_dream(bool force = true, DreamResult* out_result = nullptr);
     const std::string& venv_dir() const { return shell_.venv_dir(); }
+    const Provider& provider() const { return *provider_; }
     std::string current_thread_id() const;
     std::string current_thread_path() const;
     std::vector<nlohmann::json> thread_messages() const;
@@ -152,7 +157,8 @@ public:
         const std::string& base_system_prompt,
         const std::string& summary,
         const std::string& reason,
-        bool keep_tail = true
+        bool keep_tail = true,
+        bool use_system_role = true
     );
 
 private:
@@ -168,6 +174,7 @@ private:
     Config config_;
     AgentCallbacks callbacks_;
     HttpClient http_;
+    std::unique_ptr<Provider> provider_;
     MemoryManager memory_;
     PythonShell shell_;
 

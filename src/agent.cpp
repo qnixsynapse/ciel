@@ -1,10 +1,12 @@
 #include "agent.hpp"
+#include "provider/llama-provider.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <ctime>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <thread>
 #include <unistd.h>
@@ -30,39 +32,6 @@ std::string format_context_bar(int used, int max_tok) {
     bar += "] " + std::to_string(pct) + "% (" + std::to_string(used) + "/" + std::to_string(max_tok) + " tokens)";
     return bar;
 }
-
-int parse_ctx_from_args(const json& args) {
-    if (!args.is_array()) return 0;
-    for (size_t i = 0; i + 1 < args.size(); ++i) {
-        if (!args[i].is_string() || !args[i + 1].is_string()) continue;
-        std::string flag = args[i].get<std::string>();
-        if (flag == "--ctx-size" || flag == "--fit-ctx") {
-            try {
-                int v = std::stoi(args[i + 1].get<std::string>());
-                if (v > 0) return v;
-            } catch (...) {}
-        }
-    }
-    return 0;
-}
-
-bool is_embedding_model(const json& model_obj) {
-    std::string id = model_obj.value("id", "");
-    std::string lower = id;
-    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
-    if (lower.find("embed") != std::string::npos || lower.find("sentence-transformer") != std::string::npos) {
-        return true;
-    }
-    if (model_obj.contains("status") && model_obj["status"].contains("args") && model_obj["status"]["args"].is_array()) {
-        for (const auto& a : model_obj["status"]["args"]) {
-            if (a.is_string() && a.get<std::string>() == "--embeddings") {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 
 static std::string format_current_time() {
     time_t now = time(nullptr);
@@ -130,6 +99,7 @@ json sanitize_thread_message(const json& msg, const std::string& timestamp) {
 Agent::Agent(Config config, AgentCallbacks callbacks)
     : config_(std::move(config)),
       callbacks_(std::move(callbacks)),
+      provider_(Provider::create(config_.llama_url, config_.provider)),
       memory_(
           config_.memory_dir.empty() ? default_memory_dir() : config_.memory_dir,
           config_.llama_url,
@@ -140,7 +110,9 @@ Agent::Agent(Config config, AgentCallbacks callbacks)
     while (!config_.llama_url.empty() && config_.llama_url.back() == '/') {
         config_.llama_url.pop_back();
     }
+    provider_->set_base_url(config_.llama_url);
     memory_.set_llama_url(config_.llama_url);
+    memory_.set_provider(config_.provider);
     conversation_start_time_ = format_current_time();
     reset_thread_state_locked();
     normalize_reasoning_effort(config_.reasoning_effort, reasoning_effort_);
@@ -200,7 +172,8 @@ json Agent::build_compaction_request(
         {"tools", build_tool_schema()},
         {"tool_choice", "none"},
         {"return_progress", true},
-        {"stream", true}
+        {"stream", true},
+        {"stream_options", {{"include_usage", true}}}
     };
     if (!model.empty()) {
         req["model"] = model;
@@ -488,57 +461,49 @@ void Agent::detect_model_and_context(std::string* out_error) {
         max_tokens_ = config_.context_length;
     }
 
-    auto resp = http_.get(config_.llama_url + "/v1/models", 3000);
-    if (!resp.ok()) {
+    std::string err;
+    auto models = provider_->list_models(http_, 3000, &err);
+    if (models.empty() && !err.empty()) {
         if (out_error) {
-            *out_error = format_server_error(resp.status, resp.error, resp.body);
+            *out_error = err;
         }
         return;
     }
-    try {
-        auto j = json::parse(resp.body);
-        if (!j.contains("data") || !j["data"].is_array()) return;
 
-        std::string first_text_model;
-        std::string loaded_model;
-        json selected_obj;
+    std::string first_text_model;
+    std::string loaded_model;
+    ProviderModelInfo selected;
+    bool has_selected = false;
 
-        for (const auto& m : j["data"]) {
-            if (is_embedding_model(m)) continue;
-            std::string id = m.value("id", "");
-            if (id.empty()) continue;
+    for (const auto& m : models) {
+        if (m.is_embedding || m.id.empty()) continue;
 
-            if (!active_model_.empty() && id == active_model_) {
-                selected_obj = m;
-                break;
-            }
-            if (first_text_model.empty()) {
-                first_text_model = id;
-                if (selected_obj.is_null()) selected_obj = m;
-            }
-            if (m.contains("status") && m["status"].value("value", "") == "loaded") {
-                loaded_model = id;
-                selected_obj = m;
-                if (active_model_.empty()) break;
+        if (!active_model_.empty() && m.id == active_model_) {
+            selected = m;
+            has_selected = true;
+            break;
+        }
+        if (first_text_model.empty()) {
+            first_text_model = m.id;
+            if (!has_selected) {
+                selected = m;
+                has_selected = true;
             }
         }
+        if (m.is_loaded) {
+            loaded_model = m.id;
+            selected = m;
+            has_selected = true;
+            if (active_model_.empty()) break;
+        }
+    }
 
-        if (active_model_.empty()) {
-            active_model_ = !loaded_model.empty() ? loaded_model : first_text_model;
-        }
-        if (config_.context_length <= 0 && !selected_obj.is_null()) {
-            int arg_ctx = 0;
-            if (selected_obj.contains("status") && selected_obj["status"].contains("args")) {
-                arg_ctx = parse_ctx_from_args(selected_obj["status"]["args"]);
-            }
-            if (arg_ctx > 0) {
-                max_tokens_ = arg_ctx;
-            } else if (selected_obj.contains("context_length") && selected_obj["context_length"].is_number_integer()) {
-                int cl = selected_obj["context_length"].get<int>();
-                if (cl > 0) max_tokens_ = cl;
-            }
-        }
-    } catch (...) {}
+    if (active_model_.empty()) {
+        active_model_ = !loaded_model.empty() ? loaded_model : first_text_model;
+    }
+    if (config_.context_length <= 0 && has_selected && selected.context_length > 0) {
+        max_tokens_ = selected.context_length;
+    }
 }
 
 void Agent::refresh_system_prompt() {
@@ -619,51 +584,7 @@ std::string Agent::format_server_error(
     const std::string& transport_error,
     const std::string& body
 ) {
-    if (!transport_error.empty()) {
-        return transport_error;
-    }
-    std::string detail;
-    if (!body.empty()) {
-        try {
-            auto j = json::parse(body);
-            if (j.is_object()) {
-                if (j.contains("error")) {
-                    if (j["error"].is_object()) {
-                        detail = j["error"].value("message", "");
-                        if (detail.empty()) {
-                            detail = j["error"].dump();
-                        }
-                    } else if (j["error"].is_string()) {
-                        detail = j["error"].get<std::string>();
-                    }
-                }
-                if (detail.empty() && j.contains("message") && j["message"].is_string()) {
-                    detail = j["message"].get<std::string>();
-                }
-                if (detail.empty() && j.contains("detail") && j["detail"].is_string()) {
-                    detail = j["detail"].get<std::string>();
-                }
-            }
-        } catch (...) {
-            detail = body;
-        }
-        if (detail.empty()) {
-            detail = body;
-        }
-        // Trim leading/trailing whitespace and newlines
-        size_t start = detail.find_first_not_of(" \t\r\n");
-        size_t end = detail.find_last_not_of(" \t\r\n");
-        if (start == std::string::npos) {
-            detail.clear();
-        } else {
-            detail = detail.substr(start, end - start + 1);
-        }
-        if (detail.size() > 400) {
-            detail = detail.substr(0, 397) + "...";
-        }
-    }
-    std::string prefix = status > 0 ? ("LLM HTTP " + std::to_string(status)) : "LLM server error";
-    return detail.empty() ? prefix : (prefix + ": " + detail);
+    return Provider::format_server_error(status, transport_error, body);
 }
 
 bool Agent::is_non_retryable_http_status(long status) {
@@ -759,29 +680,46 @@ void Agent::apply_compaction_summary(
     const std::string& base_system_prompt,
     const std::string& summary,
     const std::string& reason,
-    bool keep_tail
+    bool keep_tail,
+    bool use_system_role
 ) {
     std::string sys_content = base_system_prompt.empty() && !msgs.empty()
         ? msgs[0].value("content", "")
         : base_system_prompt;
-    if (!sys_content.empty() && sys_content.back() != '\n') {
-        sys_content += '\n';
-    }
-    sys_content += "\n--- Self-Compacted Context Summary ---\n"
-                   "Note: The summary below was written by you from your own earlier session because the session "
-                   "triggered compaction (" + reason + "). Treat it as your own verified working state and "
-                   "continue without repeating already-completed work.\n\n" + summary + "\n";
 
+    size_t tail_start = msgs.size();
     std::vector<json> tail;
     if (keep_tail && msgs.size() > 1) {
-        size_t tail_start = compaction_tail_start(msgs);
+        tail_start = compaction_tail_start(msgs);
         if (tail_start < msgs.size()) {
             tail.assign(msgs.begin() + static_cast<std::ptrdiff_t>(tail_start), msgs.end());
         }
     }
 
+    // Preserve the initial user prompt when keeping an active assistant/tool tail so the
+    // model retains a user turn and the original goal, stripping any old images from it.
+    std::optional<json> preserved_user;
+    if (!tail.empty() && tail_start > 2 && msgs[1].is_object() && msgs[1].value("role", "") == "user") {
+        preserved_user = sanitize_thread_message(msgs[1], "");
+        preserved_user->erase("timestamp");
+    }
+
+    std::string summary_body =
+        "--- Self-Compacted Context Summary ---\n"
+        "Note: The summary below was written by you from your own earlier session because the session "
+        "triggered compaction (" + reason + "). Treat it as your own verified working state and "
+        "continue without repeating already-completed work.\n\n" + summary;
+
+    json summary_msg = use_system_role
+        ? json{{"role", "system"}, {"content", std::move(summary_body)}}
+        : json{{"role", "user"}, {"content", "[SYSTEM EVENT]\n" + std::move(summary_body)}};
+
     msgs.clear();
     msgs.push_back({{"role", "system"}, {"content", std::move(sys_content)}});
+    if (preserved_user.has_value()) {
+        msgs.push_back(std::move(*preserved_user));
+    }
+    msgs.push_back(std::move(summary_msg));
     for (auto& m : tail) {
         msgs.push_back(std::move(m));
     }
@@ -1028,6 +966,20 @@ void Agent::set_model(const std::string& model) {
     }
 }
 
+void Agent::set_provider(const std::string& provider_name) {
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        config_.provider = provider_name;
+        provider_ = Provider::create(config_.llama_url, provider_name);
+    }
+    memory_.set_provider(provider_name);
+    detect_model_and_context();
+    memory_.set_preferred_model(active_model());
+    if (callbacks_.on_stats_updated) {
+        callbacks_.on_stats_updated();
+    }
+}
+
 std::string Agent::reasoning_effort() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
     return reasoning_effort_;
@@ -1044,25 +996,28 @@ bool Agent::set_reasoning_effort(const std::string& effort) {
     return true;
 }
 
+std::vector<ProviderModelInfo> Agent::available_model_infos(std::string* out_error) {
+    std::vector<ProviderModelInfo> out;
+    std::string err;
+    auto infos = provider_->list_models(http_, 3000, &err);
+    if (infos.empty() && !err.empty() && out_error) {
+        *out_error = err;
+        return out;
+    }
+    for (auto& m : infos) {
+        if (!m.is_embedding && !m.id.empty()) {
+            out.push_back(std::move(m));
+        }
+    }
+    return out;
+}
+
 std::vector<std::string> Agent::available_models(std::string* out_error) {
     std::vector<std::string> models;
-    auto resp = http_.get(config_.llama_url + "/v1/models", 3000);
-    if (!resp.ok()) {
-        if (out_error) {
-            *out_error = format_server_error(resp.status, resp.error, resp.body);
-        }
-        return models;
+    auto infos = available_model_infos(out_error);
+    for (const auto& m : infos) {
+        models.push_back(m.id);
     }
-    try {
-        auto j = json::parse(resp.body);
-        if (j.contains("data") && j["data"].is_array()) {
-            for (const auto& m : j["data"]) {
-                if (is_embedding_model(m)) continue;
-                std::string id = m.value("id", "");
-                if (!id.empty()) models.push_back(id);
-            }
-        }
-    } catch (...) {}
     return models;
 }
 
@@ -1167,6 +1122,7 @@ void Agent::run_turn_with_message(json initial_message) {
     }
 
     const json tools = build_tool_schema();
+    int continuation_nudges = 0;
 
     for (int iter = 0; iter < config_.max_tool_iterations; ++iter) {
         if (is_cancelled()) break;
@@ -1181,8 +1137,9 @@ void Agent::run_turn_with_message(json initial_message) {
                 }
             }
         }
+        bool compacted_this_iter = false;
         if (should_auto_compact) {
-            run_compaction("auto (>80% context)", /*keep_tail=*/true, /*clear_cancel_flag=*/false);
+            compacted_this_iter = run_compaction("auto (>80% context)", /*keep_tail=*/true, /*clear_cancel_flag=*/false);
             if (is_cancelled()) break;
         }
 
@@ -1198,6 +1155,7 @@ void Agent::run_turn_with_message(json initial_message) {
         std::vector<ToolCallAcc> tool_calls;
         int last_prompt_tokens = 0;
         int last_completion_tokens = 0;
+        std::string finish_reason;
         bool step_succeeded = false;
         int error_retries = 0;
 
@@ -1206,7 +1164,7 @@ void Agent::run_turn_with_message(json initial_message) {
             {
                 std::lock_guard<std::mutex> lock(state_mutex_);
                 sanitize_tool_call_arguments(messages_);
-                req = build_chat_request(messages_, tools, active_model_, reasoning_effort_);
+                req = provider_->build_chat_request(messages_, tools, active_model_, reasoning_effort_);
             }
 
             assistant_text.clear();
@@ -1215,164 +1173,107 @@ void Agent::run_turn_with_message(json initial_message) {
             tool_calls.clear();
             last_prompt_tokens = 0;
             last_completion_tokens = 0;
+            finish_reason.clear();
             bool prose_started = false;
             bool reasoning_active = false;
-            std::string sse_error_body;
-            long sse_error_status = 0;
 
-            auto resp = http_.post_sse(
-                config_.llama_url + "/v1/chat/completions",
-                req.dump(),
-                [&](const std::string& data) {
-                    if (data == "[DONE]") return;
-                    try {
-                        auto chunk = json::parse(data);
-                        long err_status = 0;
-                        if (extract_sse_chunk_error(chunk, err_status)) {
-                            sse_error_body = data;
-                            sse_error_status = err_status;
-                            return;
-                        }
-                        if (chunk.contains("prompt_progress") && chunk["prompt_progress"].is_object()) {
-                            const auto& pp = chunk["prompt_progress"];
-                            int total = pp.value("total", 0);
-                            int cache = pp.value("cache", 0);
-                            int processed = pp.value("processed", 0);
-                            {
-                                std::lock_guard<std::mutex> lock(state_mutex_);
-                                if (cache > 0) cache_tokens_ = cache;
-                            }
-                            if (total > 0 && callbacks_.on_prompt_progress) {
-                                callbacks_.on_prompt_progress(processed, total, cache);
-                            }
-                        }
-                        if (chunk.contains("timings") && chunk["timings"].is_object()) {
-                            const auto& tm = chunk["timings"];
-                            std::lock_guard<std::mutex> lock(state_mutex_);
-                            if (tm.contains("cache_n") && tm["cache_n"].is_number_integer()) {
-                                cache_tokens_ = tm["cache_n"].get<int>();
-                            }
-                            if (tm.contains("predicted_per_second") && tm["predicted_per_second"].is_number()) {
-                                predicted_tps_ = tm["predicted_per_second"].get<double>();
-                            }
-                        }
-                        if (chunk.contains("usage") && chunk["usage"].is_object()) {
-                            const auto& u = chunk["usage"];
-                            if (u.contains("prompt_tokens") && u["prompt_tokens"].is_number_integer()) {
-                                last_prompt_tokens = u["prompt_tokens"].get<int>();
-                            }
-                            if (u.contains("completion_tokens") && u["completion_tokens"].is_number_integer()) {
-                                last_completion_tokens = u["completion_tokens"].get<int>();
-                            }
-                        }
-                        if (!chunk.contains("choices") || !chunk["choices"].is_array() || chunk["choices"].empty()) {
-                            return;
-                        }
-                        const auto& delta = chunk["choices"][0]["delta"];
-                        for (const char* rk : {"reasoning_content", "reasoning"}) {
-                            if (delta.contains(rk) && delta[rk].is_string()) {
-                                std::string rtok = delta[rk].get<std::string>();
-                                if (!rtok.empty()) {
-                                    if (reasoning_key.empty()) reasoning_key = rk;
-                                    reasoning_text += rtok;
-                                    reasoning_active = true;
-                                    if (callbacks_.on_reasoning_delta) callbacks_.on_reasoning_delta(rtok);
-                                }
-                            }
-                        }
-                        if (delta.contains("content") && delta["content"].is_string()) {
-                            std::string tok = delta["content"].get<std::string>();
-                            if (!tok.empty()) {
-                                if (reasoning_active) {
-                                    reasoning_active = false;
-                                    if (callbacks_.on_reasoning_clear) callbacks_.on_reasoning_clear();
-                                }
-                                if (!prose_started) {
-                                    prose_started = true;
-                                    if (callbacks_.on_prose_start) callbacks_.on_prose_start();
-                                }
-                                assistant_text += tok;
-                                if (callbacks_.on_prose_delta) callbacks_.on_prose_delta(tok);
-                            }
-                        }
-                        if (delta.contains("tool_calls") && delta["tool_calls"].is_array()) {
-                            if (reasoning_active) {
-                                reasoning_active = false;
-                                if (callbacks_.on_reasoning_clear) callbacks_.on_reasoning_clear();
-                            }
-                            for (const auto& tc : delta["tool_calls"]) {
-                                size_t idx = tc.value("index", 0);
-                                if (idx >= tool_calls.size()) {
-                                    tool_calls.resize(idx + 1);
-                                }
-                                if (tc.contains("id") && tc["id"].is_string()) {
-                                    tool_calls[idx].id = tc["id"].get<std::string>();
-                                }
-                                if (tc.contains("function") && tc["function"].is_object()) {
-                                    const auto& fn = tc["function"];
-                                    if (fn.contains("name") && fn["name"].is_string()) {
-                                        tool_calls[idx].name += fn["name"].get<std::string>();
-                                    }
-                                    if (fn.contains("arguments") && fn["arguments"].is_string()) {
-                                        tool_calls[idx].arguments += fn["arguments"].get<std::string>();
-                                    }
-                                }
-                                std::string p_desc;
-                                std::string p_cmd;
-                                if (tool_calls[idx].name == "python_shell" || tool_calls[idx].name.empty()) {
-                                    p_desc = extract_partial_json_string(tool_calls[idx].arguments, "task_description");
-                                    p_cmd = extract_partial_json_string(tool_calls[idx].arguments, "code");
-                                } else if (tool_calls[idx].name == "memory_read") {
-                                    std::string q = extract_partial_json_string(tool_calls[idx].arguments, "query");
-                                    p_desc = q.empty() ? "Memory: search" : ("Memory: search \"" + q + "\"");
-                                } else if (tool_calls[idx].name == "memory_record") {
-                                    std::string c = extract_partial_json_string(tool_calls[idx].arguments, "content");
-                                    p_desc = c.empty() ? "Memory: record note" : ("Memory: record \"" + c + "\"");
-                                    p_cmd = c;
-                                } else if (tool_calls[idx].name == "memory_update_topic") {
-                                    std::string t = extract_partial_json_string(tool_calls[idx].arguments, "topic");
-                                    p_desc = t.empty() ? "Memory: update topic" : ("Memory: update topic '" + t + "'");
-                                    p_cmd = extract_partial_json_string(tool_calls[idx].arguments, "content");
-                                } else if (tool_calls[idx].name == "memory_dream") {
-                                    p_desc = "Memory: consolidate (dream)";
-                                } else {
-                                    p_desc = tool_calls[idx].name;
-                                }
-                                if (!tool_calls[idx].started) {
-                                    tool_calls[idx].started = true;
-                                    if (callbacks_.on_tool_start) {
-                                        callbacks_.on_tool_start(idx, p_desc.empty() ? "Preparing tool call..." : p_desc, p_cmd);
-                                    }
-                                } else if (callbacks_.on_tool_update && (!p_desc.empty() || !p_cmd.empty())) {
-                                    callbacks_.on_tool_update(idx, p_desc.empty() ? "Preparing tool call..." : p_desc, p_cmd);
-                                }
-                            }
-                        }
-                    } catch (...) {}
-                },
+            ProviderStreamCallbacks stream_cbs;
+            stream_cbs.on_prefill_progress = [&](int processed, int total, int cache) {
+                if (cache > 0) {
+                    std::lock_guard<std::mutex> lock(state_mutex_);
+                    cache_tokens_ = cache;
+                }
+                if (total > 0 && callbacks_.on_prompt_progress) {
+                    callbacks_.on_prompt_progress(processed, total, cache);
+                }
+            };
+            stream_cbs.on_timings = [&](int cache, double tps, int /*predicted_n*/) {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                if (cache > 0) cache_tokens_ = cache;
+                if (tps > 0.0) predicted_tps_ = tps;
+            };
+            stream_cbs.on_reasoning_delta = [&](const std::string& rk, const std::string& rtok) {
+                if (reasoning_key.empty()) reasoning_key = rk;
+                reasoning_text += rtok;
+                reasoning_active = true;
+                if (callbacks_.on_reasoning_delta) callbacks_.on_reasoning_delta(rtok);
+            };
+            stream_cbs.on_content_delta = [&](const std::string& tok) {
+                if (reasoning_active) {
+                    reasoning_active = false;
+                    if (callbacks_.on_reasoning_clear) callbacks_.on_reasoning_clear();
+                }
+                if (!prose_started) {
+                    prose_started = true;
+                    if (callbacks_.on_prose_start) callbacks_.on_prose_start();
+                }
+                assistant_text += tok;
+                if (callbacks_.on_prose_delta) callbacks_.on_prose_delta(tok);
+            };
+            stream_cbs.on_tool_call_delta = [&](size_t idx, const std::string& id, const std::string& name, const std::string& args) {
+                if (reasoning_active) {
+                    reasoning_active = false;
+                    if (callbacks_.on_reasoning_clear) callbacks_.on_reasoning_clear();
+                }
+                if (idx >= tool_calls.size()) {
+                    tool_calls.resize(idx + 1);
+                }
+                if (!id.empty()) {
+                    tool_calls[idx].id = id;
+                }
+                if (!name.empty()) {
+                    tool_calls[idx].name += name;
+                }
+                if (!args.empty()) {
+                    tool_calls[idx].arguments += args;
+                }
+                std::string p_desc;
+                std::string p_cmd;
+                if (tool_calls[idx].name == "python_shell" || tool_calls[idx].name.empty()) {
+                    p_desc = extract_partial_json_string(tool_calls[idx].arguments, "task_description");
+                    p_cmd = extract_partial_json_string(tool_calls[idx].arguments, "code");
+                } else if (tool_calls[idx].name == "memory_read") {
+                    std::string q = extract_partial_json_string(tool_calls[idx].arguments, "query");
+                    p_desc = q.empty() ? "Memory: search" : ("Memory: search \"" + q + "\"");
+                } else if (tool_calls[idx].name == "memory_record") {
+                    std::string c = extract_partial_json_string(tool_calls[idx].arguments, "content");
+                    p_desc = c.empty() ? "Memory: record note" : ("Memory: record \"" + c + "\"");
+                    p_cmd = c;
+                } else if (tool_calls[idx].name == "memory_update_topic") {
+                    std::string t = extract_partial_json_string(tool_calls[idx].arguments, "topic");
+                    p_desc = t.empty() ? "Memory: update topic" : ("Memory: update topic '" + t + "'");
+                    p_cmd = extract_partial_json_string(tool_calls[idx].arguments, "content");
+                } else if (tool_calls[idx].name == "memory_dream") {
+                    p_desc = "Memory: consolidate (dream)";
+                } else {
+                    p_desc = tool_calls[idx].name;
+                }
+                if (!tool_calls[idx].started) {
+                    tool_calls[idx].started = true;
+                    if (callbacks_.on_tool_start) {
+                        callbacks_.on_tool_start(idx, p_desc.empty() ? "Preparing tool call..." : p_desc, p_cmd);
+                    }
+                } else if (callbacks_.on_tool_update && (!p_desc.empty() || !p_cmd.empty())) {
+                    callbacks_.on_tool_update(idx, p_desc.empty() ? "Preparing tool call..." : p_desc, p_cmd);
+                }
+            };
+
+            auto stream_res = provider_->stream_chat_completion(
+                http_,
+                req,
+                stream_cbs,
                 [this]() { return is_cancelled(); }
             );
+            last_prompt_tokens = stream_res.prompt_tokens;
+            last_completion_tokens = stream_res.completion_tokens;
+            finish_reason = stream_res.finish_reason;
+            HttpResponse resp = std::move(stream_res.response);
 
             if (reasoning_active && callbacks_.on_reasoning_clear) {
                 callbacks_.on_reasoning_clear();
             }
             if (prose_started && callbacks_.on_prose_end) {
                 callbacks_.on_prose_end();
-            }
-
-            if (!sse_error_body.empty()) {
-                resp.body = sse_error_body;
-                if (resp.status >= 200 && resp.status < 300) {
-                    resp.status = (sse_error_status >= 400) ? sse_error_status : 500;
-                }
-            } else if (resp.ok() && !resp.body.empty()) {
-                try {
-                    auto j = json::parse(resp.body);
-                    long err_status = 0;
-                    if (extract_sse_chunk_error(j, err_status)) {
-                        resp.status = (err_status >= 400) ? err_status : 500;
-                    }
-                } catch (...) {}
             }
 
             if (resp.ok()) {
@@ -1389,16 +1290,9 @@ void Agent::run_turn_with_message(json initial_message) {
                 if (callbacks_.on_notice) callbacks_.on_notice("Generation cancelled.");
                 break;
             }
-            // Recover automatically from exceed_context_size_error by compacting/trimming & retrying
-            bool is_ctx_err = (resp.status == 400 && resp.body.find("exceed_context_size_error") != std::string::npos);
+            int server_ctx = 0;
+            bool is_ctx_err = provider_->is_context_exceeded_error(resp, &server_ctx);
             if (is_ctx_err) {
-                int server_ctx = 0;
-                try {
-                    auto ej = json::parse(resp.body);
-                    if (ej.contains("error") && ej["error"].contains("n_ctx") && ej["error"]["n_ctx"].is_number_integer()) {
-                        server_ctx = ej["error"]["n_ctx"].get<int>();
-                    }
-                } catch (...) {}
 
                 if (callbacks_.on_compact_start) {
                     callbacks_.on_compact_start("error limit");
@@ -1443,8 +1337,7 @@ void Agent::run_turn_with_message(json initial_message) {
                 if (callbacks_.on_stats_updated) callbacks_.on_stats_updated();
                 continue;
             }
-            if (resp.body.find("image input is not supported") != std::string::npos ||
-                resp.body.find("mmproj") != std::string::npos) {
+            if (provider_->is_vision_unsupported_error(resp)) {
                 bool stripped_any = false;
                 {
                     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -1482,7 +1375,7 @@ void Agent::run_turn_with_message(json initial_message) {
                     continue;
                 }
             }
-            if ((resp.status == 400 || resp.status == 500) && system_events_supported_.load()) {
+            if (provider_->is_mid_system_role_error(resp) && system_events_supported_.load()) {
                 bool downgraded = false;
                 {
                     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -1502,7 +1395,7 @@ void Agent::run_turn_with_message(json initial_message) {
                     continue;
                 }
             }
-            if (resp.body.find("Failed to parse tool call arguments as JSON") != std::string::npos) {
+            if (provider_->is_invalid_tool_json_error(resp)) {
                 bool sanitized = false;
                 {
                     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -1594,8 +1487,34 @@ void Agent::run_turn_with_message(json initial_message) {
                 }
                 continue;
             }
+            bool truncated = (finish_reason == "length");
+            bool empty_after_compact = (compacted_this_iter && assistant_text.empty());
+            if (!is_cancelled() && (truncated || empty_after_compact) && continuation_nudges < 2) {
+                ++continuation_nudges;
+                {
+                    std::lock_guard<std::mutex> lock(state_mutex_);
+                    json nudge = build_system_event_message(
+                        truncated
+                            ? "Your previous response hit the token limit before completing. Continue from where you left off."
+                            : "Context was just compacted and no response or tool call was emitted. Continue the task from the compacted summary and latest tool result.",
+                        system_events_supported_.load()
+                    );
+                    record_thread_message_locked(nudge);
+                    messages_.push_back(std::move(nudge));
+                    used_tokens_ = std::max(used_tokens_, estimate_tokens(messages_));
+                }
+                persist_thread();
+                if (callbacks_.on_notice) {
+                    callbacks_.on_notice(
+                        truncated ? "Response hit token limit; continuing..."
+                                  : "Empty response after compaction; nudging continuation..."
+                    );
+                }
+                continue;
+            }
             break;
         }
+        continuation_nudges = 0;
 
         // Record assistant message with tool_calls (preserve valid JSON verbatim for KV cache; sanitize invalid JSON)
         json tc_json = json::array();
@@ -1889,14 +1808,11 @@ bool Agent::run_compaction(const std::string& reason, bool keep_tail, bool clear
         model = active_model_;
     }
 
-    // Build summarize request WITHOUT changing the prefix history (preserves llama-server KV cache!)
-    // Sanitize any malformed tool_call JSON in history so llama-server won't HTTP 500.
-    // If snapshot already exceeds 85% of max_tok, trim oldest non-system messages so summarize fits.
+    // Build summarize request WITHOUT changing the prefix history (preserves llama-server KV cache!).
+    // Do NOT pre-trim based on estimate_tokens() heuristics (which overestimate images and break KV prefix);
+    // only trim oldest non-system messages if the server actually rejects with context-exceeded.
     std::vector<json> sum_prefix = snapshot;
     sanitize_tool_call_arguments(sum_prefix);
-    while (sum_prefix.size() > 2 && max_tok > 0 && estimate_tokens(sum_prefix) > static_cast<int>(max_tok * 0.85)) {
-        sum_prefix.erase(sum_prefix.begin() + 1);
-    }
 
     if (clear_cancel_flag) {
         clear_cancel();
@@ -1908,6 +1824,7 @@ bool Agent::run_compaction(const std::string& reason, bool keep_tail, bool clear
     HttpResponse resp;
     std::string summary;
     int error_retries = 0;
+    const json tools = build_tool_schema();
     while (!is_cancelled()) {
         summary.clear();
         const bool use_sys_role = system_events_supported_.load();
@@ -1915,49 +1832,19 @@ bool Agent::run_compaction(const std::string& reason, bool keep_tail, bool clear
             downgrade_non_initial_system_messages(sum_prefix);
         }
         auto summarize_msgs = build_summarize_messages(sum_prefix, use_sys_role);
-        json req = build_compaction_request(summarize_msgs, model);
+        json req = provider_->build_compaction_request(summarize_msgs, tools, model);
 
-        std::string sse_error_body;
-        long sse_error_status = 0;
-
-        resp = http_.post_sse(
-            config_.llama_url + "/v1/chat/completions",
-            req.dump(),
-            [&](const std::string& data) {
-                if (data == "[DONE]") return;
-                try {
-                    auto chunk = json::parse(data);
-                    long err_status = 0;
-                    if (extract_sse_chunk_error(chunk, err_status)) {
-                        sse_error_body = data;
-                        sse_error_status = err_status;
-                        return;
-                    }
-                    if (!chunk.contains("choices") || !chunk["choices"].is_array() || chunk["choices"].empty()) {
-                        return;
-                    }
-                    const auto& delta = chunk["choices"][0]["delta"];
-                    if (delta.contains("content") && delta["content"].is_string()) {
-                        summary += delta["content"].get<std::string>();
-                    }
-                } catch (...) {}
-            },
+        ProviderStreamCallbacks stream_cbs;
+        stream_cbs.on_content_delta = [&](const std::string& tok) {
+            summary += tok;
+        };
+        auto stream_res = provider_->stream_chat_completion(
+            http_,
+            req,
+            stream_cbs,
             [this]() { return is_cancelled(); }
         );
-        if (!sse_error_body.empty()) {
-            resp.body = sse_error_body;
-            if (resp.status >= 200 && resp.status < 300) {
-                resp.status = (sse_error_status >= 400) ? sse_error_status : 500;
-            }
-        } else if (resp.ok() && !resp.body.empty()) {
-            try {
-                auto j = json::parse(resp.body);
-                long err_status = 0;
-                if (extract_sse_chunk_error(j, err_status)) {
-                    resp.status = (err_status >= 400) ? err_status : 500;
-                }
-            } catch (...) {}
-        }
+        resp = std::move(stream_res.response);
         if (resp.ok()) {
             break;
         }
@@ -1968,11 +1855,15 @@ bool Agent::run_compaction(const std::string& reason, bool keep_tail, bool clear
             }
             return false;
         }
-        if (resp.body.find("Failed to parse tool call arguments as JSON") != std::string::npos &&
+        if (provider_->is_context_exceeded_error(resp) && sum_prefix.size() > 2) {
+            sum_prefix.erase(sum_prefix.begin() + 1);
+            continue;
+        }
+        if (provider_->is_invalid_tool_json_error(resp) &&
             sanitize_tool_call_arguments(sum_prefix)) {
             continue;
         }
-        if ((resp.status == 400 || resp.status == 500) && system_events_supported_.exchange(false)) {
+        if (provider_->is_mid_system_role_error(resp) && system_events_supported_.exchange(false)) {
             downgrade_non_initial_system_messages(sum_prefix);
             {
                 std::lock_guard<std::mutex> lock(state_mutex_);
@@ -2037,7 +1928,14 @@ bool Agent::run_compaction(const std::string& reason, bool keep_tail, bool clear
         std::lock_guard<std::mutex> lock(state_mutex_);
         // Only compact if no new messages were added while summarizing
         if (messages_.size() == snapshot.size()) {
-            apply_compaction_summary(messages_, base_system_prompt_, summary, reason, keep_tail);
+            apply_compaction_summary(
+                messages_,
+                base_system_prompt_,
+                summary,
+                reason,
+                keep_tail,
+                system_events_supported_.load()
+            );
             used_tokens_ = estimate_tokens(messages_);
             new_used = used_tokens_;
         } else {

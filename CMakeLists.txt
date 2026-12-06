@@ -23,6 +23,8 @@ add_library(ciel_core STATIC
     src/markdown.cpp
     src/memory.cpp
     src/python_shell.cpp
+    src/provider.cpp
+    src/provider/llama-provider.cpp
     src/agent.cpp
     src/tui.cpp
 )

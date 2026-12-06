@@ -52,6 +52,9 @@ bool load_settings(Config& cfg, const std::string& path) {
     try {
         nlohmann::json j = nlohmann::json::parse(ifs);
         if (!j.is_object()) return false;
+        if (j.contains("provider") && j["provider"].is_string() && !j["provider"].get<std::string>().empty()) {
+            cfg.provider = j["provider"].get<std::string>();
+        }
         if (j.contains("model") && j["model"].is_string()) {
             cfg.model = j["model"].get<std::string>();
         }
@@ -97,6 +100,7 @@ bool save_settings(const Config& cfg, const std::string& path) {
                 } catch (...) {}
             }
         }
+        j["provider"] = cfg.provider;
         j["model"] = cfg.model;
         j["reasoning_effort"] = cfg.reasoning_effort;
         j["auto_dream_enabled"] = cfg.auto_dream_enabled;

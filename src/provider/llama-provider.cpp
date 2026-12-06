@@ -1,0 +1,218 @@
+#include "provider/llama-provider.hpp"
+
+#include <sstream>
+
+namespace ciel {
+
+namespace {
+
+std::string url_encode_query(const std::string& s) {
+    static const char hex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(hex[(c >> 4) & 0x0F]);
+            out.push_back(hex[c & 0x0F]);
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+LlamaProvider::LlamaProvider(std::string base_url)
+    : Provider(std::move(base_url)) {}
+
+ProviderCapabilities LlamaProvider::capabilities() const {
+    ProviderCapabilities caps;
+    caps.supports_prefill_progress = true;
+    caps.supports_timings = true;
+    caps.supports_slots = true;
+    caps.supports_reasoning_effort = true;
+    caps.supports_mid_system_role = true;
+    return caps;
+}
+
+std::string LlamaProvider::format_prefill_status(int processed, int total, int cache) const {
+    if (total <= 0) return "";
+    int pct = processed * 100 / total;
+    std::string st = "prefill " + std::to_string(pct) + "% (" +
+                     std::to_string(processed) + "/" + std::to_string(total);
+    if (cache > 0) {
+        st += ", kv:" + std::to_string(cache);
+    }
+    st += ")";
+    return st;
+}
+
+int LlamaProvider::parse_ctx_from_args(const nlohmann::json& args) {
+    if (!args.is_array()) return 0;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (!args[i].is_string()) continue;
+        std::string flag = args[i].get<std::string>();
+        if ((flag == "--ctx-size" || flag == "--fit-ctx" || flag == "-c") && i + 1 < args.size() && args[i + 1].is_string()) {
+            try {
+                int v = std::stoi(args[i + 1].get<std::string>());
+                if (v > 0) return v;
+            } catch (...) {}
+        }
+        const std::string prefix = "--ctx-size=";
+        if (flag.rfind(prefix, 0) == 0) {
+            try {
+                return std::stoi(flag.substr(prefix.size()));
+            } catch (...) {}
+        }
+    }
+    return 0;
+}
+
+std::vector<ProviderModelInfo> LlamaProvider::list_models(
+    HttpClient& http,
+    int timeout_ms,
+    std::string* out_error
+) const {
+    std::vector<ProviderModelInfo> out;
+    if (base_url_.empty()) return out;
+
+    auto resp = http.get(base_url_ + "/v1/models", timeout_ms);
+    if (!resp.ok()) {
+        if (out_error) {
+            *out_error = format_server_error(resp.status, resp.error, resp.body);
+        }
+        return out;
+    }
+    try {
+        auto j = nlohmann::json::parse(resp.body);
+        if (!j.contains("data") || !j["data"].is_array()) return out;
+        for (const auto& m : j["data"]) {
+            if (!m.is_object()) continue;
+            std::string id = m.value("id", "");
+            if (id.empty()) continue;
+            ProviderModelInfo info;
+            info.id = std::move(id);
+            info.is_embedding = is_embedding_model_json(m);
+
+            int arg_ctx = 0;
+            if (m.contains("status") && m["status"].is_object()) {
+                info.is_loaded = (m["status"].value("value", "") == "loaded");
+                if (m["status"].contains("args")) {
+                    arg_ctx = parse_ctx_from_args(m["status"]["args"]);
+                    if (m["status"]["args"].is_array()) {
+                        for (const auto& a : m["status"]["args"]) {
+                            if (a.is_string() && a.get<std::string>() == "--embeddings") {
+                                info.is_embedding = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (arg_ctx > 0) {
+                info.context_length = arg_ctx;
+            } else if (m.contains("context_length") && m["context_length"].is_number_integer()) {
+                info.context_length = m["context_length"].get<int>();
+            }
+            out.push_back(std::move(info));
+        }
+    } catch (...) {}
+    return out;
+}
+
+bool LlamaProvider::is_model_busy(HttpClient& http, const std::string& model_name) const {
+    if (base_url_.empty() || model_name.empty()) return false;
+    auto resp = http.get(base_url_ + "/slots?model=" + url_encode_query(model_name), 3000);
+    if (!resp.ok()) return false;
+    try {
+        auto j = nlohmann::json::parse(resp.body);
+        if (j.is_array()) {
+            for (const auto& slot : j) {
+                if (slot.is_object() && slot.value("is_processing", false)) {
+                    return true;
+                }
+            }
+        }
+    } catch (...) {}
+    return false;
+}
+
+nlohmann::json LlamaProvider::build_chat_request(
+    const std::vector<nlohmann::json>& messages,
+    const nlohmann::json& tools,
+    const std::string& model,
+    const std::string& reasoning_effort
+) const {
+    auto req = Provider::build_chat_request(messages, tools, model, reasoning_effort);
+    req["return_progress"] = true;
+    return req;
+}
+
+nlohmann::json LlamaProvider::build_compaction_request(
+    const std::vector<nlohmann::json>& summarize_messages,
+    const nlohmann::json& tools,
+    const std::string& model
+) const {
+    auto req = Provider::build_compaction_request(summarize_messages, tools, model);
+    req["return_progress"] = true;
+    return req;
+}
+
+void LlamaProvider::parse_provider_chunk(
+    const nlohmann::json& chunk,
+    const ProviderStreamCallbacks& callbacks,
+    ChatStreamResult& result
+) const {
+    if (chunk.contains("prompt_progress") && chunk["prompt_progress"].is_object()) {
+        const auto& pp = chunk["prompt_progress"];
+        int total = pp.value("total", 0);
+        int cache = pp.value("cache", 0);
+        int processed = pp.value("processed", 0);
+        if (cache > 0) {
+            result.cache_tokens = cache;
+        }
+        if (total > 0 && callbacks.on_prefill_progress) {
+            callbacks.on_prefill_progress(processed, total, cache);
+        }
+    }
+    if (chunk.contains("timings") && chunk["timings"].is_object()) {
+        const auto& tm = chunk["timings"];
+        if (tm.contains("cache_n") && tm["cache_n"].is_number_integer()) {
+            result.cache_tokens = tm["cache_n"].get<int>();
+        }
+        if (tm.contains("predicted_per_second") && tm["predicted_per_second"].is_number()) {
+            result.predicted_tps = tm["predicted_per_second"].get<double>();
+        }
+        if (tm.contains("predicted_n") && tm["predicted_n"].is_number_integer()) {
+            result.predicted_n = tm["predicted_n"].get<int>();
+        }
+        if (callbacks.on_timings) {
+            callbacks.on_timings(result.cache_tokens, result.predicted_tps, result.predicted_n);
+        }
+    }
+}
+
+bool LlamaProvider::is_context_exceeded_error(const HttpResponse& resp, int* out_server_ctx) const {
+    if (out_server_ctx) *out_server_ctx = 0;
+    if (resp.status != 400 || resp.body.find("exceed_context_size_error") == std::string::npos) {
+        return false;
+    }
+    if (out_server_ctx) {
+        try {
+            auto ej = nlohmann::json::parse(resp.body);
+            if (ej.contains("error") && ej["error"].contains("n_ctx") && ej["error"]["n_ctx"].is_number_integer()) {
+                *out_server_ctx = ej["error"]["n_ctx"].get<int>();
+            }
+        } catch (...) {}
+    }
+    return true;
+}
+
+bool LlamaProvider::is_vision_unsupported_error(const HttpResponse& resp) const {
+    return Provider::is_vision_unsupported_error(resp) ||
+           resp.body.find("mmproj") != std::string::npos;
+}
+
+} // namespace ciel

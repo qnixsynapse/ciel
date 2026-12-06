@@ -1,9 +1,11 @@
 #pragma once
 
 #include "http_client.hpp"
+#include "provider.hpp"
 
 #include <ctime>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -193,6 +195,7 @@ public:
 
     void set_preferred_model(std::string model);
     void set_llama_url(std::string url);
+    void set_provider(std::string provider_name);
 
     MemoryStatus get_status();
     std::string read_memory();
@@ -230,6 +233,7 @@ private:
 
     MemoryStore store_;
     HttpClient http_;
+    std::unique_ptr<Provider> provider_;
     std::string llama_url_;
     std::string preferred_model_;
     std::vector<std::string> dream_times_;

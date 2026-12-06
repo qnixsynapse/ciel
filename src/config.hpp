@@ -7,6 +7,7 @@ namespace ciel {
 
 struct Config {
     std::string llama_url = "http://127.0.0.1:8912";
+    std::string provider = "llama"; // "llama" (llama.cpp) or "openai"
     std::string memory_dir = ""; // empty = $XDG_DATA_HOME/ciel/memories
     bool auto_dream_enabled = true;
     std::vector<std::string> dream_times = {"03:00"}; // HH:MM local time

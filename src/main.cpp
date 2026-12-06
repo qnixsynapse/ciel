@@ -23,7 +23,8 @@ void print_usage(const char* prog) {
               << "  --non-interactive          Read prompt from stdin and run non-interactively\n"
               << "  -c, --continue             Continue the most recent conversation session\n"
               << "  --resume <id>              Resume a specific conversation session by ID\n"
-              << "  --llama-url <url>          llama-server base URL (default: http://127.0.0.1:8912)\n"
+              << "  --llama-url <url>          Provider base URL (default: http://127.0.0.1:8912)\n"
+              << "  --provider <name>          Provider backend: llama, openai (default: llama)\n"
               << "  --memory-dir <path>        Memory directory (default: ~/.local/share/ciel/memories)\n"
               << "  --dream                    Run memory consolidation (dreaming) non-interactively and exit\n"
               << "  --dream-times <HH:MM,...>  Scheduled local dream times (default: 03:00)\n"
@@ -261,6 +262,8 @@ int main(int argc, char** argv) {
             resume_id = argv[++i];
         } else if (arg == "--llama-url" && i + 1 < argc) {
             cfg.llama_url = argv[++i];
+        } else if (arg == "--provider" && i + 1 < argc) {
+            cfg.provider = argv[++i];
         } else if (arg == "--memory-dir" && i + 1 < argc) {
             cfg.memory_dir = argv[++i];
         } else if (arg == "--dream") {
@@ -494,14 +497,11 @@ int main(int argc, char** argv) {
             }
             return;
         }
-        int pct = processed * 100 / total;
-        std::string st = "prefill " + std::to_string(pct) + "% (" +
-                         std::to_string(processed) + "/" + std::to_string(total);
-        if (cache > 0) {
-            st += ", kv:" + std::to_string(cache);
+        if (!agent_ptr) return;
+        std::string st = agent_ptr->provider().format_prefill_status(processed, total, cache);
+        if (!st.empty()) {
+            tui.set_transient_status(st);
         }
-        st += ")";
-        tui.set_transient_status(st);
         bool should_set_reading = false;
         {
             std::lock_guard<std::mutex> lock(status_mutex);
@@ -708,7 +708,7 @@ int main(int argc, char** argv) {
                     return;
                 }
                 if (input.text == "/help") {
-                    tui.add_notice("Commands: /help, /new, /expand (or Ctrl+O), /image <path> (or Ctrl+V / drag-and-drop), /models, /model [id|number|auto], /efforts [level], /compact, /dream, /clear, /quit");
+                    tui.add_notice("Commands: /help, /new, /expand (or Ctrl+O), /image <path> (or Ctrl+V / drag-and-drop), /models [id|number|auto], /efforts [level], /compact, /dream, /clear, /quit");
                     return;
                 }
                 if (input.text == "/expand") {
@@ -733,47 +733,80 @@ int main(int argc, char** argv) {
                     tui.attach_image_file(resolved);
                     return;
                 }
-                if (input.text == "/models") {
-                    std::string models_err;
-                    auto models = agent.available_models(&models_err);
-                    if (!models_err.empty()) {
-                        tui.add_error("Failed to fetch models: " + models_err);
-                        return;
-                    }
-                    std::string s = "Available models: ";
-                    for (size_t i = 0; i < models.size(); ++i) {
-                        if (i > 0) s += ", ";
-                        s += models[i];
-                    }
-                    tui.add_notice(models.empty() ? "No models returned by llama-server" : s);
-                    return;
-                }
-                if (input.text == "/model" || input.text.rfind("/model ", 0) == 0) {
+                if (input.text == "/models" || input.text.rfind("/models ", 0) == 0) {
                     auto trim_ws = [](const std::string& str) -> std::string {
                         size_t s = str.find_first_not_of(" \t\r\n");
                         if (s == std::string::npos) return "";
                         size_t e = str.find_last_not_of(" \t\r\n");
                         return str.substr(s, e - s + 1);
                     };
-                    std::string arg = input.text.size() > 6 ? trim_ws(input.text.substr(7)) : "";
+                    std::string arg = input.text.size() > 7 ? trim_ws(input.text.substr(8)) : "";
                     if (arg.empty()) {
                         std::string models_err;
-                        auto models = agent.available_models(&models_err);
-                        std::string active = agent.active_model();
-                        std::ostringstream oss;
-                        oss << "Active model: " << (active.empty() ? "(none)" : active)
-                            << " | Saved default: " << (cfg.model.empty() ? "auto" : cfg.model);
-                        if (!models_err.empty()) {
-                            oss << " | Failed to fetch models: " << models_err;
-                        } else if (!models.empty()) {
-                            oss << " | Available: ";
-                            for (size_t i = 0; i < models.size(); ++i) {
-                                if (i > 0) oss << ", ";
-                                oss << "[" << (i + 1) << "] " << models[i];
+                        auto infos = agent.available_model_infos(&models_err);
+                        std::string active_prov = agent.provider().name();
+                        std::string active_mod = agent.active_model();
+
+                        std::vector<ciel::ModelPickerItem> picker_items;
+                        picker_items.push_back(ciel::ModelPickerItem{
+                            active_prov,
+                            "",
+                            "auto (server default)",
+                            cfg.model.empty() ? "active" : "",
+                            cfg.model.empty()
+                        });
+                        for (const auto& m : infos) {
+                            std::string detail;
+                            if (m.is_loaded) detail += "loaded";
+                            if (m.context_length > 0) {
+                                if (!detail.empty()) detail += " · ";
+                                if (m.context_length >= 1024 && (m.context_length % 1024) == 0) {
+                                    detail += std::to_string(m.context_length / 1024) + "k ctx";
+                                } else {
+                                    detail += std::to_string(m.context_length) + " ctx";
+                                }
                             }
+                            bool is_cur = (!cfg.model.empty() && m.id == active_mod);
+                            picker_items.push_back(ciel::ModelPickerItem{
+                                active_prov,
+                                m.id,
+                                m.id,
+                                detail,
+                                is_cur
+                            });
                         }
-                        oss << " | Usage: /model <id|number|auto>";
-                        tui.add_notice(oss.str());
+                        // Include secondary initial provider option so providers are grouped & switchable
+                        const std::string other_prov = (active_prov == "llama") ? "openai" : "llama";
+                        picker_items.push_back(ciel::ModelPickerItem{
+                            other_prov,
+                            "",
+                            "auto (switch to " + other_prov + " provider)",
+                            other_prov == "llama" ? "prefill & timings" : "generic OpenAI",
+                            false
+                        });
+
+                        if (!models_err.empty()) {
+                            tui.add_notice("Note: could not fetch models from " + active_prov + " (" + models_err + ").");
+                        }
+                        tui.open_model_picker(std::move(picker_items), [&](const ciel::ModelPickerItem& chosen) {
+                            bool provider_changed = (chosen.provider != agent.provider().name());
+                            if (provider_changed) {
+                                cfg.provider = chosen.provider;
+                                agent.set_provider(chosen.provider);
+                            }
+                            cfg.model = chosen.model_id;
+                            agent.set_model(chosen.model_id);
+                            bool saved = ciel::save_settings(cfg);
+                            std::string now_active = agent.active_model();
+                            std::string msg = "Provider: " + agent.provider().name() +
+                                              " | Model: " + (chosen.model_id.empty()
+                                                  ? ("auto (" + (now_active.empty() ? "none" : now_active) + ")")
+                                                  : chosen.model_id) + ".";
+                            if (!saved) {
+                                msg += " (warning: failed to save settings)";
+                            }
+                            tui.add_notice(msg);
+                        });
                         return;
                     }
                     if (arg == "auto" || arg == "default" || arg == "unset") {
