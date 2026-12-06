@@ -110,7 +110,7 @@ void test_tui_markers_and_truncation() {
     u.text = "hello world";
     auto ul = ciel::Tui::layout_block(u, 80);
     assert(!ul.empty());
-    assert(ul[0].prefix == "> ");
+    assert(ul[0].prefix == "\u276F "); // ❯ U+276F prompt glyph
 
     ciel::DisplayBlock a;
     a.kind = ciel::BlockKind::AgentProse;
@@ -684,7 +684,8 @@ void test_reasoning_effort_and_compaction_request() {
     assert(req_high["reasoning_effort"] == "high");
 
     auto req_compact = ciel::Agent::build_compaction_request(msgs, "my-model");
-    assert(req_compact["reasoning_effort"] == "low");
+    // compaction must NOT send reasoning_effort — it invalidates KV cache on some models
+    assert(!req_compact.contains("reasoning_effort"));
     assert(req_compact["tool_choice"] == "none");
     assert(req_compact["stream"] == true);
     assert(req_compact["return_progress"] == true);

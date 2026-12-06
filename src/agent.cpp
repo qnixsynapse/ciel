@@ -199,7 +199,6 @@ json Agent::build_compaction_request(
         {"messages", summarize_messages},
         {"tools", build_tool_schema()},
         {"tool_choice", "none"},
-        {"reasoning_effort", "low"},
         {"return_progress", true},
         {"stream", true}
     };
