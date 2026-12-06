@@ -39,9 +39,10 @@ Your task:
 2. Filter out ephemeral noise.
 3. Extract and integrate anything that is important into `memory.md` and/or topic files.
    - Prefer `dream_edit_memory` and `dream_edit_topic` (`old_string` -> `new_string`) for targeted edits to existing files instead of rewriting them from scratch.
+   - Verify and cleanup duplicate contents, keep the main memory.md file short and brief and push everything that is not immediately needed to topics.
    - Use `dream_write_topic` to create a new topic file (or `dream_write_memory` / `dream_write_topic` only when a full structural rewrite is needed).
 4. Detect and resolve contradictions: newer observations supersede older facts.
-5. Perform housekeeping: keep `memory.md` compact (< 250 lines), move deep details into `topics/<topic>.md`, and delete stale or redundant topic files.
+5. Perform housekeeping: keep `memory.md` compact (< 150 lines), move deep details into `topics/<topic>.md`, and delete stale or redundant topic files.
 6. When finished, call `dream_finish` with a concise `dream_summary` and `pruned_count`.
 
 Please note: The user can't see the contents or the topics so feel free to add anything that would help you in a future session.
