@@ -193,16 +193,20 @@ json Agent::build_tool_schema() {
                 {"parameters", {
                     {"type", "object"},
                     {"properties", {
+                        {"brief", {
+                            {"type", "string"},
+                            {"description", "Brief summary of what this code does."}
+                        }},
                         {"code", {
                             {"type", "string"},
                             {"description", "Python code to run in the REPL."}
                         }},
-                        {"task_description", {
-                            {"type", "string"},
-                            {"description", "Brief summary of what this code does."}
+                        {"timeout", {
+                            {"type", "number"},
+                            {"description", "Seconds to wait before backgrounding (default 120; 0 backgrounds immediately)."}
                         }}
                     }},
-                    {"required", json::array({"code", "task_description"})}
+                    {"required", json::array({"brief", "code"})}
                 }}
             }}
         },
@@ -556,12 +560,12 @@ int Agent::estimate_tokens(const std::vector<json>& msgs) {
                 if (part.is_object() && part.value("type", "") == "image_url") {
                     image_tokens += 1024;
                 } else {
-                    chars += part.dump().size();
+                    chars += part.dump(-1, ' ', false, json::error_handler_t::replace).size();
                 }
             }
             chars += 48; // role + metadata overhead
         } else {
-            chars += m.dump().size();
+            chars += m.dump(-1, ' ', false, json::error_handler_t::replace).size();
         }
     }
     return static_cast<int>(chars / 3 + image_tokens) + static_cast<int>(msgs.size() * 8);
@@ -1230,7 +1234,7 @@ void Agent::run_turn_with_message(json initial_message) {
                 std::string p_desc;
                 std::string p_cmd;
                 if (tool_calls[idx].name == "python_shell" || tool_calls[idx].name.empty()) {
-                    p_desc = extract_partial_json_string(tool_calls[idx].arguments, "task_description");
+                    p_desc = extract_partial_json_string(tool_calls[idx].arguments, "brief");
                     p_cmd = extract_partial_json_string(tool_calls[idx].arguments, "code");
                 } else if (tool_calls[idx].name == "memory_read") {
                     std::string q = extract_partial_json_string(tool_calls[idx].arguments, "query");
@@ -1569,7 +1573,7 @@ void Agent::run_turn_with_message(json initial_message) {
                 try {
                     parsed_args = json::parse(tc.arguments);
                     command = parsed_args.value("code", "");
-                    task_desc = parsed_args.value("task_description", "Performed an action");
+                    task_desc = parsed_args.value("brief", "Performed an action");
                 } catch (...) {
                     command = "";
                     task_desc = "Invalid tool arguments";
@@ -1627,6 +1631,11 @@ void Agent::run_turn_with_message(json initial_message) {
             std::vector<std::string> tool_images;
             bool ok = false;
             if (tc.name == "python_shell" && !command.empty()) {
+                double timeout_sec = 120.0;
+                if (args_valid && parsed_args.contains("timeout") && parsed_args["timeout"].is_number()) {
+                    timeout_sec = parsed_args["timeout"].get<double>();
+                    if (timeout_sec < 0.0) timeout_sec = -1.0;
+                }
                 auto res = shell_.execute(
                     command,
                     [&](const std::string& chunk) {
@@ -1634,13 +1643,25 @@ void Agent::run_turn_with_message(json initial_message) {
                             callbacks_.on_tool_output(idx, chunk);
                         }
                     },
-                    [this]() { return is_cancelled(); }
+                    [this]() { return is_cancelled(); },
+                    timeout_sec,
+                    task_desc
                 );
                 ok = res.ok;
                 tool_output = res.output;
                 tool_images = std::move(res.images);
                 if (!res.file_diffs.empty() && callbacks_.on_tool_diffs) {
                     callbacks_.on_tool_diffs(idx, res.file_diffs);
+                }
+                if (res.backgrounded) {
+                    std::string bg_note = "[backgrounded as job #" + std::to_string(res.bg_job_id) +
+                        " (timeout=" + std::to_string(static_cast<int>(timeout_sec)) +
+                        "s); foreground REPL reset. You will be woken with results when it completes.]";
+                    if (!tool_output.empty() && tool_output.back() != '\n') tool_output += '\n';
+                    tool_output += bg_note;
+                    if (callbacks_.on_tool_output) {
+                        callbacks_.on_tool_output(idx, bg_note + "\n");
+                    }
                 }
                 if (!res.error.empty()) {
                     if (!tool_output.empty() && tool_output.back() != '\n') tool_output += '\n';

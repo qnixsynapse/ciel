@@ -1080,13 +1080,21 @@ void Tui::render_visible() {
 
     // 3. Separator row (rows_ - 1)
     int sep_row = rows_ - 1;
+    std::string jobs_badge = bg_jobs_hint_.empty() ? "" : (" [" + bg_jobs_hint_ + "]");
     std::string sep_hint = scroll_from_bottom_ > 0
         ? (" [scrolled +" + std::to_string(scroll_from_bottom_) + " lines · PgDn to bottom] ")
         : (" [Enter: send · Ctrl+V: image · Ctrl+O: " +
            std::string(tools_expanded_default_ ? "collapse" : "expand") +
            " · Ctrl+C: cancel/quit · /help] ");
-    int dash_count = std::max(0, cols_ - utf8_cols(sep_hint));
-    frame << "\x1b[" << sep_row << ";1H\x1b[90m" << sep_hint;
+    int used_cols = utf8_cols(jobs_badge) + utf8_cols(sep_hint);
+    int dash_count = std::max(0, cols_ - used_cols);
+    frame << "\x1b[" << sep_row << ";1H";
+    if (!jobs_badge.empty()) {
+        frame << "\x1b[36m" << jobs_badge << "\x1b[90m";
+    } else {
+        frame << "\x1b[90m";
+    }
+    frame << sep_hint;
     for (int i = 0; i < dash_count; ++i) frame << "─";
     frame << "\x1b[0m";
 
@@ -1210,6 +1218,142 @@ void Tui::render_visible() {
         frame << "┘\x1b[0m";
 
         frame << "\x1b[?25l\x1b[?2026l";
+    } else if (jobs_view_open_ && rows_ >= 10 && cols_ >= 30 && jobs_fetch_cb_) {
+        auto jobs = jobs_fetch_cb_();
+        int box_w = std::min(cols_ - 4, 100);
+        int box_h = std::min(rows_ - 4, std::max(10, rows_ - 6));
+        int top_row = std::max(2, (rows_ - box_h) / 2 + 1);
+        int left_col = std::max(1, (cols_ - box_w) / 2 + 1);
+        int inner_w = std::max(12, box_w - 2);
+
+        auto pad_or_clip = [](const std::string& s, int w) {
+            std::string t = truncate_command(s, w);
+            int len = utf8_cols(t);
+            if (len < w) t.append(static_cast<size_t>(w - len), ' ');
+            return t;
+        };
+
+        int running_cnt = 0;
+        for (const auto& j : jobs) {
+            if (j.status == "running") ++running_cnt;
+        }
+        std::string title = " Background Jobs (" + std::to_string(running_cnt) + " running / " +
+                            std::to_string(jobs.size()) + " total) ";
+        std::string clipped_title = truncate_command(title, inner_w);
+        int top_dashes = std::max(0, inner_w - utf8_cols(clipped_title));
+        frame << "\x1b[" << top_row << ";" << left_col << "H\x1b[36m┌" << clipped_title;
+        for (int i = 0; i < top_dashes; ++i) frame << "─";
+        frame << "┐\x1b[0m";
+
+        int content_h = std::max(3, box_h - 2);
+        int list_h = jobs.empty() ? 1 : std::min(static_cast<int>(jobs.size()), std::max(2, content_h / 3));
+        int sep_h = 1;
+        int out_h = std::max(1, content_h - list_h - sep_h);
+
+        int sel_idx = 0;
+        if (!jobs.empty()) {
+            bool found = false;
+            for (int i = 0; i < static_cast<int>(jobs.size()); ++i) {
+                if (jobs[static_cast<size_t>(i)].id == jobs_selected_id_) {
+                    sel_idx = i;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                sel_idx = static_cast<int>(jobs.size()) - 1;
+                jobs_selected_id_ = jobs[static_cast<size_t>(sel_idx)].id;
+            }
+        }
+
+        int list_scroll = 0;
+        if (sel_idx >= list_h) {
+            list_scroll = sel_idx - list_h + 1;
+        }
+
+        int cur_row = top_row + 1;
+        for (int r = 0; r < list_h; ++r) {
+            frame << "\x1b[" << cur_row++ << ";" << left_col << "H\x1b[36m│\x1b[0m";
+            if (jobs.empty()) {
+                frame << "\x1b[90m" << pad_or_clip("  (no background jobs)", inner_w) << "\x1b[0m";
+            } else {
+                int idx = list_scroll + r;
+                if (idx < static_cast<int>(jobs.size())) {
+                    const auto& jb = jobs[static_cast<size_t>(idx)];
+                    bool sel = (idx == sel_idx);
+                    std::string elapsed = std::to_string(static_cast<int>(jb.elapsed_seconds)) + "s";
+                    std::string line = std::string(sel ? " ▸ #" : "   #") + std::to_string(jb.id) +
+                        " [" + jb.status + " " + elapsed + "] " + jb.task_description +
+                        " (" + std::to_string(jb.total_lines) + "L)";
+                    if (sel) {
+                        frame << "\x1b[7;36m" << pad_or_clip(line, inner_w) << "\x1b[0m";
+                    } else if (jb.status == "running") {
+                        frame << "\x1b[36m" << pad_or_clip(line, inner_w) << "\x1b[0m";
+                    } else if (jb.status == "done") {
+                        frame << "\x1b[32m" << pad_or_clip(line, inner_w) << "\x1b[0m";
+                    } else {
+                        frame << "\x1b[91m" << pad_or_clip(line, inner_w) << "\x1b[0m";
+                    }
+                } else {
+                    frame << std::string(static_cast<size_t>(inner_w), ' ');
+                }
+            }
+            frame << "\x1b[36m│\x1b[0m";
+        }
+
+        // Divider between job list and live output
+        {
+            std::string div_label = " Live Output";
+            if (!jobs.empty()) {
+                const auto& jb = jobs[static_cast<size_t>(sel_idx)];
+                div_label += " (#" + std::to_string(jb.id) + ")";
+                if (!jb.log_path.empty()) {
+                    div_label += " · log: " + jb.log_path;
+                }
+                div_label += " ";
+            } else {
+                div_label += " ";
+            }
+            std::string clipped_div = truncate_command(div_label, inner_w);
+            int div_dashes = std::max(0, inner_w - utf8_cols(clipped_div));
+            frame << "\x1b[" << cur_row++ << ";" << left_col << "H\x1b[36m├\x1b[90m"
+                  << clipped_div << "\x1b[36m";
+            for (int i = 0; i < div_dashes; ++i) frame << "─";
+            frame << "┤\x1b[0m";
+        }
+
+        // Output lines
+        std::vector<std::string> out_lines;
+        if (!jobs.empty()) {
+            out_lines = jobs[static_cast<size_t>(sel_idx)].lines;
+        }
+        int total_out = static_cast<int>(out_lines.size());
+        int max_scroll = std::max(0, total_out - out_h);
+        jobs_output_scroll_ = std::clamp(jobs_output_scroll_, 0, max_scroll);
+        int start_out = std::max(0, total_out - out_h - jobs_output_scroll_);
+        for (int r = 0; r < out_h; ++r) {
+            frame << "\x1b[" << cur_row++ << ";" << left_col << "H\x1b[36m│\x1b[0m";
+            int oi = start_out + r;
+            if (oi < total_out) {
+                frame << pad_or_clip(" " + out_lines[static_cast<size_t>(oi)], inner_w);
+            } else if (r == 0 && total_out == 0) {
+                frame << "\x1b[90m" << pad_or_clip(" (no output yet)", inner_w) << "\x1b[0m";
+            } else {
+                frame << std::string(static_cast<size_t>(inner_w), ' ');
+            }
+            frame << "\x1b[36m│\x1b[0m";
+        }
+
+        int bot_row = top_row + 1 + content_h;
+        std::string hint = " ↑/↓:job · PgUp/Dn:scroll · k:kill · Esc/q:close ";
+        std::string clipped_hint = truncate_command(hint, inner_w);
+        int bot_dashes = std::max(0, inner_w - utf8_cols(clipped_hint));
+        frame << "\x1b[" << bot_row << ";" << left_col << "H\x1b[36m└\x1b[90m"
+              << clipped_hint << "\x1b[36m";
+        for (int i = 0; i < bot_dashes; ++i) frame << "─";
+        frame << "┘\x1b[0m";
+
+        frame << "\x1b[?25l\x1b[?2026l";
     } else {
         int cursor_x = 1 + 2 + (cursor_col_offset - hscroll);
         cursor_x = std::clamp(cursor_x, 3, cols_);
@@ -1302,6 +1446,48 @@ void Tui::close_model_picker() {
 bool Tui::is_model_picker_open() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return picker_open_;
+}
+
+void Tui::set_bg_jobs_hint(const std::string& hint) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        bg_jobs_hint_ = hint;
+    }
+    notify_redraw();
+}
+
+void Tui::open_jobs_view(
+    std::function<std::vector<BgJobSnapshot>()> fetch_jobs,
+    std::function<bool(int)> kill_job
+) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        picker_open_ = false;
+        jobs_fetch_cb_ = std::move(fetch_jobs);
+        jobs_kill_cb_ = std::move(kill_job);
+        jobs_output_scroll_ = 0;
+        jobs_view_open_ = true;
+    }
+    notify_redraw();
+}
+
+void Tui::close_jobs_view() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        jobs_view_open_ = false;
+        jobs_fetch_cb_ = nullptr;
+        jobs_kill_cb_ = nullptr;
+    }
+    notify_redraw();
+}
+
+void Tui::refresh_jobs_view() {
+    notify_redraw();
+}
+
+bool Tui::is_jobs_view_open() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return jobs_view_open_;
 }
 
 bool Tui::handle_picker_key_locked(
@@ -1758,6 +1944,56 @@ bool Tui::handle_input_byte_seq(
         }
     }
 
+    {
+        bool handled_jobs = false;
+        int kill_id = 0;
+        std::function<bool(int)> kill_cb;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (jobs_view_open_) {
+                handled_jobs = true;
+                if (seq == "\x1b" || seq == "q" || seq == "Q" || (seq.size() == 1 && seq[0] == 3)) {
+                    jobs_view_open_ = false;
+                    jobs_fetch_cb_ = nullptr;
+                    jobs_kill_cb_ = nullptr;
+                } else if (seq == "\x1b[A" || seq == "\x1b[B") {
+                    if (jobs_fetch_cb_) {
+                        auto jobs = jobs_fetch_cb_();
+                        if (!jobs.empty()) {
+                            int idx = 0;
+                            for (int i = 0; i < static_cast<int>(jobs.size()); ++i) {
+                                if (jobs[static_cast<size_t>(i)].id == jobs_selected_id_) {
+                                    idx = i;
+                                    break;
+                                }
+                            }
+                            if (seq == "\x1b[A") {
+                                idx = std::max(0, idx - 1);
+                            } else {
+                                idx = std::min(static_cast<int>(jobs.size()) - 1, idx + 1);
+                            }
+                            jobs_selected_id_ = jobs[static_cast<size_t>(idx)].id;
+                            jobs_output_scroll_ = 0;
+                        }
+                    }
+                } else if (seq == "\x1b[5~") { // PgUp
+                    jobs_output_scroll_ += 10;
+                } else if (seq == "\x1b[6~") { // PgDn
+                    jobs_output_scroll_ = std::max(0, jobs_output_scroll_ - 10);
+                } else if (seq == "k" || seq == "K") {
+                    kill_id = jobs_selected_id_;
+                    kill_cb = jobs_kill_cb_;
+                }
+            }
+        }
+        if (kill_id > 0 && kill_cb) {
+            kill_cb(kill_id);
+        }
+        if (handled_jobs) {
+            return true;
+        }
+    }
+
     // Ctrl+C (0x03)
     if (seq.size() == 1 && seq[0] == 3) {
         bool was_busy = false;
@@ -2086,6 +2322,9 @@ void Tui::run(
         bool any_running = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            if (jobs_view_open_) {
+                any_running = true;
+            }
             for (const auto& b : blocks_) {
                 if (b.kind == BlockKind::ToolAction && b.tool_running) {
                     any_running = true;

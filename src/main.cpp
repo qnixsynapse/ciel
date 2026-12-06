@@ -544,6 +544,75 @@ int main(int argc, char** argv) {
     std::queue<Task> task_queue;
     bool worker_stop = false;
 
+    auto enqueue = [&](Task::Type type, std::string payload = "", std::vector<std::string> images = {}) {
+        {
+            std::lock_guard<std::mutex> lock(q_mutex);
+            task_queue.push(Task{type, std::move(payload), std::move(images)});
+        }
+        q_cv.notify_one();
+    };
+
+    auto dispatch_system_event = [&](const std::string& ev) -> std::string {
+        std::lock_guard<std::mutex> lock(q_mutex);
+        if (busy.load() && running_user_turn.load()) {
+            agent.enqueue_system_event(ev);
+            return "queued";
+        }
+        if (!busy.load()) {
+            busy.store(true);
+            running_user_turn.store(true);
+            task_queue.push(Task{Task::SystemEvent, ev, {}});
+            q_cv.notify_one();
+            return "started";
+        }
+        if (dreaming_active.load()) {
+            task_queue.push(Task{Task::SystemEvent, ev, {}});
+            q_cv.notify_one();
+            agent.request_cancel();
+            return "paused_dream";
+        }
+        task_queue.push(Task{Task::SystemEvent, ev, {}});
+        q_cv.notify_one();
+        return "after_bg";
+    };
+
+    auto update_bg_hint = [&]() {
+        int running = agent.running_job_count();
+        if (running > 0) {
+            tui.set_bg_jobs_hint(std::to_string(running) + (running == 1 ? " bg job" : " bg jobs") + " · /jobs");
+        } else {
+            tui.set_bg_jobs_hint("");
+        }
+    };
+
+    agent.set_bg_callbacks(
+        [&](const ciel::BgJobSnapshot& job) {
+            std::string ev = "Background Python job #" + std::to_string(job.id) +
+                " (" + job.task_description + ") finished with status=" + job.status +
+                " in " + std::to_string(static_cast<int>(job.elapsed_seconds)) + "s" +
+                " (" + std::to_string(job.total_lines) + " lines).";
+            if (!job.log_path.empty()) {
+                ev += "\nFull output log (>1000 lines): " + job.log_path;
+            }
+            if (!job.lines.empty()) {
+                size_t start = job.lines.size() > 25 ? (job.lines.size() - 25) : 0;
+                ev += "\nOutput tail:\n";
+                for (size_t i = start; i < job.lines.size(); ++i) {
+                    ev += job.lines[i] + "\n";
+                }
+            } else {
+                ev += "\n(no output)";
+            }
+            update_bg_hint();
+            tui.refresh_jobs_view();
+            dispatch_system_event(ev);
+        },
+        [&]() {
+            update_bg_hint();
+            tui.refresh_jobs_view();
+        }
+    );
+
     std::thread worker([&]() {
         agent.initialize();
         if (!resume_id.empty()) {
@@ -692,14 +761,6 @@ int main(int argc, char** argv) {
         }
     });
 
-    auto enqueue = [&](Task::Type type, std::string payload = "", std::vector<std::string> images = {}) {
-        {
-            std::lock_guard<std::mutex> lock(q_mutex);
-            task_queue.push(Task{type, std::move(payload), std::move(images)});
-        }
-        q_cv.notify_one();
-    };
-
     tui.run(
         [&](const ciel::UserInput& input) {
             if (input.images.empty()) {
@@ -708,7 +769,28 @@ int main(int argc, char** argv) {
                     return;
                 }
                 if (input.text == "/help") {
-                    tui.add_notice("Commands: /help, /new, /expand (or Ctrl+O), /image <path> (or Ctrl+V / drag-and-drop), /models [id|number|auto], /efforts [level], /compact, /dream, /clear, /quit");
+                    tui.add_notice("Commands: /help, /jobs [kill <id>], /new, /expand (or Ctrl+O), /image <path> (or Ctrl+V / drag-and-drop), /models [id|number|auto], /efforts [level], /compact, /dream, /clear, /quit");
+                    return;
+                }
+                if (input.text == "/jobs") {
+                    tui.open_jobs_view(
+                        [&]() { return agent.list_jobs(); },
+                        [&](int id) { return agent.kill_job(id); }
+                    );
+                    return;
+                }
+                if (input.text.rfind("/jobs kill ", 0) == 0) {
+                    std::string id_str = input.text.substr(11);
+                    try {
+                        int jid = std::stoi(id_str);
+                        if (agent.kill_job(jid)) {
+                            tui.add_notice("Killed background job #" + std::to_string(jid) + ".");
+                        } else {
+                            tui.add_notice("No running background job #" + std::to_string(jid) + ".");
+                        }
+                    } catch (...) {
+                        tui.add_notice("Usage: /jobs kill <id>");
+                    }
                     return;
                 }
                 if (input.text == "/expand") {
@@ -890,19 +972,12 @@ int main(int argc, char** argv) {
                 if (input.text.rfind("/event ", 0) == 0) {
                     std::string ev = input.text.substr(7);
                     if (!ev.empty()) {
-                        if (busy.load() && running_user_turn.load()) {
-                            agent.enqueue_system_event(ev);
+                        std::string how = dispatch_system_event(ev);
+                        if (how == "queued") {
                             tui.add_notice("System event queued (will be injected with next tool result).");
-                        } else if (!busy.load()) {
-                            busy.store(true);
-                            running_user_turn.store(true);
-                            enqueue(Task::SystemEvent, ev);
-                        } else if (dreaming_active.load()) {
-                            enqueue(Task::SystemEvent, ev);
-                            agent.request_cancel();
+                        } else if (how == "paused_dream") {
                             tui.add_notice("Paused background dreaming to handle system event.");
-                        } else {
-                            enqueue(Task::SystemEvent, ev);
+                        } else if (how == "after_bg") {
                             tui.add_notice("System event queued after current background task.");
                         }
                     }

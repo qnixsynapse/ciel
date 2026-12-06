@@ -125,6 +125,16 @@ public:
     bool is_model_picker_open() const;
     static std::vector<ModelPickerRow> build_model_picker_rows(const std::vector<ModelPickerItem>& items);
 
+    // Background jobs hint (line above input) & live /jobs overlay
+    void set_bg_jobs_hint(const std::string& hint);
+    void open_jobs_view(
+        std::function<std::vector<BgJobSnapshot>()> fetch_jobs,
+        std::function<bool(int)> kill_job
+    );
+    void close_jobs_view();
+    void refresh_jobs_view();
+    bool is_jobs_view_open() const;
+
     // Event loop: polls stdin (and wakeup pipe) with 100ms tick.
     // Calls on_submit(input), on_cancel(), on_idle_tick(idle_seconds).
     void run(
@@ -216,7 +226,14 @@ private:
     bool tools_expanded_default_ = false;
     std::string transient_reasoning_;
     std::string transient_status_;
+    std::string bg_jobs_hint_;
     int anim_frame_ = 0;
+
+    bool jobs_view_open_ = false;
+    int jobs_selected_id_ = 0;
+    int jobs_output_scroll_ = 0; // lines scrolled up from bottom
+    std::function<std::vector<BgJobSnapshot>()> jobs_fetch_cb_;
+    std::function<bool(int)> jobs_kill_cb_;
 
     int rows_ = 24;
     int cols_ = 80;

@@ -1,8 +1,11 @@
 #include "python_shell.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fcntl.h>
 #include <filesystem>
 #include <nlohmann/json.hpp>
@@ -400,7 +403,107 @@ void set_nonblocking(int fd) {
     }
 }
 
+void set_cloexec(int fd) {
+    int flags = fcntl(fd, F_GETFD, 0);
+    if (flags >= 0) {
+        fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+    }
+}
+
+void write_all_fd(int fd, const char* data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, data + off, len - off);
+        if (n > 0) {
+            off += static_cast<size_t>(n);
+        } else if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
+constexpr size_t kMaxJobRingLines = 1000;
+
 } // namespace
+
+struct PythonShell::BgJob {
+    int id = 0;
+    std::string task_description;
+    std::string command;
+    std::string status = "running"; // "running", "done", "error", "killed"
+    bool ok = false;
+    std::chrono::steady_clock::time_point started_at;
+    std::chrono::steady_clock::time_point ended_at;
+    bool finished = false;
+
+    int pid = -1;
+    int out_fd = -1;
+    int ctrl_fd = -1;
+    std::string ctrl_buf;
+
+    std::deque<std::string> line_ring;
+    std::string partial_line;
+    size_t completed_lines = 0;
+    std::string log_path;
+    int log_fd = -1;
+
+    void append_output(const std::string& chunk) {
+        if (chunk.empty()) return;
+        if (log_fd >= 0) {
+            write_all_fd(log_fd, chunk.data(), chunk.size());
+        }
+        for (char ch : chunk) {
+            if (ch == '\r') continue;
+            if (ch == '\n') {
+                line_ring.push_back(std::move(partial_line));
+                partial_line.clear();
+                ++completed_lines;
+                if (line_ring.size() > kMaxJobRingLines) {
+                    line_ring.pop_front();
+                }
+            } else {
+                partial_line.push_back(ch);
+            }
+        }
+        size_t total_lines = completed_lines + (partial_line.empty() ? 0 : 1);
+        if (log_fd < 0 && total_lines > kMaxJobRingLines) {
+            std::string path = "/tmp/ciel-job-" + std::to_string(id) + "-" + std::to_string(getpid()) + ".log";
+            int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (fd >= 0) {
+                set_cloexec(fd);
+                log_fd = fd;
+                log_path = path;
+                for (const auto& line : line_ring) {
+                    write_all_fd(fd, line.data(), line.size());
+                    write_all_fd(fd, "\n", 1);
+                }
+                if (!partial_line.empty()) {
+                    write_all_fd(fd, partial_line.data(), partial_line.size());
+                }
+            }
+        }
+    }
+
+    BgJobSnapshot snapshot() const {
+        BgJobSnapshot snap;
+        snap.id = id;
+        snap.task_description = task_description;
+        snap.command = command;
+        snap.status = status;
+        snap.ok = ok;
+        auto end_tp = finished ? ended_at : std::chrono::steady_clock::now();
+        snap.elapsed_seconds = std::chrono::duration<double>(end_tp - started_at).count();
+        snap.total_lines = completed_lines + (partial_line.empty() ? 0 : 1);
+        snap.log_path = log_path;
+        snap.lines.assign(line_ring.begin(), line_ring.end());
+        if (!partial_line.empty()) {
+            snap.lines.push_back(partial_line);
+        }
+        return snap;
+    }
+};
 
 PythonShell::PythonShell(std::string venv_dir)
     : venv_dir_(venv_dir.empty() ? default_venv_dir() : std::move(venv_dir)) {}
@@ -482,6 +585,7 @@ bool PythonShell::start_worker(std::string& err) {
     }
 
     if (pid == 0) {
+        setpgid(0, 0);
         // Move source fds above 3 so dup2 onto 0..3 never clobbers another source fd,
         // and only close fds > 3 afterwards so fd 3 (ctrl_fd) stays open.
         auto move_above_3 = [](int fd) {
@@ -523,6 +627,9 @@ bool PythonShell::start_worker(std::string& err) {
 
     set_nonblocking(out_pipe[0]);
     set_nonblocking(ctrl_pipe[0]);
+    set_cloexec(in_pipe[1]);
+    set_cloexec(out_pipe[0]);
+    set_cloexec(ctrl_pipe[0]);
 
     pid_ = pid;
     stdin_fd_ = in_pipe[1];
@@ -536,12 +643,12 @@ void PythonShell::stop_worker() {
     if (out_fd_ >= 0) { close(out_fd_); out_fd_ = -1; }
     if (ctrl_fd_ >= 0) { close(ctrl_fd_); ctrl_fd_ = -1; }
     if (pid_ > 0) {
-        kill(pid_, SIGTERM);
+        kill(-pid_, SIGTERM);
         int status = 0;
         if (waitpid(pid_, &status, WNOHANG) == 0) {
             usleep(50000);
             if (waitpid(pid_, &status, WNOHANG) == 0) {
-                kill(pid_, SIGKILL);
+                kill(-pid_, SIGKILL);
                 waitpid(pid_, &status, 0);
             }
         }
@@ -550,14 +657,342 @@ void PythonShell::stop_worker() {
 }
 
 void PythonShell::shutdown() {
+    stop_watcher();
     std::lock_guard<std::mutex> lock(mutex_);
     stop_worker();
+    std::lock_guard<std::mutex> jlock(jobs_mutex_);
+    for (auto& job : jobs_) {
+        if (job->pid > 0) {
+            int status = 0;
+            pid_t wp = waitpid(job->pid, &status, WNOHANG);
+            if (wp == 0) {
+                kill(-job->pid, SIGTERM);
+                usleep(50000);
+                wp = waitpid(job->pid, &status, WNOHANG);
+                if (wp == 0) {
+                    kill(-job->pid, SIGKILL);
+                    waitpid(job->pid, &status, 0);
+                }
+            }
+            job->pid = -1;
+            if (!job->finished) {
+                job->finished = true;
+                job->status = "killed";
+                job->ended_at = std::chrono::steady_clock::now();
+            }
+        }
+        if (job->out_fd >= 0) { close(job->out_fd); job->out_fd = -1; }
+        if (job->ctrl_fd >= 0) { close(job->ctrl_fd); job->ctrl_fd = -1; }
+        if (job->log_fd >= 0) { close(job->log_fd); job->log_fd = -1; }
+    }
+}
+
+void PythonShell::set_bg_callbacks(
+    std::function<void(const BgJobSnapshot& job)> on_job_done,
+    std::function<void()> on_jobs_changed
+) {
+    std::lock_guard<std::mutex> lock(jobs_mutex_);
+    on_job_done_ = std::move(on_job_done);
+    on_jobs_changed_ = std::move(on_jobs_changed);
+}
+
+std::vector<BgJobSnapshot> PythonShell::list_jobs() const {
+    std::lock_guard<std::mutex> lock(jobs_mutex_);
+    std::vector<BgJobSnapshot> out;
+    out.reserve(jobs_.size());
+    for (const auto& job : jobs_) {
+        out.push_back(job->snapshot());
+    }
+    return out;
+}
+
+int PythonShell::running_job_count() const {
+    std::lock_guard<std::mutex> lock(jobs_mutex_);
+    int cnt = 0;
+    for (const auto& job : jobs_) {
+        if (!job->finished) ++cnt;
+    }
+    return cnt;
+}
+
+bool PythonShell::kill_job(int job_id) {
+    std::function<void()> changed_cb;
+    bool killed = false;
+    {
+        std::lock_guard<std::mutex> lock(jobs_mutex_);
+        for (auto& job : jobs_) {
+            if (job->id == job_id && !job->finished) {
+                if (job->pid > 0) {
+                    kill(-job->pid, SIGTERM);
+                    int st = 0;
+                    if (waitpid(job->pid, &st, WNOHANG) == 0) {
+                        usleep(30000);
+                        if (waitpid(job->pid, &st, WNOHANG) == 0) {
+                            kill(-job->pid, SIGKILL);
+                            waitpid(job->pid, &st, 0);
+                        }
+                    }
+                    job->pid = -1;
+                }
+                if (job->out_fd >= 0) { close(job->out_fd); job->out_fd = -1; }
+                if (job->ctrl_fd >= 0) { close(job->ctrl_fd); job->ctrl_fd = -1; }
+                if (job->log_fd >= 0) { close(job->log_fd); job->log_fd = -1; }
+                job->finished = true;
+                job->ok = false;
+                job->status = "killed";
+                job->ended_at = std::chrono::steady_clock::now();
+                killed = true;
+                changed_cb = on_jobs_changed_;
+                break;
+            }
+        }
+    }
+    if (killed) {
+        notify_watcher();
+        if (changed_cb) changed_cb();
+    }
+    return killed;
+}
+
+void PythonShell::ensure_watcher_started() {
+    std::lock_guard<std::mutex> lock(jobs_mutex_);
+    if (watcher_thread_.joinable()) return;
+    if (pipe(wake_pipe_) == 0) {
+        set_nonblocking(wake_pipe_[0]);
+        set_nonblocking(wake_pipe_[1]);
+        set_cloexec(wake_pipe_[0]);
+        set_cloexec(wake_pipe_[1]);
+    }
+    watcher_stop_ = false;
+    watcher_thread_ = std::thread([this]() { watcher_loop(); });
+}
+
+void PythonShell::stop_watcher() {
+    {
+        std::lock_guard<std::mutex> lock(jobs_mutex_);
+        if (!watcher_thread_.joinable()) return;
+        watcher_stop_ = true;
+    }
+    notify_watcher();
+    if (watcher_thread_.joinable()) {
+        watcher_thread_.join();
+    }
+    std::lock_guard<std::mutex> lock(jobs_mutex_);
+    for (int i = 0; i < 2; ++i) {
+        if (wake_pipe_[i] >= 0) {
+            close(wake_pipe_[i]);
+            wake_pipe_[i] = -1;
+        }
+    }
+}
+
+void PythonShell::notify_watcher() {
+    if (wake_pipe_[1] >= 0) {
+        char b = 1;
+        ssize_t r = write(wake_pipe_[1], &b, 1);
+        (void)r;
+    }
+}
+
+int PythonShell::detach_current_worker_as_job(
+    const std::string& command,
+    const std::string& task_description,
+    const std::string& initial_output
+) {
+    ensure_watcher_started();
+    if (stdin_fd_ >= 0) {
+        close(stdin_fd_);
+        stdin_fd_ = -1;
+    }
+    int job_id = 0;
+    std::function<void()> changed_cb;
+    {
+        std::lock_guard<std::mutex> lock(jobs_mutex_);
+        auto job = std::make_unique<BgJob>();
+        job_id = next_job_id_++;
+        job->id = job_id;
+        job->task_description = task_description.empty() ? "Background Python job" : task_description;
+        job->command = command;
+        job->started_at = std::chrono::steady_clock::now();
+        job->pid = pid_;
+        job->out_fd = out_fd_;
+        job->ctrl_fd = ctrl_fd_;
+        job->append_output(initial_output);
+        jobs_.push_back(std::move(job));
+        changed_cb = on_jobs_changed_;
+    }
+    pid_ = -1;
+    out_fd_ = -1;
+    ctrl_fd_ = -1;
+    notify_watcher();
+    if (changed_cb) changed_cb();
+    return job_id;
+}
+
+void PythonShell::watcher_loop() {
+    char buf[4096];
+    while (true) {
+        std::vector<struct pollfd> pfds;
+        struct FdTarget {
+            int job_id = 0;
+            bool is_ctrl = false;
+        };
+        std::vector<FdTarget> targets;
+        int wake_r = -1;
+        {
+            std::lock_guard<std::mutex> lock(jobs_mutex_);
+            if (watcher_stop_) break;
+            wake_r = wake_pipe_[0];
+            if (wake_r >= 0) {
+                pfds.push_back({wake_r, POLLIN, 0});
+                targets.push_back({0, false});
+            }
+            for (const auto& job : jobs_) {
+                if (job->finished) continue;
+                if (job->out_fd >= 0) {
+                    pfds.push_back({job->out_fd, POLLIN, 0});
+                    targets.push_back({job->id, false});
+                }
+                if (job->ctrl_fd >= 0) {
+                    pfds.push_back({job->ctrl_fd, POLLIN, 0});
+                    targets.push_back({job->id, true});
+                }
+            }
+        }
+
+        if (pfds.empty()) {
+            usleep(50000);
+            continue;
+        }
+
+        int pr = poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 200);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+
+        if (wake_r >= 0 && (pfds[0].revents & POLLIN)) {
+            while (read(wake_r, buf, sizeof(buf)) > 0) {}
+        }
+
+        std::vector<BgJobSnapshot> newly_done;
+        bool any_output = false;
+        std::function<void(const BgJobSnapshot&)> done_cb;
+        std::function<void()> changed_cb;
+        {
+            std::lock_guard<std::mutex> lock(jobs_mutex_);
+            if (watcher_stop_) break;
+            done_cb = on_job_done_;
+            changed_cb = on_jobs_changed_;
+
+            auto find_job = [&](int id) -> BgJob* {
+                for (auto& j : jobs_) {
+                    if (j->id == id) return j.get();
+                }
+                return nullptr;
+            };
+
+            for (size_t i = (wake_r >= 0 ? 1 : 0); i < pfds.size(); ++i) {
+                if (pfds[i].revents == 0) continue;
+                BgJob* job = find_job(targets[i].job_id);
+                if (!job || job->finished) continue;
+
+                if (!targets[i].is_ctrl) {
+                    if (pfds[i].revents & (POLLIN | POLLHUP)) {
+                        while (job->out_fd >= 0) {
+                            ssize_t n = read(job->out_fd, buf, sizeof(buf));
+                            if (n > 0) {
+                                job->append_output(std::string(buf, static_cast<size_t>(n)));
+                                any_output = true;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if (pfds[i].revents & (POLLHUP | POLLERR)) {
+                        if (job->out_fd >= 0) { close(job->out_fd); job->out_fd = -1; }
+                    }
+                } else {
+                    bool ctrl_done = false;
+                    if (pfds[i].revents & POLLIN) {
+                        while (job->ctrl_fd >= 0) {
+                            ssize_t n = read(job->ctrl_fd, buf, sizeof(buf));
+                            if (n > 0) {
+                                job->ctrl_buf.append(buf, static_cast<size_t>(n));
+                                size_t nl = job->ctrl_buf.find('\n');
+                                if (nl != std::string::npos) {
+                                    std::string line = job->ctrl_buf.substr(0, nl);
+                                    try {
+                                        auto j = json::parse(line);
+                                        job->ok = j.value("ok", false);
+                                    } catch (...) {
+                                        job->ok = false;
+                                    }
+                                    ctrl_done = true;
+                                    break;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if (ctrl_done || (pfds[i].revents & (POLLHUP | POLLERR))) {
+                        // Final drain of stdout/stderr before marking finished
+                        while (job->out_fd >= 0) {
+                            ssize_t n = read(job->out_fd, buf, sizeof(buf));
+                            if (n > 0) {
+                                job->append_output(std::string(buf, static_cast<size_t>(n)));
+                                any_output = true;
+                            } else {
+                                break;
+                            }
+                        }
+                        if (job->out_fd >= 0) { close(job->out_fd); job->out_fd = -1; }
+                        if (job->ctrl_fd >= 0) { close(job->ctrl_fd); job->ctrl_fd = -1; }
+                        if (job->log_fd >= 0) { close(job->log_fd); job->log_fd = -1; }
+                        if (job->pid > 0) {
+                            int st = 0;
+                            pid_t wp = waitpid(job->pid, &st, WNOHANG);
+                            if (wp > 0 || (wp < 0 && errno == ECHILD)) {
+                                job->pid = -1;
+                            }
+                        }
+                        job->finished = true;
+                        job->status = job->ok ? "done" : "error";
+                        job->ended_at = std::chrono::steady_clock::now();
+                        newly_done.push_back(job->snapshot());
+                    }
+                }
+            }
+            // Reap any finished jobs that exited slightly after writing ctrl_fd
+            for (auto& job : jobs_) {
+                if (job->finished && job->pid > 0) {
+                    int st = 0;
+                    pid_t wp = waitpid(job->pid, &st, WNOHANG);
+                    if (wp > 0 || (wp < 0 && errno == ECHILD)) {
+                        job->pid = -1;
+                    }
+                }
+            }
+        }
+
+        if ((any_output || !newly_done.empty()) && changed_cb) {
+            changed_cb();
+        }
+        if (done_cb) {
+            for (const auto& snap : newly_done) {
+                done_cb(snap);
+            }
+        }
+    }
 }
 
 ShellResult PythonShell::execute(
     const std::string& command,
     const std::function<void(const std::string& chunk)>& on_output,
-    const std::function<bool()>& should_cancel
+    const std::function<bool()>& should_cancel,
+    double timeout_seconds,
+    const std::string& task_description
 ) {
     std::lock_guard<std::mutex> lock(mutex_);
     ShellResult result;
@@ -606,6 +1041,7 @@ ShellResult PythonShell::execute(
     bool done = false;
     bool sent_sigint = false;
     char buf[4096];
+    auto start_time = std::chrono::steady_clock::now();
 
     auto drain_out = [&]() {
         while (true) {
@@ -622,10 +1058,83 @@ ShellResult PythonShell::execute(
         }
     };
 
+    auto try_read_ctrl = [&]() -> bool {
+        while (true) {
+            ssize_t n = read(ctrl_fd_, buf, sizeof(buf));
+            if (n > 0) {
+                ctrl_buf.append(buf, static_cast<size_t>(n));
+                size_t nl = ctrl_buf.find('\n');
+                if (nl != std::string::npos) {
+                    std::string line = ctrl_buf.substr(0, nl);
+                    try {
+                        auto j = json::parse(line);
+                        result.ok = j.value("ok", false);
+                        if (j.contains("images") && j["images"].is_array()) {
+                            for (const auto& img : j["images"]) {
+                                if (img.is_string()) {
+                                    result.images.push_back(img.get<std::string>());
+                                }
+                            }
+                        }
+                        if (j.contains("file_diffs") && j["file_diffs"].is_array()) {
+                            for (const auto& fd_json : j["file_diffs"]) {
+                                if (!fd_json.is_object()) continue;
+                                FileDiff fd;
+                                fd.path = fd_json.value("path", "");
+                                fd.diff = fd_json.value("diff", "");
+                                fd.is_new = fd_json.value("is_new", false);
+                                fd.is_deleted = fd_json.value("is_deleted", false);
+                                fd.is_binary = fd_json.value("is_binary", false);
+                                fd.added_lines = fd_json.value("added", 0);
+                                fd.removed_lines = fd_json.value("removed", 0);
+                                if (!fd.path.empty()) {
+                                    result.file_diffs.push_back(std::move(fd));
+                                }
+                            }
+                        }
+                    } catch (...) {
+                        result.ok = false;
+                    }
+                    return true;
+                }
+            } else {
+                break;
+            }
+        }
+        return false;
+    };
+
+    if (timeout_seconds == 0.0) {
+        drain_out();
+        if (try_read_ctrl()) {
+            drain_out();
+            return result;
+        }
+        result.bg_job_id = detach_current_worker_as_job(command, task_description, result.output);
+        result.backgrounded = true;
+        result.ok = true;
+        return result;
+    }
+
     while (!done) {
         if (should_cancel && should_cancel() && !sent_sigint) {
-            kill(pid_, SIGINT);
+            kill(-pid_, SIGINT);
             sent_sigint = true;
+        }
+
+        if (timeout_seconds > 0.0) {
+            double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time).count();
+            if (elapsed >= timeout_seconds) {
+                drain_out();
+                if (try_read_ctrl()) {
+                    done = true;
+                    break;
+                }
+                result.bg_job_id = detach_current_worker_as_job(command, task_description, result.output);
+                result.backgrounded = true;
+                result.ok = true;
+                return result;
+            }
         }
 
         struct pollfd fds[2];
@@ -644,48 +1153,8 @@ ShellResult PythonShell::execute(
             drain_out();
         }
         if (fds[1].revents & POLLIN) {
-            while (true) {
-                ssize_t n = read(ctrl_fd_, buf, sizeof(buf));
-                if (n > 0) {
-                    ctrl_buf.append(buf, static_cast<size_t>(n));
-                    size_t nl = ctrl_buf.find('\n');
-                    if (nl != std::string::npos) {
-                        std::string line = ctrl_buf.substr(0, nl);
-                        try {
-                            auto j = json::parse(line);
-                            result.ok = j.value("ok", false);
-                            if (j.contains("images") && j["images"].is_array()) {
-                                for (const auto& img : j["images"]) {
-                                    if (img.is_string()) {
-                                        result.images.push_back(img.get<std::string>());
-                                    }
-                                }
-                            }
-                            if (j.contains("file_diffs") && j["file_diffs"].is_array()) {
-                                for (const auto& fd_json : j["file_diffs"]) {
-                                    if (!fd_json.is_object()) continue;
-                                    FileDiff fd;
-                                    fd.path = fd_json.value("path", "");
-                                    fd.diff = fd_json.value("diff", "");
-                                    fd.is_new = fd_json.value("is_new", false);
-                                    fd.is_deleted = fd_json.value("is_deleted", false);
-                                    fd.is_binary = fd_json.value("is_binary", false);
-                                    fd.added_lines = fd_json.value("added", 0);
-                                    fd.removed_lines = fd_json.value("removed", 0);
-                                    if (!fd.path.empty()) {
-                                        result.file_diffs.push_back(std::move(fd));
-                                    }
-                                }
-                            }
-                        } catch (...) {
-                            result.ok = false;
-                        }
-                        done = true;
-                        break;
-                    }
-                } else {
-                    break;
-                }
+            if (try_read_ctrl()) {
+                done = true;
             }
         }
         if ((fds[1].revents & POLLHUP) && !done) {

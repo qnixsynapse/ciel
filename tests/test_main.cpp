@@ -9,6 +9,7 @@
 #include <arpa/inet.h>
 #include <atomic>
 #include <cassert>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -30,8 +31,15 @@ void test_tool_schema() {
     assert(schema[0]["type"] == "function");
     assert(schema[0]["function"]["name"] == "python_shell");
     auto props = schema[0]["function"]["parameters"]["properties"];
+    assert(props.contains("brief"));
     assert(props.contains("code"));
-    assert(props.contains("task_description"));
+    assert(props.contains("timeout"));
+    // Verify serialized property key order: brief -> code -> timeout
+    std::string dumped_props = props.dump();
+    auto pos_brief = dumped_props.find("\"brief\"");
+    auto pos_code = dumped_props.find("\"code\"");
+    auto pos_timeout = dumped_props.find("\"timeout\"");
+    assert(pos_brief < pos_code && pos_code < pos_timeout);
     auto req = schema[0]["function"]["parameters"]["required"];
     assert(req.size() == 2);
     std::string desc = schema[0]["function"]["description"];
@@ -2405,6 +2413,106 @@ int main() {
         tui.feed_input_bytes("q", nullptr, nullptr);
         assert(!tui.is_model_picker_open());
         assert(!selected);
+    }
+
+    {
+        // Multi-job PythonShell backgrounding on timeout, foreground usability, >1000-line /tmp spillover, and wakeup callback
+        ciel::PythonShell shell;
+        assert(shell.initialize().empty());
+
+        std::mutex cb_mu;
+        std::condition_variable cb_cv;
+        std::vector<ciel::BgJobSnapshot> completed;
+        shell.set_bg_callbacks([&](const ciel::BgJobSnapshot& job) {
+            std::lock_guard<std::mutex> lk(cb_mu);
+            completed.push_back(job);
+            cb_cv.notify_all();
+        });
+
+        // Job 1: times out after 0.2s -> backgrounded, writes 1050 lines to trigger /tmp spillover
+        auto r1 = shell.execute(
+            "import time\n"
+            "time.sleep(0.35)\n"
+            "for i in range(1050):\n"
+            "    print(f'line_{i}')\n",
+            nullptr,
+            nullptr,
+            0.2,
+            "Spillover job"
+        );
+        assert(r1.ok);
+        assert(r1.backgrounded);
+        assert(r1.bg_job_id == 1);
+
+        // Job 2: immediate background (timeout = 0) running concurrently with Job 1
+        auto r2 = shell.execute(
+            "import time\n"
+            "time.sleep(0.25)\n"
+            "print('job2_done')\n",
+            nullptr,
+            nullptr,
+            0.0,
+            "Immediate bg job"
+        );
+        assert(r2.ok);
+        assert(r2.backgrounded);
+        assert(r2.bg_job_id == 2);
+
+        // Foreground REPL still works immediately while both jobs are running
+        auto fg = shell.execute("print(6 * 7)", nullptr, nullptr, 5.0, "Foreground math");
+        assert(fg.ok);
+        assert(!fg.backgrounded);
+        assert(fg.output.find("42") != std::string::npos);
+
+        // Wait for both background jobs to complete and trigger wakeup callbacks
+        {
+            std::unique_lock<std::mutex> lk(cb_mu);
+            bool ok_wait = cb_cv.wait_for(lk, std::chrono::seconds(10), [&]() {
+                return completed.size() == 2;
+            });
+            assert(ok_wait);
+        }
+
+        auto jobs = shell.list_jobs();
+        assert(jobs.size() == 2);
+        assert(shell.running_job_count() == 0);
+
+        bool saw_spill = false;
+        bool saw_job2 = false;
+        for (const auto& j : jobs) {
+            assert(j.status == "done");
+            assert(j.ok);
+            if (j.id == 1) {
+                saw_spill = true;
+                assert(j.total_lines == 1050);
+                assert(!j.log_path.empty());
+                assert(std::filesystem::exists(j.log_path));
+                std::filesystem::remove(j.log_path);
+            } else if (j.id == 2) {
+                saw_job2 = true;
+                assert(!j.lines.empty());
+                assert(j.lines.back() == "job2_done");
+            }
+        }
+        assert(saw_spill && saw_job2);
+    }
+
+    {
+        // Regression test: memory_read thread snippet truncation must not split multi-byte UTF-8
+        fs::path tmp_dir = fs::temp_directory_path() / ("ciel_utf8_search_" + std::to_string(getpid()));
+        fs::remove_all(tmp_dir);
+        ciel::MemoryStore store(tmp_dir.string());
+        // 295 ASCII chars + 4-byte emoji "🚀" (bytes 295..298) + more text -> byte 297 is mid-emoji
+        std::string long_line = "needle " + std::string(288, 'a') + "\xF0\x9F\x9A\x80" + " trailing_text";
+        store.save_thread("utf8_test", "2026-12-06T21:00:00Z", {
+            {{"role", "user"}, {"content", long_line}}
+        });
+        auto matches = store.search("needle");
+        assert(!matches.empty());
+        // Strict json::dump() must succeed without throwing json.exception.type_error.316
+        std::string dumped = nlohmann::json({{"content", matches[0].text}}).dump();
+        assert(!dumped.empty());
+        fs::remove_all(tmp_dir);
     }
 
     std::cout << "All ciel tests passed!\n";

@@ -134,6 +134,16 @@ bool write_file_atomic(const std::string& path, const std::string& content) {
     }
 }
 
+std::string truncate_utf8_snippet(const std::string& s, size_t max_bytes = 300) {
+    if (s.size() <= max_bytes) return s;
+    size_t cut = max_bytes > 3 ? (max_bytes - 3) : 0;
+    // Back up over any UTF-8 continuation bytes (10xxxxxx) so we don't split a codepoint
+    while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80) {
+        --cut;
+    }
+    return s.substr(0, cut) + "...";
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -655,6 +665,7 @@ std::string resolve_thread_filename(const std::string& thread_id_or_filename) {
     std::string slug = MemoryStore::sanitize_slug(s);
     return "thread_" + slug + ".json";
 }
+
 } // namespace
 
 std::vector<SearchMatch> MemoryStore::search(const std::string& query, const std::string& exclude_thread_id) {
@@ -766,9 +777,7 @@ std::vector<SearchMatch> MemoryStore::search(const std::string& query, const std
                         }
                     }
                     if (matches > 0) {
-                        if (trimmed.size() > 300) {
-                            trimmed = trimmed.substr(0, 297) + "...";
-                        }
+                        trimmed = truncate_utf8_snippet(trimmed, 300);
                         std::string snippet;
                         if (!ts.empty()) snippet += "[" + ts + "] ";
                         if (!role.empty()) snippet += role + ": ";
@@ -834,7 +843,7 @@ std::string MemoryStore::save_thread(
     } catch (...) {
         return "";
     }
-    if (!write_file_atomic(path.string(), doc.dump(2) + "\n")) {
+    if (!write_file_atomic(path.string(), doc.dump(2, ' ', false, json::error_handler_t::replace) + "\n")) {
         return "";
     }
     return path.string();

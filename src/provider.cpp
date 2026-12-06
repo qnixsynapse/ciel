@@ -234,7 +234,7 @@ ChatStreamResult Provider::stream_chat_completion(
     ChatStreamResult result;
     result.response = http.post_sse(
         base_url_ + "/v1/chat/completions",
-        request.dump(),
+        request.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace),
         [&](const std::string& data) {
             if (data == "[DONE]") return;
             try {

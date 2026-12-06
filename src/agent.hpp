@@ -101,6 +101,15 @@ public:
     bool should_auto_dream();
     std::string trigger_dream(bool force = true, DreamResult* out_result = nullptr);
     const std::string& venv_dir() const { return shell_.venv_dir(); }
+    std::vector<BgJobSnapshot> list_jobs() const { return shell_.list_jobs(); }
+    bool kill_job(int job_id) { return shell_.kill_job(job_id); }
+    int running_job_count() const { return shell_.running_job_count(); }
+    void set_bg_callbacks(
+        std::function<void(const BgJobSnapshot& job)> on_job_done,
+        std::function<void()> on_jobs_changed = nullptr
+    ) {
+        shell_.set_bg_callbacks(std::move(on_job_done), std::move(on_jobs_changed));
+    }
     const Provider& provider() const { return *provider_; }
     std::string current_thread_id() const;
     std::string current_thread_path() const;
