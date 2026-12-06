@@ -352,8 +352,8 @@ std::vector<std::string> Tui::layout_transient_reasoning(const std::string& text
         }
     }
     auto wrapped = wrap_text(norm, std::max(10, width - 4));
-    if (wrapped.size() > 2) {
-        return {wrapped.end() - 2, wrapped.end()};
+    if (wrapped.size() > 1) {
+        return {wrapped.back()};
     }
     return wrapped;
 }

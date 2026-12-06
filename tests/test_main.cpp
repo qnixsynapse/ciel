@@ -1762,26 +1762,23 @@ void test_tui_reasoning_layout_and_header_status() {
     // Empty reasoning produces no lines
     assert(ciel::Tui::layout_transient_reasoning("", 80).empty());
 
-    // Preserves newlines and scrolls vertically to the last 2 lines
+    // Preserves newlines and scrolls vertically to the last line
     auto lines2 = ciel::Tui::layout_transient_reasoning("First line\nSecond line", 80);
-    assert(lines2.size() == 2);
-    assert(lines2[0] == "First line");
-    assert(lines2[1] == "Second line");
+    assert(lines2.size() == 1);
+    assert(lines2[0] == "Second line");
 
     auto lines3 = ciel::Tui::layout_transient_reasoning("First line\nSecond line\nThird line", 80);
-    assert(lines3.size() == 2);
-    assert(lines3[0] == "Second line");
-    assert(lines3[1] == "Third line");
+    assert(lines3.size() == 1);
+    assert(lines3[0] == "Third line");
 
-    // Blank lines from consecutive newlines are preserved
+    // Blank lines from consecutive newlines still scroll to the latest line
     auto lines_blank = ciel::Tui::layout_transient_reasoning("Step 1\n\nStep 2", 80);
-    assert(lines_blank.size() == 2);
-    assert(lines_blank[0].empty());
-    assert(lines_blank[1] == "Step 2");
+    assert(lines_blank.size() == 1);
+    assert(lines_blank[0] == "Step 2");
 
-    // Long lines wrap and vertically scroll to the last 2 wrapped lines
+    // Long lines wrap and vertically scroll to the last wrapped line
     auto lines_wrap = ciel::Tui::layout_transient_reasoning("alpha beta gamma delta epsilon zeta", 20);
-    assert(lines_wrap.size() == 2);
+    assert(lines_wrap.size() == 1);
 
     // Header status resolution: Idle, Working, Dreaming, Reasoning
     ciel::TuiHeaderState hdr;
