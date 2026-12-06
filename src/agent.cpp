@@ -1237,7 +1237,7 @@ void Agent::run_turn_with_message(json initial_message) {
                     p_desc = q.empty() ? "Memory: search" : ("Memory: search \"" + q + "\"");
                 } else if (tool_calls[idx].name == "memory_record") {
                     std::string c = extract_partial_json_string(tool_calls[idx].arguments, "content");
-                    p_desc = c.empty() ? "Memory: record note" : ("Memory: record \"" + c + "\"");
+                    p_desc = "Memory: record note";
                     p_cmd = c;
                 } else if (tool_calls[idx].name == "memory_update_topic") {
                     std::string t = extract_partial_json_string(tool_calls[idx].arguments, "topic");
@@ -1595,8 +1595,7 @@ void Agent::run_turn_with_message(json initial_message) {
                         std::string cat = parsed_args.value("category", "fact");
                         std::string imp = parsed_args.value("importance", "normal");
                         std::string content = parsed_args.value("content", "");
-                        std::string preview = content.size() > 60 ? (content.substr(0, 57) + "...") : content;
-                        task_desc = "Memory: record [" + cat + "/" + imp + "] \"" + preview + "\"";
+                        task_desc = "Memory: record [" + cat + "/" + imp + "]";
                         command = content;
                     } else if (tc.name == "memory_update_topic") {
                         std::string topic = parsed_args.value("topic", "");
@@ -1694,8 +1693,14 @@ void Agent::run_turn_with_message(json initial_message) {
                         memory_topics_ = memory_.list_topics();
                     }
                 }
-                if (callbacks_.on_tool_output && !tool_output.empty()) {
-                    callbacks_.on_tool_output(idx, tool_output + (tool_output.back() == '\n' ? "" : "\n"));
+                std::string ui_output = tool_output;
+                if (ok && tc.name == "memory_record") {
+                    std::string cat = parsed_args.value("category", "fact");
+                    std::string imp = parsed_args.value("importance", "normal");
+                    ui_output = "Recorded episodic memory [" + cat + " | " + imp + "]. Will be consolidated during the next dream cycle.";
+                }
+                if (callbacks_.on_tool_output && !ui_output.empty()) {
+                    callbacks_.on_tool_output(idx, ui_output + (ui_output.back() == '\n' ? "" : "\n"));
                 }
             } else {
                 tool_output = "Error: unsupported tool or empty command";
