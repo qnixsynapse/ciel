@@ -66,11 +66,17 @@ QString injectStreamingCursor(QString html) {
 } // namespace
 
 QUrl MarkdownRenderer::katexBaseUrl() {
-    const QString app_res = QCoreApplication::applicationDirPath() + QStringLiteral("/katex_res");
-    if (QDir(app_res).exists()) {
-        return QUrl::fromLocalFile(app_res + QLatin1Char('/'));
+    const QStringList candidates = {
+        QCoreApplication::applicationDirPath() + QStringLiteral("/katex_res"),
+        QCoreApplication::applicationDirPath() + QStringLiteral("/../share/ciel-studio/katex_res"),
+        QStringLiteral(CIEL_KATEX_DIR),
+    };
+    for (const QString& dir : candidates) {
+        if (QDir(dir).exists()) {
+            return QUrl::fromLocalFile(dir + QLatin1Char('/'));
+        }
     }
-    return QUrl::fromLocalFile(QStringLiteral(CIEL_KATEX_DIR) + QLatin1Char('/'));
+    return {};
 }
 
 QVector<MarkdownSegment> MarkdownRenderer::splitBlocks(const QString& markdown) {

@@ -1,3 +1,5 @@
+include(GNUInstallDirs)
+
 find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Network WebEngineWidgets)
 
 FetchContent_Declare(
@@ -67,3 +69,17 @@ target_compile_definitions(ciel-studio
 target_compile_options(ciel-studio PRIVATE
     -Wall -Wextra -Wpedantic
 )
+
+install(TARGETS ciel-studio RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+install(DIRECTORY ${CMAKE_BINARY_DIR}/katex_res
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/ciel-studio)
+
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/ciel-studio.desktop.in
+               ${CMAKE_CURRENT_BINARY_DIR}/ciel-studio.desktop @ONLY)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/ciel-studio.desktop
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/ciel-studio.metainfo.xml
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/metainfo)
+install(DIRECTORY ${CMAKE_SOURCE_DIR}/assets/icons/hicolor
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/icons)

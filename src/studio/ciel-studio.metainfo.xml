@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.qnixsynapse.CielStudio</id>
+  <name>Ciel Studio</name>
+  <summary>Native desktop companion for the Ciel agent</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <url type="homepage">https://github.com/qnixsynapse/ciel</url>
+  <categories>
+    <category>Office</category>
+    <category>TextTools</category>
+  </categories>
+  <keywords>
+    <keyword>ai</keyword>
+    <keyword>agent</keyword>
+    <keyword>chat</keyword>
+    <keyword>llm</keyword>
+  </keywords>
+  <description>
+    <p>
+      Ciel Studio is a native C++20 and Qt 6 desktop interface for the Ciel
+      agent, featuring the Transformer Visor Orb that visualizes live token
+      emission and inference telemetry in sync with the inference backend.
+    </p>
+  </description>
+  <launchable type="desktop-id">ciel-studio.desktop</launchable>
+</component>

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Ciel Studio
+GenericName=AI Agent Client
+Comment=Native desktop companion for the Ciel agent
+Exec=@CMAKE_INSTALL_FULL_BINDIR@/ciel-studio
+Icon=ciel-studio
+Terminal=false
+Categories=Qt;KDE;Office;TextTools;
+Keywords=ai;agent;chat;llm;ciel;
+StartupNotify=true
+StartupWMClass=ciel-studio
