@@ -1,0 +1,299 @@
+#include "main_window.hpp"
+
+#include <QCloseEvent>
+#include <QApplication>
+#include <QFileInfo>
+#include <QHBoxLayout>
+#include <QKeySequence>
+#include <QProcess>
+#include <QResizeEvent>
+#include <QShortcut>
+#include <QStandardPaths>
+#include <QVBoxLayout>
+
+namespace ciel::studio {
+
+MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
+    : QMainWindow(parent)
+    , theme_(theme)
+    , bridge_(new AgentBridge(this)) {
+    setWindowTitle(QStringLiteral("Ciel Studio"));
+    resize(1120, 760);
+    setMinimumSize(520, 480);
+
+    auto* central = new QWidget(this);
+    auto* root_h = new QHBoxLayout(central);
+    root_h->setContentsMargins(0, 0, 0, 0);
+    root_h->setSpacing(0);
+
+    sidebar_ = new SidebarWidget(theme_, central);
+    root_h->addWidget(sidebar_);
+
+    auto* right_col = new QWidget(central);
+    right_col->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    auto* right_v = new QVBoxLayout(right_col);
+    right_v->setContentsMargins(0, 0, 0, 0);
+    right_v->setSpacing(0);
+
+    // Minimal Top Bar
+    top_bar_ = new QWidget(right_col);
+    top_bar_->setFixedHeight(42);
+    auto* top_h = new QHBoxLayout(top_bar_);
+    top_h->setContentsMargins(12, 4, 16, 4);
+    top_h->setSpacing(10);
+
+    sidebar_toggle_btn_ = new QPushButton(QStringLiteral("☰"), top_bar_);
+    sidebar_toggle_btn_->setCursor(Qt::PointingHandCursor);
+    sidebar_toggle_btn_->setFixedSize(28, 28);
+    sidebar_toggle_btn_->setToolTip(QStringLiteral("Toggle Sidebar"));
+    connect(sidebar_toggle_btn_, &QPushButton::clicked, this, &MainWindow::handleToggleSidebar);
+
+    title_label_ = new QLabel(QStringLiteral("New session"), top_bar_);
+    title_label_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+
+    top_h->addWidget(sidebar_toggle_btn_);
+    top_h->addWidget(title_label_, 1);
+    right_v->addWidget(top_bar_);
+
+    // Stacked Pages: ChatView & SettingsPage
+    stack_ = new QStackedWidget(right_col);
+    stack_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+
+    chat_view_ = new ChatView(theme_, stack_);
+    settings_page_ = new SettingsPage(theme_, stack_);
+    stack_->addWidget(chat_view_);
+    stack_->addWidget(settings_page_);
+
+    right_v->addWidget(stack_, 1);
+    root_h->addWidget(right_col, 1);
+
+    setCentralWidget(central);
+
+    auto* new_chat_shortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+N")), this);
+    connect(new_chat_shortcut, &QShortcut::activated, this, &MainWindow::handleNewChat);
+
+    wireSignals();
+    connect(theme_, &ThemeManager::themeChanged, this, &MainWindow::applyTheme);
+    applyTheme();
+
+    if (bridge_->config().hide_sidebar_by_default) {
+        user_collapsed_sidebar_ = true;
+        sidebar_->setVisible(false);
+    }
+
+    bridge_->start();
+}
+
+void MainWindow::wireSignals() {
+    auto* composer = chat_view_->composer();
+
+    // Sidebar actions
+    connect(sidebar_, &SidebarWidget::newChatRequested, this, &MainWindow::handleNewChat);
+    connect(sidebar_, &SidebarWidget::settingsRequested, this, &MainWindow::handleOpenSettings);
+    connect(sidebar_, &SidebarWidget::threadSelected, this, [this](const QString& tid) {
+        stack_->setCurrentWidget(chat_view_);
+        bridge_->resumeThread(tid);
+    });
+    connect(sidebar_, &SidebarWidget::threadDeleteRequested, bridge_, &AgentBridge::deleteThread);
+    connect(bridge_, &AgentBridge::threadDeletedActive, this, &MainWindow::handleNewChat);
+
+    // Settings actions
+    connect(settings_page_, &SettingsPage::backRequested, this, &MainWindow::handleBackFromSettings);
+    connect(settings_page_, &SettingsPage::configSaved, bridge_, &AgentBridge::applyConfig);
+    connect(settings_page_, &SettingsPage::configSaved, this, &MainWindow::handleConfigApplied);
+
+    // Composer actions
+    connect(composer, &ComposerBar::submitMessage, this,
+            [this](const QString& text, const QStringList& image_uris, const QStringList& file_paths) {
+        if (title_label_->text() == QStringLiteral("New session")) {
+            QString title = text.simplified().left(56);
+            if (title.isEmpty() && !file_paths.isEmpty()) {
+                title = QFileInfo(file_paths.front()).fileName();
+            }
+            if (!title.isEmpty()) {
+                title_label_->setText(title);
+            }
+        }
+        chat_view_->beginUserAndAssistantTurn(text, image_uris, file_paths);
+        chat_view_->composer()->setGenerating(true);
+        bridge_->sendUserTurn(text, image_uris, file_paths);
+    });
+    connect(composer, &ComposerBar::steerMessage, this,
+            [this](const QString& text, const QStringList& image_uris, const QStringList& file_paths) {
+        chat_view_->appendSteeringMessage(text, image_uris, file_paths);
+        bridge_->steerUserTurn(text, image_uris, file_paths);
+    });
+    connect(composer, &ComposerBar::workingDirectoryChanged, bridge_, &AgentBridge::setWorkingDirectory);
+    connect(composer, &ComposerBar::cancelRequested, bridge_, &AgentBridge::cancelTurn);
+    connect(composer, &ComposerBar::modelSelected, bridge_, &AgentBridge::setModel);
+    connect(composer, &ComposerBar::effortSelected, bridge_, &AgentBridge::setReasoningEffort);
+    connect(composer, &ComposerBar::killJobRequested, bridge_, &AgentBridge::killJob);
+    connect(composer, &ComposerBar::dreamRequested, bridge_, &AgentBridge::triggerDream);
+    connect(composer, &ComposerBar::compactRequested, bridge_, &AgentBridge::triggerCompact);
+
+    // Message actions (Edit / Retry)
+    connect(chat_view_, &ChatView::editUserTurnRequested, this,
+            [this](size_t user_turn_idx, const QString& new_text, const QStringList& image_uris) {
+        if (user_turn_idx == 0 && !new_text.isEmpty()) {
+            title_label_->setText(new_text.simplified().left(56));
+        }
+        chat_view_->composer()->setGenerating(true);
+        bridge_->rewindAndSendUserTurn(user_turn_idx, new_text, image_uris);
+    });
+    connect(chat_view_, &ChatView::retryAssistantTurnRequested, this,
+            [this](size_t user_turn_idx, const QString& user_text, const QStringList& image_uris) {
+        chat_view_->composer()->setGenerating(true);
+        bridge_->rewindAndSendUserTurn(user_turn_idx, user_text, image_uris);
+    });
+
+    // Bridge -> UI
+    connect(bridge_, &AgentBridge::initialized, this,
+            [this](const QString& model, const QString& effort, int used, int max_tok, double /*tps*/) {
+        chat_view_->composer()->setActiveModel(model);
+        chat_view_->composer()->setReasoningEffort(effort);
+        chat_view_->composer()->setContextStats(used, max_tok);
+    });
+
+    connect(bridge_, &AgentBridge::threadsRefreshed, this, [this](const QVector<ThreadSummary>& threads) {
+        sidebar_->setThreads(threads, bridge_->currentThreadId());
+    });
+
+    connect(bridge_, &AgentBridge::threadLoaded, this,
+            [this](const QString& tid, const QString& title, const QVector<ChatMessageItem>& messages) {
+        title_label_->setText(title.isEmpty() ? tid : title);
+        sidebar_->setActiveThreadId(tid);
+        chat_view_->loadMessages(messages);
+    });
+
+    connect(bridge_, &AgentBridge::modelsRefreshed, this,
+            [this](const QVector<ModelItem>& models, const QString& /*err*/) {
+        chat_view_->composer()->setModels(models);
+    });
+
+    connect(bridge_, &AgentBridge::jobsUpdated, chat_view_->composer(), &ComposerBar::setJobs);
+    connect(bridge_, &AgentBridge::modelChanged, chat_view_->composer(), &ComposerBar::setActiveModel);
+    connect(bridge_, &AgentBridge::effortChanged, chat_view_->composer(), &ComposerBar::setReasoningEffort);
+    connect(bridge_, &AgentBridge::workingDirectoryUpdated, chat_view_->composer(), &ComposerBar::setWorkingDirectory);
+
+    connect(bridge_, &AgentBridge::promptProgress, this, [this](int processed, int total, int cache) {
+        chat_view_->onPromptProgress(processed, total, cache);
+    });
+    connect(bridge_, &AgentBridge::compactStarted, chat_view_, &ChatView::onCompactStart);
+    connect(bridge_, &AgentBridge::compactEnded, chat_view_, &ChatView::onCompactEnd);
+    connect(bridge_, &AgentBridge::reasoningDelta, chat_view_, &ChatView::onReasoningDelta);
+    connect(bridge_, &AgentBridge::reasoningCleared, chat_view_, &ChatView::onReasoningCleared);
+    connect(bridge_, &AgentBridge::toolStarted, chat_view_, &ChatView::onToolStart);
+    connect(bridge_, &AgentBridge::toolUpdated, chat_view_, &ChatView::onToolUpdate);
+    connect(bridge_, &AgentBridge::toolOutput, chat_view_, &ChatView::onToolOutput);
+    connect(bridge_, &AgentBridge::toolDiffs, chat_view_, &ChatView::onToolDiffs);
+    connect(bridge_, &AgentBridge::toolEnded, chat_view_, &ChatView::onToolEnd);
+    connect(bridge_, &AgentBridge::proseStarted, chat_view_, &ChatView::onProseStart);
+    connect(bridge_, &AgentBridge::proseDelta, chat_view_, &ChatView::onProseDelta);
+    connect(bridge_, &AgentBridge::proseEnded, chat_view_, &ChatView::onProseEnd);
+
+    connect(bridge_, &AgentBridge::turnFinished, this, [this](double tps) {
+        chat_view_->onTurnFinished(tps);
+        chat_view_->composer()->setGenerating(false);
+    });
+    connect(bridge_, &AgentBridge::turnNotificationRequested, this, [this]() {
+        QApplication::beep();
+        if (!isActiveWindow()) {
+            QApplication::alert(this, 0);
+            const QString notify_bin = QStandardPaths::findExecutable(QStringLiteral("notify-send"));
+            if (!notify_bin.isEmpty()) {
+                const QString summary = title_label_->text().isEmpty()
+                    ? QStringLiteral("Response ready")
+                    : title_label_->text();
+                QProcess::startDetached(notify_bin, {
+                    QStringLiteral("-a"), QStringLiteral("Ciel Studio"),
+                    QStringLiteral("Ciel Studio"),
+                    summary
+                });
+            }
+        }
+    });
+
+    connect(bridge_, &AgentBridge::errorMessage, this, [this](const QString& err) {
+        chat_view_->onErrorNotice(err);
+    });
+
+    connect(bridge_, &AgentBridge::statsUpdated, this,
+            [this](int used, int max_tok, int /*cache*/, double /*tps*/) {
+        chat_view_->composer()->setContextStats(used, max_tok);
+    });
+}
+
+void MainWindow::handleNewChat() {
+    stack_->setCurrentWidget(chat_view_);
+    title_label_->setText(QStringLiteral("New session"));
+    bridge_->resetConversation();
+    chat_view_->composer()->setGenerating(false);
+    chat_view_->showEmptyState();
+}
+
+void MainWindow::handleOpenSettings() {
+    settings_page_->loadConfig(bridge_->config());
+    stack_->setCurrentWidget(settings_page_);
+}
+
+void MainWindow::handleBackFromSettings() {
+    stack_->setCurrentWidget(chat_view_);
+}
+
+void MainWindow::handleToggleSidebar() {
+    const bool next_visible = !sidebar_->isVisible();
+    user_collapsed_sidebar_ = !next_visible;
+    sidebar_->setVisible(next_visible);
+}
+
+void MainWindow::handleConfigApplied(const ciel::Config& cfg) {
+    const bool hide = cfg.hide_sidebar_by_default;
+    user_collapsed_sidebar_ = hide;
+    auto_collapsed_ = false;
+    sidebar_->setVisible(!hide);
+}
+
+void MainWindow::closeEvent(QCloseEvent* event) {
+    if (chat_view_) {
+        chat_view_->prepareForShutdown();
+    }
+    QMainWindow::closeEvent(event);
+}
+
+void MainWindow::resizeEvent(QResizeEvent* event) {
+    QMainWindow::resizeEvent(event);
+    const int w = event->size().width();
+    if (w < 760) {
+        if (sidebar_->isVisible()) {
+            auto_collapsed_ = true;
+            sidebar_->setVisible(false);
+        }
+    } else if (auto_collapsed_ && !user_collapsed_sidebar_) {
+        auto_collapsed_ = false;
+        sidebar_->setVisible(true);
+    }
+}
+
+void MainWindow::applyTheme() {
+    const auto& pal = theme_->palette();
+    theme_->applyToApplication(qApp);
+
+    top_bar_->setStyleSheet(QStringLiteral("background-color: %1;").arg(pal.windowBg.name()));
+    title_label_->setStyleSheet(QStringLiteral("font-size: 13px; font-weight: 500; color: %1;").arg(pal.textSecondary.name()));
+
+    sidebar_toggle_btn_->setStyleSheet(QStringLiteral(R"(
+        QPushButton {
+            background: transparent;
+            color: %1;
+            border: none;
+            border-radius: 7px;
+            font-size: 15px;
+        }
+        QPushButton:hover {
+            background-color: %2;
+            color: %3;
+        }
+    )").arg(pal.textSecondary.name(), pal.hoverBg.name(), pal.textPrimary.name()));
+}
+
+} // namespace ciel::studio

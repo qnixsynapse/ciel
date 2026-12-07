@@ -135,7 +135,8 @@ public:
         const std::string& thread_id,
         const std::string& created_at,
         const std::vector<nlohmann::json>& messages,
-        const std::string& model = ""
+        const std::string& model = "",
+        const std::string& workspace_dir = ""
     );
     bool load_thread(const std::string& thread_id_or_filename, nlohmann::json& out_thread);
     std::vector<ThreadInfo> list_threads();

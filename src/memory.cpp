@@ -811,7 +811,8 @@ std::string MemoryStore::save_thread(
     const std::string& thread_id,
     const std::string& created_at,
     const std::vector<nlohmann::json>& messages,
-    const std::string& model
+    const std::string& model,
+    const std::string& workspace_dir
 ) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (messages.empty()) return "";
@@ -837,6 +838,9 @@ std::string MemoryStore::save_thread(
         {"message_count", messages.size()},
         {"messages", messages}
     };
+    if (!workspace_dir.empty()) {
+        doc["workspace_dir"] = workspace_dir;
+    }
 
     try {
         fs::create_directories(threads_dir_);

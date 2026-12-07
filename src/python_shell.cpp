@@ -656,6 +656,25 @@ void PythonShell::stop_worker() {
     }
 }
 
+bool PythonShell::set_working_directory(const std::string& dir) {
+    if (dir.empty()) return false;
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    std::filesystem::current_path(dir, ec);
+    if (ec) return false;
+    bool worker_running = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        worker_running = (pid_ > 0);
+    }
+    if (worker_running) {
+        const std::string cmd = "import os\nos.chdir(" + nlohmann::json(dir).dump() + ")";
+        auto res = execute(cmd, nullptr, nullptr, 5.0);
+        return res.ok;
+    }
+    return true;
+}
+
 void PythonShell::shutdown() {
     stop_watcher();
     std::lock_guard<std::mutex> lock(mutex_);

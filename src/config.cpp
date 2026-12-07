@@ -64,6 +64,9 @@ bool load_settings(Config& cfg, const std::string& path) {
         if (j.contains("auto_dream_enabled") && j["auto_dream_enabled"].is_boolean()) {
             cfg.auto_dream_enabled = j["auto_dream_enabled"].get<bool>();
         }
+        if (j.contains("hide_sidebar_by_default") && j["hide_sidebar_by_default"].is_boolean()) {
+            cfg.hide_sidebar_by_default = j["hide_sidebar_by_default"].get<bool>();
+        }
         if (j.contains("dream_times") && j["dream_times"].is_array()) {
             std::vector<std::string> times;
             for (const auto& item : j["dream_times"]) {
@@ -105,6 +108,7 @@ bool save_settings(const Config& cfg, const std::string& path) {
         j["reasoning_effort"] = cfg.reasoning_effort;
         j["auto_dream_enabled"] = cfg.auto_dream_enabled;
         j["dream_times"] = cfg.dream_times;
+        j["hide_sidebar_by_default"] = cfg.hide_sidebar_by_default;
 
         std::ofstream ofs(target, std::ios::trunc);
         if (!ofs.is_open()) {

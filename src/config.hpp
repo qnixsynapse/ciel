@@ -18,6 +18,7 @@ struct Config {
     int context_length = 0;       // 0 = auto-detect from llama-server
     int idle_compact_sec = 120;   // idle seconds before checking >50% compaction (2 min)
     int idle_event_sec = 0;       // 0 = disabled; idle seconds before emitting a proactive system event
+    bool hide_sidebar_by_default = false; // studio UI: start with the left sidebar hidden
     double compact_threshold = 0.50;
     double auto_compact_threshold = 0.80;
     int max_tool_iterations = 24;

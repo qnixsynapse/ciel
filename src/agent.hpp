@@ -62,6 +62,9 @@ public:
     // Runs a proactive harness/system event turn (blocking; intended to be called from worker thread).
     void run_system_event(const std::string& event_text);
 
+    // Injects a system notification into conversation & thread history without running a turn.
+    void inject_system_notice(const std::string& notice_text);
+
     // Checks if context usage > threshold and compacts using prefix-preserving summarize request.
     // Returns true if compaction occurred.
     bool compact_if_needed(
@@ -113,7 +116,11 @@ public:
     const Provider& provider() const { return *provider_; }
     std::string current_thread_id() const;
     std::string current_thread_path() const;
+    std::string workspace_dir() const;
+    void set_workspace_dir(const std::string& dir);
+    bool set_working_directory(const std::string& dir);
     std::vector<nlohmann::json> thread_messages() const;
+    bool rewind_to_user_turn(size_t user_turn_idx);
     bool resume_thread(const std::string& thread_id_or_filename, std::string* out_error = nullptr);
     bool continue_latest_thread(std::string* out_error = nullptr);
 
@@ -203,6 +210,7 @@ private:
     std::string thread_id_;
     std::string thread_created_at_;
     std::string current_thread_path_;
+    std::string workspace_dir_;
     std::vector<nlohmann::json> thread_messages_;
     std::atomic<bool> cancel_requested_{false};
     std::atomic<bool> is_busy_{false};

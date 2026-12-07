@@ -73,6 +73,7 @@ public:
     int running_job_count() const;
 
     const std::string& venv_dir() const { return venv_dir_; }
+    bool set_working_directory(const std::string& dir);
     void shutdown();
 
 private:

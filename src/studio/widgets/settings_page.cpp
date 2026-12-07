@@ -1,0 +1,301 @@
+#include "widgets/settings_page.hpp"
+
+#include <QFormLayout>
+#include <QFrame>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QScrollArea>
+#include <QVBoxLayout>
+
+namespace ciel::studio {
+
+SettingsPage::SettingsPage(ThemeManager* theme, QWidget* parent)
+    : QWidget(parent)
+    , theme_(theme) {
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+
+    auto* root = new QVBoxLayout(this);
+    root->setContentsMargins(0, 0, 0, 0);
+
+    auto* scroll = new QScrollArea(this);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setWidgetResizable(true);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+
+    auto* content = new QWidget(scroll);
+    auto* center_h = new QHBoxLayout(content);
+    center_h->setContentsMargins(24, 24, 24, 32);
+    center_h->addStretch(1);
+
+    auto* col = new QWidget(content);
+    col->setMaximumWidth(640);
+    col->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    auto* col_lay = new QVBoxLayout(col);
+    col_lay->setContentsMargins(0, 0, 0, 0);
+    col_lay->setSpacing(18);
+
+    // Header
+    auto* hdr_row = new QHBoxLayout();
+    back_btn_ = new QPushButton(QStringLiteral("← Back to chat"), col);
+    back_btn_->setCursor(Qt::PointingHandCursor);
+    connect(back_btn_, &QPushButton::clicked, this, &SettingsPage::backRequested);
+
+    auto* title = new QLabel(QStringLiteral("Settings"), col);
+    title->setStyleSheet(QStringLiteral("font-size: 20px; font-weight: 600;"));
+
+    save_btn_ = new QPushButton(QStringLiteral("Save Changes"), col);
+    save_btn_->setCursor(Qt::PointingHandCursor);
+    connect(save_btn_, &QPushButton::clicked, this, &SettingsPage::handleSave);
+
+    hdr_row->addWidget(back_btn_);
+    hdr_row->addSpacing(12);
+    hdr_row->addWidget(title, 1);
+    hdr_row->addWidget(save_btn_);
+    col_lay->addLayout(hdr_row);
+
+    auto makeSection = [&](const QString& heading) {
+        auto* card = new QFrame(col);
+        card->setObjectName(QStringLiteral("settingsCard"));
+        auto* card_lay = new QVBoxLayout(card);
+        card_lay->setContentsMargins(18, 16, 18, 16);
+        card_lay->setSpacing(12);
+
+        auto* h_lbl = new QLabel(heading, card);
+        h_lbl->setStyleSheet(QStringLiteral("font-size: 13px; font-weight: 600;"));
+        card_lay->addWidget(h_lbl);
+
+        auto* form = new QFormLayout();
+        form->setSpacing(10);
+        form->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+        card_lay->addLayout(form);
+        col_lay->addWidget(card);
+        return form;
+    };
+
+    // 1. Appearance
+    auto* app_form = makeSection(QStringLiteral("Appearance"));
+    theme_combo_ = new QComboBox(col);
+    theme_combo_->addItem(QStringLiteral("Auto (System)"), static_cast<int>(ThemePreference::Auto));
+    theme_combo_->addItem(QStringLiteral("Dark"), static_cast<int>(ThemePreference::Dark));
+    theme_combo_->addItem(QStringLiteral("Light"), static_cast<int>(ThemePreference::Light));
+    connect(theme_combo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        const auto pref = static_cast<ThemePreference>(theme_combo_->itemData(idx).toInt());
+        theme_->setPreference(pref);
+    });
+
+    auto* accent_row_widget = new QWidget(col);
+    auto* accent_row_lay = new QHBoxLayout(accent_row_widget);
+    accent_row_lay->setContentsMargins(0, 0, 0, 0);
+    accent_row_lay->setSpacing(10);
+
+    accent_combo_ = new QComboBox(accent_row_widget);
+    const std::array<AccentPreset, 5> presets = {{
+        AccentPreset::System,
+        AccentPreset::Breeze,
+        AccentPreset::Violet,
+        AccentPreset::Emerald,
+        AccentPreset::Amber
+    }};
+    for (const auto p : presets) {
+        accent_combo_->addItem(ThemeManager::presetName(p), static_cast<int>(p));
+    }
+    connect(accent_combo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        const auto p = static_cast<AccentPreset>(accent_combo_->itemData(idx).toInt());
+        theme_->setAccentPreset(p);
+    });
+    accent_row_lay->addWidget(accent_combo_, 1);
+
+    for (size_t i = 0; i < presets.size(); ++i) {
+        auto* dot = new QPushButton(accent_row_widget);
+        dot->setFixedSize(16, 16);
+        dot->setCursor(Qt::PointingHandCursor);
+        dot->setToolTip(ThemeManager::presetName(presets[i]));
+        accent_dots_[i] = {presets[i], dot};
+        connect(dot, &QPushButton::clicked, this, [this, p = presets[i]]() {
+            theme_->setAccentPreset(p);
+            const int idx = accent_combo_->findData(static_cast<int>(p));
+            if (idx >= 0) accent_combo_->setCurrentIndex(idx);
+        });
+        accent_row_lay->addWidget(dot);
+    }
+
+    hide_sidebar_check_ = new QCheckBox(QStringLiteral("Hide sidebar by default"), col);
+
+    app_form->addRow(QStringLiteral("Theme"), theme_combo_);
+    app_form->addRow(QStringLiteral("Accent Color"), accent_row_widget);
+    app_form->addRow(QString(), hide_sidebar_check_);
+
+    // 2. Inference Backend
+    auto* inf_form = makeSection(QStringLiteral("Inference Backend"));
+    provider_combo_ = new QComboBox(col);
+    provider_combo_->addItem(QStringLiteral("llama (llama.cpp)"), QStringLiteral("llama"));
+    provider_combo_->addItem(QStringLiteral("openai (Compatible)"), QStringLiteral("openai"));
+
+    url_edit_ = new QLineEdit(col);
+    url_edit_->setPlaceholderText(QStringLiteral("http://127.0.0.1:8912"));
+
+    model_edit_ = new QLineEdit(col);
+    model_edit_->setPlaceholderText(QStringLiteral("Auto-detect from server"));
+
+    effort_combo_ = new QComboBox(col);
+    effort_combo_->addItem(QStringLiteral("Server Default"), QStringLiteral(""));
+    effort_combo_->addItem(QStringLiteral("Off (none)"), QStringLiteral("none"));
+    effort_combo_->addItem(QStringLiteral("Low"), QStringLiteral("low"));
+    effort_combo_->addItem(QStringLiteral("Medium"), QStringLiteral("medium"));
+    effort_combo_->addItem(QStringLiteral("High"), QStringLiteral("high"));
+
+    ctx_spin_ = new QSpinBox(col);
+    ctx_spin_->setRange(0, 1048576);
+    ctx_spin_->setSingleStep(4096);
+    ctx_spin_->setSpecialValueText(QStringLiteral("Auto-detect"));
+
+    inf_form->addRow(QStringLiteral("Provider"), provider_combo_);
+    inf_form->addRow(QStringLiteral("Server URL"), url_edit_);
+    inf_form->addRow(QStringLiteral("Model"), model_edit_);
+    inf_form->addRow(QStringLiteral("Reasoning Effort"), effort_combo_);
+    inf_form->addRow(QStringLiteral("Context Length"), ctx_spin_);
+
+    // 3. Memory & Compaction
+    auto* mem_form = makeSection(QStringLiteral("Memory & Compaction"));
+    memory_dir_edit_ = new QLineEdit(col);
+    memory_dir_edit_->setPlaceholderText(QStringLiteral("~/.local/share/ciel/memories"));
+
+    auto_dream_check_ = new QCheckBox(QStringLiteral("Enable scheduled memory consolidation (Auto-Dream)"), col);
+
+    compact_thresh_spin_ = new QDoubleSpinBox(col);
+    compact_thresh_spin_->setRange(0.20, 0.95);
+    compact_thresh_spin_->setSingleStep(0.05);
+
+    mem_form->addRow(QStringLiteral("Memory Directory"), memory_dir_edit_);
+    mem_form->addRow(QStringLiteral("Auto-Dream"), auto_dream_check_);
+    mem_form->addRow(QStringLiteral("Compact Threshold"), compact_thresh_spin_);
+
+    col_lay->addStretch(1);
+
+    center_h->addWidget(col, 10);
+    center_h->addStretch(1);
+    scroll->setWidget(content);
+    root->addWidget(scroll, 1);
+
+    connect(theme_, &ThemeManager::themeChanged, this, &SettingsPage::applyTheme);
+    applyTheme();
+}
+
+void SettingsPage::loadConfig(const ciel::Config& cfg) {
+    current_cfg_ = cfg;
+
+    hide_sidebar_check_->setChecked(cfg.hide_sidebar_by_default);
+
+    const int theme_idx = theme_combo_->findData(static_cast<int>(theme_->preference()));
+    if (theme_idx >= 0) theme_combo_->setCurrentIndex(theme_idx);
+
+    const int acc_idx = accent_combo_->findData(static_cast<int>(theme_->accentPreset()));
+    if (acc_idx >= 0) accent_combo_->setCurrentIndex(acc_idx);
+
+    const int prov_idx = provider_combo_->findData(QString::fromStdString(cfg.provider));
+    provider_combo_->setCurrentIndex(prov_idx >= 0 ? prov_idx : 0);
+
+    url_edit_->setText(QString::fromStdString(cfg.llama_url));
+    model_edit_->setText(QString::fromStdString(cfg.model));
+
+    const int eff_idx = effort_combo_->findData(QString::fromStdString(cfg.reasoning_effort));
+    effort_combo_->setCurrentIndex(eff_idx >= 0 ? eff_idx : 0);
+
+    ctx_spin_->setValue(cfg.context_length);
+    memory_dir_edit_->setText(QString::fromStdString(cfg.memory_dir));
+    auto_dream_check_->setChecked(cfg.auto_dream_enabled);
+    compact_thresh_spin_->setValue(cfg.compact_threshold);
+}
+
+void SettingsPage::handleSave() {
+    ciel::Config cfg = current_cfg_;
+    cfg.provider = provider_combo_->currentData().toString().toStdString();
+    cfg.llama_url = url_edit_->text().trimmed().toStdString();
+    cfg.model = model_edit_->text().trimmed().toStdString();
+    cfg.reasoning_effort = effort_combo_->currentData().toString().toStdString();
+    cfg.context_length = ctx_spin_->value();
+    cfg.memory_dir = memory_dir_edit_->text().trimmed().toStdString();
+    cfg.auto_dream_enabled = auto_dream_check_->isChecked();
+    cfg.compact_threshold = compact_thresh_spin_->value();
+    cfg.hide_sidebar_by_default = hide_sidebar_check_->isChecked();
+
+    current_cfg_ = cfg;
+    emit configSaved(cfg);
+    emit backRequested();
+}
+
+void SettingsPage::applyTheme() {
+    const auto& pal = theme_->palette();
+
+    setStyleSheet(QStringLiteral(R"(
+        SettingsPage, QScrollArea, QScrollArea > QWidget > QWidget {
+            background-color: %1;
+            color: %2;
+        }
+        #settingsCard {
+            background-color: %3;
+            border: 1px solid %4;
+            border-radius: 14px;
+        }
+        QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
+            background-color: %1;
+            color: %2;
+            border: 1px solid %4;
+            border-radius: 8px;
+            padding: 6px 10px;
+            font-size: 13px;
+        }
+        QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
+            border-color: %5;
+        }
+    )").arg(
+        pal.windowBg.name(),
+        pal.textPrimary.name(),
+        pal.surfaceBg.name(),
+        pal.border.name(),
+        pal.accent.name()
+    ));
+
+    back_btn_->setStyleSheet(QStringLiteral(R"(
+        QPushButton {
+            background-color: %1;
+            color: %2;
+            border: none;
+            border-radius: 9px;
+            padding: 6px 12px;
+            font-size: 12px;
+            font-weight: 500;
+        }
+        QPushButton:hover { background-color: %3; }
+    )").arg(pal.hoverBg.name(), pal.textPrimary.name(), pal.border.name()));
+
+    save_btn_->setStyleSheet(QStringLiteral(R"(
+        QPushButton {
+            background-color: %1;
+            color: %2;
+            border: none;
+            border-radius: 9px;
+            padding: 7px 14px;
+            font-size: 12px;
+            font-weight: 600;
+        }
+        QPushButton:hover { background-color: %3; }
+    )").arg(pal.accent.name(), pal.accentText.name(), pal.accentHover.name()));
+
+    const QColor sys_hl = ThemeManager::presetColor(AccentPreset::System, pal.accent);
+    for (const auto& dot : accent_dots_) {
+        if (!dot.btn) continue;
+        const QColor c = (dot.preset == AccentPreset::System)
+            ? sys_hl
+            : ThemeManager::presetColor(dot.preset, sys_hl);
+        const bool active = (dot.preset == theme_->accentPreset());
+        dot.btn->setStyleSheet(QStringLiteral(
+            "QPushButton { background-color: %1; border-radius: 8px; border: %2; }"
+        ).arg(
+            c.name(),
+            active ? QStringLiteral("2px solid %1").arg(pal.textPrimary.name()) : QStringLiteral("none")
+        ));
+    }
+}
+
+} // namespace ciel::studio

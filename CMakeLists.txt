@@ -52,6 +52,11 @@ add_executable(ciel
 target_link_libraries(ciel PRIVATE ciel_core)
 target_compile_options(ciel PRIVATE -Wall -Wextra -Wpedantic)
 
+option(BUILD_STUDIO "Build Ciel Studio Qt 6 desktop GUI" ON)
+if(BUILD_STUDIO)
+    add_subdirectory(src/studio)
+endif()
+
 enable_testing()
 add_executable(ciel_tests
     tests/test_main.cpp

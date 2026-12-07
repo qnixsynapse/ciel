@@ -1,0 +1,1013 @@
+#include "bridge/agent_bridge.hpp"
+
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMetaObject>
+#include <QStandardPaths>
+#include <QTimeZone>
+#include <filesystem>
+
+namespace ciel::studio {
+
+AgentBridge::AgentBridge(QObject* parent)
+    : QObject(parent) {
+    qRegisterMetaType<ThreadSummary>("ciel::studio::ThreadSummary");
+    qRegisterMetaType<ToolDiffItem>("ciel::studio::ToolDiffItem");
+    qRegisterMetaType<ReActEventItem>("ciel::studio::ReActEventItem");
+    qRegisterMetaType<ChatMessageItem>("ciel::studio::ChatMessageItem");
+    qRegisterMetaType<ModelItem>("ciel::studio::ModelItem");
+    qRegisterMetaType<JobSummary>("ciel::studio::JobSummary");
+    qRegisterMetaType<QVector<ThreadSummary>>("QVector<ciel::studio::ThreadSummary>");
+    qRegisterMetaType<QVector<ToolDiffItem>>("QVector<ciel::studio::ToolDiffItem>");
+    qRegisterMetaType<QVector<ChatMessageItem>>("QVector<ciel::studio::ChatMessageItem>");
+    qRegisterMetaType<QVector<ModelItem>>("QVector<ciel::studio::ModelItem>");
+    qRegisterMetaType<QVector<JobSummary>>("QVector<ciel::studio::JobSummary>");
+
+    ciel::load_settings(config_);
+
+    const QString ws = defaultWorkspaceDir();
+    std::error_code ec;
+    std::filesystem::create_directories(ws.toStdString(), ec);
+    std::filesystem::current_path(ws.toStdString(), ec);
+
+    createAgent();
+
+    idle_compact_timer_ = new QTimer(this);
+    idle_compact_timer_->setInterval(5000);
+    connect(idle_compact_timer_, &QTimer::timeout, this, [this]() {
+        if (busy_.load() || !agent_ || compacted_this_idle_) return;
+        int idle_sec_cfg = 120;
+        {
+            std::lock_guard<std::mutex> lock(config_mutex_);
+            idle_sec_cfg = config_.idle_compact_sec;
+        }
+        if (idle_sec_cfg <= 0) return;
+        const auto elapsed_sec = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::steady_clock::now() - last_activity_tp_).count();
+        if (elapsed_sec < idle_sec_cfg) return;
+
+        compacted_this_idle_ = true;
+        enqueueTask([this]() {
+            if (busy_.load() || !agent_) return;
+            busy_.store(true);
+            agent_->compact_if_needed(false, "idle efficiency (>50% context)");
+            busy_.store(false);
+        });
+    });
+    idle_compact_timer_->start();
+}
+
+AgentBridge::~AgentBridge() {
+    if (agent_) {
+        agent_->request_cancel();
+    }
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        stopping_ = true;
+    }
+    queue_cv_.notify_all();
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+}
+
+void AgentBridge::createAgent() {
+    ciel::AgentCallbacks cb;
+    cb.on_prose_start = [this]() {
+        QMetaObject::invokeMethod(this, [this]() { emit proseStarted(); }, Qt::QueuedConnection);
+    };
+    cb.on_prose_delta = [this](const std::string& delta) {
+        QString qd = QString::fromStdString(delta);
+        QMetaObject::invokeMethod(this, [this, qd = std::move(qd)]() { emit proseDelta(qd); }, Qt::QueuedConnection);
+    };
+    cb.on_prose_end = [this]() {
+        QMetaObject::invokeMethod(this, [this]() { emit proseEnded(); }, Qt::QueuedConnection);
+    };
+    cb.on_reasoning_delta = [this](const std::string& delta) {
+        QString qd = QString::fromStdString(delta);
+        QMetaObject::invokeMethod(this, [this, qd = std::move(qd)]() { emit reasoningDelta(qd); }, Qt::QueuedConnection);
+    };
+    cb.on_reasoning_clear = [this]() {
+        QMetaObject::invokeMethod(this, [this]() { emit reasoningCleared(); }, Qt::QueuedConnection);
+    };
+    cb.on_tool_start = [this](size_t call_idx, const std::string& desc, const std::string& cmd) {
+        QString qd = QString::fromStdString(desc);
+        QString qc = QString::fromStdString(cmd);
+        QMetaObject::invokeMethod(this, [this, idx = static_cast<qulonglong>(call_idx), qd = std::move(qd), qc = std::move(qc)]() {
+            emit toolStarted(idx, qd, qc);
+        }, Qt::QueuedConnection);
+    };
+    cb.on_tool_update = [this](size_t call_idx, const std::string& desc, const std::string& cmd) {
+        QString qd = QString::fromStdString(desc);
+        QString qc = QString::fromStdString(cmd);
+        QMetaObject::invokeMethod(this, [this, idx = static_cast<qulonglong>(call_idx), qd = std::move(qd), qc = std::move(qc)]() {
+            emit toolUpdated(idx, qd, qc);
+        }, Qt::QueuedConnection);
+    };
+    cb.on_tool_output = [this](size_t call_idx, const std::string& chunk) {
+        QString qc = QString::fromStdString(chunk);
+        QMetaObject::invokeMethod(this, [this, idx = static_cast<qulonglong>(call_idx), qc = std::move(qc)]() {
+            emit toolOutput(idx, qc);
+        }, Qt::QueuedConnection);
+    };
+    cb.on_tool_diffs = [this](size_t call_idx, const std::vector<ciel::FileDiff>& diffs) {
+        QVector<ToolDiffItem> qdiffs;
+        qdiffs.reserve(static_cast<qsizetype>(diffs.size()));
+        for (const auto& d : diffs) {
+            qdiffs.push_back({
+                QString::fromStdString(d.path),
+                QString::fromStdString(d.diff),
+                d.is_new,
+                d.is_deleted,
+                d.is_binary,
+                d.added_lines,
+                d.removed_lines
+            });
+        }
+        QMetaObject::invokeMethod(this, [this, idx = static_cast<qulonglong>(call_idx), qdiffs = std::move(qdiffs)]() {
+            emit toolDiffs(idx, qdiffs);
+        }, Qt::QueuedConnection);
+    };
+    cb.on_tool_end = [this](size_t call_idx, bool ok) {
+        QMetaObject::invokeMethod(this, [this, idx = static_cast<qulonglong>(call_idx), ok]() {
+            emit toolEnded(idx, ok);
+        }, Qt::QueuedConnection);
+    };
+    cb.on_prompt_progress = [this](int processed, int total, int cache) {
+        QMetaObject::invokeMethod(this, [this, processed, total, cache]() {
+            emit promptProgress(processed, total, cache);
+        }, Qt::QueuedConnection);
+    };
+    cb.on_compact_start = [this](const std::string& reason) {
+        QString qr = QString::fromStdString(reason);
+        QMetaObject::invokeMethod(this, [this, qr = std::move(qr)]() {
+            emit compactStarted(qr);
+        }, Qt::QueuedConnection);
+    };
+    cb.on_compact_end = [this]() {
+        QMetaObject::invokeMethod(this, [this]() {
+            emit compactEnded();
+        }, Qt::QueuedConnection);
+    };
+    cb.on_status = [this](const std::string& status) {
+        QString qs = QString::fromStdString(status);
+        QMetaObject::invokeMethod(this, [this, qs = std::move(qs)]() { emit statusMessage(qs); }, Qt::QueuedConnection);
+    };
+    cb.on_notice = [this](const std::string& notice) {
+        QString qn = QString::fromStdString(notice);
+        QMetaObject::invokeMethod(this, [this, qn = std::move(qn)]() { emit noticeMessage(qn); }, Qt::QueuedConnection);
+    };
+    cb.on_error = [this](const std::string& err) {
+        QString qe = QString::fromStdString(err);
+        QMetaObject::invokeMethod(this, [this, qe = std::move(qe)]() { emit errorMessage(qe); }, Qt::QueuedConnection);
+    };
+    cb.on_stats_updated = [this]() {
+        if (!agent_) return;
+        const auto st = agent_->context_stats();
+        QMetaObject::invokeMethod(this, [this, st]() {
+            emit statsUpdated(st.used_tokens, st.max_tokens, st.cache_tokens, st.predicted_tps);
+        }, Qt::QueuedConnection);
+    };
+
+    ciel::Config cfg_copy;
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        cfg_copy = config_;
+    }
+
+    agent_ = std::make_unique<ciel::Agent>(cfg_copy, std::move(cb));
+    agent_->set_bg_callbacks(
+        [this](const ciel::BgJobSnapshot& /*job*/) {
+            auto jobs = snapshotJobs();
+            QMetaObject::invokeMethod(this, [this, jobs = std::move(jobs)]() {
+                emit jobsUpdated(jobs);
+            }, Qt::QueuedConnection);
+        },
+        [this]() {
+            auto jobs = snapshotJobs();
+            QMetaObject::invokeMethod(this, [this, jobs = std::move(jobs)]() {
+                emit jobsUpdated(jobs);
+            }, Qt::QueuedConnection);
+        }
+    );
+}
+
+void AgentBridge::start() {
+    if (!worker_.joinable()) {
+        worker_ = std::thread(&AgentBridge::workerLoop, this);
+    }
+
+    enqueueTask([this]() {
+        agent_->initialize();
+        const QString model = QString::fromStdString(agent_->active_model());
+        const QString effort = QString::fromStdString(agent_->reasoning_effort());
+        const auto st = agent_->context_stats();
+        auto threads = loadThreadSummaries();
+        auto jobs = snapshotJobs();
+
+        QMetaObject::invokeMethod(this, [this, model, effort, st, threads = std::move(threads), jobs = std::move(jobs)]() {
+            emit initialized(model, effort, st.used_tokens, st.max_tokens, st.predicted_tps);
+            emit threadsRefreshed(threads);
+            emit jobsUpdated(jobs);
+        }, Qt::QueuedConnection);
+
+        refreshModels();
+    });
+}
+
+void AgentBridge::enqueueTask(std::function<void()> fn) {
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (stopping_) return;
+        tasks_.push_back(std::move(fn));
+    }
+    queue_cv_.notify_one();
+}
+
+void AgentBridge::workerLoop() {
+    while (true) {
+        std::function<void()> task;
+        {
+            std::unique_lock<std::mutex> lock(queue_mutex_);
+            queue_cv_.wait(lock, [this]() { return stopping_ || !tasks_.empty(); });
+            if (stopping_ && tasks_.empty()) return;
+            task = std::move(tasks_.front());
+            tasks_.pop_front();
+        }
+        if (task) {
+            task();
+        }
+    }
+}
+
+ciel::Config AgentBridge::config() const {
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    return config_;
+}
+
+bool AgentBridge::isBusy() const {
+    return busy_.load();
+}
+
+QString AgentBridge::activeModel() const {
+    return agent_ ? QString::fromStdString(agent_->active_model()) : QString();
+}
+
+QString AgentBridge::reasoningEffort() const {
+    return agent_ ? QString::fromStdString(agent_->reasoning_effort()) : QString();
+}
+
+QString AgentBridge::currentThreadId() const {
+    return agent_ ? QString::fromStdString(agent_->current_thread_id()) : QString();
+}
+
+QString AgentBridge::defaultWorkspaceDir() const {
+    const QByteArray xdg = qgetenv("XDG_DATA_HOME");
+    const QString base = !xdg.isEmpty()
+        ? QString::fromLocal8Bit(xdg)
+        : (QDir::homePath() + QStringLiteral("/.local/share"));
+    return base + QStringLiteral("/ciel/studio/workspace");
+}
+
+QString AgentBridge::threadWorkspaceDir(const std::string& thread_id) const {
+    return defaultWorkspaceDir() + QLatin1Char('/') + QString::fromStdString(thread_id);
+}
+
+void AgentBridge::setWorkingDirectory(const QString& dir) {
+    const QString trimmed = dir.trimmed();
+    const QString target = trimmed.isEmpty() ? defaultWorkspaceDir() : trimmed;
+    const bool is_custom = !trimmed.isEmpty();
+    enqueueTask([this, target, is_custom]() {
+        bool ok = false;
+        if (agent_) {
+            ok = agent_->set_working_directory(target.toStdString());
+        } else {
+            std::error_code ec;
+            std::filesystem::create_directories(target.toStdString(), ec);
+            std::filesystem::current_path(target.toStdString(), ec);
+            ok = !ec;
+        }
+        if (!ok) {
+            const QString qerr = QStringLiteral("Failed to change directory to %1").arg(target);
+            QMetaObject::invokeMethod(this, [this, qerr]() { emit errorMessage(qerr); }, Qt::QueuedConnection);
+        } else {
+            has_custom_working_dir_ = is_custom;
+            if (agent_) {
+                agent_->set_workspace_dir(is_custom ? target.toStdString() : std::string());
+                agent_->inject_system_notice(
+                    QStringLiteral("Working directory %1: %2. All commands and file operations now execute in this directory.")
+                        .arg(is_custom ? QStringLiteral("set to") : QStringLiteral("reset to"), target)
+                        .toStdString());
+            }
+            const QString qmsg = QStringLiteral("Working directory: %1").arg(target);
+            QMetaObject::invokeMethod(this, [this, qmsg]() { emit noticeMessage(qmsg); }, Qt::QueuedConnection);
+        }
+    });
+}
+
+QString AgentBridge::attachmentsDir() const {
+    const QByteArray xdg = qgetenv("XDG_DATA_HOME");
+    const QString base = !xdg.isEmpty()
+        ? QString::fromLocal8Bit(xdg)
+        : (QDir::homePath() + QStringLiteral("/.local/share"));
+    return base + QStringLiteral("/ciel/studio/attachments");
+}
+
+void AgentBridge::saveTurnImages(const std::string& thread_id, size_t user_turn_idx, const QStringList& image_data_uris) const {
+    if (thread_id.empty() || image_data_uris.isEmpty()) return;
+    const QString dir_path = attachmentsDir();
+    std::error_code ec;
+    std::filesystem::create_directories(dir_path.toStdString(), ec);
+
+    QStringList saved_paths;
+    for (const QString& uri : image_data_uris) {
+        const qsizetype comma = uri.indexOf(QLatin1String("base64,"));
+        if (comma < 0) continue;
+        const QByteArray raw = QByteArray::fromBase64(uri.mid(comma + 7).toLatin1());
+        if (raw.isEmpty()) continue;
+
+        const QByteArray hash = QCryptographicHash::hash(raw, QCryptographicHash::Sha256).toHex().left(16);
+        const QString img_path = QStringLiteral("%1/%2.img").arg(dir_path, QString::fromLatin1(hash));
+        if (!QFile::exists(img_path)) {
+            QFile out(img_path);
+            if (out.open(QIODevice::WriteOnly)) {
+                out.write(raw);
+            }
+        }
+        saved_paths.push_back(img_path);
+    }
+    if (saved_paths.isEmpty()) return;
+
+    const QString manifest_path = QStringLiteral("%1/%2.json").arg(dir_path, QString::fromStdString(thread_id));
+    QJsonObject root;
+    QFile mf_in(manifest_path);
+    if (mf_in.open(QIODevice::ReadOnly)) {
+        root = QJsonDocument::fromJson(mf_in.readAll()).object();
+        mf_in.close();
+    }
+    QJsonArray arr;
+    for (const QString& p : saved_paths) arr.append(p);
+    root.insert(QString::number(static_cast<qulonglong>(user_turn_idx)), arr);
+
+    QFile mf_out(manifest_path);
+    if (mf_out.open(QIODevice::WriteOnly)) {
+        mf_out.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
+    }
+}
+
+void AgentBridge::copyAttachmentsToThreadWorkspace(const std::string& thread_id, const QStringList& attached_files) {
+    if (thread_id.empty() || attached_files.isEmpty()) return;
+
+    const QString ws_dir = threadWorkspaceDir(thread_id);
+    std::error_code ec;
+    std::filesystem::create_directories(ws_dir.toStdString(), ec);
+    if (ec) {
+        const QString qerr = QStringLiteral("Failed to create thread workspace %1: %2")
+            .arg(ws_dir, QString::fromStdString(ec.message()));
+        QMetaObject::invokeMethod(this, [this, qerr]() { emit errorMessage(qerr); }, Qt::QueuedConnection);
+        return;
+    }
+
+    if (!has_custom_working_dir_) {
+        if (agent_) {
+            agent_->set_working_directory(ws_dir.toStdString());
+        } else {
+            std::filesystem::current_path(ws_dir.toStdString(), ec);
+        }
+    }
+
+    QStringList copied_notices;
+    for (const QString& src_q : attached_files) {
+        const std::filesystem::path src_path(src_q.toStdString());
+        const QString attachment_name = QString::fromStdString(src_path.filename().string());
+        if (attachment_name.isEmpty()) continue;
+
+        const std::filesystem::path dst_path = std::filesystem::path(ws_dir.toStdString()) / src_path.filename();
+        std::error_code copy_ec;
+        std::filesystem::copy_file(src_path, dst_path, std::filesystem::copy_options::overwrite_existing, copy_ec);
+        if (copy_ec) {
+            const QString qerr = QStringLiteral("Failed to copy attachment '%1': %2")
+                .arg(attachment_name, QString::fromStdString(copy_ec.message()));
+            QMetaObject::invokeMethod(this, [this, qerr]() { emit errorMessage(qerr); }, Qt::QueuedConnection);
+            continue;
+        }
+        copied_notices.push_back(QStringLiteral(
+            "Attachment '%1' has been copied to workspace/%2/%1 (%3). You can operate on it directly.")
+            .arg(attachment_name, QString::fromStdString(thread_id), QString::fromStdString(dst_path.string())));
+    }
+
+    if (!copied_notices.isEmpty() && agent_) {
+        agent_->inject_system_notice(copied_notices.join(QLatin1Char('\n')).toStdString());
+    }
+}
+
+void AgentBridge::sendUserTurn(const QString& text, const QStringList& image_data_uris, const QStringList& attached_files) {
+    runUserTurnImpl(std::nullopt, text, image_data_uris, attached_files);
+}
+
+void AgentBridge::touchActivity() {
+    last_activity_tp_ = std::chrono::steady_clock::now();
+    compacted_this_idle_ = false;
+}
+
+void AgentBridge::steerUserTurn(const QString& text, const QStringList& image_data_uris, const QStringList& attached_files) {
+    touchActivity();
+    if (!agent_) return;
+    if (!busy_.load()) {
+        sendUserTurn(text, image_data_uris, attached_files);
+        return;
+    }
+    const std::string tid = agent_->current_thread_id();
+    if (!attached_files.isEmpty()) {
+        copyAttachmentsToThreadWorkspace(tid, attached_files);
+    }
+    std::vector<std::string> images;
+    images.reserve(static_cast<size_t>(image_data_uris.size()));
+    for (const QString& uri : image_data_uris) {
+        images.push_back(uri.toStdString());
+    }
+    agent_->enqueue_steering(text.toStdString(), images);
+}
+
+void AgentBridge::rewindAndSendUserTurn(size_t user_turn_idx, const QString& text, const QStringList& image_data_uris) {
+    runUserTurnImpl(user_turn_idx, text, image_data_uris, {});
+}
+
+void AgentBridge::runUserTurnImpl(std::optional<size_t> rewind_user_turn_idx,
+                                  const QString& text,
+                                  const QStringList& image_data_uris,
+                                  const QStringList& attached_files) {
+    touchActivity();
+    const std::string prompt = text.toStdString();
+    std::vector<std::string> images;
+    images.reserve(static_cast<size_t>(image_data_uris.size()));
+    for (const QString& uri : image_data_uris) {
+        images.push_back(uri.toStdString());
+    }
+    enqueueTask([this, rewind_user_turn_idx, prompt, images = std::move(images), image_data_uris, attached_files]() {
+        busy_.store(true);
+        QMetaObject::invokeMethod(this, [this]() { emit turnStarted(); }, Qt::QueuedConnection);
+
+        size_t user_idx = 0;
+        if (rewind_user_turn_idx.has_value()) {
+            agent_->rewind_to_user_turn(*rewind_user_turn_idx);
+            user_idx = *rewind_user_turn_idx;
+        } else {
+            for (const auto& m : agent_->thread_messages()) {
+                if (m.value("role", "") == "user") ++user_idx;
+            }
+        }
+        const std::string tid = agent_->current_thread_id();
+        if (!image_data_uris.isEmpty()) {
+            saveTurnImages(tid, user_idx, image_data_uris);
+        }
+        if (!attached_files.isEmpty()) {
+            copyAttachmentsToThreadWorkspace(tid, attached_files);
+        }
+
+        agent_->run_user_turn(prompt, images);
+        while (!agent_->is_cancelled() && agent_->has_pending_steering()) {
+            std::vector<std::string> leftover_images;
+            std::string leftover = agent_->drain_steering_combined(leftover_images);
+            if (!leftover.empty() || !leftover_images.empty()) {
+                agent_->run_user_turn(leftover, leftover_images);
+            }
+        }
+        const bool cancelled = agent_->is_cancelled();
+        auto threads = loadThreadSummaries();
+        const double tps = agent_->context_stats().predicted_tps;
+
+        busy_.store(false);
+        QMetaObject::invokeMethod(this, [this, threads = std::move(threads), tps, cancelled]() {
+            touchActivity();
+            emit threadsRefreshed(threads);
+            emit turnFinished(tps);
+            if (!cancelled) {
+                emit turnNotificationRequested();
+            }
+        }, Qt::QueuedConnection);
+    });
+}
+
+void AgentBridge::cancelTurn() {
+    if (agent_) {
+        agent_->request_cancel();
+    }
+}
+
+void AgentBridge::resetConversation() {
+    touchActivity();
+    if (busy_.load() && agent_) {
+        agent_->request_cancel();
+    }
+    enqueueTask([this]() {
+        agent_->reset_conversation();
+        has_custom_working_dir_ = false;
+        agent_->set_working_directory(defaultWorkspaceDir().toStdString());
+        const auto st = agent_->context_stats();
+        QMetaObject::invokeMethod(this, [this, st]() {
+            emit workingDirectoryUpdated(QString());
+            emit statsUpdated(st.used_tokens, st.max_tokens, st.cache_tokens, st.predicted_tps);
+        }, Qt::QueuedConnection);
+    });
+}
+
+void AgentBridge::resumeThread(const QString& thread_id) {
+    touchActivity();
+    const std::string tid = thread_id.toStdString();
+    enqueueTask([this, tid]() {
+        std::string err;
+        if (!agent_->resume_thread(tid, &err)) {
+            QString qerr = QString::fromStdString(err);
+            QMetaObject::invokeMethod(this, [this, qerr]() { emit errorMessage(qerr); }, Qt::QueuedConnection);
+            return;
+        }
+
+        const auto raw_msgs = agent_->thread_messages();
+        QVector<ChatMessageItem> items;
+        items.reserve(static_cast<qsizetype>(raw_msgs.size()));
+        QString first_user;
+
+        // Load studio image manifest if present
+        QJsonObject image_manifest;
+        {
+            const QString mf_path = QStringLiteral("%1/%2.json")
+                .arg(attachmentsDir(), QString::fromStdString(agent_->current_thread_id()));
+            QFile mf(mf_path);
+            if (mf.open(QIODevice::ReadOnly)) {
+                image_manifest = QJsonDocument::fromJson(mf.readAll()).object();
+            }
+        }
+        size_t user_msg_idx = 0;
+
+        auto formatHhMmSs = [](const std::string& iso_utc) -> QString {
+            if (iso_utc.empty()) return QString();
+            QDateTime dt = QDateTime::fromString(QString::fromStdString(iso_utc), Qt::ISODate);
+            if (!dt.isValid()) return QString();
+            dt.setTimeZone(QTimeZone::utc());
+            return dt.toLocalTime().toString(QStringLiteral("HH:mm:ss"));
+        };
+
+        // Pre-index tool outputs and diffs by tool_call_id
+        QMap<QString, QString> tool_outputs;
+        QMap<QString, QVector<ToolDiffItem>> tool_diffs_map;
+        for (const auto& m : raw_msgs) {
+            if (m.value("role", "") == "tool") {
+                const QString tcid = QString::fromStdString(m.value("tool_call_id", ""));
+                if (!tcid.isEmpty()) {
+                    tool_outputs.insert(tcid, extractMessageText(m));
+                    if (m.contains("file_diffs") && m["file_diffs"].is_array()) {
+                        QVector<ToolDiffItem> qdiffs;
+                        for (const auto& fd : m["file_diffs"]) {
+                            if (!fd.is_object()) continue;
+                            qdiffs.push_back({
+                                QString::fromStdString(fd.value("path", "")),
+                                QString::fromStdString(fd.value("diff", "")),
+                                fd.value("is_new", false),
+                                fd.value("is_deleted", false),
+                                fd.value("is_binary", false),
+                                fd.value("added_lines", 0),
+                                fd.value("removed_lines", 0)
+                            });
+                        }
+                        if (!qdiffs.isEmpty()) {
+                            tool_diffs_map.insert(tcid, std::move(qdiffs));
+                        }
+                    }
+                }
+            }
+        }
+
+        QVector<ReActEventItem> pending_react;
+        bool had_thought = false;
+        int tool_count = 0;
+
+        auto buildSummary = [&]() -> QString {
+            QStringList parts;
+            if (had_thought) parts << QStringLiteral("Thought");
+            if (tool_count > 0) {
+                parts << QStringLiteral("%1 tool %2").arg(tool_count).arg(tool_count == 1 ? QStringLiteral("call") : QStringLiteral("calls"));
+            }
+            return parts.join(QStringLiteral(" · "));
+        };
+
+        for (const auto& m : raw_msgs) {
+            const std::string role = m.value("role", "");
+            if (role == "user") {
+                QString content = extractMessageText(m).trimmed();
+                if (content.startsWith(QStringLiteral("[System Event"))) {
+                    continue;
+                }
+                QStringList imgs;
+                const QJsonValue manifest_val = image_manifest.value(QString::number(static_cast<qulonglong>(user_msg_idx)));
+                if (manifest_val.isArray()) {
+                    for (const auto& v : manifest_val.toArray()) {
+                        const QString p = v.toString();
+                        if (!p.isEmpty() && QFile::exists(p)) {
+                            imgs.push_back(p);
+                        }
+                    }
+                }
+                ++user_msg_idx;
+
+                if (imgs.isEmpty()) {
+                    imgs = extractMessageImages(m);
+                }
+
+                // Strip legacy "[image]" placeholder lines from saved text
+                int legacy_img_count = 0;
+                QStringList filtered_lines;
+                for (const QString& line : content.split(QLatin1Char('\n'))) {
+                    if (line.trimmed() == QStringLiteral("[image]")) {
+                        ++legacy_img_count;
+                    } else {
+                        filtered_lines.push_back(line);
+                    }
+                }
+                content = filtered_lines.join(QLatin1Char('\n')).trimmed();
+                if (imgs.isEmpty() && legacy_img_count > 0) {
+                    for (int k = 0; k < legacy_img_count; ++k) {
+                        imgs.push_back(QStringLiteral("placeholder:image"));
+                    }
+                }
+
+                if (content.isEmpty() && imgs.isEmpty()) continue;
+                if (first_user.isEmpty() && !content.isEmpty()) first_user = content;
+                pending_react.clear();
+                had_thought = false;
+                tool_count = 0;
+
+                ChatMessageItem item;
+                item.role = QStringLiteral("user");
+                item.text = content;
+                item.images = std::move(imgs);
+                items.push_back(std::move(item));
+            } else if (role == "assistant") {
+                const QString ts = formatHhMmSs(m.value("timestamp", ""));
+                std::string reasoning = m.value("reasoning_content", "");
+                if (reasoning.empty()) reasoning = m.value("reasoning", "");
+                if (reasoning.empty()) reasoning = m.value("thinking", "");
+                const QString q_reasoning = QString::fromStdString(reasoning).trimmed();
+                if (!q_reasoning.isEmpty()) {
+                    had_thought = true;
+                    pending_react.push_back({false, ts, QStringLiteral("Thought"), {}, q_reasoning, true, {}});
+                }
+
+                if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
+                    for (const auto& tc : m["tool_calls"]) {
+                        ++tool_count;
+                        const QString tcid = QString::fromStdString(tc.value("id", ""));
+                        QString fn_name;
+                        QString raw_args;
+                        if (tc.contains("function") && tc["function"].is_object()) {
+                            fn_name = QString::fromStdString(tc["function"].value("name", ""));
+                            raw_args = QString::fromStdString(tc["function"].value("arguments", ""));
+                        }
+                        QString title = fn_name.isEmpty() ? QStringLiteral("Tool call") : fn_name;
+                        QString cmd = raw_args;
+                        try {
+                            const auto parsed = nlohmann::json::parse(raw_args.toStdString());
+                            if (parsed.is_object()) {
+                                const std::string brief = parsed.value("brief", "");
+                                const std::string code = parsed.value("code", "");
+                                if (!brief.empty()) title = QString::fromStdString(brief);
+                                if (!code.empty()) {
+                                    cmd = QString::fromStdString(code);
+                                } else {
+                                    cmd = QString::fromStdString(parsed.dump(2));
+                                }
+                            }
+                        } catch (...) {
+                        }
+                        const QString out = tool_outputs.value(tcid);
+                        const bool ok = !out.startsWith(QStringLiteral("Error"));
+                        pending_react.push_back({true, ts, title, cmd, out, ok, tool_diffs_map.value(tcid)});
+                    }
+                }
+
+                const QString content = extractMessageText(m).trimmed();
+                if (!content.isEmpty()) {
+                    ChatMessageItem item;
+                    item.role = QStringLiteral("assistant");
+                    item.text = content;
+                    item.summaryEvent = buildSummary();
+                    item.reactEvents = std::move(pending_react);
+                    item.tps = m.value("tps", 0.0);
+                    pending_react.clear();
+                    had_thought = false;
+                    tool_count = 0;
+                    items.push_back(std::move(item));
+                }
+            }
+        }
+
+        // Flush trailing ReAct-only assistant turn if no final prose was emitted
+        if (!pending_react.isEmpty()) {
+            ChatMessageItem item;
+            item.role = QStringLiteral("assistant");
+            item.summaryEvent = buildSummary();
+            item.reactEvents = std::move(pending_react);
+            items.push_back(std::move(item));
+        }
+
+        const std::string resumed_tid = agent_->current_thread_id();
+        const QString pinned_ws = QString::fromStdString(agent_->workspace_dir());
+        QString active_pinned_ws;
+        {
+            std::error_code ec;
+            if (!pinned_ws.isEmpty() && std::filesystem::exists(pinned_ws.toStdString(), ec)) {
+                has_custom_working_dir_ = true;
+                agent_->set_working_directory(pinned_ws.toStdString());
+                active_pinned_ws = pinned_ws;
+            } else {
+                has_custom_working_dir_ = false;
+                const QString thread_ws = threadWorkspaceDir(resumed_tid);
+                const QString target_ws = std::filesystem::exists(thread_ws.toStdString(), ec)
+                    ? thread_ws
+                    : defaultWorkspaceDir();
+                agent_->set_working_directory(target_ws.toStdString());
+            }
+        }
+        const QString qtid = QString::fromStdString(resumed_tid);
+        const QString title = first_user.isEmpty() ? qtid : first_user.left(64);
+        const auto st = agent_->context_stats();
+        QMetaObject::invokeMethod(this, [this, qtid, title, items = std::move(items), st, active_pinned_ws]() {
+            emit workingDirectoryUpdated(active_pinned_ws);
+            emit threadLoaded(qtid, title, items);
+            emit statsUpdated(st.used_tokens, st.max_tokens, st.cache_tokens, st.predicted_tps);
+        }, Qt::QueuedConnection);
+    });
+}
+
+void AgentBridge::deleteThread(const QString& thread_id) {
+    const std::string tid = thread_id.toStdString();
+    enqueueTask([this, tid]() {
+        std::string mem_dir;
+        {
+            std::lock_guard<std::mutex> lock(config_mutex_);
+            mem_dir = config_.memory_dir.empty() ? ciel::default_memory_dir() : config_.memory_dir;
+        }
+        ciel::MemoryStore store(mem_dir);
+        std::string resolved_tid = tid;
+        for (const auto& th : store.list_threads()) {
+            if (th.id == tid || th.filename == tid) {
+                resolved_tid = th.id;
+                std::error_code ec;
+                std::filesystem::remove(th.path, ec);
+                break;
+            }
+        }
+        {
+            std::error_code ws_ec;
+            const std::filesystem::path ws_dir(threadWorkspaceDir(resolved_tid).toStdString());
+            std::filesystem::remove_all(ws_dir, ws_ec);
+            if (!has_custom_working_dir_) {
+                agent_->set_working_directory(defaultWorkspaceDir().toStdString());
+            }
+        }
+        const bool was_active = (agent_->current_thread_id() == tid || agent_->current_thread_id() == resolved_tid);
+        if (was_active) {
+            agent_->reset_conversation();
+        }
+        auto threads = loadThreadSummaries();
+        QMetaObject::invokeMethod(this, [this, threads = std::move(threads), was_active]() {
+            emit threadsRefreshed(threads);
+            if (was_active) {
+                emit threadDeletedActive();
+            }
+        }, Qt::QueuedConnection);
+    });
+}
+
+void AgentBridge::refreshThreads() {
+    enqueueTask([this]() {
+        auto threads = loadThreadSummaries();
+        QMetaObject::invokeMethod(this, [this, threads = std::move(threads)]() {
+            emit threadsRefreshed(threads);
+        }, Qt::QueuedConnection);
+    });
+}
+
+void AgentBridge::refreshModels() {
+    enqueueTask([this]() {
+        std::string err;
+        const auto infos = agent_->available_model_infos(&err);
+        QVector<ModelItem> models;
+        models.reserve(static_cast<qsizetype>(infos.size()));
+        for (const auto& m : infos) {
+            if (m.is_embedding) continue;
+            models.push_back({
+                QString::fromStdString(m.id),
+                m.context_length,
+                m.is_loaded,
+                m.is_embedding
+            });
+        }
+        QString qerr = QString::fromStdString(err);
+        QMetaObject::invokeMethod(this, [this, models = std::move(models), qerr]() {
+            emit modelsRefreshed(models, qerr);
+        }, Qt::QueuedConnection);
+    });
+}
+
+void AgentBridge::setModel(const QString& model) {
+    const std::string m = model.toStdString();
+    enqueueTask([this, m]() {
+        agent_->set_model(m);
+        {
+            std::lock_guard<std::mutex> lock(config_mutex_);
+            config_.model = m;
+            ciel::save_settings(config_);
+        }
+        const QString active = QString::fromStdString(agent_->active_model());
+        QMetaObject::invokeMethod(this, [this, active]() {
+            emit modelChanged(active);
+        }, Qt::QueuedConnection);
+    });
+}
+
+void AgentBridge::setReasoningEffort(const QString& effort) {
+    const std::string raw = effort.toLower().toStdString();
+    const std::string mapped = (raw == "off") ? "none" : raw;
+    enqueueTask([this, mapped]() {
+        if (agent_->set_reasoning_effort(mapped)) {
+            {
+                std::lock_guard<std::mutex> lock(config_mutex_);
+                config_.reasoning_effort = mapped;
+                ciel::save_settings(config_);
+            }
+            const QString eff = QString::fromStdString(agent_->reasoning_effort());
+            QMetaObject::invokeMethod(this, [this, eff]() {
+                emit effortChanged(eff);
+            }, Qt::QueuedConnection);
+        }
+    });
+}
+
+void AgentBridge::applyConfig(const ciel::Config& cfg) {
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        config_ = cfg;
+        ciel::save_settings(config_);
+    }
+    enqueueTask([this, cfg]() {
+        agent_->set_provider(cfg.provider);
+        if (!cfg.model.empty()) {
+            agent_->set_model(cfg.model);
+        }
+        if (!cfg.reasoning_effort.empty()) {
+            agent_->set_reasoning_effort(cfg.reasoning_effort);
+        }
+        const QString active = QString::fromStdString(agent_->active_model());
+        const QString eff = QString::fromStdString(agent_->reasoning_effort());
+        QMetaObject::invokeMethod(this, [this, active, eff]() {
+            emit modelChanged(active);
+            emit effortChanged(eff);
+            emit noticeMessage(QStringLiteral("Settings saved."));
+        }, Qt::QueuedConnection);
+        refreshModels();
+    });
+}
+
+void AgentBridge::killJob(int job_id) {
+    enqueueTask([this, job_id]() {
+        agent_->kill_job(job_id);
+        auto jobs = snapshotJobs();
+        QMetaObject::invokeMethod(this, [this, jobs = std::move(jobs)]() {
+            emit jobsUpdated(jobs);
+        }, Qt::QueuedConnection);
+    });
+}
+
+void AgentBridge::triggerDream() {
+    enqueueTask([this]() {
+        ciel::DreamResult res;
+        const std::string msg = agent_->trigger_dream(true, &res);
+        QString qmsg = QString::fromStdString(msg.empty() ? res.message : msg);
+        QMetaObject::invokeMethod(this, [this, qmsg]() {
+            emit noticeMessage(qmsg);
+        }, Qt::QueuedConnection);
+    });
+}
+
+void AgentBridge::triggerCompact() {
+    if (busy_.load()) return;
+    touchActivity();
+    enqueueTask([this]() {
+        if (!agent_) return;
+        busy_.store(true);
+        agent_->compact_if_needed(true, "manual compact");
+        busy_.store(false);
+    });
+}
+
+QVector<JobSummary> AgentBridge::snapshotJobs() const {
+    QVector<JobSummary> out;
+    if (!agent_) return out;
+    for (const auto& j : agent_->list_jobs()) {
+        out.push_back({
+            j.id,
+            QString::fromStdString(j.task_description),
+            QString::fromStdString(j.command),
+            QString::fromStdString(j.status),
+            j.ok,
+            j.elapsed_seconds
+        });
+    }
+    return out;
+}
+
+QString AgentBridge::formatTimestampMmDdHhMm(const std::string& iso_utc) {
+    if (iso_utc.empty()) {
+        return QDateTime::currentDateTime().toString(QStringLiteral("MM/dd:HH:mm"));
+    }
+    QDateTime dt = QDateTime::fromString(QString::fromStdString(iso_utc), Qt::ISODate);
+    if (!dt.isValid()) {
+        return QDateTime::currentDateTime().toString(QStringLiteral("MM/dd:HH:mm"));
+    }
+    dt.setTimeZone(QTimeZone::utc());
+    return dt.toLocalTime().toString(QStringLiteral("MM/dd:HH:mm"));
+}
+
+QString AgentBridge::extractMessageText(const nlohmann::json& msg) {
+    if (!msg.contains("content")) return {};
+    const auto& c = msg["content"];
+    if (c.is_string()) {
+        return QString::fromStdString(c.get<std::string>());
+    }
+    if (c.is_array()) {
+        QString combined;
+        for (const auto& part : c) {
+            if (part.is_object() && part.value("type", "") == "text") {
+                if (!combined.isEmpty()) combined += QLatin1Char('\n');
+                combined += QString::fromStdString(part.value("text", ""));
+            }
+        }
+        return combined;
+    }
+    return {};
+}
+
+QStringList AgentBridge::extractMessageImages(const nlohmann::json& msg) {
+    QStringList out;
+    if (!msg.contains("content") || !msg["content"].is_array()) return out;
+    for (const auto& part : msg["content"]) {
+        if (!part.is_object() || part.value("type", "") != "image_url") continue;
+        if (!part.contains("image_url") || !part["image_url"].is_object()) continue;
+        const std::string url = part["image_url"].value("url", "");
+        if (!url.empty()) {
+            out.push_back(QString::fromStdString(url));
+        }
+    }
+    return out;
+}
+
+QVector<ThreadSummary> AgentBridge::loadThreadSummaries() const {
+    QVector<ThreadSummary> out;
+    std::string mem_dir;
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        mem_dir = config_.memory_dir.empty() ? ciel::default_memory_dir() : config_.memory_dir;
+    }
+    ciel::MemoryStore store(mem_dir);
+    const auto threads = store.list_threads();
+    out.reserve(static_cast<qsizetype>(threads.size()));
+
+    for (const auto& th : threads) {
+        nlohmann::json doc;
+        QString first_msg = QString::fromStdString(th.id);
+        if (store.load_thread(th.id, doc) && doc.contains("messages") && doc["messages"].is_array()) {
+            for (const auto& m : doc["messages"]) {
+                if (m.value("role", "") == "user") {
+                    const QString txt = extractMessageText(m).simplified();
+                    if (txt.startsWith(QStringLiteral("[System Event"))) {
+                        continue;
+                    }
+                    if (!txt.isEmpty()) {
+                        first_msg = txt;
+                        break;
+                    }
+                    if (!extractMessageImages(m).isEmpty()) {
+                        first_msg = QStringLiteral("[image]");
+                        break;
+                    }
+                }
+            }
+        }
+        const QString stamp = formatTimestampMmDdHhMm(th.created_at.empty() ? th.updated_at : th.created_at);
+        ThreadSummary item;
+        item.id = QString::fromStdString(th.id);
+        item.timestampLabel = stamp;
+        item.firstMessage = first_msg;
+        item.displayLabel = QStringLiteral("%1: %2").arg(stamp, first_msg);
+        out.push_back(std::move(item));
+    }
+    return out;
+}
+
+} // namespace ciel::studio

@@ -1208,9 +1208,14 @@ void test_server_error_reflection() {
         }
     });
 
+    const std::string tmp_mem = "/tmp/ciel_test_http_err_" + std::to_string(::getpid());
+    std::filesystem::remove_all(tmp_mem);
+
     ciel::Config cfg;
     cfg.llama_url = "http://127.0.0.1:" + std::to_string(port);
     cfg.model = "missing-model";
+    cfg.memory_dir = tmp_mem;
+    cfg.auto_dream_enabled = false;
     std::vector<std::string> errors;
     ciel::AgentCallbacks cbs;
     cbs.on_error = [&](const std::string& e) { errors.push_back(e); };
@@ -1228,6 +1233,7 @@ void test_server_error_reflection() {
     stop_server.store(true);
     srv_thread.join();
     ::close(srv_fd);
+    std::filesystem::remove_all(tmp_mem);
 }
 
 void test_dreamer_exclusive_tools_and_housekeeping() {
@@ -2131,7 +2137,7 @@ void test_agent_resume_and_continue_session() {
         {
             ciel::Agent cli_agent(cfg, ciel::AgentCallbacks{});
             cli_agent.initialize();
-            cli_agent.run_user_turn("CLI secret token alpha-991");
+            cli_agent.run_user_turn("CLI secret token alpha-991", {"data:image/png;base64,iVBORw0KGgo="});
             cli_tid = cli_agent.current_thread_id();
             assert(!cli_tid.empty());
             assert(!cli_agent.current_thread_path().empty());
@@ -2147,11 +2153,16 @@ void test_agent_resume_and_continue_session() {
             auto history = tui_agent.thread_messages();
             assert(history.size() == 2);
             assert(history[0]["role"] == "user");
+            assert(history[0]["content"].is_array());
+            assert(history[0]["content"].size() == 2);
+            assert(history[0]["content"][1]["type"] == "image_url");
+            assert(history[0]["content"][1]["image_url"]["url"] == "data:image/png;base64,iVBORw0KGgo=");
 
             tui_agent.run_user_turn("Continue from CLI");
             {
                 std::lock_guard<std::mutex> lock(req_mutex);
                 assert(last_seen_user_history.find("CLI secret token alpha-991") != std::string::npos);
+                assert(last_seen_user_history.find("data:image/png;base64,iVBORw0KGgo=") != std::string::npos);
                 assert(last_seen_user_history.find("Continue from CLI") != std::string::npos);
             }
             assert(tui_agent.thread_messages().size() == 4);

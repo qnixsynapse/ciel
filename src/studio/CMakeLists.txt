@@ -1,0 +1,69 @@
+find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Network WebEngineWidgets)
+
+FetchContent_Declare(
+    katex
+    URL https://github.com/KaTeX/KaTeX/releases/download/v0.16.11/katex.tar.gz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+FetchContent_GetProperties(katex)
+if(NOT katex_POPULATED)
+    FetchContent_Populate(katex)
+endif()
+file(COPY "${katex_SOURCE_DIR}/" DESTINATION "${CMAKE_BINARY_DIR}/katex_res")
+
+add_executable(ciel-studio
+    main.cpp
+    main_window.hpp
+    main_window.cpp
+    ui/markdown_renderer.hpp
+    ui/markdown_renderer.cpp
+    ui/theme_manager.hpp
+    ui/theme_manager.cpp
+    bridge/agent_bridge.hpp
+    bridge/agent_bridge.cpp
+    widgets/transformer_orb_widget.hpp
+    widgets/transformer_orb_widget.cpp
+    widgets/sidebar_widget.hpp
+    widgets/sidebar_widget.cpp
+    widgets/composer_bar.hpp
+    widgets/composer_bar.cpp
+    widgets/chat_view.hpp
+    widgets/chat_view.cpp
+    widgets/code_block_widget.hpp
+    widgets/code_block_widget.cpp
+    widgets/settings_page.hpp
+    widgets/settings_page.cpp
+    resources.qrc
+)
+
+set_target_properties(ciel-studio PROPERTIES
+    AUTOMOC ON
+    AUTORCC ON
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+
+target_include_directories(ciel-studio
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+)
+
+target_link_libraries(ciel-studio
+    PRIVATE
+        ciel_core
+        Qt6::Widgets
+        Qt6::Network
+        Qt6::WebEngineWidgets
+        md4c-html
+        md4c
+)
+
+target_compile_definitions(ciel-studio
+    PRIVATE
+        CIEL_KATEX_DIR="${CMAKE_BINARY_DIR}/katex_res"
+)
+
+target_compile_options(ciel-studio PRIVATE
+    -Wall -Wextra -Wpedantic
+)

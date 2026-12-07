@@ -77,7 +77,7 @@ static std::string system_environment_info(const std::string& conversation_start
     return env.str();
 }
 
-json sanitize_thread_message(const json& msg, const std::string& timestamp) {
+json strip_images_from_message(const json& msg) {
     json copy = msg;
     if (copy.contains("content") && copy["content"].is_array()) {
         json sanitized_parts = json::array();
@@ -90,7 +90,6 @@ json sanitize_thread_message(const json& msg, const std::string& timestamp) {
         }
         copy["content"] = std::move(sanitized_parts);
     }
-    copy["timestamp"] = timestamp;
     return copy;
 }
 
@@ -704,7 +703,7 @@ void Agent::apply_compaction_summary(
     // model retains a user turn and the original goal, stripping any old images from it.
     std::optional<json> preserved_user;
     if (!tail.empty() && tail_start > 2 && msgs[1].is_object() && msgs[1].value("role", "") == "user") {
-        preserved_user = sanitize_thread_message(msgs[1], "");
+        preserved_user = strip_images_from_message(msgs[1]);
         preserved_user->erase("timestamp");
     }
 
@@ -766,6 +765,27 @@ std::string Agent::current_thread_path() const {
     return current_thread_path_;
 }
 
+std::string Agent::workspace_dir() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return workspace_dir_;
+}
+
+void Agent::set_workspace_dir(const std::string& dir) {
+    bool should_persist = false;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        workspace_dir_ = dir;
+        should_persist = !thread_messages_.empty();
+    }
+    if (should_persist) {
+        persist_thread();
+    }
+}
+
+bool Agent::set_working_directory(const std::string& dir) {
+    return shell_.set_working_directory(dir);
+}
+
 std::vector<json> Agent::thread_messages() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
     return thread_messages_;
@@ -819,14 +839,65 @@ bool Agent::resume_thread(const std::string& thread_id_or_filename, std::string*
             thread_messages_.push_back(m);
             json live = m;
             live.erase("timestamp");
+            live.erase("tps");
+            live.erase("file_diffs");
             messages_.push_back(std::move(live));
         }
         thread_id_ = tid;
         thread_created_at_ = created_at;
         current_thread_path_ = resolved_path;
+        workspace_dir_ = doc.value("workspace_dir", "");
         used_tokens_ = estimate_tokens(messages_);
     }
 
+    if (callbacks_.on_stats_updated) {
+        callbacks_.on_stats_updated();
+    }
+    return true;
+}
+
+bool Agent::rewind_to_user_turn(size_t user_turn_idx) {
+    clear_steering();
+    clear_system_events();
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        size_t seen_user = 0;
+        size_t cut_idx = thread_messages_.size();
+        for (size_t i = 0; i < thread_messages_.size(); ++i) {
+            if (thread_messages_[i].value("role", "") == "user") {
+                bool is_sys_ev = false;
+                if (thread_messages_[i].contains("content") && thread_messages_[i]["content"].is_string()) {
+                    is_sys_ev = thread_messages_[i]["content"].get<std::string>().rfind("[System Event", 0) == 0;
+                }
+                if (is_sys_ev) continue;
+                if (seen_user == user_turn_idx) {
+                    cut_idx = i;
+                    break;
+                }
+                ++seen_user;
+            }
+        }
+        if (cut_idx == thread_messages_.size()) {
+            return false;
+        }
+        thread_messages_.erase(thread_messages_.begin() + static_cast<std::ptrdiff_t>(cut_idx),
+                               thread_messages_.end());
+        if (messages_.size() > 1) {
+            messages_.erase(messages_.begin() + 1, messages_.end());
+        } else if (messages_.empty() && !base_system_prompt_.empty()) {
+            messages_.push_back({{"role", "system"}, {"content", base_system_prompt_}});
+        }
+        for (const auto& m : thread_messages_) {
+            json live = m;
+            live.erase("timestamp");
+            live.erase("tps");
+            live.erase("file_diffs");
+            messages_.push_back(std::move(live));
+        }
+        used_tokens_ = estimate_tokens(messages_);
+        predicted_tps_ = 0.0;
+    }
+    persist_thread();
     if (callbacks_.on_stats_updated) {
         callbacks_.on_stats_updated();
     }
@@ -846,17 +917,24 @@ void Agent::reset_thread_state_locked() {
     thread_id_ = MemoryStore::generate_thread_id();
     thread_created_at_ = MemoryStore::utc_iso_now();
     current_thread_path_.clear();
+    workspace_dir_.clear();
     thread_messages_.clear();
 }
 
 void Agent::record_thread_message_locked(const json& msg) {
-    thread_messages_.push_back(sanitize_thread_message(msg, MemoryStore::utc_iso_now()));
+    json copy = msg;
+    copy["timestamp"] = MemoryStore::utc_iso_now();
+    if (copy.value("role", "") == "assistant" && predicted_tps_ > 0.0) {
+        copy["tps"] = predicted_tps_;
+    }
+    thread_messages_.push_back(std::move(copy));
 }
 
 void Agent::persist_thread() {
     std::string tid;
     std::string created_at;
     std::string model;
+    std::string ws_dir;
     std::vector<json> msgs;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
@@ -864,9 +942,10 @@ void Agent::persist_thread() {
         tid = thread_id_;
         created_at = thread_created_at_;
         model = active_model_;
+        ws_dir = workspace_dir_;
         msgs = thread_messages_;
     }
-    std::string saved_path = memory_.store().save_thread(tid, created_at, msgs, model);
+    std::string saved_path = memory_.store().save_thread(tid, created_at, msgs, model, ws_dir);
     if (!saved_path.empty()) {
         std::lock_guard<std::mutex> lock(state_mutex_);
         if (thread_id_ == tid) {
@@ -1106,6 +1185,18 @@ void Agent::run_system_event(const std::string& event_text) {
     run_turn_with_message(build_system_event_message(event_text, system_events_supported_.load(), ts));
 }
 
+void Agent::inject_system_notice(const std::string& notice_text) {
+    if (notice_text.empty()) return;
+    json emsg = build_system_event_message(notice_text, system_events_supported_.load());
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        record_thread_message_locked(emsg);
+        messages_.push_back(std::move(emsg));
+        used_tokens_ = std::max(used_tokens_, estimate_tokens(messages_));
+    }
+    persist_thread();
+}
+
 void Agent::run_turn_with_message(json initial_message) {
     struct BusyGuard {
         std::atomic<bool>& flag;
@@ -1116,6 +1207,7 @@ void Agent::run_turn_with_message(json initial_message) {
     clear_cancel();
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
+        predicted_tps_ = 0.0;
         record_thread_message_locked(initial_message);
         messages_.push_back(std::move(initial_message));
         used_tokens_ = std::max(used_tokens_, estimate_tokens(messages_));
@@ -1629,6 +1721,7 @@ void Agent::run_turn_with_message(json initial_message) {
 
             std::string tool_output;
             std::vector<std::string> tool_images;
+            std::vector<FileDiff> tool_diffs;
             bool ok = false;
             if (tc.name == "python_shell" && !command.empty()) {
                 double timeout_sec = 120.0;
@@ -1650,8 +1743,11 @@ void Agent::run_turn_with_message(json initial_message) {
                 ok = res.ok;
                 tool_output = res.output;
                 tool_images = std::move(res.images);
-                if (!res.file_diffs.empty() && callbacks_.on_tool_diffs) {
-                    callbacks_.on_tool_diffs(idx, res.file_diffs);
+                if (!res.file_diffs.empty()) {
+                    tool_diffs = res.file_diffs;
+                    if (callbacks_.on_tool_diffs) {
+                        callbacks_.on_tool_diffs(idx, tool_diffs);
+                    }
                 }
                 if (res.backgrounded) {
                     std::string bg_note = "[backgrounded as job #" + std::to_string(res.bg_job_id) +
@@ -1745,6 +1841,21 @@ void Agent::run_turn_with_message(json initial_message) {
                 std::lock_guard<std::mutex> lock(state_mutex_);
                 json tmsg = build_tool_message(tc.id, tool_output, tool_images);
                 record_thread_message_locked(tmsg);
+                if (!tool_diffs.empty() && !thread_messages_.empty()) {
+                    json diffs_json = json::array();
+                    for (const auto& d : tool_diffs) {
+                        diffs_json.push_back({
+                            {"path", d.path},
+                            {"diff", d.diff},
+                            {"is_new", d.is_new},
+                            {"is_deleted", d.is_deleted},
+                            {"is_binary", d.is_binary},
+                            {"added_lines", d.added_lines},
+                            {"removed_lines", d.removed_lines}
+                        });
+                    }
+                    thread_messages_.back()["file_diffs"] = std::move(diffs_json);
+                }
                 messages_.push_back(std::move(tmsg));
                 used_tokens_ = std::max(
                     used_tokens_ + static_cast<int>(tool_output.size() / 3) +

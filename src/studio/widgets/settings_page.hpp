@@ -1,0 +1,60 @@
+#pragma once
+
+#include "config.hpp"
+#include "ui/theme_manager.hpp"
+
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDoubleSpinBox>
+#include <QLineEdit>
+#include <QPushButton>
+#include <QSpinBox>
+#include <QWidget>
+#include <array>
+
+namespace ciel::studio {
+
+class SettingsPage final : public QWidget {
+    Q_OBJECT
+
+public:
+    explicit SettingsPage(ThemeManager* theme, QWidget* parent = nullptr);
+
+    void loadConfig(const ciel::Config& cfg);
+
+signals:
+    void backRequested();
+    void configSaved(const ciel::Config& cfg);
+
+private slots:
+    void applyTheme();
+    void handleSave();
+
+private:
+    ThemeManager* theme_ = nullptr;
+    ciel::Config current_cfg_;
+
+    QPushButton* back_btn_ = nullptr;
+    QPushButton* save_btn_ = nullptr;
+
+    QComboBox* theme_combo_ = nullptr;
+    QCheckBox* hide_sidebar_check_ = nullptr;
+    QComboBox* accent_combo_ = nullptr;
+    struct AccentDot {
+        AccentPreset preset;
+        QPushButton* btn = nullptr;
+    };
+    std::array<AccentDot, 5> accent_dots_{};
+
+    QComboBox* provider_combo_ = nullptr;
+    QLineEdit* url_edit_ = nullptr;
+    QLineEdit* model_edit_ = nullptr;
+    QComboBox* effort_combo_ = nullptr;
+    QSpinBox* ctx_spin_ = nullptr;
+
+    QLineEdit* memory_dir_edit_ = nullptr;
+    QCheckBox* auto_dream_check_ = nullptr;
+    QDoubleSpinBox* compact_thresh_spin_ = nullptr;
+};
+
+} // namespace ciel::studio

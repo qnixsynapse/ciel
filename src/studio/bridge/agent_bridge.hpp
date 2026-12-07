@@ -1,0 +1,187 @@
+#pragma once
+
+#include "agent.hpp"
+#include "config.hpp"
+
+#include <QObject>
+#include <QString>
+#include <QStringList>
+#include <QTimer>
+#include <QVector>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <thread>
+
+namespace ciel::studio {
+
+struct ThreadSummary {
+    QString id;
+    QString timestampLabel; // MM/DD:HH:MM
+    QString firstMessage;
+    QString displayLabel;   // MM/DD:HH:MM: <first message>
+};
+
+struct ToolDiffItem {
+    QString path;
+    QString diff;
+    bool isNew = false;
+    bool isDeleted = false;
+    bool isBinary = false;
+    int addedLines = 0;
+    int removedLines = 0;
+};
+
+struct ReActEventItem {
+    bool isTool = false;
+    QString timestamp;
+    QString title;
+    QString command;
+    QString output;
+    bool ok = true;
+    QVector<ToolDiffItem> diffs;
+};
+
+struct ChatMessageItem {
+    QString role;         // "user" or "assistant"
+    QString text;
+    QString summaryEvent; // e.g. "Thought · 1 tool call"
+    QStringList images;   // data URIs, local file paths, or "placeholder:image"
+    QVector<ReActEventItem> reactEvents;
+    double tps = 0.0;
+};
+
+struct ModelItem {
+    QString id;
+    int contextLength = 0;
+    bool isLoaded = false;
+    bool isEmbedding = false;
+};
+
+struct JobSummary {
+    int id = 0;
+    QString description;
+    QString command;
+    QString status;
+    bool ok = false;
+    double elapsedSeconds = 0.0;
+};
+
+class AgentBridge final : public QObject {
+    Q_OBJECT
+
+public:
+    explicit AgentBridge(QObject* parent = nullptr);
+    ~AgentBridge() override;
+
+    [[nodiscard]] ciel::Config config() const;
+    [[nodiscard]] bool isBusy() const;
+    [[nodiscard]] QString activeModel() const;
+    [[nodiscard]] QString reasoningEffort() const;
+    [[nodiscard]] QString currentThreadId() const;
+
+    void start();
+    void sendUserTurn(const QString& text, const QStringList& image_data_uris = {}, const QStringList& attached_files = {});
+    void steerUserTurn(const QString& text, const QStringList& image_data_uris = {}, const QStringList& attached_files = {});
+    void rewindAndSendUserTurn(size_t user_turn_idx, const QString& text, const QStringList& image_data_uris = {});
+    void setWorkingDirectory(const QString& dir);
+    [[nodiscard]] QString defaultWorkspaceDir() const;
+    void cancelTurn();
+    void resetConversation();
+    void resumeThread(const QString& thread_id);
+    void deleteThread(const QString& thread_id);
+    void refreshThreads();
+    void refreshModels();
+    void setModel(const QString& model);
+    void setReasoningEffort(const QString& effort);
+    void applyConfig(const ciel::Config& cfg);
+    void killJob(int job_id);
+    void triggerDream();
+    void triggerCompact();
+
+signals:
+    void initialized(const QString& active_model, const QString& effort, int used_tokens, int max_tokens, double tps);
+    void turnStarted();
+    void turnFinished(double tps);
+    void turnNotificationRequested();
+
+    void proseStarted();
+    void proseDelta(const QString& delta);
+    void proseEnded();
+
+    void reasoningDelta(const QString& delta);
+    void reasoningCleared();
+
+    void toolStarted(qulonglong call_idx, const QString& description, const QString& command);
+    void toolUpdated(qulonglong call_idx, const QString& description, const QString& command);
+    void toolOutput(qulonglong call_idx, const QString& chunk);
+    void toolDiffs(qulonglong call_idx, const QVector<ciel::studio::ToolDiffItem>& diffs);
+    void toolEnded(qulonglong call_idx, bool ok);
+
+    void promptProgress(int processed, int total, int cache);
+    void compactStarted(const QString& reason);
+    void compactEnded();
+    void statusMessage(const QString& status);
+    void noticeMessage(const QString& notice);
+    void errorMessage(const QString& error);
+
+    void statsUpdated(int used_tokens, int max_tokens, int cache_tokens, double predicted_tps);
+    void threadsRefreshed(const QVector<ciel::studio::ThreadSummary>& threads);
+    void threadLoaded(const QString& thread_id, const QString& title, const QVector<ciel::studio::ChatMessageItem>& messages);
+    void threadDeletedActive();
+    void modelsRefreshed(const QVector<ciel::studio::ModelItem>& models, const QString& error);
+    void jobsUpdated(const QVector<ciel::studio::JobSummary>& jobs);
+    void modelChanged(const QString& model);
+    void effortChanged(const QString& effort);
+    void workingDirectoryUpdated(const QString& dir);
+
+private:
+    void enqueueTask(std::function<void()> fn);
+    void runUserTurnImpl(std::optional<size_t> rewind_user_turn_idx,
+                         const QString& text,
+                         const QStringList& image_data_uris,
+                         const QStringList& attached_files = {});
+    void workerLoop();
+    void createAgent();
+    [[nodiscard]] QVector<ThreadSummary> loadThreadSummaries() const;
+    [[nodiscard]] QVector<JobSummary> snapshotJobs() const;
+    [[nodiscard]] QString attachmentsDir() const;
+    [[nodiscard]] QString threadWorkspaceDir(const std::string& thread_id) const;
+    void copyAttachmentsToThreadWorkspace(const std::string& thread_id, const QStringList& attached_files);
+    void saveTurnImages(const std::string& thread_id, size_t user_turn_idx, const QStringList& image_data_uris) const;
+    [[nodiscard]] static QString formatTimestampMmDdHhMm(const std::string& iso_utc);
+    [[nodiscard]] static QString extractMessageText(const nlohmann::json& msg);
+    [[nodiscard]] static QStringList extractMessageImages(const nlohmann::json& msg);
+
+    mutable std::mutex config_mutex_;
+    ciel::Config config_;
+    std::unique_ptr<ciel::Agent> agent_;
+
+    std::mutex queue_mutex_;
+    std::condition_variable queue_cv_;
+    std::deque<std::function<void()>> tasks_;
+    bool stopping_ = false;
+    std::thread worker_;
+    std::atomic<bool> busy_{false};
+    bool has_custom_working_dir_ = false;
+    QTimer* idle_compact_timer_ = nullptr;
+    std::chrono::steady_clock::time_point last_activity_tp_{std::chrono::steady_clock::now()};
+    bool compacted_this_idle_ = false;
+    void touchActivity();
+};
+
+} // namespace ciel::studio
+
+Q_DECLARE_METATYPE(ciel::studio::ThreadSummary)
+Q_DECLARE_METATYPE(ciel::studio::ReActEventItem)
+Q_DECLARE_METATYPE(ciel::studio::ChatMessageItem)
+Q_DECLARE_METATYPE(ciel::studio::ModelItem)
+Q_DECLARE_METATYPE(ciel::studio::JobSummary)
+Q_DECLARE_METATYPE(QVector<ciel::studio::ThreadSummary>)
+Q_DECLARE_METATYPE(QVector<ciel::studio::ChatMessageItem>)
+Q_DECLARE_METATYPE(QVector<ciel::studio::ModelItem>)
+Q_DECLARE_METATYPE(QVector<ciel::studio::JobSummary>)
