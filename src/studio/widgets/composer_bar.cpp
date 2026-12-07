@@ -485,21 +485,17 @@ void ComposerBar::setJobs(const QVector<JobSummary>& jobs) {
 
 void ComposerBar::updateJobsBadge() {
     if (!jobs_btn_) return;
-    if (jobs_.isEmpty()) {
-        jobs_btn_->hide();
-        return;
-    }
     int running = 0;
     for (const auto& j : jobs_) {
         if (j.status == QStringLiteral("running")) {
             ++running;
         }
     }
-    if (running > 0) {
-        jobs_btn_->setText(QStringLiteral("● %1 bg %2").arg(running).arg(running == 1 ? QStringLiteral("job") : QStringLiteral("jobs")));
-    } else {
-        jobs_btn_->setText(QStringLiteral("%1 bg %2").arg(jobs_.size()).arg(jobs_.size() == 1 ? QStringLiteral("job") : QStringLiteral("jobs")));
+    if (running == 0) {
+        jobs_btn_->hide();
+        return;
     }
+    jobs_btn_->setText(QStringLiteral("● %1 bg %2").arg(running).arg(running == 1 ? QStringLiteral("job") : QStringLiteral("jobs")));
     jobs_btn_->show();
     applyTheme();
 }
@@ -583,22 +579,25 @@ void ComposerBar::rebuildJobsPopover() {
             : job.description.trimmed();
         auto* title_lbl = new QLabel(QStringLiteral("#%1 · %2").arg(job.id).arg(title), card);
         title_lbl->setWordWrap(true);
+        title_lbl->setAlignment(Qt::AlignLeft | Qt::AlignTop);
         title_lbl->setStyleSheet(QStringLiteral("border: none; background: transparent; font-size: 12px; font-weight: 600; color: %1;").arg(pal.textPrimary.name()));
-        top->addWidget(title_lbl, 1);
+        top->addWidget(title_lbl, 1, Qt::AlignTop);
 
         auto* status_lbl = new QLabel(
             QStringLiteral("%1 · %2s").arg(job.status).arg(static_cast<int>(job.elapsedSeconds)),
             card
         );
+        status_lbl->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
         status_lbl->setStyleSheet(QStringLiteral(
             "border: none; border-radius: 6px; padding: 2px 6px; font-size: 10.5px; font-weight: 600; "
             "background-color: %1; color: %2;"
         ).arg(ThemeManager::withAlpha(status_col, 0.16).name(QColor::HexArgb), status_col.name()));
-        top->addWidget(status_lbl);
+        top->addWidget(status_lbl, 0, Qt::AlignTop);
 
         if (is_running) {
             auto* kill_btn = new QPushButton(QStringLiteral("Kill"), card);
             kill_btn->setCursor(Qt::PointingHandCursor);
+            kill_btn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
             kill_btn->setStyleSheet(QStringLiteral(
                 "QPushButton { border: none; border-radius: 6px; padding: 2px 8px; font-size: 10.5px; font-weight: 600; "
                 "background-color: %1; color: %2; }"
@@ -607,7 +606,7 @@ void ComposerBar::rebuildJobsPopover() {
             connect(kill_btn, &QPushButton::clicked, this, [this, id = job.id]() {
                 emit killJobRequested(id);
             });
-            top->addWidget(kill_btn);
+            top->addWidget(kill_btn, 0, Qt::AlignTop);
         }
         card_v->addLayout(top);
 
@@ -637,6 +636,11 @@ void ComposerBar::rebuildJobsPopover() {
     }
 
     scroll->setWidget(list_w);
+    const int inner_w = std::max(320, jobs_popover_->minimumWidth() - 24);
+    const int content_h = list_lay->hasHeightForWidth()
+        ? list_lay->totalHeightForWidth(inner_w)
+        : list_w->sizeHint().height();
+    scroll->setFixedHeight(std::clamp(content_h + 2, 48, 320));
     root->addWidget(scroll);
 }
 
