@@ -238,10 +238,33 @@ void AgentBridge::createAgent() {
 
     agent_ = std::make_unique<ciel::Agent>(cfg_copy, std::move(cb));
     agent_->set_bg_callbacks(
-        [this](const ciel::BgJobSnapshot& /*job*/) {
+        [this](const ciel::BgJobSnapshot& job) {
+            if (busy_.load()) {
+                std::string ev = "Background Python job #" + std::to_string(job.id) +
+                    " (" + job.task_description + ") finished with status=" + job.status +
+                    " in " + std::to_string(static_cast<int>(job.elapsed_seconds)) + "s" +
+                    " (" + std::to_string(job.total_lines) + " lines).";
+                if (!job.log_path.empty()) {
+                    ev += "\nFull output log (>1000 lines): " + job.log_path;
+                }
+                if (!job.lines.empty()) {
+                    const size_t start = job.lines.size() > 25 ? (job.lines.size() - 25) : 0;
+                    ev += "\nOutput tail:\n";
+                    for (size_t i = start; i < job.lines.size(); ++i) {
+                        ev += job.lines[i] + "\n";
+                    }
+                }
+                agent_->enqueue_system_event(ev);
+            }
+            const QString notice = QStringLiteral("Background job #%1 (%2) %3 in %4s.")
+                .arg(job.id)
+                .arg(QString::fromStdString(job.task_description.empty() ? "python" : job.task_description))
+                .arg(QString::fromStdString(job.status))
+                .arg(static_cast<int>(job.elapsed_seconds));
             auto jobs = snapshotJobs();
-            QMetaObject::invokeMethod(this, [this, jobs = std::move(jobs)]() {
+            QMetaObject::invokeMethod(this, [this, jobs = std::move(jobs), notice]() {
                 emit jobsUpdated(jobs);
+                emit noticeMessage(notice);
             }, Qt::QueuedConnection);
         },
         [this]() {
@@ -944,6 +967,11 @@ void AgentBridge::killJob(int job_id) {
     });
 }
 
+void AgentBridge::refreshJobs() {
+    auto jobs = snapshotJobs();
+    emit jobsUpdated(jobs);
+}
+
 void AgentBridge::triggerDream() {
     if (busy_.load()) return;
     touchActivity();
@@ -975,13 +1003,26 @@ QVector<JobSummary> AgentBridge::snapshotJobs() const {
     QVector<JobSummary> out;
     if (!agent_) return out;
     for (const auto& j : agent_->list_jobs()) {
+        QString tail;
+        if (!j.lines.empty()) {
+            const size_t start = j.lines.size() > 8 ? (j.lines.size() - 8) : 0;
+            QStringList tail_lines;
+            tail_lines.reserve(static_cast<qsizetype>(j.lines.size() - start));
+            for (size_t i = start; i < j.lines.size(); ++i) {
+                tail_lines.push_back(QString::fromStdString(j.lines[i]));
+            }
+            tail = tail_lines.join(QLatin1Char('\n'));
+        }
         out.push_back({
             j.id,
             QString::fromStdString(j.task_description),
             QString::fromStdString(j.command),
             QString::fromStdString(j.status),
             j.ok,
-            j.elapsed_seconds
+            j.elapsed_seconds,
+            static_cast<qulonglong>(j.total_lines),
+            QString::fromStdString(j.log_path),
+            tail
         });
     }
     return out;

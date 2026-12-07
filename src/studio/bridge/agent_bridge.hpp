@@ -69,6 +69,9 @@ struct JobSummary {
     QString status;
     bool ok = false;
     double elapsedSeconds = 0.0;
+    qulonglong totalLines = 0;
+    QString logPath;
+    QString outputTail;
 };
 
 class AgentBridge final : public QObject {
@@ -100,6 +103,7 @@ public:
     void setReasoningEffort(const QString& effort);
     void applyConfig(const ciel::Config& cfg);
     void killJob(int job_id);
+    void refreshJobs();
     void triggerDream();
     void triggerCompact();
 

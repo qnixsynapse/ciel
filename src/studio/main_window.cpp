@@ -128,6 +128,7 @@ void MainWindow::wireSignals() {
     connect(composer, &ComposerBar::modelSelected, bridge_, &AgentBridge::setModel);
     connect(composer, &ComposerBar::effortSelected, bridge_, &AgentBridge::setReasoningEffort);
     connect(composer, &ComposerBar::killJobRequested, bridge_, &AgentBridge::killJob);
+    connect(composer, &ComposerBar::refreshJobsRequested, bridge_, &AgentBridge::refreshJobs);
     connect(composer, &ComposerBar::dreamRequested, bridge_, &AgentBridge::triggerDream);
     connect(composer, &ComposerBar::compactRequested, bridge_, &AgentBridge::triggerCompact);
 

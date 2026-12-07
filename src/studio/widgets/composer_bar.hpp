@@ -9,6 +9,7 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QStringList>
+#include <QTimer>
 #include <QVector>
 #include <QWidget>
 
@@ -53,6 +54,7 @@ signals:
     void modelSelected(const QString& model);
     void effortSelected(const QString& effort);
     void killJobRequested(int job_id);
+    void refreshJobsRequested();
     void dreamRequested();
     void compactRequested();
 
@@ -60,6 +62,7 @@ private slots:
     void adjustInputHeight();
     void showAttachMenu();
     void toggleModelPopover();
+    void toggleJobsPopover();
     void applyTheme();
 
 private:
@@ -73,6 +76,8 @@ private:
     void attachDirectory();
     void rebuildAttachmentChips();
     void rebuildModelPopover();
+    void rebuildJobsPopover();
+    void updateJobsBadge();
     void positionPopover(QFrame* popup, QWidget* anchor, bool align_right);
     [[nodiscard]] QString formattedEffortLabel(const QString& raw) const;
 
@@ -86,9 +91,12 @@ private:
     QPushButton* send_btn_ = nullptr;
     QWidget* dir_chip_slot_ = nullptr;
     QHBoxLayout* dir_chip_layout_ = nullptr;
+    QPushButton* jobs_btn_ = nullptr;
     QLabel* context_label_ = nullptr;
 
     QFrame* model_popover_ = nullptr;
+    QFrame* jobs_popover_ = nullptr;
+    QTimer* jobs_refresh_timer_ = nullptr;
 
     struct AttachedImage {
         QString name;

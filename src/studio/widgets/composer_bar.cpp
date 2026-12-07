@@ -9,6 +9,7 @@
 #include <QKeyEvent>
 #include <QMenu>
 #include <QMimeData>
+#include <QScrollArea>
 #include <QScrollBar>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -161,6 +162,13 @@ ComposerBar::ComposerBar(ThemeManager* theme, QWidget* parent)
     dir_chip_slot_->hide();
     meta_row->addWidget(dir_chip_slot_);
 
+    jobs_btn_ = new QPushButton(this);
+    jobs_btn_->setCursor(Qt::PointingHandCursor);
+    jobs_btn_->setToolTip(QStringLiteral("Inspect and manage background Python jobs"));
+    jobs_btn_->hide();
+    connect(jobs_btn_, &QPushButton::clicked, this, &ComposerBar::toggleJobsPopover);
+    meta_row->addWidget(jobs_btn_);
+
     meta_row->addStretch(1);
     context_label_ = new QLabel(QStringLiteral("0/32768"), this);
     context_label_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
@@ -170,6 +178,28 @@ ComposerBar::ComposerBar(ThemeManager* theme, QWidget* parent)
     model_popover_ = new QFrame(this, Qt::Popup | Qt::FramelessWindowHint);
     model_popover_->setObjectName(QStringLiteral("studioPopover"));
     model_popover_->setMinimumWidth(270);
+
+    jobs_popover_ = new QFrame(this, Qt::Popup | Qt::FramelessWindowHint);
+    jobs_popover_->setObjectName(QStringLiteral("studioPopover"));
+    jobs_popover_->setMinimumWidth(360);
+    jobs_popover_->setMaximumWidth(460);
+
+    jobs_refresh_timer_ = new QTimer(this);
+    jobs_refresh_timer_->setInterval(2000);
+    connect(jobs_refresh_timer_, &QTimer::timeout, this, [this]() {
+        if (!jobs_popover_->isVisible()) {
+            jobs_refresh_timer_->stop();
+            return;
+        }
+        const bool any_running = std::any_of(jobs_.cbegin(), jobs_.cend(), [](const JobSummary& j) {
+            return j.status == QStringLiteral("running");
+        });
+        if (any_running) {
+            emit refreshJobsRequested();
+        } else {
+            jobs_refresh_timer_->stop();
+        }
+    });
 
     connect(theme_, &ThemeManager::themeChanged, this, &ComposerBar::applyTheme);
     applyTheme();
@@ -210,6 +240,10 @@ void ComposerBar::showAttachMenu() {
     }
     menu.addSeparator();
     QAction* compact_act = menu.addAction(QStringLiteral("Compact Context"));
+    QAction* jobs_act = nullptr;
+    if (!jobs_.isEmpty()) {
+        jobs_act = menu.addAction(QStringLiteral("Background Jobs (%1)").arg(jobs_.size()));
+    }
 
     const QPoint pos = attach_btn_->mapToGlobal(QPoint(0, -menu.sizeHint().height() - 6));
     QAction* chosen = menu.exec(pos);
@@ -226,6 +260,8 @@ void ComposerBar::showAttachMenu() {
         emit workingDirectoryChanged(QString());
     } else if (chosen == compact_act) {
         emit compactRequested();
+    } else if (jobs_act && chosen == jobs_act) {
+        toggleJobsPopover();
     }
 }
 
@@ -439,6 +475,169 @@ void ComposerBar::setReasoningEffort(const QString& effort) {
 
 void ComposerBar::setJobs(const QVector<JobSummary>& jobs) {
     jobs_ = jobs;
+    updateJobsBadge();
+    if (jobs_popover_->isVisible()) {
+        rebuildJobsPopover();
+        QWidget* anchor = jobs_btn_->isVisible() ? static_cast<QWidget*>(jobs_btn_) : static_cast<QWidget*>(attach_btn_);
+        positionPopover(jobs_popover_, anchor, false);
+    }
+}
+
+void ComposerBar::updateJobsBadge() {
+    if (!jobs_btn_) return;
+    if (jobs_.isEmpty()) {
+        jobs_btn_->hide();
+        return;
+    }
+    int running = 0;
+    for (const auto& j : jobs_) {
+        if (j.status == QStringLiteral("running")) {
+            ++running;
+        }
+    }
+    if (running > 0) {
+        jobs_btn_->setText(QStringLiteral("● %1 bg %2").arg(running).arg(running == 1 ? QStringLiteral("job") : QStringLiteral("jobs")));
+    } else {
+        jobs_btn_->setText(QStringLiteral("%1 bg %2").arg(jobs_.size()).arg(jobs_.size() == 1 ? QStringLiteral("job") : QStringLiteral("jobs")));
+    }
+    jobs_btn_->show();
+    applyTheme();
+}
+
+void ComposerBar::toggleJobsPopover() {
+    if (jobs_popover_->isVisible()) {
+        jobs_popover_->hide();
+        jobs_refresh_timer_->stop();
+        return;
+    }
+    emit refreshJobsRequested();
+    rebuildJobsPopover();
+    QWidget* anchor = jobs_btn_->isVisible() ? static_cast<QWidget*>(jobs_btn_) : static_cast<QWidget*>(attach_btn_);
+    positionPopover(jobs_popover_, anchor, false);
+    const bool any_running = std::any_of(jobs_.cbegin(), jobs_.cend(), [](const JobSummary& j) {
+        return j.status == QStringLiteral("running");
+    });
+    if (any_running) {
+        jobs_refresh_timer_->start();
+    }
+}
+
+void ComposerBar::rebuildJobsPopover() {
+    if (jobs_popover_->layout()) {
+        QLayoutItem* child = nullptr;
+        while ((child = jobs_popover_->layout()->takeAt(0)) != nullptr) {
+            delete child->widget();
+            delete child;
+        }
+        delete jobs_popover_->layout();
+    }
+
+    const auto& pal = theme_->palette();
+    auto* root = new QVBoxLayout(jobs_popover_);
+    root->setContentsMargins(10, 10, 10, 10);
+    root->setSpacing(6);
+
+    auto* hdr = new QLabel(QStringLiteral("BACKGROUND PYTHON JOBS"), jobs_popover_);
+    hdr->setStyleSheet(QStringLiteral("font-size: 10px; font-weight: 600; color: %1; padding-left: 4px;").arg(pal.textMuted.name()));
+    root->addWidget(hdr);
+
+    if (jobs_.isEmpty()) {
+        auto* empty_lbl = new QLabel(QStringLiteral("No background jobs."), jobs_popover_);
+        empty_lbl->setStyleSheet(QStringLiteral("font-size: 12px; padding: 6px; color: %1;").arg(pal.textSecondary.name()));
+        root->addWidget(empty_lbl);
+        return;
+    }
+
+    auto* scroll = new QScrollArea(jobs_popover_);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll->setMaximumHeight(320);
+    scroll->setStyleSheet(QStringLiteral("background: transparent; border: none;"));
+
+    auto* list_w = new QWidget(scroll);
+    list_w->setStyleSheet(QStringLiteral("background: transparent;"));
+    auto* list_lay = new QVBoxLayout(list_w);
+    list_lay->setContentsMargins(0, 0, 0, 0);
+    list_lay->setSpacing(6);
+
+    for (auto it = jobs_.crbegin(); it != jobs_.crend(); ++it) {
+        const JobSummary& job = *it;
+        const bool is_running = (job.status == QStringLiteral("running"));
+        const QColor status_col = is_running
+            ? pal.accent
+            : (job.ok ? pal.toolColor : pal.textMuted);
+
+        auto* card = new QFrame(list_w);
+        card->setStyleSheet(QStringLiteral(
+            "QFrame { background-color: %1; border: 1px solid %2; border-radius: 10px; }"
+        ).arg(pal.surfaceBg.name(), pal.borderSubtle.name()));
+        auto* card_v = new QVBoxLayout(card);
+        card_v->setContentsMargins(8, 7, 8, 7);
+        card_v->setSpacing(4);
+
+        auto* top = new QHBoxLayout();
+        top->setSpacing(6);
+        const QString title = job.description.trimmed().isEmpty()
+            ? job.command.simplified().left(40)
+            : job.description.trimmed();
+        auto* title_lbl = new QLabel(QStringLiteral("#%1 · %2").arg(job.id).arg(title), card);
+        title_lbl->setWordWrap(true);
+        title_lbl->setStyleSheet(QStringLiteral("border: none; background: transparent; font-size: 12px; font-weight: 600; color: %1;").arg(pal.textPrimary.name()));
+        top->addWidget(title_lbl, 1);
+
+        auto* status_lbl = new QLabel(
+            QStringLiteral("%1 · %2s").arg(job.status).arg(static_cast<int>(job.elapsedSeconds)),
+            card
+        );
+        status_lbl->setStyleSheet(QStringLiteral(
+            "border: none; border-radius: 6px; padding: 2px 6px; font-size: 10.5px; font-weight: 600; "
+            "background-color: %1; color: %2;"
+        ).arg(ThemeManager::withAlpha(status_col, 0.16).name(QColor::HexArgb), status_col.name()));
+        top->addWidget(status_lbl);
+
+        if (is_running) {
+            auto* kill_btn = new QPushButton(QStringLiteral("Kill"), card);
+            kill_btn->setCursor(Qt::PointingHandCursor);
+            kill_btn->setStyleSheet(QStringLiteral(
+                "QPushButton { border: none; border-radius: 6px; padding: 2px 8px; font-size: 10.5px; font-weight: 600; "
+                "background-color: %1; color: %2; }"
+                "QPushButton:hover { background-color: %3; }"
+            ).arg(pal.hoverBg.name(), pal.textPrimary.name(), pal.border.name()));
+            connect(kill_btn, &QPushButton::clicked, this, [this, id = job.id]() {
+                emit killJobRequested(id);
+            });
+            top->addWidget(kill_btn);
+        }
+        card_v->addLayout(top);
+
+        if (job.totalLines > 0 || !job.logPath.isEmpty()) {
+            QString meta = QStringLiteral("%1 lines").arg(job.totalLines);
+            if (!job.logPath.isEmpty()) {
+                meta += QStringLiteral(" · log: %1").arg(job.logPath);
+            }
+            auto* meta_lbl = new QLabel(meta, card);
+            meta_lbl->setTextInteractionFlags(Qt::TextSelectableByMouse);
+            meta_lbl->setStyleSheet(QStringLiteral("border: none; background: transparent; font-family: monospace; font-size: 10px; color: %1;").arg(pal.textMuted.name()));
+            card_v->addWidget(meta_lbl);
+        }
+
+        if (!job.outputTail.trimmed().isEmpty()) {
+            auto* tail_lbl = new QLabel(job.outputTail.trimmed(), card);
+            tail_lbl->setWordWrap(true);
+            tail_lbl->setTextInteractionFlags(Qt::TextSelectableByMouse);
+            tail_lbl->setStyleSheet(QStringLiteral(
+                "border: none; border-radius: 6px; padding: 5px 6px; background-color: %1; "
+                "font-family: monospace; font-size: 10.5px; color: %2;"
+            ).arg(pal.elevatedBg.name(), pal.textSecondary.name()));
+            card_v->addWidget(tail_lbl);
+        }
+
+        list_lay->addWidget(card);
+    }
+
+    scroll->setWidget(list_w);
+    root->addWidget(scroll);
 }
 
 void ComposerBar::setContextStats(int used_tokens, int max_tokens) {
@@ -644,13 +843,28 @@ void ComposerBar::applyTheme() {
         generating_ ? pal.border.name() : pal.accentHover.name()
     ));
 
-    model_popover_->setStyleSheet(QStringLiteral(R"(
+    const QString popover_css = QStringLiteral(R"(
         #studioPopover {
             background-color: %1;
             border: 1px solid %2;
             border-radius: 14px;
         }
-    )").arg(pal.elevatedBg.name(), pal.border.name()));
+    )").arg(pal.elevatedBg.name(), pal.border.name());
+    model_popover_->setStyleSheet(popover_css);
+    jobs_popover_->setStyleSheet(popover_css);
+
+    if (jobs_btn_) {
+        const bool any_running = std::any_of(jobs_.cbegin(), jobs_.cend(), [](const JobSummary& j) {
+            return j.status == QStringLiteral("running");
+        });
+        const QColor fg = any_running ? pal.accent : pal.textSecondary;
+        const QColor bg = any_running ? ThemeManager::withAlpha(pal.accent, 0.14) : pal.hoverBg;
+        jobs_btn_->setStyleSheet(QStringLiteral(
+            "QPushButton { background-color: %1; color: %2; border: none; border-radius: 7px; "
+            "padding: 2px 8px; font-size: 11px; font-weight: 500; }"
+            "QPushButton:hover { background-color: %3; }"
+        ).arg(bg.name(QColor::HexArgb), fg.name(), pal.border.name()));
+    }
 
     context_label_->setStyleSheet(QStringLiteral(
         "font-family: monospace; font-size: 11px; color: %1;"
