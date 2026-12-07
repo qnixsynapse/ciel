@@ -1340,7 +1340,7 @@ void test_dreamer_exclusive_tools_and_housekeeping() {
                     };
                     nlohmann::json tcs = nlohmann::json::array({
                         make_tc(0, "dc_0", "dream_list_topics", "{}"),
-                        make_tc(1, "dc_1", "dream_read_topic", R"({"topic":"old_notes"})"),
+                        make_tc(1, "dc_1", "dream_read_topic", R"({"topic":"old_notes","start_line":2,"end_line":2})"),
                         make_tc(2, "dc_2", "dream_search", R"({"query":"PostgreSQL"})")
                     });
                     send_sse({{"choices", nlohmann::json::array({{
@@ -1351,7 +1351,9 @@ void test_dreamer_exclusive_tools_and_housekeeping() {
                     ::send(cli, done.data(), done.size(), 0);
                 } else {
                     std::string dump_msgs = j["messages"].dump();
-                    if (dump_msgs.find("Legacy scratchpad") != std::string::npos &&
+                    if (dump_msgs.find("L2: Legacy scratchpad") != std::string::npos &&
+                        dump_msgs.find("Line1") == std::string::npos &&
+                        dump_msgs.find("Line3") == std::string::npos &&
                         dump_msgs.find("PostgreSQL") != std::string::npos) {
                         saw_tool_results_in_turn2.store(true);
                     }
@@ -1403,7 +1405,7 @@ void test_dreamer_exclusive_tools_and_housekeeping() {
             assert(out.find("Unknown memory tool") != std::string::npos);
         }
 
-        mgr.store().write_topic("old_notes", "Legacy scratchpad to be deleted.", "replace");
+        mgr.store().write_topic("old_notes", "Line1\nLegacy scratchpad to be deleted.\nLine3", "replace");
         mgr.record_journal("Decided on PostgreSQL 16 as primary DB", "fact", "high");
         mgr.record_journal("echo hello", "fact", "normal");
 
@@ -2523,6 +2525,185 @@ int main() {
         // Strict json::dump() must succeed without throwing json.exception.type_error.316
         std::string dumped = nlohmann::json({{"content", matches[0].text}}).dump();
         assert(!dumped.empty());
+        fs::remove_all(tmp_dir);
+    }
+
+    {
+        // Dreamer 5-minute cross-client inactivity gating (CLI + Studio)
+        fs::path tmp_dir = fs::temp_directory_path() / ("ciel_dream_idle_" + std::to_string(getpid()));
+        fs::remove_all(tmp_dir);
+        ciel::MemoryManager mgr(tmp_dir.string(), "http://127.0.0.1:1", {"03:00"}, true);
+
+        std::tm tm_base{};
+        tm_base.tm_year = 2026 - 1900;
+        tm_base.tm_mon = 11; // Dec
+        tm_base.tm_mday = 7;
+        tm_base.tm_hour = 10;
+        tm_base.tm_min = 0;
+        tm_base.tm_sec = 0;
+        tm_base.tm_isdst = -1;
+        std::time_t t0 = std::mktime(&tm_base);
+
+        // CLI just launched -> inactive for 0s -> must NOT auto-dream
+        mgr.touch_activity("cli", t0);
+        assert(!mgr.should_auto_dream(t0));
+        assert(!mgr.should_auto_dream(t0 + 299));
+
+        // Studio was active 200s later -> even at t0 + 300 (CLI idle 300s), Studio only idle 100s
+        mgr.touch_activity("studio", t0 + 200);
+        assert(!mgr.should_auto_dream(t0 + 300));
+        assert(!mgr.should_auto_dream(t0 + 499));
+
+        // Once both CLI and Studio are inactive >= 300s (5 minutes), auto-dream activates
+        assert(mgr.should_auto_dream(t0 + 500));
+        fs::remove_all(tmp_dir);
+    }
+
+    {
+        // Failed dream cycle recovery + dreamer context compaction
+        int srv_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(srv_fd >= 0);
+        int opt = 1;
+        setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        assert(::bind(srv_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        assert(::listen(srv_fd, 8) == 0);
+
+        socklen_t len = sizeof(addr);
+        int gsn_rc = ::getsockname(srv_fd, reinterpret_cast<sockaddr*>(&addr), &len);
+        assert(gsn_rc == 0);
+        (void)gsn_rc;
+        int port = ntohs(addr.sin_port);
+
+        std::atomic<bool> stop_server{false};
+        std::atomic<int> req_idx{0};
+        std::atomic<bool> saw_recovery_prompt{false};
+        std::atomic<bool> saw_compacted_context{false};
+
+        std::thread srv_thread([&]() {
+            while (!stop_server.load()) {
+                fd_set rfds;
+                FD_ZERO(&rfds);
+                FD_SET(srv_fd, &rfds);
+                timeval tv{0, 50000};
+                int r = ::select(srv_fd + 1, &rfds, nullptr, nullptr, &tv);
+                if (r <= 0) continue;
+                int cli = ::accept(srv_fd, nullptr, nullptr);
+                if (cli < 0) continue;
+
+                std::string req;
+                char buf[4096];
+                while (true) {
+                    ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
+                    if (n <= 0) break;
+                    req.append(buf, static_cast<size_t>(n));
+                    size_t hdr_end = req.find("\r\n\r\n");
+                    if (hdr_end != std::string::npos) {
+                        size_t cl_pos = req.find("Content-Length:");
+                        size_t cl = 0;
+                        if (cl_pos != std::string::npos && cl_pos < hdr_end) {
+                            cl = static_cast<size_t>(std::stoul(req.substr(cl_pos + 15)));
+                        }
+                        if (req.size() >= hdr_end + 4 + cl) break;
+                    }
+                }
+
+                if (req.find("GET /v1/models ") == 0) {
+                    std::string body = R"({"data":[{"id":"test-dream-model","status":{"value":"loaded"}}]})";
+                    std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                       std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                    ::send(cli, resp.data(), resp.size(), 0);
+                } else if (req.find("GET /props ") == 0) {
+                    std::string body = R"({"default_generation_settings":{"n_ctx":32768}})";
+                    std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                       std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                    ::send(cli, resp.data(), resp.size(), 0);
+                } else if (req.find("POST /v1/chat/completions ") == 0) {
+                    int step = req_idx.fetch_add(1);
+                    size_t hdr_end = req.find("\r\n\r\n");
+                    nlohmann::json j = nlohmann::json::parse(req.substr(hdr_end + 4));
+                    std::string dump_msgs = j["messages"].dump();
+
+                    auto send_sse_tc = [&](const std::string& id, const std::string& name, const std::string& args) {
+                        std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                        ::send(cli, hdr.data(), hdr.size(), 0);
+                        nlohmann::json tcs = nlohmann::json::array({{
+                            {"index", 0}, {"id", id}, {"type", "function"},
+                            {"function", {{"name", name}, {"arguments", args}}}
+                        }});
+                        nlohmann::json chunk = {{"choices", nlohmann::json::array({{{"index", 0}, {"delta", {{"tool_calls", tcs}}}}})}};
+                        std::string line = "data: " + chunk.dump() + "\n\ndata: [DONE]\n\n";
+                        ::send(cli, line.data(), line.size(), 0);
+                    };
+
+                    if (step == 0) {
+                        // First dream cycle: write a topic, then fail with 400 non-retryable on next turn
+                        send_sse_tc("rc_0", "dream_write_topic",
+                                    R"({"topic":"partial_topic","content":"Saved before failure","mode":"replace"})");
+                    } else if (step == 1) {
+                        std::string body = R"({"error":{"message":"bad upstream state","type":"invalid_request_error"}})";
+                        std::string resp = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: " +
+                                           std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                        ::send(cli, resp.data(), resp.size(), 0);
+                    } else if (step == 2) {
+                        // Second dream cycle (recovery): must see recovery prompt & prior action!
+                        if (dump_msgs.find("Recovery from Previous Interrupted/Failed Dream Cycle") != std::string::npos &&
+                            dump_msgs.find("partial_topic") != std::string::npos) {
+                            saw_recovery_prompt.store(true);
+                        }
+                        send_sse_tc("rc_1", "dream_list_topics", "{}");
+                    } else if (step == 3) {
+                        // Trigger context_exceeded to test dreamer compaction
+                        std::string body = R"({"error":{"code":400,"message":"request exceeds the available context size","type":"exceed_context_size_error","n_ctx":4096}})";
+                        std::string resp = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: " +
+                                           std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                        ::send(cli, resp.data(), resp.size(), 0);
+                    } else if (step == 4) {
+                        // Compaction summarization request
+                        std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                        ::send(cli, hdr.data(), hdr.size(), 0);
+                        nlohmann::json chunk = {{"choices", nlohmann::json::array({{{"index", 0}, {"delta", {{"content", "Compacted dream summary: partial_topic already saved."}}}}})}};
+                        std::string line = "data: " + chunk.dump() + "\n\ndata: [DONE]\n\n";
+                        ::send(cli, line.data(), line.size(), 0);
+                    } else {
+                        if (dump_msgs.find("[COMPACTED DREAM CONTEXT]") != std::string::npos) {
+                            saw_compacted_context.store(true);
+                        }
+                        send_sse_tc("rc_2", "dream_finish",
+                                    R"({"dream_summary":"Recovered and compacted successfully.","pruned_count":0})");
+                    }
+                }
+                ::close(cli);
+            }
+        });
+
+        namespace fs = std::filesystem;
+        fs::path tmp_dir = fs::temp_directory_path() / ("ciel_dream_recover_" + std::to_string(getpid()));
+        fs::remove_all(tmp_dir);
+        {
+            ciel::MemoryManager mgr(tmp_dir.string(), "http://127.0.0.1:" + std::to_string(port), {"03:00"}, true);
+            mgr.record_journal("Important fact to recover", "fact", "high");
+
+            auto fail_res = mgr.trigger_dream(false, 0);
+            assert(fail_res.status == "failed");
+            assert(mgr.store().has_dream_checkpoint());
+            assert(!mgr.store().get_active_journal().empty()); // journal preserved!
+
+            auto rec_res = mgr.trigger_dream(false, 0);
+            assert(rec_res.status == "success");
+            assert(saw_recovery_prompt.load());
+            assert(saw_compacted_context.load());
+            assert(!mgr.store().has_dream_checkpoint());
+            assert(mgr.store().get_active_journal().empty());
+        }
+
+        stop_server.store(true);
+        srv_thread.join();
+        ::close(srv_fd);
         fs::remove_all(tmp_dir);
     }
 

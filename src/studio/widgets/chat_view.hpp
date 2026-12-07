@@ -128,6 +128,10 @@ public:
     void onTurnFinished(double tps = 0.0);
     void onCompactStart(const QString& reason);
     void onCompactEnd();
+    void onDreamStart();
+    void onDreamStatus(const QString& status);
+    void onDreamToken();
+    void onDreamEnd();
     void onErrorNotice(const QString& text);
 
 signals:
@@ -230,6 +234,14 @@ private:
     QPointer<QPushButton> compact_strip_;
     QPointer<QLabel> compact_time_;
     QElapsedTimer compact_timer_;
+
+    QPointer<QWidget> dream_row_;
+    QPointer<QWidget> dream_orb_anchor_;
+    QPointer<QWidget> dream_dot_;
+    QPointer<QPushButton> dream_strip_;
+    QPointer<QLabel> dream_time_;
+    QElapsedTimer dream_timer_;
+    bool is_dreaming_ = false;
 };
 
 } // namespace ciel::studio

@@ -52,6 +52,7 @@ struct ThemePalette {
     QColor reasoningColor{245, 158, 11};
     QColor toolColor{16, 185, 129};
     QColor compactingColor{236, 72, 153};
+    QColor dreamColor{129, 140, 248};
 };
 
 class ThemeManager final : public QObject {

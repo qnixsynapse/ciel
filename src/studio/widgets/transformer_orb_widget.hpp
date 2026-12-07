@@ -18,6 +18,7 @@ enum class OrbState {
     Reasoning,
     ToolCalling,
     Compacting,
+    Dreaming,
     Streaming,
     Vanished
 };
@@ -116,6 +117,7 @@ private:
     double w_reasoning_ = 0.0;
     double w_tool_ = 0.0;
     double w_compacting_ = 0.0;
+    double w_dreaming_ = 0.0;
     double w_streaming_ = 0.0;
 
     double open_l_ = 1.0;

@@ -125,6 +125,10 @@ signals:
     void promptProgress(int processed, int total, int cache);
     void compactStarted(const QString& reason);
     void compactEnded();
+    void dreamStarted();
+    void dreamStatus(const QString& status);
+    void dreamToken();
+    void dreamEnded();
     void statusMessage(const QString& status);
     void noticeMessage(const QString& notice);
     void errorMessage(const QString& error);
@@ -170,7 +174,9 @@ private:
     bool has_custom_working_dir_ = false;
     QTimer* idle_compact_timer_ = nullptr;
     std::chrono::steady_clock::time_point last_activity_tp_{std::chrono::steady_clock::now()};
+    std::chrono::steady_clock::time_point last_dream_check_tp_{std::chrono::steady_clock::now()};
     bool compacted_this_idle_ = false;
+    std::atomic<bool> auto_dream_queued_{false};
     void touchActivity();
 };
 

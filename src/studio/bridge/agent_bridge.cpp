@@ -40,16 +40,46 @@ AgentBridge::AgentBridge(QObject* parent)
     idle_compact_timer_ = new QTimer(this);
     idle_compact_timer_->setInterval(5000);
     connect(idle_compact_timer_, &QTimer::timeout, this, [this]() {
-        if (busy_.load() || !agent_ || compacted_this_idle_) return;
+        if (busy_.load() || !agent_) return;
+        const auto now_tp = std::chrono::steady_clock::now();
+        const auto elapsed_sec = std::chrono::duration_cast<std::chrono::seconds>(
+            now_tp - last_activity_tp_).count();
+
+        // Auto-dream after 5 minutes of inactivity across both CLI and Studio
+        if (!auto_dream_queued_.load() && elapsed_sec >= 300 &&
+            std::chrono::duration_cast<std::chrono::seconds>(now_tp - last_dream_check_tp_).count() >= 30) {
+            last_dream_check_tp_ = now_tp;
+            if (agent_->should_auto_dream()) {
+                auto_dream_queued_.store(true);
+                enqueueTask([this]() {
+                    if (busy_.load() || !agent_) {
+                        auto_dream_queued_.store(false);
+                        return;
+                    }
+                    busy_.store(true);
+                    ciel::DreamResult res;
+                    const std::string msg = agent_->trigger_dream(false, &res);
+                    busy_.store(false);
+                    auto_dream_queued_.store(false);
+                    if (res.status == "success" || res.status == "partial") {
+                        QString qmsg = QStringLiteral("Scheduled dream: %1")
+                            .arg(QString::fromStdString(msg.empty() ? res.message : msg));
+                        QMetaObject::invokeMethod(this, [this, qmsg]() {
+                            emit noticeMessage(qmsg);
+                        }, Qt::QueuedConnection);
+                    }
+                });
+                return;
+            }
+        }
+
+        if (compacted_this_idle_) return;
         int idle_sec_cfg = 120;
         {
             std::lock_guard<std::mutex> lock(config_mutex_);
             idle_sec_cfg = config_.idle_compact_sec;
         }
-        if (idle_sec_cfg <= 0) return;
-        const auto elapsed_sec = std::chrono::duration_cast<std::chrono::seconds>(
-            std::chrono::steady_clock::now() - last_activity_tp_).count();
-        if (elapsed_sec < idle_sec_cfg) return;
+        if (idle_sec_cfg <= 0 || elapsed_sec < idle_sec_cfg) return;
 
         compacted_this_idle_ = true;
         enqueueTask([this]() {
@@ -154,6 +184,27 @@ void AgentBridge::createAgent() {
             emit compactEnded();
         }, Qt::QueuedConnection);
     };
+    cb.on_dream_start = [this]() {
+        QMetaObject::invokeMethod(this, [this]() {
+            emit dreamStarted();
+        }, Qt::QueuedConnection);
+    };
+    cb.on_dream_status = [this](const std::string& status) {
+        QString qs = QString::fromStdString(status);
+        QMetaObject::invokeMethod(this, [this, qs = std::move(qs)]() {
+            emit dreamStatus(qs);
+        }, Qt::QueuedConnection);
+    };
+    cb.on_dream_token = [this]() {
+        QMetaObject::invokeMethod(this, [this]() {
+            emit dreamToken();
+        }, Qt::QueuedConnection);
+    };
+    cb.on_dream_end = [this]() {
+        QMetaObject::invokeMethod(this, [this]() {
+            emit dreamEnded();
+        }, Qt::QueuedConnection);
+    };
     cb.on_status = [this](const std::string& status) {
         QString qs = QString::fromStdString(status);
         QMetaObject::invokeMethod(this, [this, qs = std::move(qs)]() { emit statusMessage(qs); }, Qt::QueuedConnection);
@@ -204,6 +255,7 @@ void AgentBridge::start() {
 
     enqueueTask([this]() {
         agent_->initialize();
+        agent_->touch_activity("studio");
         const QString model = QString::fromStdString(agent_->active_model());
         const QString effort = QString::fromStdString(agent_->reasoning_effort());
         const auto st = agent_->context_stats();
@@ -413,6 +465,9 @@ void AgentBridge::sendUserTurn(const QString& text, const QStringList& image_dat
 void AgentBridge::touchActivity() {
     last_activity_tp_ = std::chrono::steady_clock::now();
     compacted_this_idle_ = false;
+    if (agent_) {
+        agent_->touch_activity("studio");
+    }
 }
 
 void AgentBridge::steerUserTurn(const QString& text, const QStringList& image_data_uris, const QStringList& attached_files) {
@@ -885,9 +940,14 @@ void AgentBridge::killJob(int job_id) {
 }
 
 void AgentBridge::triggerDream() {
+    if (busy_.load()) return;
+    touchActivity();
     enqueueTask([this]() {
+        if (!agent_ || busy_.load()) return;
+        busy_.store(true);
         ciel::DreamResult res;
         const std::string msg = agent_->trigger_dream(true, &res);
+        busy_.store(false);
         QString qmsg = QString::fromStdString(msg.empty() ? res.message : msg);
         QMetaObject::invokeMethod(this, [this, qmsg]() {
             emit noticeMessage(qmsg);

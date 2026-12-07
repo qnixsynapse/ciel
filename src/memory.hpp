@@ -54,7 +54,7 @@ struct SearchMatch {
 };
 
 struct DreamResult {
-    std::string status; // "success", "skipped", "postponed", "busy", "partial", "cancelled"
+    std::string status; // "success", "skipped", "postponed", "busy", "partial", "cancelled", "failed"
     std::string message;
     std::string summary;
     std::string dream_file;
@@ -69,6 +69,7 @@ struct DreamCallbacks {
     std::function<void(const std::string& delta)> on_reasoning_delta;
     std::function<void()> on_reasoning_clear;
     std::function<void(const std::string& delta)> on_content_delta;
+    std::function<void()> on_token;
     std::function<void(size_t call_idx, const std::string& desc, const std::string& command)> on_tool_start;
     std::function<void(size_t call_idx, const std::string& desc, const std::string& command)> on_tool_update;
     std::function<void(size_t call_idx, const std::string& chunk)> on_tool_output;
@@ -145,6 +146,17 @@ public:
     std::time_t load_last_triggered_slot();
     void save_last_triggered_slot(std::time_t slot_epoch, std::time_t dream_epoch);
 
+    // Cross-process client activity tracking (memories/activity_state.json)
+    void touch_activity(const std::string& client_id, std::time_t now = 0);
+    bool all_clients_inactive_for(int min_idle_sec = 300, std::time_t now = 0);
+    const std::string& dream_lock_file() const { return dream_lock_file_; }
+
+    // Dream failure/interruption recovery checkpoint (memories/dream_checkpoint.json)
+    void save_dream_checkpoint(const nlohmann::json& checkpoint);
+    bool load_dream_checkpoint(nlohmann::json& out_checkpoint) const;
+    void clear_dream_checkpoint();
+    bool has_dream_checkpoint() const;
+
 private:
     void init_filesystem();
     void ensure_topic_in_index(const std::string& slug);
@@ -159,6 +171,9 @@ private:
     std::string memory_file_;
     std::string active_journal_file_;
     std::string dream_state_file_;
+    std::string activity_state_file_;
+    std::string dream_lock_file_;
+    std::string dream_checkpoint_file_;
     bool initialized_ = false;
     mutable std::recursive_mutex mutex_;
 };
@@ -207,6 +222,7 @@ public:
         const std::string& importance = "normal"
     );
 
+    void touch_activity(const std::string& client_id, std::time_t now = 0);
     bool should_auto_dream(std::time_t now = 0);
     DreamResult trigger_dream(
         bool force = true,

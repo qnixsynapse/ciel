@@ -4,11 +4,16 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <optional>
 #include <random>
 #include <sstream>
+#include <sys/file.h>
+#include <thread>
+#include <unistd.h>
 
 namespace ciel {
 
@@ -36,6 +41,7 @@ You have dedicated memory consolidation and housekeeping tools (available only t
 
 Your task:
 1. Examine `memory.md`, existing topic pages, and the new episodic journal entries.
+   - Use `dream_search` to find line numbers (`[file:L123]`), then `dream_read_memory` / `dream_read_topic` with optional `start_line` and `end_line` to pinpoint exact lines before editing.
 2. Filter out ephemeral noise.
 3. Extract and integrate anything that is important into `memory.md` and/or topic files.
    - Prefer `dream_edit_memory` and `dream_edit_topic` (`old_string` -> `new_string`) for targeted edits to existing files instead of rewriting them from scratch.
@@ -161,6 +167,9 @@ MemoryStore::MemoryStore(std::string memory_dir)
     memory_file_ = (base / "memory.md").string();
     active_journal_file_ = (base / "journal" / "active.jsonl").string();
     dream_state_file_ = (base / "dream_state.json").string();
+    activity_state_file_ = (base / "activity_state.json").string();
+    dream_lock_file_ = (base / "dream.lock").string();
+    dream_checkpoint_file_ = (base / "dream_checkpoint.json").string();
     init_filesystem();
 }
 
@@ -965,6 +974,96 @@ void MemoryStore::save_last_triggered_slot(std::time_t slot_epoch, std::time_t d
     write_file_atomic(dream_state_file_, j.dump(2) + "\n");
 }
 
+void MemoryStore::touch_activity(const std::string& client_id, std::time_t now) {
+    if (client_id.empty()) return;
+    if (now == 0) now = std::time(nullptr);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+
+    const std::string lock_path = activity_state_file_ + ".lock";
+    int lfd = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0644);
+    if (lfd >= 0) {
+        ::flock(lfd, LOCK_EX);
+    }
+
+    json j = json::object();
+    std::string raw;
+    if (read_file_text(activity_state_file_, raw)) {
+        try {
+            auto parsed = json::parse(raw);
+            if (parsed.is_object()) j = std::move(parsed);
+        } catch (...) {}
+    }
+    if (!j.contains("clients") || !j["clients"].is_object()) {
+        j["clients"] = json::object();
+    }
+    j["clients"][client_id] = static_cast<long long>(now);
+    write_file_atomic(activity_state_file_, j.dump(2) + "\n");
+
+    if (lfd >= 0) {
+        ::flock(lfd, LOCK_UN);
+        ::close(lfd);
+    }
+}
+
+bool MemoryStore::all_clients_inactive_for(int min_idle_sec, std::time_t now) {
+    if (now == 0) now = std::time(nullptr);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::string raw;
+    if (!read_file_text(activity_state_file_, raw)) {
+        return true;
+    }
+    try {
+        auto j = json::parse(raw);
+        if (!j.is_object() || !j.contains("clients") || !j["clients"].is_object()) {
+            return true;
+        }
+        const auto& clients = j["clients"];
+        for (auto it = clients.begin(); it != clients.end(); ++it) {
+            if (!it.value().is_number_integer()) continue;
+            const std::time_t last_ep = static_cast<std::time_t>(it.value().get<long long>());
+            if (now - last_ep < min_idle_sec) {
+                return false;
+            }
+        }
+    } catch (...) {
+        return true;
+    }
+    return true;
+}
+
+void MemoryStore::save_dream_checkpoint(const nlohmann::json& checkpoint) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    write_file_atomic(dream_checkpoint_file_, checkpoint.dump(2) + "\n");
+}
+
+bool MemoryStore::load_dream_checkpoint(nlohmann::json& out_checkpoint) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::string raw;
+    if (!read_file_text(dream_checkpoint_file_, raw)) {
+        return false;
+    }
+    try {
+        auto j = json::parse(raw);
+        if (j.is_object()) {
+            out_checkpoint = std::move(j);
+            return true;
+        }
+    } catch (...) {}
+    return false;
+}
+
+void MemoryStore::clear_dream_checkpoint() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::error_code ec;
+    fs::remove(dream_checkpoint_file_, ec);
+}
+
+bool MemoryStore::has_dream_checkpoint() const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::error_code ec;
+    return fs::exists(dream_checkpoint_file_, ec);
+}
+
 // ---------------------------------------------------------------------------
 // DreamScheduler
 // ---------------------------------------------------------------------------
@@ -1102,6 +1201,11 @@ bool MemoryManager::record_journal(
     return true;
 }
 
+void MemoryManager::touch_activity(const std::string& client_id, std::time_t now) {
+    if (!store_.is_initialized()) return;
+    store_.touch_activity(client_id, now);
+}
+
 bool MemoryManager::should_auto_dream(std::time_t now) {
     if (!auto_dream_enabled_ || !store_.is_initialized()) return false;
     {
@@ -1111,7 +1215,11 @@ bool MemoryManager::should_auto_dream(std::time_t now) {
     if (now == 0) now = std::time(nullptr);
     std::time_t last_slot = store_.load_last_triggered_slot();
     std::time_t due_slot = 0;
-    return DreamScheduler::is_dream_due(dream_times_, now, last_slot, due_slot);
+    if (!DreamScheduler::is_dream_due(dream_times_, now, last_slot, due_slot)) {
+        return false;
+    }
+    constexpr int kMinDreamIdleSec = 300; // 5 minutes across CLI & Studio
+    return store_.all_clients_inactive_for(kMinDreamIdleSec, now);
 }
 
 std::string MemoryManager::get_active_model(bool allow_unloaded) {
@@ -1240,8 +1348,20 @@ std::pair<std::string, std::string> describe_dream_tool(const std::string& name,
         } catch (...) {}
     }
 
+    auto format_range = [&](std::string& base_desc) {
+        if (!has_json) return;
+        bool has_s = args.contains("start_line") && args["start_line"].is_number_integer();
+        bool has_e = args.contains("end_line") && args["end_line"].is_number_integer();
+        if (has_s || has_e) {
+            int s = has_s ? args["start_line"].get<int>() : 1;
+            int e = has_e ? args["end_line"].get<int>() : -1;
+            base_desc += " (L" + std::to_string(s) + (e > 0 ? "-L" + std::to_string(e) : "+") + ")";
+        }
+    };
+
     if (name == "dream_read_memory") {
         desc = "Dream: read memory.md";
+        format_range(desc);
     } else if (name == "dream_write_memory") {
         desc = "Dream: write memory.md";
         if (has_json && args.contains("content") && args["content"].is_string()) {
@@ -1258,6 +1378,7 @@ std::pair<std::string, std::string> describe_dream_tool(const std::string& name,
         std::string t = (has_json && args.contains("topic") && args["topic"].is_string())
             ? args["topic"].get<std::string>() : "";
         desc = t.empty() ? "Dream: read topic" : ("Dream: read topic '" + t + "'");
+        format_range(desc);
     } else if (name == "dream_write_topic") {
         std::string t = (has_json && args.contains("topic") && args["topic"].is_string())
             ? args["topic"].get<std::string>() : "";
@@ -1301,12 +1422,19 @@ struct DreamToolState {
     bool wrote_memory = false;
     std::vector<std::string> updated_topics;
     std::vector<std::string> deleted_topics;
+    std::vector<std::string> completed_actions;
     bool finished = false;
     std::string summary;
     int pruned_count = 0;
 
     bool mutated() const {
         return wrote_memory || !updated_topics.empty() || !deleted_topics.empty();
+    }
+
+    void record_action(const std::string& action) {
+        if (!action.empty()) {
+            completed_actions.push_back(action);
+        }
     }
 
     void record_updated_topic(const std::string& slug) {
@@ -1328,10 +1456,19 @@ json build_dream_tools_schema() {
             {"type", "function"},
             {"function", {
                 {"name", "dream_read_memory"},
-                {"description", "Read the full current contents of core memory.md."},
+                {"description", "Read core memory.md with 1-based line numbers. Optionally pass start_line and end_line to pinpoint a specific range."},
                 {"parameters", {
                     {"type", "object"},
-                    {"properties", json::object()}
+                    {"properties", {
+                        {"start_line", {
+                            {"type", "integer"},
+                            {"description", "Optional 1-based starting line number (inclusive)."}
+                        }},
+                        {"end_line", {
+                            {"type", "integer"},
+                            {"description", "Optional 1-based ending line number (inclusive)."}
+                        }}
+                    }}
                 }}
             }}
         },
@@ -1392,13 +1529,21 @@ json build_dream_tools_schema() {
             {"type", "function"},
             {"function", {
                 {"name", "dream_read_topic"},
-                {"description", "Read the full Markdown content of a specific topic file in topics/<topic>.md."},
+                {"description", "Read a specific topic file in topics/<topic>.md with 1-based line numbers. Optionally pass start_line and end_line to pinpoint a specific range."},
                 {"parameters", {
                     {"type", "object"},
                     {"properties", {
                         {"topic", {
                             {"type", "string"},
                             {"description", "Topic slug or filename (e.g. 'server_config')."}
+                        }},
+                        {"start_line", {
+                            {"type", "integer"},
+                            {"description", "Optional 1-based starting line number (inclusive)."}
+                        }},
+                        {"end_line", {
+                            {"type", "integer"},
+                            {"description", "Optional 1-based ending line number (inclusive)."}
                         }}
                     }},
                     {"required", json::array({"topic"})}
@@ -1518,6 +1663,40 @@ json build_dream_tools_schema() {
     });
 }
 
+std::string format_lines_with_numbers(
+    const std::string& content,
+    std::optional<int> start_line,
+    std::optional<int> end_line
+) {
+    std::vector<std::string> lines;
+    std::istringstream iss(content);
+    std::string line;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        lines.push_back(std::move(line));
+    }
+    if (lines.empty()) {
+        return "(empty file)";
+    }
+    const int total = static_cast<int>(lines.size());
+    int s = start_line.has_value() ? std::max(1, *start_line) : 1;
+    int e = end_line.has_value() ? std::min(total, *end_line) : total;
+    if (s > total || e < s) {
+        return "(File has " + std::to_string(total) + " line(s); requested range L" +
+               std::to_string(s) + "-L" + std::to_string(end_line.value_or(total)) + " is empty)";
+    }
+    std::ostringstream oss;
+    if (start_line.has_value() || end_line.has_value()) {
+        oss << "(Showing lines " << s << "-" << e << " of " << total << ")\n";
+    }
+    for (int i = s; i <= e; ++i) {
+        oss << "L" << i << ": " << lines[static_cast<size_t>(i - 1)] << "\n";
+    }
+    return oss.str();
+}
+
 std::string execute_dream_tool(
     MemoryStore& store,
     const std::string& name,
@@ -1529,9 +1708,22 @@ std::string execute_dream_tool(
         if (out_ok) *out_ok = v;
     };
 
+    auto parse_line_range = [&]() -> std::pair<std::optional<int>, std::optional<int>> {
+        std::optional<int> s;
+        std::optional<int> e;
+        if (arguments.contains("start_line") && arguments["start_line"].is_number_integer()) {
+            s = arguments["start_line"].get<int>();
+        }
+        if (arguments.contains("end_line") && arguments["end_line"].is_number_integer()) {
+            e = arguments["end_line"].get<int>();
+        }
+        return {s, e};
+    };
+
     if (name == "dream_read_memory") {
+        auto [s, e] = parse_line_range();
         set_ok(true);
-        return store.read_memory();
+        return format_lines_with_numbers(store.read_memory(), s, e);
     }
 
     if (name == "dream_write_memory") {
@@ -1598,8 +1790,9 @@ std::string execute_dream_tool(
             set_ok(false);
             return "Topic '" + topic + "' not found.";
         }
+        auto [s, e] = parse_line_range();
         set_ok(true);
-        return content;
+        return format_lines_with_numbers(content, s, e);
     }
 
     if (name == "dream_write_topic") {
@@ -1723,6 +1916,104 @@ bool needs_memory_housekeeping(const std::string& memory_md) {
     return lines > 250;
 }
 
+size_t dream_compaction_tail_start(const std::vector<json>& msgs) {
+    if (msgs.size() <= 2) return msgs.size();
+    // Keep the most recent assistant(+tool_calls) + tool results exchange intact
+    size_t idx = msgs.size();
+    while (idx > 1 && msgs[idx - 1].value("role", "") == "tool") {
+        --idx;
+    }
+    if (idx > 1 && msgs[idx - 1].value("role", "") == "assistant") {
+        --idx;
+    }
+    return idx > 1 ? idx : msgs.size();
+}
+
+int estimate_dream_messages_tokens(const std::vector<json>& msgs) {
+    size_t chars = 0;
+    for (const auto& m : msgs) {
+        chars += m.dump().size();
+    }
+    return static_cast<int>(chars / 3) + 64;
+}
+
+bool compact_dream_messages(
+    Provider& provider,
+    HttpClient& http,
+    const std::string& model_name,
+    const json& dream_tools,
+    const DreamToolState& tool_state,
+    std::vector<json>& messages,
+    const DreamCallbacks& callbacks
+) {
+    const size_t tail_start = dream_compaction_tail_start(messages);
+    if (tail_start <= 1) {
+        return false;
+    }
+
+    std::vector<json> sum_prefix(messages.begin(), messages.begin() + static_cast<ptrdiff_t>(tail_start));
+    std::string summary;
+    bool llm_ok = false;
+
+    while (sum_prefix.size() >= 2) {
+        std::vector<json> summarize_msgs = sum_prefix;
+        summarize_msgs.push_back({
+            {"role", "user"},
+            {"content",
+             "[DREAM COMPACTION]\nSummarize the dream consolidation progress so far so we can continue in a fresh context window. "
+             "Include: (1) which journal entries have already been consolidated or discarded, "
+             "(2) which files (`memory.md` / `topics/<name>.md`) were read, edited, written, or deleted, and "
+             "(3) what remaining journal items or housekeeping tasks still need to be completed before calling `dream_finish`."}
+        });
+
+        json req = provider.build_compaction_request(summarize_msgs, dream_tools, model_name);
+        summary.clear();
+        ProviderStreamCallbacks scbs;
+        scbs.on_content_delta = [&](const std::string& tok) {
+            summary += tok;
+            if (callbacks.on_token) callbacks.on_token();
+        };
+        auto stream_res = provider.stream_chat_completion(http, req, scbs, callbacks.should_cancel);
+        if (callbacks.should_cancel && callbacks.should_cancel()) {
+            return false;
+        }
+        if (stream_res.response.ok() && !trim_copy(summary).empty()) {
+            llm_ok = true;
+            break;
+        }
+        if (provider.is_context_exceeded_error(stream_res.response) && sum_prefix.size() > 2) {
+            sum_prefix.erase(sum_prefix.begin() + 1);
+            continue;
+        }
+        break;
+    }
+
+    if (!llm_ok) {
+        std::ostringstream fb;
+        fb << "Dream context compacted (deterministic fallback).\n";
+        if (!tool_state.completed_actions.empty()) {
+            fb << "Completed tool actions so far:\n";
+            for (const auto& act : tool_state.completed_actions) {
+                fb << "- " << act << "\n";
+            }
+        }
+        fb << "Please inspect current `memory.md` / `topics/` as needed, finish consolidating any remaining entries, and call `dream_finish`.";
+        summary = fb.str();
+    }
+
+    std::vector<json> compacted;
+    compacted.push_back(messages[0]);
+    compacted.push_back({
+        {"role", "user"},
+        {"content", "[COMPACTED DREAM CONTEXT]\n" + trim_copy(summary)}
+    });
+    for (size_t i = tail_start; i < messages.size(); ++i) {
+        compacted.push_back(std::move(messages[i]));
+    }
+    messages = std::move(compacted);
+    return true;
+}
+
 DreamResult MemoryManager::trigger_dream(
     bool force,
     std::time_t now,
@@ -1739,14 +2030,31 @@ DreamResult MemoryManager::trigger_dream(
         is_dreaming_ = true;
     }
 
+    int dream_lock_fd = -1;
+    if (!store_.dream_lock_file().empty()) {
+        dream_lock_fd = ::open(store_.dream_lock_file().c_str(), O_CREAT | O_RDWR, 0644);
+        if (dream_lock_fd >= 0 && ::flock(dream_lock_fd, LOCK_EX | LOCK_NB) != 0) {
+            ::close(dream_lock_fd);
+            DreamResult busy_res;
+            busy_res.status = "busy";
+            busy_res.message = "A dream consolidation cycle is already in progress in another instance";
+            return busy_res;
+        }
+    }
+
     struct DreamGuard {
         std::mutex& mtx;
         bool& flag;
+        int lock_fd;
         ~DreamGuard() {
+            if (lock_fd >= 0) {
+                ::flock(lock_fd, LOCK_UN);
+                ::close(lock_fd);
+            }
             std::lock_guard<std::mutex> lock(mtx);
             flag = false;
         }
-    } guard{dream_mutex_, is_dreaming_};
+    } guard{dream_mutex_, is_dreaming_, dream_lock_fd};
 
     if (now == 0) now = std::time(nullptr);
     std::time_t due_slot = DreamScheduler::latest_passed_slot(dream_times_, now);
@@ -1763,8 +2071,11 @@ DreamResult MemoryManager::trigger_dream(
     auto active_entries = store_.get_active_journal();
     std::string current_memory = store_.read_memory();
     bool needs_housekeeping = needs_memory_housekeeping(current_memory);
-    if (active_entries.empty() && !force && !needs_housekeeping) {
+    json prev_checkpoint;
+    bool has_prev_checkpoint = store_.load_dream_checkpoint(prev_checkpoint);
+    if (active_entries.empty() && !force && !needs_housekeeping && !has_prev_checkpoint) {
         mark_slot_done();
+        store_.clear_dream_checkpoint();
         DreamResult skip;
         skip.status = "skipped";
         skip.message = "No new episodic entries to consolidate";
@@ -1819,14 +2130,30 @@ DreamResult MemoryManager::trigger_dream(
         user_prompt << "Note: The active episodic journal is empty, but memory.md needs consolidation/housekeeping "
                     << "(it exceeds 250 lines / 16KB or contains '## Unconsolidated Notes' from a prior fallback).\n";
     }
+    if (has_prev_checkpoint) {
+        user_prompt << "\n### Recovery from Previous Interrupted/Failed Dream Cycle:\n";
+        if (prev_checkpoint.contains("error") && prev_checkpoint["error"].is_string()) {
+            user_prompt << "- Previous error: " << prev_checkpoint["error"].get<std::string>() << "\n";
+        }
+        if (prev_checkpoint.contains("completed_actions") && prev_checkpoint["completed_actions"].is_array() &&
+            !prev_checkpoint["completed_actions"].empty()) {
+            user_prompt << "- Actions already applied to disk in the interrupted attempt:\n";
+            for (const auto& act : prev_checkpoint["completed_actions"]) {
+                if (act.is_string()) {
+                    user_prompt << "  - " << act.get<std::string>() << "\n";
+                }
+            }
+        }
+        user_prompt << "Verify the current contents of memory.md / topics/, complete any remaining consolidation, and call `dream_finish`.\n\n";
+    }
     user_prompt << "Use your dream tools to inspect relevant topics, consolidate enduring knowledge into "
                 << "memory.md and topic files, perform housekeeping (e.g. compact memory.md, merge/delete obsolete topics), "
                 << "and call `dream_finish` when done.\n";
 
-    json messages = json::array({
+    std::vector<json> messages = {
         {{"role", "system"}, {"content", DREAM_SYSTEM_PROMPT}},
         {{"role", "user"}, {"content", user_prompt.str()}}
-    });
+    };
     const json dream_tools = build_dream_tools_schema();
 
     auto last_status_emit = std::chrono::steady_clock::now() - std::chrono::seconds(1);
@@ -1853,159 +2180,254 @@ DreamResult MemoryManager::trigger_dream(
     std::string last_error;
     size_t next_call_idx = 0;
 
+    int dream_max_tokens = 32768;
+    if (provider_) {
+        for (const auto& m : provider_->list_models(http_, 3000)) {
+            if (m.id == model_name && m.context_length > 0) {
+                dream_max_tokens = m.context_length;
+                break;
+            }
+        }
+    }
+    int last_used_tokens = estimate_dream_messages_tokens(messages);
+
+    auto save_failure_checkpoint = [&](const std::string& status_str, const std::string& err_str) {
+        json cp = {
+            {"status", status_str},
+            {"error", err_str},
+            {"timestamp", utc_iso_now(now)},
+            {"wrote_memory", tool_state.wrote_memory},
+            {"updated_topics", tool_state.updated_topics},
+            {"deleted_topics", tool_state.deleted_topics},
+            {"completed_actions", tool_state.completed_actions}
+        };
+        store_.save_dream_checkpoint(cp);
+    };
+
+    auto sleep_with_cancel = [&](int seconds) -> bool {
+        for (int s = 0; s < seconds * 10; ++s) {
+            if (callbacks.should_cancel && callbacks.should_cancel()) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        return true;
+    };
+
     for (int iter = 0; iter < MAX_DREAM_ITERS; ++iter) {
         if (callbacks.should_cancel && callbacks.should_cancel()) {
+            if (tool_state.mutated() || !tool_state.completed_actions.empty()) {
+                save_failure_checkpoint("cancelled", "Dream consolidation cancelled.");
+            }
             DreamResult cancelled_res;
             cancelled_res.status = "cancelled";
             cancelled_res.message = "Dream consolidation cancelled.";
             return cancelled_res;
         }
 
-        json payload = {
-            {"model", model_name},
-            {"messages", messages},
-            {"tools", dream_tools},
-            {"tool_choice", "auto"},
-            {"temperature", 0.2},
-            {"max_tokens", 8192},
-            {"stream", true},
-            {"stream_options", {{"include_usage", true}}}
-        };
-        if (provider_ && provider_->capabilities().supports_prefill_progress) {
-            payload["return_progress"] = true;
+        // Proactive context compaction (mirrors main agent's auto_compact_threshold = 0.80)
+        int est_tokens = std::max(last_used_tokens, estimate_dream_messages_tokens(messages));
+        if (iter > 0 && dream_max_tokens > 0 &&
+            est_tokens > static_cast<int>(dream_max_tokens * 0.80) &&
+            dream_compaction_tail_start(messages) > 1 && provider_) {
+            emit_status("compacting dream context...", true);
+            if (compact_dream_messages(*provider_, http_, model_name, dream_tools, tool_state, messages, callbacks)) {
+                last_used_tokens = estimate_dream_messages_tokens(messages);
+            }
         }
 
+        int error_retries = 0;
         std::string content_buf;
         std::string reasoning_buf;
         std::string reasoning_key;
-        size_t reasoning_tokens = 0;
-        size_t content_tokens = 0;
-        size_t reported_predicted_n = 0;
         std::vector<DreamToolCallAcc> tool_calls;
-        bool reasoning_active = false;
-        bool content_started = false;
-        double predicted_tps = 0.0;
+        HttpResponse resp;
+        std::string sse_error_msg;
 
-        ProviderStreamCallbacks stream_cbs;
-        stream_cbs.on_prefill_progress = [&](int processed, int total, int cache) {
-            if (total > 0) {
-                if (callbacks.on_prompt_progress) {
-                    callbacks.on_prompt_progress(processed, total, cache);
-                }
-                std::string st = provider_->format_prefill_status(processed, total, cache);
-                if (!st.empty()) {
-                    emit_status(st, processed >= total);
-                }
+        while (true) {
+            content_buf.clear();
+            reasoning_buf.clear();
+            reasoning_key.clear();
+            tool_calls.clear();
+
+            json payload = {
+                {"model", model_name},
+                {"messages", messages},
+                {"tools", dream_tools},
+                {"tool_choice", "auto"},
+                {"temperature", 0.2},
+                {"max_tokens", 8192},
+                {"stream", true},
+                {"stream_options", {{"include_usage", true}}}
+            };
+            if (provider_ && provider_->capabilities().supports_prefill_progress) {
+                payload["return_progress"] = true;
             }
-        };
-        stream_cbs.on_timings = [&](int /*cache*/, double tps, int pn) {
-            if (tps > 0.0) predicted_tps = tps;
-            if (pn > 0) reported_predicted_n = static_cast<size_t>(pn);
-        };
-        stream_cbs.on_reasoning_delta = [&](const std::string& rk, const std::string& rtok) {
-            if (reasoning_key.empty()) reasoning_key = rk;
-            bool first_reasoning = !reasoning_active;
-            reasoning_active = true;
-            reasoning_buf += rtok;
-            reasoning_tokens += estimate_delta_tokens(rtok);
-            size_t shown_tokens = reported_predicted_n > 0 ? reported_predicted_n : reasoning_tokens;
-            if (callbacks.on_reasoning_delta) {
-                callbacks.on_reasoning_delta(rtok);
-            }
-            emit_status(
-                format_dream_progress("thinking", shown_tokens, predicted_tps),
-                first_reasoning
+
+            size_t reasoning_tokens = 0;
+            size_t content_tokens = 0;
+            size_t reported_predicted_n = 0;
+            bool reasoning_active = false;
+            bool content_started = false;
+            double predicted_tps = 0.0;
+
+            ProviderStreamCallbacks stream_cbs;
+            stream_cbs.on_prefill_progress = [&](int processed, int total, int cache) {
+                if (total > 0) {
+                    if (callbacks.on_prompt_progress) {
+                        callbacks.on_prompt_progress(processed, total, cache);
+                    }
+                    std::string st = provider_->format_prefill_status(processed, total, cache);
+                    if (!st.empty()) {
+                        emit_status(st, processed >= total);
+                    }
+                }
+            };
+            stream_cbs.on_timings = [&](int /*cache*/, double tps, int pn) {
+                if (tps > 0.0) predicted_tps = tps;
+                if (pn > 0) reported_predicted_n = static_cast<size_t>(pn);
+            };
+            stream_cbs.on_reasoning_delta = [&](const std::string& rk, const std::string& rtok) {
+                if (reasoning_key.empty()) reasoning_key = rk;
+                bool first_reasoning = !reasoning_active;
+                reasoning_active = true;
+                reasoning_buf += rtok;
+                reasoning_tokens += estimate_delta_tokens(rtok);
+                size_t shown_tokens = reported_predicted_n > 0 ? reported_predicted_n : reasoning_tokens;
+                if (callbacks.on_token) {
+                    callbacks.on_token();
+                }
+                if (callbacks.on_reasoning_delta) {
+                    callbacks.on_reasoning_delta(rtok);
+                }
+                emit_status(
+                    format_dream_progress("thinking", shown_tokens, predicted_tps),
+                    first_reasoning
+                );
+            };
+            stream_cbs.on_content_delta = [&](const std::string& tok) {
+                if (reasoning_active) {
+                    reasoning_active = false;
+                    if (callbacks.on_reasoning_clear) {
+                        callbacks.on_reasoning_clear();
+                    }
+                }
+                bool first_content = !content_started;
+                content_started = true;
+                content_buf += tok;
+                content_tokens += estimate_delta_tokens(tok);
+                size_t shown_tokens = reported_predicted_n > 0 ? reported_predicted_n : content_tokens;
+                if (callbacks.on_token) {
+                    callbacks.on_token();
+                }
+                if (callbacks.on_content_delta) {
+                    callbacks.on_content_delta(tok);
+                }
+                emit_status(
+                    format_dream_progress("generating", shown_tokens, predicted_tps),
+                    first_content
+                );
+            };
+            stream_cbs.on_tool_call_delta = [&](size_t idx, const std::string& id, const std::string& name, const std::string& args) {
+                if (reasoning_active) {
+                    reasoning_active = false;
+                    if (callbacks.on_reasoning_clear) {
+                        callbacks.on_reasoning_clear();
+                    }
+                }
+                if (idx >= tool_calls.size()) {
+                    tool_calls.resize(idx + 1);
+                }
+                if (!id.empty()) tool_calls[idx].id = id;
+                if (!name.empty()) tool_calls[idx].name += name;
+                if (!args.empty()) tool_calls[idx].arguments += args;
+                auto [p_desc, p_cmd] = describe_dream_tool(tool_calls[idx].name, tool_calls[idx].arguments);
+                if (!tool_calls[idx].started) {
+                    tool_calls[idx].started = true;
+                    tool_calls[idx].call_idx = next_call_idx++;
+                    if (callbacks.on_tool_start) {
+                        callbacks.on_tool_start(tool_calls[idx].call_idx, p_desc, p_cmd);
+                    }
+                } else if (callbacks.on_tool_update) {
+                    callbacks.on_tool_update(tool_calls[idx].call_idx, p_desc, p_cmd);
+                }
+                if (!tool_calls[idx].name.empty()) {
+                    emit_status("calling " + tool_calls[idx].name + "...");
+                }
+            };
+
+            auto stream_res = provider_->stream_chat_completion(
+                http_,
+                payload,
+                stream_cbs,
+                callbacks.should_cancel
             );
-        };
-        stream_cbs.on_content_delta = [&](const std::string& tok) {
-            if (reasoning_active) {
-                reasoning_active = false;
-                if (callbacks.on_reasoning_clear) {
-                    callbacks.on_reasoning_clear();
-                }
+            resp = std::move(stream_res.response);
+            sse_error_msg = stream_res.sse_error_message;
+            if (stream_res.prompt_tokens > 0 || stream_res.completion_tokens > 0) {
+                last_used_tokens = stream_res.prompt_tokens + stream_res.completion_tokens;
             }
-            bool first_content = !content_started;
-            content_started = true;
-            content_buf += tok;
-            content_tokens += estimate_delta_tokens(tok);
-            size_t shown_tokens = reported_predicted_n > 0 ? reported_predicted_n : content_tokens;
-            if (callbacks.on_content_delta) {
-                callbacks.on_content_delta(tok);
-            }
-            emit_status(
-                format_dream_progress("generating", shown_tokens, predicted_tps),
-                first_content
-            );
-        };
-        stream_cbs.on_tool_call_delta = [&](size_t idx, const std::string& id, const std::string& name, const std::string& args) {
-            if (reasoning_active) {
-                reasoning_active = false;
-                if (callbacks.on_reasoning_clear) {
-                    callbacks.on_reasoning_clear();
-                }
-            }
-            if (idx >= tool_calls.size()) {
-                tool_calls.resize(idx + 1);
-            }
-            if (!id.empty()) tool_calls[idx].id = id;
-            if (!name.empty()) tool_calls[idx].name += name;
-            if (!args.empty()) tool_calls[idx].arguments += args;
-            auto [p_desc, p_cmd] = describe_dream_tool(tool_calls[idx].name, tool_calls[idx].arguments);
-            if (!tool_calls[idx].started) {
-                tool_calls[idx].started = true;
-                tool_calls[idx].call_idx = next_call_idx++;
-                if (callbacks.on_tool_start) {
-                    callbacks.on_tool_start(tool_calls[idx].call_idx, p_desc, p_cmd);
-                }
-            } else if (callbacks.on_tool_update) {
-                callbacks.on_tool_update(tool_calls[idx].call_idx, p_desc, p_cmd);
-            }
-            if (!tool_calls[idx].name.empty()) {
-                emit_status("calling " + tool_calls[idx].name + "...");
-            }
-        };
 
-        auto stream_res = provider_->stream_chat_completion(
-            http_,
-            payload,
-            stream_cbs,
-            callbacks.should_cancel
-        );
-        HttpResponse resp = std::move(stream_res.response);
-        std::string sse_error_msg = stream_res.sse_error_message;
-
-        if (reasoning_active && callbacks.on_reasoning_clear) {
-            callbacks.on_reasoning_clear();
-        }
-
-        if ((callbacks.should_cancel && callbacks.should_cancel()) || resp.error == "Cancelled") {
-            for (const auto& tc : tool_calls) {
-                if (tc.started && callbacks.on_tool_end) {
-                    callbacks.on_tool_end(tc.call_idx, false);
-                }
+            if (reasoning_active && callbacks.on_reasoning_clear) {
+                callbacks.on_reasoning_clear();
             }
-            DreamResult cancelled_res;
-            cancelled_res.status = "cancelled";
-            cancelled_res.message = "Dream consolidation cancelled.";
-            return cancelled_res;
-        }
 
-        if (!sse_error_msg.empty() && resp.error.empty()) {
-            resp.error = sse_error_msg;
-        }
-
-        if (!resp.ok()) {
-            last_error = resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error;
-            if (tool_state.mutated()) {
-                tool_state.finished = true;
-                if (tool_state.summary.empty()) {
-                    tool_state.summary = "Partial consolidation completed before connection error (" + last_error + ").";
+            if ((callbacks.should_cancel && callbacks.should_cancel()) || resp.error == "Cancelled") {
+                for (const auto& tc : tool_calls) {
+                    if (tc.started && callbacks.on_tool_end) {
+                        callbacks.on_tool_end(tc.call_idx, false);
+                    }
                 }
+                if (tool_state.mutated() || !tool_state.completed_actions.empty()) {
+                    save_failure_checkpoint("cancelled", "Dream consolidation cancelled.");
+                }
+                DreamResult cancelled_res;
+                cancelled_res.status = "cancelled";
+                cancelled_res.message = "Dream consolidation cancelled.";
+                return cancelled_res;
+            }
+
+            if (!sse_error_msg.empty() && resp.error.empty()) {
+                resp.error = sse_error_msg;
+            }
+
+            if (resp.ok()) {
                 break;
             }
-            DreamResult fb = fallback_consolidation(active_entries, current_memory, last_error);
-            mark_slot_done();
-            return fb;
+
+            int server_ctx = 0;
+            if (provider_->is_context_exceeded_error(resp, &server_ctx)) {
+                if (server_ctx > 0) dream_max_tokens = server_ctx;
+                if (dream_compaction_tail_start(messages) > 1) {
+                    emit_status("context exceeded; compacting dream context...", true);
+                    if (compact_dream_messages(*provider_, http_, model_name, dream_tools, tool_state, messages, callbacks)) {
+                        last_used_tokens = estimate_dream_messages_tokens(messages);
+                        continue;
+                    }
+                }
+            }
+
+            last_error = resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error;
+            const bool retryable = (resp.status == 0 || resp.status == 429 || resp.status >= 500);
+            if (retryable && error_retries < 2) {
+                ++error_retries;
+                emit_status("dream request failed (" + last_error + "); retrying...", true);
+                if (!sleep_with_cancel(error_retries)) {
+                    if (tool_state.mutated() || !tool_state.completed_actions.empty()) {
+                        save_failure_checkpoint("cancelled", "Dream consolidation cancelled.");
+                    }
+                    DreamResult cancelled_res;
+                    cancelled_res.status = "cancelled";
+                    cancelled_res.message = "Dream consolidation cancelled.";
+                    return cancelled_res;
+                }
+                continue;
+            }
+
+            save_failure_checkpoint("failed", last_error);
+            DreamResult fail_res;
+            fail_res.status = "failed";
+            fail_res.message = "Dream cycle failed (" + last_error + "); checkpoint saved and journal preserved for recovery.";
+            fail_res.updated_topics = tool_state.updated_topics;
+            return fail_res;
         }
 
         if (!tool_calls.empty()) {
@@ -2070,6 +2492,9 @@ DreamResult MemoryManager::trigger_dream(
                 }
                 if (parse_ok) {
                     tool_output = execute_dream_tool(store_, tc.name, parsed_args, tool_state, &tool_ok);
+                    if (tool_ok) {
+                        tool_state.record_action(t_desc);
+                    }
                 }
                 if (callbacks.on_tool_output && !tool_output.empty()) {
                     callbacks.on_tool_output(tc.call_idx, tool_output + "\n");
@@ -2141,15 +2566,21 @@ DreamResult MemoryManager::trigger_dream(
             continue;
         }
 
-        DreamResult fb = fallback_consolidation(active_entries, current_memory, "Model output did not use dream tools or match JSON schema");
-        mark_slot_done();
-        return fb;
+        save_failure_checkpoint("failed", "Model output did not use dream tools or match JSON schema");
+        DreamResult fail_res;
+        fail_res.status = "failed";
+        fail_res.message = "Dream cycle failed (model output did not use dream tools); checkpoint saved and journal preserved.";
+        fail_res.updated_topics = tool_state.updated_topics;
+        return fail_res;
     }
 
     if (!tool_state.finished && !tool_state.mutated()) {
-        DreamResult fb = fallback_consolidation(active_entries, current_memory, "Dream loop reached max iterations without updates");
-        mark_slot_done();
-        return fb;
+        save_failure_checkpoint("failed", "Dream loop reached max iterations without updates");
+        DreamResult fail_res;
+        fail_res.status = "failed";
+        fail_res.message = "Dream cycle failed (reached max iterations without updates); checkpoint saved and journal preserved.";
+        fail_res.updated_topics = tool_state.updated_topics;
+        return fail_res;
     }
 
     emit_status("archiving journal & saving dream log...", true);
@@ -2177,6 +2608,7 @@ DreamResult MemoryManager::trigger_dream(
     );
 
     mark_slot_done();
+    store_.clear_dream_checkpoint();
 
     DreamResult ok_res;
     ok_res.status = "success";

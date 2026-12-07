@@ -1114,23 +1114,31 @@ MemoryStatus Agent::memory_status() const {
     return mem_status_;
 }
 
+void Agent::touch_activity(const std::string& client_id, std::time_t now) {
+    memory_.touch_activity(client_id, now);
+}
+
 bool Agent::should_auto_dream() {
     return memory_.should_auto_dream();
 }
 
 std::string Agent::trigger_dream(bool force, DreamResult* out_result) {
+    if (callbacks_.on_dream_start) {
+        callbacks_.on_dream_start();
+    }
     DreamCallbacks dcb;
     dcb.should_cancel = [this]() { return is_cancelled(); };
     dcb.on_status = [this](const std::string& st) {
-        if (callbacks_.on_status) {
+        if (callbacks_.on_dream_status) {
+            callbacks_.on_dream_status(st);
+        } else if (callbacks_.on_status) {
             callbacks_.on_status(st);
         }
     };
-    dcb.on_reasoning_delta = [this](const std::string& delta) {
-        if (callbacks_.on_reasoning_delta) callbacks_.on_reasoning_delta(delta);
-    };
-    dcb.on_reasoning_clear = [this]() {
-        if (callbacks_.on_reasoning_clear) callbacks_.on_reasoning_clear();
+    dcb.on_token = [this]() {
+        if (callbacks_.on_dream_token) {
+            callbacks_.on_dream_token();
+        }
     };
     dcb.on_tool_start = [this](size_t call_idx, const std::string& desc, const std::string& cmd) {
         if (callbacks_.on_tool_start) callbacks_.on_tool_start(call_idx, desc, cmd);
@@ -1150,6 +1158,9 @@ std::string Agent::trigger_dream(bool force, DreamResult* out_result) {
     }
     if (callbacks_.on_status) {
         callbacks_.on_status("");
+    }
+    if (callbacks_.on_dream_end) {
+        callbacks_.on_dream_end();
     }
     if (out_result) {
         *out_result = res;

@@ -89,6 +89,7 @@ void TransformerOrbWidget::setState(OrbState state) {
     case OrbState::Reasoning:
     case OrbState::ToolCalling:
     case OrbState::Compacting:
+    case OrbState::Dreaming:
         target_opacity_ = 1.0;
         target_radius_ = 11.5;
         show();
@@ -152,6 +153,7 @@ QColor TransformerOrbWidget::blendedStateColor() const {
     c = ThemeManager::lerpColor(c, pal.reasoningColor, std::clamp(w_reasoning_, 0.0, 1.0));
     c = ThemeManager::lerpColor(c, pal.toolColor, std::clamp(w_tool_, 0.0, 1.0));
     c = ThemeManager::lerpColor(c, pal.compactingColor, std::clamp(w_compacting_, 0.0, 1.0));
+    c = ThemeManager::lerpColor(c, pal.dreamColor, std::clamp(w_dreaming_, 0.0, 1.0));
     return c;
 }
 
@@ -175,14 +177,15 @@ void TransformerOrbWidget::tick() {
     w_reasoning_ = approach(w_reasoning_, state_ == OrbState::Reasoning ? 1.0 : 0.0, 11.0, dt);
     w_tool_ = approach(w_tool_, state_ == OrbState::ToolCalling ? 1.0 : 0.0, 11.0, dt);
     w_compacting_ = approach(w_compacting_, state_ == OrbState::Compacting ? 1.0 : 0.0, 11.0, dt);
+    w_dreaming_ = approach(w_dreaming_, state_ == OrbState::Dreaming ? 1.0 : 0.0, 11.0, dt);
     w_streaming_ = approach(w_streaming_, state_ == OrbState::Streaming ? 1.0 : 0.0, 11.0, dt);
 
     throughput_.decay(dt);
-    const double tps_scale = (w_streaming_ + w_reasoning_) > 0.05
+    const double tps_scale = (w_streaming_ + w_reasoning_ + w_dreaming_) > 0.05
         ? std::clamp(throughput_.tpsEma() / 22.0, 0.25, 2.4)
         : 1.0;
 
-    phase_ += (1.2 + (1.4 * tps_scale) * w_reasoning_ + (2.0 * tps_scale) * w_streaming_ + 1.3 * w_prefill_ + 1.1 * w_tool_ + 1.5 * w_compacting_) * dt;
+    phase_ += (1.2 + (1.4 * tps_scale) * w_reasoning_ + (2.0 * tps_scale) * w_streaming_ + (1.2 * tps_scale) * w_dreaming_ + 1.3 * w_prefill_ + 1.1 * w_tool_ + 1.5 * w_compacting_) * dt;
     token_pulse_ *= std::exp(-12.0 * dt);
 
     for (double& v : ffn_nodes_) v *= std::exp(-5.6 * dt);
@@ -199,7 +202,7 @@ void TransformerOrbWidget::tick() {
             });
         }
 
-        const double fire_hz = 1.2 + (4.8 * tps_scale) * w_reasoning_ + 3.8 * w_prefill_ + 2.8 * w_tool_ + 4.0 * w_compacting_ + (5.2 * tps_scale) * w_streaming_;
+        const double fire_hz = 1.2 + (4.8 * tps_scale) * w_reasoning_ + (4.8 * tps_scale) * w_dreaming_ + 3.8 * w_prefill_ + 2.8 * w_tool_ + 4.0 * w_compacting_ + (5.2 * tps_scale) * w_streaming_;
         ffn_accum_ += fire_hz * dt;
         while (ffn_accum_ >= 1.0) {
             ffn_accum_ -= 1.0;
@@ -253,6 +256,8 @@ void TransformerOrbWidget::tick() {
         t_open_l = 0.46; t_open_r = 0.46; t_brow_l = -0.48; t_brow_r = -0.48; t_squint = 0.34;
     } else if (state_ == OrbState::Compacting) {
         t_open_l = 0.28; t_open_r = 0.28; t_brow_l = -0.68; t_brow_r = -0.68; t_squint = 0.92;
+    } else if (state_ == OrbState::Dreaming) {
+        t_open_l = 0.14; t_open_r = 0.14; t_brow_l = -0.15; t_brow_r = -0.15; t_squint = 0.95;
     } else if (state_ == OrbState::Streaming) {
         t_open_l = 0.88; t_open_r = 0.88; t_brow_l = 0.22; t_brow_r = 0.22; t_squint = 0.86;
     }
@@ -267,7 +272,7 @@ void TransformerOrbWidget::tick() {
     blink_timer_ -= dt;
     if (blink_timer_ <= 0.0 && blink_phase_ == 0.0) {
         blink_timer_ = 2.6 + rand01() * 3.0;
-        if (state_ != OrbState::ToolCalling) {
+        if (state_ != OrbState::ToolCalling && state_ != OrbState::Dreaming) {
             blink_phase_ = 0.001;
             double_blink_pending_ = (rand01() < 0.28);
         }
@@ -334,6 +339,7 @@ void TransformerOrbWidget::paintEvent(QPaintEvent* /*event*/) {
     const double w_wait = std::min(1.0, w_prefill_ + w_reasoning_ + w_tool_);
     const double breathe_pulse = 1.0 + w_wait * (0.04 + 0.14 * std::sin(phase_ * 2.2));
     const double resting_hover = (state_ == OrbState::Resting) ? std::sin(phase_ * 1.8) * 3.0 : 0.0;
+    const double dream_bob = w_dreaming_ * std::sin(phase_ * 1.1) * 1.4;
     const double R = radius_ * breathe_pulse + 2.2 * token_pulse_;
 
     // Compacting: rhythmic effortful squeeze + micro-tremor at peak compression
@@ -344,12 +350,13 @@ void TransformerOrbWidget::paintEvent(QPaintEvent* /*event*/) {
 
     p.save();
     p.setOpacity(opacity_);
-    p.translate(x_ + tremor_x, y_ + bounce_y_ + resting_hover);
+    p.translate(x_ + tremor_x, y_ + bounce_y_ + resting_hover + dream_bob);
     p.scale(squeeze_sx, squeeze_sy);
 
     const double vel_tilt_rad = std::clamp(vx_ * 0.0003, -0.2, 0.2);
     const double reasoning_tilt_rad = w_reasoning_ * std::sin(phase_ * 1.1) * 0.14; // ~±8°
-    p.rotate(qRadiansToDegrees(vel_tilt_rad + reasoning_tilt_rad));
+    const double dream_tilt_rad = w_dreaming_ * (-0.95 + 0.05 * std::sin(phase_ * 0.9)); // sleep sideways
+    p.rotate(qRadiansToDegrees(vel_tilt_rad + reasoning_tilt_rad + dream_tilt_rad));
 
     // Prefill: Inward-sweeping context ingestion particles
     if (w_prefill_ > 0.04) {
@@ -433,7 +440,7 @@ void TransformerOrbWidget::paintEvent(QPaintEvent* /*event*/) {
     for (int row = 0; row < attn_n; ++row) {
         for (int col = 0; col <= row; ++col) {
             const double pulse = attn_pulses_[a_idx % attn_pulses_.size()];
-            const bool is_sweep = (col == sweep_col) && (w_reasoning_ > 0.2 || w_streaming_ > 0.2 || w_prefill_ > 0.2);
+            const bool is_sweep = (col == sweep_col) && (w_reasoning_ > 0.2 || w_streaming_ > 0.2 || w_prefill_ > 0.2 || w_dreaming_ > 0.2);
             const double alpha = std::min(0.95, (row == col ? 0.28 : 0.14) + pulse * 0.65 + (is_sweep ? 0.35 : 0.0));
             const QColor cell_col = (is_sweep || pulse > 0.35) ? bright : accent;
             p.setBrush(ThemeManager::withAlpha(cell_col, alpha));
@@ -575,6 +582,25 @@ void TransformerOrbWidget::paintEvent(QPaintEvent* /*event*/) {
     p.drawEllipse(QPointF(0.0, 0.0), R, R);
 
     p.restore();
+
+    // Dreaming: Floating upright "Zzz" drifting from the sleeping orb
+    if (w_dreaming_ > 0.05) {
+        p.save();
+        p.translate(x_, y_ + bounce_y_ + dream_bob);
+        QFont zfont = p.font();
+        zfont.setBold(true);
+        for (int i = 0; i < 3; ++i) {
+            const double t = std::fmod(phase_ * 0.42 + static_cast<double>(i) * 0.33, 1.0);
+            const double alpha = std::sin(t * kPi) * opacity_ * w_dreaming_ * 0.92;
+            const double zx = R * (0.62 + t * 0.68) + i * 1.5;
+            const double zy = -R * (0.58 + t * 0.95);
+            zfont.setPointSizeF(std::max(6.5, R * (0.42 + 0.14 * t)));
+            p.setFont(zfont);
+            p.setPen(ThemeManager::withAlpha(bright, alpha));
+            p.drawText(QPointF(zx, zy), i == 0 ? QStringLiteral("Z") : QStringLiteral("z"));
+        }
+        p.restore();
+    }
 }
 
 } // namespace ciel::studio

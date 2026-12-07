@@ -37,6 +37,10 @@ struct AgentCallbacks {
     std::function<void(const std::string& status)> on_status;
     std::function<void(const std::string& reason)> on_compact_start;
     std::function<void()> on_compact_end;
+    std::function<void()> on_dream_start;
+    std::function<void(const std::string& status)> on_dream_status;
+    std::function<void()> on_dream_token;
+    std::function<void()> on_dream_end;
 };
 
 struct ContextStats {
@@ -101,6 +105,7 @@ public:
     std::vector<ProviderModelInfo> available_model_infos(std::string* out_error = nullptr);
     ContextStats context_stats() const;
     MemoryStatus memory_status() const;
+    void touch_activity(const std::string& client_id, std::time_t now = 0);
     bool should_auto_dream();
     std::string trigger_dream(bool force = true, DreamResult* out_result = nullptr);
     const std::string& venv_dir() const { return shell_.venv_dir(); }

@@ -1919,6 +1919,98 @@ void ChatView::onErrorNotice(const QString& text) {
     }
 }
 
+void ChatView::onDreamStart() {
+    is_dreaming_ = true;
+    dream_timer_.restart();
+
+    if (is_empty_mode_) {
+        orb_->setState(OrbState::Dreaming);
+        QTimer::singleShot(10, this, &ChatView::syncOrbPosition);
+        return;
+    }
+
+    const auto& pal = theme_->palette();
+    auto* row = new QWidget(thread_container_);
+    auto* h = new QHBoxLayout(row);
+    h->setContentsMargins(0, 2, 4, 2);
+    h->setSpacing(6);
+
+    auto* orb_anchor = new QWidget(row);
+    orb_anchor->setFixedSize(26, 26);
+    h->addWidget(orb_anchor);
+
+    auto* dot = new DotWidget(pal.dreamColor, row);
+    dot->hide();
+    h->addWidget(dot);
+
+    auto* strip = new ShimmerStripButton(theme_, QStringLiteral("Dreaming..."), row);
+    strip->setFlat(true);
+    strip->setStyleSheet(QStringLiteral(
+        "QPushButton { background: transparent; border: none; text-align: left; padding: 0; "
+        "font-size: 13px; font-weight: 400; color: %1; }"
+    ).arg(pal.textSecondary.name()));
+    strip->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
+    strip->setShimmerActive(true);
+    h->addWidget(strip);
+    h->addStretch(1);
+
+    auto* time_lbl = new QLabel(QTime::currentTime().toString(QStringLiteral("HH:mm:ss")), row);
+    time_lbl->setStyleSheet(QStringLiteral(
+        "background: transparent; font-family: monospace; font-size: 10.5px; color: %1;"
+    ).arg(pal.textMuted.name()));
+    h->addWidget(time_lbl);
+
+    if (active_turn_.segments_layout) {
+        active_turn_.segments_layout->addWidget(row);
+    } else {
+        thread_layout_->insertWidget(thread_layout_->count() - 1, row);
+    }
+
+    dream_row_ = row;
+    dream_orb_anchor_ = orb_anchor;
+    dream_dot_ = dot;
+    dream_strip_ = strip;
+    dream_time_ = time_lbl;
+
+    orb_->setState(OrbState::Dreaming);
+    QTimer::singleShot(10, this, &ChatView::syncOrbPosition);
+    scrollToBottom();
+}
+
+void ChatView::onDreamStatus(const QString& status) {
+    if (!is_dreaming_ || status.trimmed().isEmpty()) return;
+    if (dream_strip_) {
+        dream_strip_->setText(status.trimmed());
+    }
+}
+
+void ChatView::onDreamToken() {
+    if (orb_ && is_dreaming_) {
+        orb_->onTokenChunk();
+    }
+}
+
+void ChatView::onDreamEnd() {
+    is_dreaming_ = false;
+    if (dream_strip_) {
+        static_cast<ShimmerStripButton*>(dream_strip_.data())->setShimmerActive(false);
+        const qint64 secs = std::max<qint64>(1, dream_timer_.elapsed() / 1000);
+        dream_strip_->setText(QStringLiteral("Dreamed · %1s").arg(secs));
+    }
+    if (dream_orb_anchor_) {
+        dream_orb_anchor_->hide();
+    }
+    if (dream_dot_) {
+        dream_dot_->show();
+    }
+    if (is_empty_mode_) {
+        orb_->setState(OrbState::Resting);
+        QTimer::singleShot(10, this, &ChatView::syncOrbPosition);
+    } else {
+        orb_->setState(is_generating_ ? OrbState::Prefill : OrbState::Vanished);
+    }
+}
+
 void ChatView::syncOrbPosition() {
     if (!orb_) return;
     if (is_empty_mode_) {
@@ -1931,6 +2023,13 @@ void ChatView::syncOrbPosition() {
     if (st == OrbState::Compacting) {
         if (compact_orb_anchor_ && compact_orb_anchor_->isVisible()) {
             const QPoint center = compact_orb_anchor_->mapTo(this, compact_orb_anchor_->rect().center());
+            orb_->setTargetPosition(center, false);
+        }
+        return;
+    }
+    if (st == OrbState::Dreaming) {
+        if (dream_orb_anchor_ && dream_orb_anchor_->isVisible()) {
+            const QPoint center = dream_orb_anchor_->mapTo(this, dream_orb_anchor_->rect().center());
             orb_->setTargetPosition(center, false);
         }
         return;

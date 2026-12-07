@@ -641,27 +641,7 @@ int main(int argc, char** argv) {
             tui.add_notice("In-house memory directory unavailable: " + ms.memory_dir);
         }
         set_header_status("Idle");
-
-        // Trigger catch-up dream on startup if a scheduled time already passed
-        if (agent.should_auto_dream()) {
-            busy.store(true);
-            dreaming_active.store(true);
-            {
-                std::lock_guard<std::mutex> lock(status_mutex);
-                base_header_status = "Dreaming";
-                active_tool_count = 0;
-            }
-            set_header_status("Dreaming");
-            ciel::DreamResult dr;
-            std::string res = agent.trigger_dream(/*force=*/false, &dr);
-            dreaming_active.store(false);
-            busy.store(false);
-            tui.clear_transient_status();
-            if (dr.status == "success" || dr.status == "partial") {
-                tui.add_notice("Scheduled dream: " + res);
-            }
-            set_header_status("Idle");
-        }
+        agent.touch_activity("cli");
 
         while (true) {
             Task t;
@@ -749,6 +729,9 @@ int main(int argc, char** argv) {
             }
 
             busy.store(false);
+            if (t.type == Task::UserPrompt) {
+                agent.touch_activity("cli");
+            }
             {
                 std::lock_guard<std::mutex> lock(status_mutex);
                 active_tool_count = 0;
@@ -1002,6 +985,7 @@ int main(int argc, char** argv) {
                     return;
                 }
             }
+            agent.touch_activity("cli");
             if (busy.load()) {
                 if (running_user_turn.load()) {
                     tui.add_user_message(input.display);
@@ -1033,6 +1017,7 @@ int main(int argc, char** argv) {
             if (busy.load()) return;
             auto now_steady = std::chrono::steady_clock::now();
             if (!auto_dream_queued.load() &&
+                idle_seconds >= 300 &&
                 std::chrono::duration_cast<std::chrono::seconds>(now_steady - last_dream_check).count() >= 30) {
                 last_dream_check = now_steady;
                 if (agent.should_auto_dream()) {

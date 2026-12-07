@@ -180,6 +180,10 @@ void MainWindow::wireSignals() {
     });
     connect(bridge_, &AgentBridge::compactStarted, chat_view_, &ChatView::onCompactStart);
     connect(bridge_, &AgentBridge::compactEnded, chat_view_, &ChatView::onCompactEnd);
+    connect(bridge_, &AgentBridge::dreamStarted, chat_view_, &ChatView::onDreamStart);
+    connect(bridge_, &AgentBridge::dreamStatus, chat_view_, &ChatView::onDreamStatus);
+    connect(bridge_, &AgentBridge::dreamToken, chat_view_, &ChatView::onDreamToken);
+    connect(bridge_, &AgentBridge::dreamEnded, chat_view_, &ChatView::onDreamEnd);
     connect(bridge_, &AgentBridge::reasoningDelta, chat_view_, &ChatView::onReasoningDelta);
     connect(bridge_, &AgentBridge::reasoningCleared, chat_view_, &ChatView::onReasoningCleared);
     connect(bridge_, &AgentBridge::toolStarted, chat_view_, &ChatView::onToolStart);
