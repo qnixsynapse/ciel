@@ -179,6 +179,11 @@ void AgentBridge::createAgent() {
             emit compactStarted(qr);
         }, Qt::QueuedConnection);
     };
+    cb.on_compact_token = [this]() {
+        QMetaObject::invokeMethod(this, [this]() {
+            emit compactToken();
+        }, Qt::QueuedConnection);
+    };
     cb.on_compact_end = [this]() {
         QMetaObject::invokeMethod(this, [this]() {
             emit compactEnded();

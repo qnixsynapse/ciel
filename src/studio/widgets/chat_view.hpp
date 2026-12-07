@@ -127,6 +127,7 @@ public:
     void onProseEnd();
     void onTurnFinished(double tps = 0.0);
     void onCompactStart(const QString& reason);
+    void onCompactToken();
     void onCompactEnd();
     void onDreamStart();
     void onDreamStatus(const QString& status);

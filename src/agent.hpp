@@ -36,6 +36,7 @@ struct AgentCallbacks {
     std::function<void(int processed, int total, int cache)> on_prompt_progress;
     std::function<void(const std::string& status)> on_status;
     std::function<void(const std::string& reason)> on_compact_start;
+    std::function<void()> on_compact_token;
     std::function<void()> on_compact_end;
     std::function<void()> on_dream_start;
     std::function<void(const std::string& status)> on_dream_status;

@@ -179,6 +179,7 @@ void MainWindow::wireSignals() {
         chat_view_->onPromptProgress(processed, total, cache);
     });
     connect(bridge_, &AgentBridge::compactStarted, chat_view_, &ChatView::onCompactStart);
+    connect(bridge_, &AgentBridge::compactToken, chat_view_, &ChatView::onCompactToken);
     connect(bridge_, &AgentBridge::compactEnded, chat_view_, &ChatView::onCompactEnd);
     connect(bridge_, &AgentBridge::dreamStarted, chat_view_, &ChatView::onDreamStart);
     connect(bridge_, &AgentBridge::dreamStatus, chat_view_, &ChatView::onDreamStatus);

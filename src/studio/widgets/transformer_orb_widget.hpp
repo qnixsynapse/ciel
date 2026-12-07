@@ -6,8 +6,10 @@
 #include <QPointF>
 #include <QTimer>
 #include <QWidget>
+#include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <vector>
 
 namespace ciel::studio {
@@ -28,6 +30,13 @@ public:
     void reset() noexcept {
         has_last_chunk_ = false;
         live_tps_ema_ = 0.0;
+        resetPrefill();
+    }
+
+    void resetPrefill() noexcept {
+        has_last_prefill_ = false;
+        last_prefill_processed_ = -1;
+        prefill_tps_ema_ = 0.0;
     }
 
     void recordChunk() noexcept {
@@ -46,16 +55,61 @@ public:
         last_chunk_ = now;
     }
 
+    // Estimates prefill token throughput from prompt_progress deltas.
+    // Returns true if forward token progress was observed.
+    bool recordPrefillProgress(int processed, int total, int cache) noexcept {
+        if (total <= 0 || processed <= 0) {
+            return false;
+        }
+        int delta_tokens = 0;
+        if (last_prefill_processed_ < 0 || processed < last_prefill_processed_) {
+            delta_tokens = std::max(0, processed - std::max(0, cache));
+        } else {
+            delta_tokens = processed - last_prefill_processed_;
+        }
+        last_prefill_processed_ = processed;
+        if (delta_tokens <= 0) {
+            return false;
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        if (has_last_prefill_) {
+            const double dt = std::chrono::duration<double>(now - last_prefill_).count();
+            const double clamped_dt = std::max(0.01, dt);
+            const double inst_tps = std::clamp(static_cast<double>(delta_tokens) / clamped_dt, 20.0, 8000.0);
+            prefill_tps_ema_ = prefill_tps_ema_ > 1.0
+                ? (prefill_tps_ema_ * 0.72 + inst_tps * 0.28)
+                : inst_tps;
+        } else {
+            has_last_prefill_ = true;
+            prefill_tps_ema_ = std::clamp(static_cast<double>(delta_tokens) / 0.25, 120.0, 4000.0);
+        }
+        last_prefill_ = now;
+        return true;
+    }
+
     void decay(double dt_sec) noexcept {
         live_tps_ema_ *= std::exp(-3.5 * dt_sec);
+        prefill_tps_ema_ *= std::exp(-2.5 * dt_sec);
     }
 
     [[nodiscard]] double tpsEma() const noexcept { return live_tps_ema_; }
+    [[nodiscard]] double prefillTpsEma() const noexcept { return prefill_tps_ema_; }
+    [[nodiscard]] double prefillScale() const noexcept {
+        return prefill_tps_ema_ > 1.0
+            ? std::clamp(prefill_tps_ema_ / 500.0, 0.2, 2.2)
+            : 0.0;
+    }
 
 private:
     std::chrono::steady_clock::time_point last_chunk_{};
     bool has_last_chunk_ = false;
     double live_tps_ema_ = 0.0;
+
+    std::chrono::steady_clock::time_point last_prefill_{};
+    bool has_last_prefill_ = false;
+    int last_prefill_processed_ = -1;
+    double prefill_tps_ema_ = 0.0;
 };
 
 class TransformerOrbWidget final : public QWidget {
@@ -70,6 +124,7 @@ public:
     void setState(OrbState state);
     void setTargetPosition(const QPointF& pos, bool snap = false);
     void onTokenChunk();
+    void onPrefillProgress(int processed, int total, int cache);
 
 protected:
     void paintEvent(QPaintEvent* event) override;

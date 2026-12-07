@@ -1588,6 +1588,7 @@ void ChatView::onPromptProgress(int processed, int total, int cache) {
     if (orb_->state() != OrbState::Prefill) {
         orb_->setState(OrbState::Prefill);
     }
+    orb_->onPrefillProgress(processed, total, cache);
     syncOrbPosition();
 }
 
@@ -1666,6 +1667,7 @@ void ChatView::onToolStart(qulonglong call_idx, const QString& description, cons
     if (orb_->state() != OrbState::ToolCalling) {
         orb_->setState(OrbState::ToolCalling);
     }
+    orb_->onTokenChunk();
     syncOrbPosition();
     scrollToBottom();
 }
@@ -1679,6 +1681,7 @@ void ChatView::onToolUpdate(qulonglong call_idx, const QString& description, con
         if (!label.isEmpty()) {
             active_turn_.event_strip->setText(label);
         }
+        orb_->onTokenChunk();
     }
 }
 
@@ -1880,6 +1883,12 @@ void ChatView::onCompactStart(const QString& reason) {
     orb_->setState(OrbState::Compacting);
     QTimer::singleShot(10, this, &ChatView::syncOrbPosition);
     scrollToBottom();
+}
+
+void ChatView::onCompactToken() {
+    if (orb_ && orb_->state() == OrbState::Compacting) {
+        orb_->onTokenChunk();
+    }
 }
 
 void ChatView::onCompactEnd() {

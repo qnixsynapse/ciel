@@ -124,6 +124,7 @@ signals:
 
     void promptProgress(int processed, int total, int cache);
     void compactStarted(const QString& reason);
+    void compactToken();
     void compactEnded();
     void dreamStarted();
     void dreamStatus(const QString& status);

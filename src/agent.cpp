@@ -1985,6 +1985,9 @@ bool Agent::run_compaction(const std::string& reason, bool keep_tail, bool clear
         ProviderStreamCallbacks stream_cbs;
         stream_cbs.on_content_delta = [&](const std::string& tok) {
             summary += tok;
+            if (callbacks_.on_compact_token) {
+                callbacks_.on_compact_token();
+            }
         };
         auto stream_res = provider_->stream_chat_completion(
             http_,

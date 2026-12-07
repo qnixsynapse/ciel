@@ -86,6 +86,8 @@ void TransformerOrbWidget::setState(OrbState state) {
         ensureTimerRunning();
         break;
     case OrbState::Prefill:
+        throughput_.resetPrefill();
+        [[fallthrough]];
     case OrbState::Reasoning:
     case OrbState::ToolCalling:
     case OrbState::Compacting:
@@ -133,6 +135,20 @@ void TransformerOrbWidget::onTokenChunk() {
         const size_t idx = static_cast<size_t>(rand01() * static_cast<double>(ffn_nodes_.size())) % ffn_nodes_.size();
         ffn_nodes_[idx] = 1.1;
     }
+    const size_t a_idx = static_cast<size_t>(rand01() * static_cast<double>(attn_pulses_.size())) % attn_pulses_.size();
+    attn_pulses_[a_idx] = 0.9;
+}
+
+void TransformerOrbWidget::onPrefillProgress(int processed, int total, int cache) {
+    if (!throughput_.recordPrefillProgress(processed, total, cache)) {
+        return;
+    }
+    for (int k = 0; k < 2; ++k) {
+        const size_t idx = static_cast<size_t>(rand01() * static_cast<double>(ffn_nodes_.size())) % ffn_nodes_.size();
+        ffn_nodes_[idx] = 1.0;
+    }
+    const size_t a_idx = static_cast<size_t>(rand01() * static_cast<double>(attn_pulses_.size())) % attn_pulses_.size();
+    attn_pulses_[a_idx] = 0.85;
 }
 
 double TransformerOrbWidget::approach(double curr, double target, double rate, double dt) const noexcept {
@@ -181,11 +197,18 @@ void TransformerOrbWidget::tick() {
     w_streaming_ = approach(w_streaming_, state_ == OrbState::Streaming ? 1.0 : 0.0, 11.0, dt);
 
     throughput_.decay(dt);
-    const double tps_scale = (w_streaming_ + w_reasoning_ + w_dreaming_) > 0.05
+    const double tps_scale = (w_streaming_ + w_reasoning_ + w_dreaming_ + w_compacting_ + w_tool_) > 0.05
         ? std::clamp(throughput_.tpsEma() / 22.0, 0.25, 2.4)
         : 1.0;
+    const double prefill_scale = throughput_.prefillScale();
 
-    phase_ += (1.2 + (1.4 * tps_scale) * w_reasoning_ + (2.0 * tps_scale) * w_streaming_ + (1.2 * tps_scale) * w_dreaming_ + 1.3 * w_prefill_ + 1.1 * w_tool_ + 1.5 * w_compacting_) * dt;
+    phase_ += (1.2 * (1.0 - w_prefill_)
+        + (1.4 * tps_scale) * w_reasoning_
+        + (2.0 * tps_scale) * w_streaming_
+        + (1.2 * tps_scale) * w_dreaming_
+        + (1.5 * tps_scale) * w_compacting_
+        + (1.1 * tps_scale) * w_tool_
+        + (1.3 * prefill_scale) * w_prefill_) * dt;
     token_pulse_ *= std::exp(-12.0 * dt);
 
     for (double& v : ffn_nodes_) v *= std::exp(-5.6 * dt);
@@ -193,16 +216,22 @@ void TransformerOrbWidget::tick() {
 
     const bool is_active = state_ != OrbState::Resting && state_ != OrbState::Vanished;
     if (is_active) {
-        if (w_prefill_ > 0.25 && rand01() < 0.22) {
+        if (w_prefill_ > 0.25 && prefill_scale > 0.05 && rand01() < 0.22 * std::min(1.5, prefill_scale)) {
             ingest_particles_.push_back({
                 rand01() * 2.0 * kPi,
                 radius_ * 1.95,
-                radius_ * 1.5,
+                radius_ * 1.5 * std::max(0.5, prefill_scale),
                 0.8
             });
         }
 
-        const double fire_hz = 1.2 + (4.8 * tps_scale) * w_reasoning_ + (4.8 * tps_scale) * w_dreaming_ + 3.8 * w_prefill_ + 2.8 * w_tool_ + 4.0 * w_compacting_ + (5.2 * tps_scale) * w_streaming_;
+        const double fire_hz = 1.2 * (1.0 - w_prefill_)
+            + (4.8 * tps_scale) * w_reasoning_
+            + (4.8 * tps_scale) * w_dreaming_
+            + (4.0 * tps_scale) * w_compacting_
+            + (2.8 * tps_scale) * w_tool_
+            + (5.2 * tps_scale) * w_streaming_
+            + (3.8 * prefill_scale) * w_prefill_;
         ffn_accum_ += fire_hz * dt;
         while (ffn_accum_ >= 1.0) {
             ffn_accum_ -= 1.0;
@@ -440,7 +469,9 @@ void TransformerOrbWidget::paintEvent(QPaintEvent* /*event*/) {
     for (int row = 0; row < attn_n; ++row) {
         for (int col = 0; col <= row; ++col) {
             const double pulse = attn_pulses_[a_idx % attn_pulses_.size()];
-            const bool is_sweep = (col == sweep_col) && (w_reasoning_ > 0.2 || w_streaming_ > 0.2 || w_prefill_ > 0.2 || w_dreaming_ > 0.2);
+            const bool prefill_sweeping = (w_prefill_ > 0.2 && throughput_.prefillScale() > 0.05);
+            const bool tool_sweeping = (w_tool_ > 0.2 && throughput_.tpsEma() > 1.0);
+            const bool is_sweep = (col == sweep_col) && (w_reasoning_ > 0.2 || w_streaming_ > 0.2 || prefill_sweeping || w_dreaming_ > 0.2 || w_compacting_ > 0.2 || tool_sweeping);
             const double alpha = std::min(0.95, (row == col ? 0.28 : 0.14) + pulse * 0.65 + (is_sweep ? 0.35 : 0.0));
             const QColor cell_col = (is_sweep || pulse > 0.35) ? bright : accent;
             p.setBrush(ThemeManager::withAlpha(cell_col, alpha));
