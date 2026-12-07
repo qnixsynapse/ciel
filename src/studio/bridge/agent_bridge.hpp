@@ -130,6 +130,7 @@ signals:
     void compactStarted(const QString& reason);
     void compactToken();
     void compactEnded();
+    void steeringApplied(const QString& text, const QStringList& image_data_uris);
     void dreamStarted();
     void dreamStatus(const QString& status);
     void dreamToken();

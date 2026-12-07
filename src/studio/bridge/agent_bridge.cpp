@@ -189,6 +189,17 @@ void AgentBridge::createAgent() {
             emit compactEnded();
         }, Qt::QueuedConnection);
     };
+    cb.on_steering_applied = [this](const std::string& text, const std::vector<std::string>& images) {
+        QString qt = QString::fromStdString(text);
+        QStringList qimgs;
+        qimgs.reserve(static_cast<qsizetype>(images.size()));
+        for (const auto& img : images) {
+            qimgs.push_back(QString::fromStdString(img));
+        }
+        QMetaObject::invokeMethod(this, [this, qt = std::move(qt), qimgs = std::move(qimgs)]() {
+            emit steeringApplied(qt, qimgs);
+        }, Qt::QueuedConnection);
+    };
     cb.on_dream_start = [this]() {
         QMetaObject::invokeMethod(this, [this]() {
             emit dreamStarted();
@@ -558,6 +569,15 @@ void AgentBridge::runUserTurnImpl(std::optional<size_t> rewind_user_turn_idx,
             std::vector<std::string> leftover_images;
             std::string leftover = agent_->drain_steering_combined(leftover_images);
             if (!leftover.empty() || !leftover_images.empty()) {
+                QString qt = QString::fromStdString(leftover);
+                QStringList qimgs;
+                qimgs.reserve(static_cast<qsizetype>(leftover_images.size()));
+                for (const auto& img : leftover_images) {
+                    qimgs.push_back(QString::fromStdString(img));
+                }
+                QMetaObject::invokeMethod(this, [this, qt = std::move(qt), qimgs = std::move(qimgs)]() {
+                    emit steeringApplied(qt, qimgs);
+                }, Qt::QueuedConnection);
                 agent_->run_user_turn(leftover, leftover_images);
             }
         }

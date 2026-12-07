@@ -72,6 +72,16 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
     auto* new_chat_shortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+N")), this);
     connect(new_chat_shortcut, &QShortcut::activated, this, &MainWindow::handleNewChat);
 
+    toast_label_ = new QLabel(this);
+    toast_label_->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    toast_label_->setWordWrap(true);
+    toast_label_->setAlignment(Qt::AlignCenter);
+    toast_label_->hide();
+
+    toast_timer_ = new QTimer(this);
+    toast_timer_->setSingleShot(true);
+    connect(toast_timer_, &QTimer::timeout, toast_label_, &QWidget::hide);
+
     wireSignals();
     connect(theme_, &ThemeManager::themeChanged, this, &MainWindow::applyTheme);
     applyTheme();
@@ -120,7 +130,7 @@ void MainWindow::wireSignals() {
     });
     connect(composer, &ComposerBar::steerMessage, this,
             [this](const QString& text, const QStringList& image_uris, const QStringList& file_paths) {
-        chat_view_->appendSteeringMessage(text, image_uris, file_paths);
+        chat_view_->queueSteeringMessage(text, image_uris, file_paths);
         bridge_->steerUserTurn(text, image_uris, file_paths);
     });
     connect(composer, &ComposerBar::workingDirectoryChanged, bridge_, &AgentBridge::setWorkingDirectory);
@@ -182,6 +192,7 @@ void MainWindow::wireSignals() {
     connect(bridge_, &AgentBridge::compactStarted, chat_view_, &ChatView::onCompactStart);
     connect(bridge_, &AgentBridge::compactToken, chat_view_, &ChatView::onCompactToken);
     connect(bridge_, &AgentBridge::compactEnded, chat_view_, &ChatView::onCompactEnd);
+    connect(bridge_, &AgentBridge::steeringApplied, chat_view_, &ChatView::onSteeringApplied);
     connect(bridge_, &AgentBridge::dreamStarted, chat_view_, &ChatView::onDreamStart);
     connect(bridge_, &AgentBridge::dreamStatus, chat_view_, &ChatView::onDreamStatus);
     connect(bridge_, &AgentBridge::dreamToken, chat_view_, &ChatView::onDreamToken);
@@ -219,6 +230,12 @@ void MainWindow::wireSignals() {
         }
     });
 
+    connect(bridge_, &AgentBridge::statusMessage, this, [this](const QString& status) {
+        showToast(status, 2600);
+    });
+    connect(bridge_, &AgentBridge::noticeMessage, this, [this](const QString& notice) {
+        showToast(notice, 3800);
+    });
     connect(bridge_, &AgentBridge::errorMessage, this, [this](const QString& err) {
         chat_view_->onErrorNotice(err);
     });
@@ -278,6 +295,28 @@ void MainWindow::resizeEvent(QResizeEvent* event) {
         auto_collapsed_ = false;
         sidebar_->setVisible(true);
     }
+    repositionToast();
+}
+
+void MainWindow::showToast(const QString& text, int duration_ms) {
+    const QString trimmed = text.trimmed();
+    if (trimmed.isEmpty()) return;
+    toast_label_->setText(trimmed);
+    toast_label_->adjustSize();
+    repositionToast();
+    toast_label_->show();
+    toast_label_->raise();
+    toast_timer_->start(duration_ms);
+}
+
+void MainWindow::repositionToast() {
+    if (!toast_label_) return;
+    const int max_w = std::max(220, std::min(520, width() - 48));
+    toast_label_->setMaximumWidth(max_w);
+    toast_label_->adjustSize();
+    const int top_y = (top_bar_ ? top_bar_->height() : 42) + 8;
+    const int x = (width() - toast_label_->width()) / 2;
+    toast_label_->move(std::max(12, x), top_y);
 }
 
 void MainWindow::applyTheme() {
@@ -300,6 +339,13 @@ void MainWindow::applyTheme() {
             color: %3;
         }
     )").arg(pal.textSecondary.name(), pal.hoverBg.name(), pal.textPrimary.name()));
+
+    if (toast_label_) {
+        toast_label_->setStyleSheet(QStringLiteral(
+            "QLabel { background-color: %1; color: %2; border: 1px solid %3; "
+            "border-radius: 10px; padding: 7px 14px; font-size: 12.5px; font-weight: 500; }"
+        ).arg(pal.elevatedBg.name(), pal.textPrimary.name(), pal.border.name()));
+    }
 }
 
 } // namespace ciel::studio

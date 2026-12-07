@@ -1583,6 +1583,9 @@ void Agent::run_turn_with_message(json initial_message) {
             persist_thread();
             if (callbacks_.on_stats_updated) callbacks_.on_stats_updated();
             if (!steering.empty() || !sys_events.empty()) {
+                if ((!steering.empty() || !steering_images.empty()) && callbacks_.on_steering_applied) {
+                    callbacks_.on_steering_applied(steering, steering_images);
+                }
                 if (callbacks_.on_notice) {
                     if (!steering.empty() && !sys_events.empty()) {
                         callbacks_.on_notice("Applied queued steering and system event(s).");
@@ -1611,6 +1614,9 @@ void Agent::run_turn_with_message(json initial_message) {
                     used_tokens_ = std::max(used_tokens_, estimate_tokens(messages_));
                 }
                 persist_thread();
+                if ((!steering.empty() || !steering_images.empty()) && callbacks_.on_steering_applied) {
+                    callbacks_.on_steering_applied(steering, steering_images);
+                }
                 if (callbacks_.on_notice) {
                     callbacks_.on_notice(
                         truncated ? "Response hit token limit; continuing..."
@@ -1897,6 +1903,9 @@ void Agent::run_turn_with_message(json initial_message) {
                     used_tokens_ = std::max(used_tokens_, estimate_tokens(messages_));
                 }
                 persist_thread();
+                if ((!steering.empty() || !steering_images.empty()) && callbacks_.on_steering_applied) {
+                    callbacks_.on_steering_applied(steering, steering_images);
+                }
                 if (callbacks_.on_notice) {
                     if (!steering.empty() && !sys_events.empty()) {
                         callbacks_.on_notice("Injected queued steering and system event(s) with tool results.");

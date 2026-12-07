@@ -10,6 +10,7 @@
 #include <QMainWindow>
 #include <QPushButton>
 #include <QStackedWidget>
+#include <QTimer>
 
 namespace ciel::studio {
 
@@ -33,6 +34,8 @@ private slots:
 
 private:
     void wireSignals();
+    void showToast(const QString& text, int duration_ms = 3500);
+    void repositionToast();
 
     ThemeManager* theme_ = nullptr;
     AgentBridge* bridge_ = nullptr;
@@ -45,6 +48,9 @@ private:
     QStackedWidget* stack_ = nullptr;
     ChatView* chat_view_ = nullptr;
     SettingsPage* settings_page_ = nullptr;
+
+    QLabel* toast_label_ = nullptr;
+    QTimer* toast_timer_ = nullptr;
 
     bool user_collapsed_sidebar_ = false;
     bool auto_collapsed_ = false;

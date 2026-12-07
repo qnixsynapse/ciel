@@ -111,9 +111,11 @@ public:
     void beginUserAndAssistantTurn(const QString& user_text,
                                    const QStringList& image_data_uris = {},
                                    const QStringList& attached_files = {});
-    void appendSteeringMessage(const QString& user_text,
-                               const QStringList& image_data_uris = {},
-                               const QStringList& attached_files = {});
+    void queueSteeringMessage(const QString& user_text,
+                              const QStringList& image_data_uris = {},
+                              const QStringList& attached_files = {});
+    void onSteeringApplied(const QString& user_text,
+                           const QStringList& image_data_uris = {});
     void onPromptProgress(int processed, int total, int cache = 0);
     void onReasoningDelta(const QString& delta);
     void onReasoningCleared();
@@ -202,6 +204,8 @@ private:
     QVBoxLayout* thread_layout_ = nullptr;
     QVBoxLayout* bottom_composer_slot_ = nullptr;
     QWidget* bottom_dock_ = nullptr;
+    QLabel* queued_steering_banner_ = nullptr;
+    QStringList queued_steering_previews_;
 
     ComposerBar* composer_ = nullptr;
     TransformerOrbWidget* orb_ = nullptr;

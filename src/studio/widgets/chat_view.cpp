@@ -841,8 +841,18 @@ ChatView::ChatView(ThemeManager* theme, QWidget* parent)
     auto* dock_inner = new QWidget(bottom_dock_);
     dock_inner->setMaximumWidth(760);
     dock_inner->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-    bottom_composer_slot_ = new QVBoxLayout(dock_inner);
+    auto* dock_inner_v = new QVBoxLayout(dock_inner);
+    dock_inner_v->setContentsMargins(0, 0, 0, 0);
+    dock_inner_v->setSpacing(6);
+
+    queued_steering_banner_ = new QLabel(dock_inner);
+    queued_steering_banner_->setWordWrap(true);
+    queued_steering_banner_->hide();
+    dock_inner_v->addWidget(queued_steering_banner_);
+
+    bottom_composer_slot_ = new QVBoxLayout();
     bottom_composer_slot_->setContentsMargins(0, 0, 0, 0);
+    dock_inner_v->addLayout(bottom_composer_slot_);
     dock_h->addWidget(dock_inner, 10);
     dock_h->addStretch(1);
 
@@ -1027,6 +1037,10 @@ void ChatView::clearThread() {
     auto_scroll_enabled_ = true;
     scroll_pos_ = 0.0;
     is_generating_ = false;
+    queued_steering_previews_.clear();
+    if (queued_steering_banner_) {
+        queued_steering_banner_->hide();
+    }
     next_user_turn_idx_ = 0;
     active_turn_ = {};
     active_tools_.clear();
@@ -1533,9 +1547,38 @@ void ChatView::beginUserAndAssistantTurn(const QString& user_text,
     beginAssistantTurnOnly(uidx, user_text, image_data_uris);
 }
 
-void ChatView::appendSteeringMessage(const QString& user_text,
-                                     const QStringList& image_data_uris,
-                                     const QStringList& attached_files) {
+void ChatView::queueSteeringMessage(const QString& user_text,
+                                    const QStringList& /*image_data_uris*/,
+                                    const QStringList& attached_files) {
+    QString preview = user_text.simplified();
+    if (preview.isEmpty() && !attached_files.isEmpty()) {
+        preview = QStringLiteral("[%1 file(s)]").arg(attached_files.size());
+    }
+    if (preview.size() > 72) {
+        preview = preview.left(71) + QStringLiteral("…");
+    }
+    if (!preview.isEmpty()) {
+        queued_steering_previews_.push_back(preview);
+    }
+    if (queued_steering_banner_) {
+        const QString latest = queued_steering_previews_.isEmpty()
+            ? QStringLiteral("Message queued")
+            : queued_steering_previews_.last();
+        queued_steering_banner_->setText(
+            QStringLiteral("Queued steering (%1): %2")
+                .arg(std::max<qsizetype>(1, queued_steering_previews_.size()))
+                .arg(latest)
+        );
+        queued_steering_banner_->show();
+    }
+}
+
+void ChatView::onSteeringApplied(const QString& user_text,
+                                 const QStringList& image_data_uris) {
+    queued_steering_previews_.clear();
+    if (queued_steering_banner_) {
+        queued_steering_banner_->hide();
+    }
     if (is_empty_mode_) {
         setLayoutEmptyMode(false);
     }
@@ -1543,7 +1586,7 @@ void ChatView::appendSteeringMessage(const QString& user_text,
         finalizeActiveTurnVisuals(0.0, false);
     }
     const size_t uidx = next_user_turn_idx_++;
-    appendUserBubble(user_text, image_data_uris, uidx, attached_files);
+    appendUserBubble(user_text, image_data_uris, uidx, {});
     beginAssistantTurnOnly(uidx, user_text, image_data_uris);
 }
 
@@ -1582,6 +1625,7 @@ void ChatView::onPromptProgress(int processed, int total, int cache) {
         active_turn_.event_strip->setText(metrix);
     } else {
         active_turn_.event_strip->setText(QString());
+        if (active_turn_.event_chevron) active_turn_.event_chevron->hide();
     }
     active_turn_.event_row->show();
     active_turn_.event_orb_anchor->show();
@@ -1732,6 +1776,7 @@ void ChatView::onProseStart() {
         }
         if (parts.isEmpty()) {
             active_turn_.event_row->hide();
+            if (active_turn_.event_chevron) active_turn_.event_chevron->hide();
         } else {
             active_turn_.event_strip->setText(parts.join(QStringLiteral(" · ")));
             if (active_turn_.event_chevron) active_turn_.event_chevron->show();
@@ -1797,6 +1842,7 @@ void ChatView::finalizeActiveTurnVisuals(double tps, bool show_action_bar) {
         }
         if (parts.isEmpty()) {
             active_turn_.event_row->hide();
+            if (active_turn_.event_chevron) active_turn_.event_chevron->hide();
         } else {
             active_turn_.event_strip->setText(parts.join(QStringLiteral(" · ")));
             if (active_turn_.event_chevron) active_turn_.event_chevron->show();
@@ -1820,6 +1866,10 @@ void ChatView::finalizeActiveTurnVisuals(double tps, bool show_action_bar) {
 
 void ChatView::onTurnFinished(double tps) {
     is_generating_ = false;
+    queued_steering_previews_.clear();
+    if (queued_steering_banner_) {
+        queued_steering_banner_->hide();
+    }
     finalizeActiveTurnVisuals(tps, true);
     orb_->setState(OrbState::Vanished);
     active_turn_ = {};
@@ -2118,6 +2168,12 @@ void ChatView::applyTheme() {
     setStyleSheet(QStringLiteral("ChatView { background-color: %1; }").arg(pal.windowBg.name()));
     scroll_area_->setStyleSheet(QStringLiteral("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }"));
     greeting_label_->setStyleSheet(QStringLiteral("font-size: 26px; font-weight: 600; color: %1;").arg(pal.textPrimary.name()));
+    if (queued_steering_banner_) {
+        queued_steering_banner_->setStyleSheet(QStringLiteral(
+            "QLabel { background-color: %1; color: %2; border: 1px solid %3; "
+            "border-radius: 9px; padding: 5px 10px; font-size: 12px; }"
+        ).arg(pal.surfaceBg.name(), pal.textSecondary.name(), pal.borderSubtle.name()));
+    }
 }
 
 } // namespace ciel::studio
