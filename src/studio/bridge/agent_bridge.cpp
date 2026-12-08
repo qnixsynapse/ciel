@@ -603,6 +603,13 @@ void AgentBridge::cancelTurn() {
     }
 }
 
+void AgentBridge::cancelQueuedSteering() {
+    if (agent_) {
+        agent_->clear_steering();
+    }
+    emit statusMessage(QStringLiteral("Queued steering cancelled"));
+}
+
 void AgentBridge::resetConversation() {
     touchActivity();
     if (busy_.load() && agent_) {

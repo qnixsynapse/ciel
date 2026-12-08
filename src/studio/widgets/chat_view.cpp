@@ -845,8 +845,25 @@ ChatView::ChatView(ThemeManager* theme, QWidget* parent)
     dock_inner_v->setContentsMargins(0, 0, 0, 0);
     dock_inner_v->setSpacing(6);
 
-    queued_steering_banner_ = new QLabel(dock_inner);
-    queued_steering_banner_->setWordWrap(true);
+    queued_steering_banner_ = new QFrame(dock_inner);
+    queued_steering_banner_->setObjectName(QStringLiteral("queuedSteeringBanner"));
+    auto* steer_h = new QHBoxLayout(queued_steering_banner_);
+    steer_h->setContentsMargins(10, 5, 6, 5);
+    steer_h->setSpacing(8);
+    queued_steering_label_ = new QLabel(queued_steering_banner_);
+    queued_steering_label_->setWordWrap(true);
+    steer_h->addWidget(queued_steering_label_, 1);
+    queued_steering_cancel_btn_ = new QPushButton(QStringLiteral("Cancel"), queued_steering_banner_);
+    queued_steering_cancel_btn_->setCursor(Qt::PointingHandCursor);
+    queued_steering_cancel_btn_->setToolTip(QStringLiteral("Cancel queued steering message(s)"));
+    connect(queued_steering_cancel_btn_, &QPushButton::clicked, this, [this]() {
+        queued_steering_previews_.clear();
+        if (queued_steering_banner_) {
+            queued_steering_banner_->hide();
+        }
+        emit cancelQueuedSteeringRequested();
+    });
+    steer_h->addWidget(queued_steering_cancel_btn_, 0, Qt::AlignVCenter);
     queued_steering_banner_->hide();
     dock_inner_v->addWidget(queued_steering_banner_);
 
@@ -1560,11 +1577,11 @@ void ChatView::queueSteeringMessage(const QString& user_text,
     if (!preview.isEmpty()) {
         queued_steering_previews_.push_back(preview);
     }
-    if (queued_steering_banner_) {
+    if (queued_steering_banner_ && queued_steering_label_) {
         const QString latest = queued_steering_previews_.isEmpty()
             ? QStringLiteral("Message queued")
             : queued_steering_previews_.last();
-        queued_steering_banner_->setText(
+        queued_steering_label_->setText(
             QStringLiteral("Queued steering (%1): %2")
                 .arg(std::max<qsizetype>(1, queued_steering_previews_.size()))
                 .arg(latest)
@@ -2170,9 +2187,13 @@ void ChatView::applyTheme() {
     greeting_label_->setStyleSheet(QStringLiteral("font-size: 26px; font-weight: 600; color: %1;").arg(pal.textPrimary.name()));
     if (queued_steering_banner_) {
         queued_steering_banner_->setStyleSheet(QStringLiteral(
-            "QLabel { background-color: %1; color: %2; border: 1px solid %3; "
-            "border-radius: 9px; padding: 5px 10px; font-size: 12px; }"
-        ).arg(pal.surfaceBg.name(), pal.textSecondary.name(), pal.borderSubtle.name()));
+            "#queuedSteeringBanner { background-color: %1; border: 1px solid %2; border-radius: 9px; }"
+            "#queuedSteeringBanner QLabel { color: %3; font-size: 12px; background: transparent; border: none; }"
+            "#queuedSteeringBanner QPushButton { background-color: transparent; color: %3; border: 1px solid %2; "
+            "border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: 500; }"
+            "#queuedSteeringBanner QPushButton:hover { background-color: %4; color: %5; }"
+        ).arg(pal.surfaceBg.name(), pal.borderSubtle.name(), pal.textSecondary.name(),
+              pal.hoverBg.name(), pal.textPrimary.name()));
     }
 }
 

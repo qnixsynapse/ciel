@@ -94,6 +94,7 @@ public:
     void setWorkingDirectory(const QString& dir);
     [[nodiscard]] QString defaultWorkspaceDir() const;
     void cancelTurn();
+    void cancelQueuedSteering();
     void resetConversation();
     void resumeThread(const QString& thread_id);
     void deleteThread(const QString& thread_id);

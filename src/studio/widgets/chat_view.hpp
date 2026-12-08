@@ -140,6 +140,7 @@ public:
 signals:
     void editUserTurnRequested(size_t user_turn_idx, const QString& new_text, const QStringList& image_data_uris);
     void retryAssistantTurnRequested(size_t user_turn_idx, const QString& user_text, const QStringList& image_data_uris);
+    void cancelQueuedSteeringRequested();
 
 protected:
     void resizeEvent(QResizeEvent* event) override;
@@ -204,7 +205,9 @@ private:
     QVBoxLayout* thread_layout_ = nullptr;
     QVBoxLayout* bottom_composer_slot_ = nullptr;
     QWidget* bottom_dock_ = nullptr;
-    QLabel* queued_steering_banner_ = nullptr;
+    QFrame* queued_steering_banner_ = nullptr;
+    QLabel* queued_steering_label_ = nullptr;
+    QPushButton* queued_steering_cancel_btn_ = nullptr;
     QStringList queued_steering_previews_;
 
     ComposerBar* composer_ = nullptr;

@@ -135,6 +135,7 @@ void MainWindow::wireSignals() {
     });
     connect(composer, &ComposerBar::workingDirectoryChanged, bridge_, &AgentBridge::setWorkingDirectory);
     connect(composer, &ComposerBar::cancelRequested, bridge_, &AgentBridge::cancelTurn);
+    connect(chat_view_, &ChatView::cancelQueuedSteeringRequested, bridge_, &AgentBridge::cancelQueuedSteering);
     connect(composer, &ComposerBar::modelSelected, bridge_, &AgentBridge::setModel);
     connect(composer, &ComposerBar::effortSelected, bridge_, &AgentBridge::setReasoningEffort);
     connect(composer, &ComposerBar::killJobRequested, bridge_, &AgentBridge::killJob);
