@@ -126,6 +126,8 @@ ComposerBar::ComposerBar(ThemeManager* theme, QWidget* parent)
     input_ = new ComposerTextEdit(shell_);
     input_->setFixedHeight(26);
     connect(input_, &QPlainTextEdit::textChanged, this, &ComposerBar::adjustInputHeight);
+    connect(input_->document()->documentLayout(), &QAbstractTextDocumentLayout::documentSizeChanged,
+            this, &ComposerBar::adjustInputHeight);
     connect(input_, &ComposerTextEdit::submitRequested, this, &ComposerBar::handleSubmitKey);
     connect(input_, &ComposerTextEdit::imagePasted, this, [this](const QString& name, const QString& uri) {
         attached_images_.push_back({name, uri});
@@ -206,17 +208,25 @@ ComposerBar::ComposerBar(ThemeManager* theme, QWidget* parent)
 }
 
 void ComposerBar::adjustInputHeight() {
-    const QFontMetrics fm(input_->font());
-    const int line_h = std::max(20, fm.lineSpacing());
-    const int doc_lines = std::max(1, input_->document()->blockCount());
-    const qreal doc_h = input_->document()->documentLayout()->documentSize().height();
+    // QPlainTextDocumentLayout::documentSize().height() returns visual line count, not pixels.
+    const int visual_lines = std::max(
+        1, static_cast<int>(std::ceil(input_->document()->documentLayout()->documentSize().height())));
+    const int block_lines = std::max(1, input_->document()->blockCount());
+    const int lines = std::max(visual_lines, block_lines);
+
+    const int line_h = std::max(18, input_->fontMetrics().lineSpacing());
+    const int doc_margin = static_cast<int>(std::ceil(input_->document()->documentMargin() * 2.0));
+    const int padding = input_->contentsMargins().top() + input_->contentsMargins().bottom() + 4;
 
     int target_h = 26;
-    if (doc_lines > 1 || doc_h > line_h + 10) {
-        target_h = std::clamp(static_cast<int>(std::ceil(doc_h)) + 6, 26, 148);
+    if (lines > 1) {
+        target_h = std::clamp(lines * line_h + doc_margin + padding, 26, 160);
     }
     if (input_->height() != target_h) {
         input_->setFixedHeight(target_h);
+        input_->updateGeometry();
+        shell_->updateGeometry();
+        updateGeometry();
     }
     updateSendButtonState();
 }
@@ -651,7 +661,7 @@ void ComposerBar::setContextStats(int used_tokens, int max_tokens) {
 void ComposerBar::setGenerating(bool generating) {
     generating_ = generating;
     input_->setPlaceholderText(generating_
-        ? QStringLiteral("Type to steer Ciel...")
+        ? QStringLiteral("Type to steer...")
         : QStringLiteral("Write a message..."));
     updateSendButtonState();
     applyTheme();
