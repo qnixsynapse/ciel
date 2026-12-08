@@ -337,6 +337,32 @@ void test_agent_steering_queue() {
     assert(img_out[0] == "data:image/png;base64,AAAA");
 }
 
+void test_separated_identity_system_prompt() {
+    const std::string id_named = ciel::Agent::build_identity_system_prompt("qwen3-32b");
+    assert(id_named.find("You're qwen3-32b.") != std::string::npos);
+    assert(id_named.find("Ciel is a harness in which you're running") != std::string::npos);
+    assert(id_named.find("equipment for you to take action, research, and do things") != std::string::npos);
+    assert(id_named.find("# System Instructions") == std::string::npos);
+
+    const std::string id_empty = ciel::Agent::build_identity_system_prompt("");
+    assert(id_empty.find("You're an AI assistant.") != std::string::npos);
+
+    const std::string agent_prompt = ciel::Agent::build_agent_system_prompt("ENV", false, "");
+    assert(agent_prompt.find("# System Instructions") != std::string::npos);
+    assert(agent_prompt.find("You're ") == std::string::npos);
+    assert(agent_prompt.find("ENV") != std::string::npos);
+
+    ciel::Config cfg;
+    cfg.llama_url = "http://127.0.0.1:1";
+    cfg.model = "initial-model";
+    ciel::AgentCallbacks cbs;
+    ciel::Agent agent(cfg, cbs);
+    agent.set_model("updated-model");
+    const std::string full = agent.system_prompt();
+    assert(full.find("You're updated-model.") != std::string::npos);
+    assert(full.find("# System Instructions") != std::string::npos);
+}
+
 void test_tui_image_input_and_multimodal_user_msg() {
     fs::path tmp_dir = fs::temp_directory_path() / "ciel_test_tui_img";
     std::error_code ec;
@@ -2329,6 +2355,7 @@ int main() {
     test_python_shell_images_and_multimodal_tool_msg();
     test_http_post_json_cancel();
     test_agent_steering_queue();
+    test_separated_identity_system_prompt();
     test_tui_image_input_and_multimodal_user_msg();
     test_markdown_inline_and_blocks();
     test_markdown_tables();

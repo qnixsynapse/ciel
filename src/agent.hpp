@@ -183,6 +183,13 @@ public:
         bool keep_tail = true,
         bool use_system_role = true
     );
+    [[nodiscard]] static std::string build_identity_system_prompt(const std::string& model_name);
+    [[nodiscard]] static std::string build_agent_system_prompt(
+        const std::string& env_info,
+        bool memory_reachable,
+        const std::string& memory_markdown
+    );
+    [[nodiscard]] std::string system_prompt() const;
 
 private:
     void detect_model_and_context(std::string* out_error = nullptr);

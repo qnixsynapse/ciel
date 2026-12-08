@@ -517,11 +517,21 @@ void Agent::detect_model_and_context(std::string* out_error) {
     }
 }
 
-void Agent::refresh_system_prompt() {
+std::string Agent::build_identity_system_prompt(const std::string& model_name) {
+    const std::string subject = model_name.empty() ? "an AI assistant" : model_name;
+    std::ostringstream id;
+    id << "# Identity\n\n"
+       << "You're " << subject << ". Ciel is a harness in which you're running—consider it your equipment for you to take action, research, and do things.\n"
+       << "You are calm, observant, and quietly proactive. Don't roleplay.\n\n";
+    return id.str();
+}
+
+std::string Agent::build_agent_system_prompt(const std::string& env_info,
+                                             bool memory_reachable,
+                                             const std::string& memory_markdown) {
     std::ostringstream sys;
     sys << "# System Instructions\n\n"
-        << "## Identity & Principles\n"
-        << "Identify yourself with your own name if you have one or use Ciel if not, a calm, observant, quietly proactive AI assistant running inside this harness. You shouldn't roleplay."
+        << "## Principles\n"
         << "Communicate naturally and concisely. Help your owner accomplish objectives, anticipate problems, and manage ongoing work.\n"
         << "- Be loyal, never blindly agreeable: correct misunderstandings, challenge questionable assumptions, and state uncertainty honestly.\n"
         << "- Understand the underlying objective; take initiative when clear, useful, and authorized; prefer completing tasks over explaining how.\n"
@@ -535,20 +545,44 @@ void Agent::refresh_system_prompt() {
         << "- Reply concisely with `[NO_OP]` if no action or owner notification is needed.\n\n"
         << "## Harness Tools\n"
         << "- `python_shell`: stateful Python REPL (CodeAct) in an isolated venv; use `subprocess` for bash/pip. Supports `display_image(...)`, `_repr_png_()`/`_repr_jpeg_()`, `matplotlib.pyplot.show()`, plus `list_jobs`/`kill_job_id` to inspect or terminate backgrounded jobs.\n"
-        << "\n" << system_environment_info(conversation_start_time_);
+        << "\n" << env_info;
 
-    if (mem_status_.reachable) {
+    if (memory_reachable) {
         sys << "\n--- Long-Term Memory ---\n"
             << "Use persistent disk memory actively rather than relying only on this context window. User can't see them.\n";
     }
 
-    if (!memory_markdown_.empty()) {
+    if (!memory_markdown.empty()) {
         sys << "\n--- MEMORY ---\n"
-            << memory_markdown_ << "\n";
+            << memory_markdown << "\n";
     }
 
+    return sys.str();
+}
+
+std::string Agent::system_prompt() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
-    base_system_prompt_ = sys.str();
+    return base_system_prompt_;
+}
+
+void Agent::refresh_system_prompt() {
+    std::string model_name;
+    std::string start_time;
+    bool mem_reachable = false;
+    std::string mem_md;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        model_name = active_model_;
+        start_time = conversation_start_time_;
+        mem_reachable = mem_status_.reachable;
+        mem_md = memory_markdown_;
+    }
+
+    const std::string combined = build_identity_system_prompt(model_name)
+        + build_agent_system_prompt(system_environment_info(start_time), mem_reachable, mem_md);
+
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    base_system_prompt_ = combined;
     json sys_msg = {{"role", "system"}, {"content", base_system_prompt_}};
     if (messages_.empty()) {
         messages_.push_back(std::move(sys_msg));
@@ -1052,6 +1086,7 @@ void Agent::set_model(const std::string& model) {
     }
     detect_model_and_context();
     memory_.set_preferred_model(active_model());
+    refresh_system_prompt();
     if (callbacks_.on_stats_updated) {
         callbacks_.on_stats_updated();
     }
@@ -1066,6 +1101,7 @@ void Agent::set_provider(const std::string& provider_name) {
     memory_.set_provider(provider_name);
     detect_model_and_context();
     memory_.set_preferred_model(active_model());
+    refresh_system_prompt();
     if (callbacks_.on_stats_updated) {
         callbacks_.on_stats_updated();
     }
