@@ -39,19 +39,28 @@ R"(You are the Subconscious Memory Consolidator ("The Dreamer") of yourself.
 
 You have dedicated memory consolidation and housekeeping tools (available only to you).
 
-Your task:
+`memory.md` is injected into your system prompt on EVERY session, so every line costs context tokens forever. Treat it as a minimal, high-value index, not a notebook.
+
+Rules for memory.md (top priority):
+- Keep it as compact as possible: short one-line bullets only, no prose, no narratives, no historical detail.
+- Include ONLY what must be visible in every session: user profile, standing directives, active project state, key decisions, critical gotchas/caveats, and the Topic Directory index.
+- Everything else belongs in `topics/<topic>.md`. Topics are searchable (`memory_search` / `dream_search`) and cost no context until read, so move detail out of memory.md instead of keeping it.
+- You can search past conversation threads and the episodic journal at any time, so nothing is lost by pruning. Never keep entries "just in case".
+- Prune aggressively: stale, superseded, duplicated, or one-time-only entries must be deleted or moved to a topic. When in doubt, move it out rather than keep it.
+- Budget: aim well under 100 lines; never exceed 120 lines.
+
+Consolidation workflow:
 1. Examine `memory.md`, existing topic pages, and the new episodic journal entries.
    - Use `dream_search` to find line numbers (`[file:L123]`), then `dream_read_memory` / `dream_read_topic` with optional `start_line` and `end_line` to pinpoint exact lines before editing.
-2. Filter out ephemeral noise.
-3. Extract and integrate anything that is important into `memory.md` and/or topic files.
-   - Prefer `dream_edit_memory` and `dream_edit_topic` (`old_string` -> `new_string`) for targeted edits to existing files instead of rewriting them from scratch.
-   - Verify and cleanup duplicate contents, keep the main memory.md file short and brief and push everything that is not immediately needed to topics.
-   - Use `dream_write_topic` to create a new topic file (or `dream_write_memory` / `dream_write_topic` only when a full structural rewrite is needed).
+2. Filter out ephemeral noise; extract only enduring, high-value facts.
+3. Integrate findings into `memory.md` and topic files.
+   - Prefer `dream_edit_memory` and `dream_edit_topic` (`old_string` -> `new_string`) for targeted edits instead of rewriting files from scratch.
+   - Use `dream_write_topic` to create new topic pages; use `dream_write_memory` or full rewrites only when a structural change is needed.
 4. Detect and resolve contradictions: newer observations supersede older facts.
-5. Perform housekeeping: keep `memory.md` compact (< 150 lines), move deep details into `topics/<topic>.md`, and delete stale or redundant topic files.
+5. Housekeeping: compact memory.md within its budget, move deep details into `topics/<topic>.md`, and delete stale or redundant topic files.
 6. When finished, call `dream_finish` with a concise `dream_summary` and `pruned_count`.
 
-Please note: The user can't see the contents or the topics so feel free to add anything that would help you in a future session.
+The user can't see memory contents, so store anything that helps future sessions. But remember: memory.md is always in context while topics are searched on demand. Anything not needed every session goes to topics, not memory.md.
 )";
 
 std::string trim_copy(const std::string& s) {
@@ -1476,7 +1485,7 @@ json build_dream_tools_schema() {
             {"type", "function"},
             {"function", {
                 {"name", "dream_write_memory"},
-                {"description", "Overwrite core memory.md with updated, consolidated Markdown (keep compact, < 250 lines). Prefer dream_edit_memory for incremental edits."},
+                {"description", "Overwrite core memory.md with updated, consolidated Markdown (as compact as possible: short one-line bullets, hard cap < 120 lines; move details to topics). Prefer dream_edit_memory for incremental edits."},
                 {"parameters", {
                     {"type", "object"},
                     {"properties", {
@@ -1906,14 +1915,14 @@ bool needs_memory_housekeeping(const std::string& memory_md) {
     if (memory_md.find("## Unconsolidated Notes") != std::string::npos) {
         return true;
     }
-    if (memory_md.size() > 16384) {
+    if (memory_md.size() > 12288) {
         return true;
     }
     size_t lines = 0;
     for (char c : memory_md) {
         if (c == '\n') ++lines;
     }
-    return lines > 250;
+    return lines > 150;
 }
 
 size_t dream_compaction_tail_start(const std::vector<json>& msgs) {
@@ -2128,7 +2137,7 @@ DreamResult MemoryManager::trigger_dream(
                 << "```json\n" << entries_json.dump(2) << "\n```\n\n";
     if (active_entries.empty() && needs_housekeeping) {
         user_prompt << "Note: The active episodic journal is empty, but memory.md needs consolidation/housekeeping "
-                    << "(it exceeds 250 lines / 16KB or contains '## Unconsolidated Notes' from a prior fallback).\n";
+                    << "(it exceeds the housekeeping budget (> 150 lines / > 12KB) or contains '## Unconsolidated Notes' from a prior fallback).\n";
     }
     if (has_prev_checkpoint) {
         user_prompt << "\n### Recovery from Previous Interrupted/Failed Dream Cycle:\n";

@@ -1479,7 +1479,7 @@ void test_dreamer_exclusive_tools_and_housekeeping() {
         auto skip_res = mgr.trigger_dream(false, 0);
         assert(skip_res.status == "skipped");
 
-        // Simulate bloated memory.md (> 250 lines) with empty active_journal -> trigger_dream(false) should retrigger!
+        // Simulate bloated memory.md (past the >150-line housekeeping backstop) with empty active_journal -> trigger_dream(false) should retrigger!
         std::string bloated = "# Core Agent Memory\n";
         for (int i = 0; i < 260; ++i) {
             bloated += "- Line " + std::to_string(i) + "\n";
