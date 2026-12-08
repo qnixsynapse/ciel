@@ -2695,32 +2695,6 @@ std::string MemoryManager::execute_tool(
         return "Topic 'topics/" + slug + ".md' successfully updated (" + mode + " mode).";
     }
 
-    if (name == "memory_dream") {
-        bool force = arguments.contains("force") && arguments["force"].is_boolean()
-            ? arguments["force"].get<bool>() : false;
-        DreamResult res = trigger_dream(force, 0, dream_callbacks);
-        if (res.status == "cancelled") {
-            set_ok(false);
-            return "Dream cancelled.";
-        }
-        set_ok(res.status == "success" || res.status == "partial" || res.status == "skipped");
-        if (res.status == "success") {
-            return "Dreaming complete: " + res.summary + " (Processed " +
-                   std::to_string(res.processed_entries) + " entries, pruned " +
-                   std::to_string(res.pruned_entries) + " noise items).";
-        }
-        if (res.status == "skipped") {
-            return "Dream skipped: No new episodic memories to consolidate. Pass force=true to force.";
-        }
-        if (res.status == "postponed") {
-            return "Dream postponed: " + res.message;
-        }
-        if (res.status == "busy") {
-            return "Dream already in progress.";
-        }
-        return "Dream status: " + (res.message.empty() ? res.status : res.message);
-    }
-
     set_ok(false);
     return "Unknown memory tool: '" + name + "'.";
 }

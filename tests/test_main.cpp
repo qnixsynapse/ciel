@@ -27,7 +27,7 @@ namespace fs = std::filesystem;
 void test_tool_schema() {
     auto schema = ciel::Agent::build_tool_schema();
     assert(schema.is_array());
-    assert(schema.size() == 5);
+    assert(schema.size() == 4);
     assert(schema[0]["type"] == "function");
     assert(schema[0]["function"]["name"] == "python_shell");
     auto props = schema[0]["function"]["parameters"]["properties"];
@@ -50,7 +50,6 @@ void test_tool_schema() {
     assert(schema[1]["function"]["name"] == "memory_read");
     assert(schema[2]["function"]["name"] == "memory_record");
     assert(schema[3]["function"]["name"] == "memory_update_topic");
-    assert(schema[4]["function"]["name"] == "memory_dream");
 }
 
 void test_summarize_preserves_prefix() {
