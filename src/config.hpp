@@ -1,5 +1,7 @@
 #pragma once
 
+#include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -30,5 +32,7 @@ std::string default_settings_path();
 std::string default_memory_dir();
 bool load_settings(Config& cfg, const std::string& path = "");
 bool save_settings(const Config& cfg, const std::string& path = "");
+[[nodiscard]] std::optional<std::filesystem::file_time_type> settings_mtime(
+    const Config& cfg = {}, const std::string& path = "");
 
 } // namespace ciel

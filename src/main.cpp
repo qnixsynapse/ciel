@@ -230,6 +230,7 @@ int run_dream_cli(const ciel::Config& cfg) {
 int main(int argc, char** argv) {
     ciel::Config cfg;
     ciel::load_settings(cfg);
+    auto last_settings_mtime = ciel::settings_mtime(cfg);
     std::string cli_prompt;
     bool cli_is_system_event = false;
     bool non_interactive = false;
@@ -536,6 +537,40 @@ int main(int argc, char** argv) {
     ciel::Agent agent(cfg, cbs);
     agent_ptr = &agent;
 
+    auto sync_settings_if_changed = [&]() {
+        if (busy.load()) return;
+        auto cur_mtime = ciel::settings_mtime(cfg);
+        if (!cur_mtime.has_value() ||
+            (last_settings_mtime.has_value() && *cur_mtime == *last_settings_mtime)) {
+            return;
+        }
+        ciel::Config disk_cfg = cfg;
+        if (!ciel::load_settings(disk_cfg)) {
+            return;
+        }
+        last_settings_mtime = cur_mtime;
+
+        std::string norm_effort;
+        if (ciel::Agent::normalize_reasoning_effort(disk_cfg.reasoning_effort, norm_effort) &&
+            norm_effort != agent.reasoning_effort()) {
+            agent.set_reasoning_effort(norm_effort);
+            cfg.reasoning_effort = agent.reasoning_effort();
+        }
+        if (!disk_cfg.provider.empty() && disk_cfg.provider != cfg.provider) {
+            cfg.provider = disk_cfg.provider;
+            agent.set_provider(cfg.provider);
+        }
+        if (disk_cfg.model != cfg.model) {
+            cfg.model = disk_cfg.model;
+            if (!cfg.model.empty()) {
+                agent.set_model(cfg.model);
+            }
+        }
+        cfg.auto_dream_enabled = disk_cfg.auto_dream_enabled;
+        cfg.dream_times = disk_cfg.dream_times;
+        cfg.hide_sidebar_by_default = disk_cfg.hide_sidebar_by_default;
+    };
+
     struct Task {
         enum Type { UserPrompt, SystemEvent, Compact, Dream };
         Type type;
@@ -562,6 +597,7 @@ int main(int argc, char** argv) {
             return "queued";
         }
         if (!busy.load()) {
+            sync_settings_if_changed();
             busy.store(true);
             running_user_turn.store(true);
             task_queue.push(Task{Task::SystemEvent, ev, {}});
@@ -865,6 +901,7 @@ int main(int argc, char** argv) {
                             cfg.model = chosen.model_id;
                             agent.set_model(chosen.model_id);
                             bool saved = ciel::save_settings(cfg);
+                            if (saved) last_settings_mtime = ciel::settings_mtime(cfg);
                             std::string now_active = agent.active_model();
                             std::string msg = "Provider: " + agent.provider().name() +
                                               " | Model: " + (chosen.model_id.empty()
@@ -880,6 +917,7 @@ int main(int argc, char** argv) {
                     if (arg == "auto" || arg == "default" || arg == "unset") {
                         cfg.model.clear();
                         bool saved = ciel::save_settings(cfg);
+                        if (saved) last_settings_mtime = ciel::settings_mtime(cfg);
                         agent.set_model("");
                         std::string active = agent.active_model();
                         std::string msg = "Default model cleared (auto-detected: " +
@@ -912,6 +950,7 @@ int main(int argc, char** argv) {
                     agent.set_model(selected);
                     cfg.model = selected;
                     bool saved = ciel::save_settings(cfg);
+                    if (saved) last_settings_mtime = ciel::settings_mtime(cfg);
                     std::string msg = "Default model set to " + selected + ".";
                     if (!saved) {
                         msg += " (warning: failed to save settings)";
@@ -923,6 +962,7 @@ int main(int argc, char** argv) {
                     input.text.rfind("/efforts ", 0) == 0 || input.text.rfind("/effort ", 0) == 0) {
                     size_t sp = input.text.find(' ');
                     if (sp == std::string::npos) {
+                        sync_settings_if_changed();
                         std::string cur = agent.reasoning_effort();
                         tui.add_notice(
                             "Reasoning effort: " + (cur.empty() ? "default (unset)" : cur) +
@@ -934,6 +974,7 @@ int main(int argc, char** argv) {
                             std::string cur = agent.reasoning_effort();
                             cfg.reasoning_effort = cur;
                             bool saved = ciel::save_settings(cfg);
+                            if (saved) last_settings_mtime = ciel::settings_mtime(cfg);
                             std::string msg = cur.empty()
                                 ? "Reasoning effort reset to server default."
                                 : ("Reasoning effort set to " + cur + ".");
@@ -1006,6 +1047,7 @@ int main(int argc, char** argv) {
                 }
                 return;
             }
+            sync_settings_if_changed();
             busy.store(true);
             running_user_turn.store(true);
             compacted_this_idle.store(false);
@@ -1018,6 +1060,7 @@ int main(int argc, char** argv) {
         },
         [&](int idle_seconds) {
             if (busy.load()) return;
+            sync_settings_if_changed();
             auto now_steady = std::chrono::steady_clock::now();
             if (!auto_dream_queued.load() &&
                 idle_seconds >= 300 &&

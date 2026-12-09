@@ -29,6 +29,7 @@ AgentBridge::AgentBridge(QObject* parent)
     qRegisterMetaType<QVector<JobSummary>>("QVector<ciel::studio::JobSummary>");
 
     ciel::load_settings(config_);
+    last_settings_mtime_ = ciel::settings_mtime(config_);
 
     const QString ws = defaultWorkspaceDir();
     std::error_code ec;
@@ -41,6 +42,11 @@ AgentBridge::AgentBridge(QObject* parent)
     idle_compact_timer_->setInterval(5000);
     connect(idle_compact_timer_, &QTimer::timeout, this, [this]() {
         if (busy_.load() || !agent_) return;
+        enqueueTask([this]() {
+            if (!busy_.load() && agent_) {
+                syncSettingsIfChanged();
+            }
+        });
         const auto now_tp = std::chrono::steady_clock::now();
         const auto elapsed_sec = std::chrono::duration_cast<std::chrono::seconds>(
             now_tp - last_activity_tp_).count();
@@ -558,6 +564,7 @@ void AgentBridge::runUserTurnImpl(std::optional<size_t> rewind_user_turn_idx,
     }
     enqueueTask([this, rewind_user_turn_idx, prompt, images = std::move(images), image_data_uris, attached_files]() {
         busy_.store(true);
+        syncSettingsIfChanged();
         QMetaObject::invokeMethod(this, [this]() { emit turnStarted(); }, Qt::QueuedConnection);
 
         size_t user_idx = 0;
@@ -960,6 +967,7 @@ void AgentBridge::setModel(const QString& model) {
             std::lock_guard<std::mutex> lock(config_mutex_);
             config_.model = m;
             ciel::save_settings(config_);
+            last_settings_mtime_ = ciel::settings_mtime(config_);
         }
         const QString active = QString::fromStdString(agent_->active_model());
         QMetaObject::invokeMethod(this, [this, active]() {
@@ -973,12 +981,14 @@ void AgentBridge::setReasoningEffort(const QString& effort) {
     const std::string mapped = (raw == "off") ? "none" : raw;
     enqueueTask([this, mapped]() {
         if (agent_->set_reasoning_effort(mapped)) {
+            const std::string canonical = agent_->reasoning_effort();
             {
                 std::lock_guard<std::mutex> lock(config_mutex_);
-                config_.reasoning_effort = mapped;
+                config_.reasoning_effort = canonical;
                 ciel::save_settings(config_);
+                last_settings_mtime_ = ciel::settings_mtime(config_);
             }
-            const QString eff = QString::fromStdString(agent_->reasoning_effort());
+            const QString eff = QString::fromStdString(canonical);
             QMetaObject::invokeMethod(this, [this, eff]() {
                 emit effortChanged(eff);
             }, Qt::QueuedConnection);
@@ -987,19 +997,23 @@ void AgentBridge::setReasoningEffort(const QString& effort) {
 }
 
 void AgentBridge::applyConfig(const ciel::Config& cfg) {
+    ciel::Config saved_cfg = cfg;
+    std::string norm_effort;
+    if (ciel::Agent::normalize_reasoning_effort(saved_cfg.reasoning_effort, norm_effort)) {
+        saved_cfg.reasoning_effort = norm_effort;
+    }
     {
         std::lock_guard<std::mutex> lock(config_mutex_);
-        config_ = cfg;
+        config_ = saved_cfg;
         ciel::save_settings(config_);
+        last_settings_mtime_ = ciel::settings_mtime(config_);
     }
-    enqueueTask([this, cfg]() {
-        agent_->set_provider(cfg.provider);
-        if (!cfg.model.empty()) {
-            agent_->set_model(cfg.model);
+    enqueueTask([this, saved_cfg]() {
+        agent_->set_provider(saved_cfg.provider);
+        if (!saved_cfg.model.empty()) {
+            agent_->set_model(saved_cfg.model);
         }
-        if (!cfg.reasoning_effort.empty()) {
-            agent_->set_reasoning_effort(cfg.reasoning_effort);
-        }
+        agent_->set_reasoning_effort(saved_cfg.reasoning_effort);
         const QString active = QString::fromStdString(agent_->active_model());
         const QString eff = QString::fromStdString(agent_->reasoning_effort());
         QMetaObject::invokeMethod(this, [this, active, eff]() {
@@ -1009,6 +1023,65 @@ void AgentBridge::applyConfig(const ciel::Config& cfg) {
         }, Qt::QueuedConnection);
         refreshModels();
     });
+}
+
+void AgentBridge::syncSettingsIfChanged() {
+    if (!agent_) return;
+    ciel::Config cfg_snapshot;
+    std::optional<std::filesystem::file_time_type> prev_mtime;
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        cfg_snapshot = config_;
+        prev_mtime = last_settings_mtime_;
+    }
+
+    auto cur_mtime = ciel::settings_mtime(cfg_snapshot);
+    if (!cur_mtime.has_value() || (prev_mtime.has_value() && *cur_mtime == *prev_mtime)) {
+        return;
+    }
+
+    ciel::Config disk_cfg = cfg_snapshot;
+    if (!ciel::load_settings(disk_cfg)) {
+        return;
+    }
+
+    std::string norm_effort;
+    if (!ciel::Agent::normalize_reasoning_effort(disk_cfg.reasoning_effort, norm_effort)) {
+        norm_effort = agent_->reasoning_effort();
+    }
+    disk_cfg.reasoning_effort = norm_effort;
+
+    const bool effort_changed = (norm_effort != agent_->reasoning_effort());
+    const bool model_changed = (disk_cfg.model != cfg_snapshot.model && !disk_cfg.model.empty());
+    const bool provider_changed = (disk_cfg.provider != cfg_snapshot.provider && !disk_cfg.provider.empty());
+
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        config_.provider = disk_cfg.provider;
+        config_.model = disk_cfg.model;
+        config_.reasoning_effort = disk_cfg.reasoning_effort;
+        config_.auto_dream_enabled = disk_cfg.auto_dream_enabled;
+        config_.dream_times = disk_cfg.dream_times;
+        config_.hide_sidebar_by_default = disk_cfg.hide_sidebar_by_default;
+        last_settings_mtime_ = cur_mtime;
+    }
+
+    if (provider_changed) {
+        agent_->set_provider(disk_cfg.provider);
+    }
+    if (model_changed) {
+        agent_->set_model(disk_cfg.model);
+        const QString active = QString::fromStdString(agent_->active_model());
+        QMetaObject::invokeMethod(this, [this, active]() {
+            emit modelChanged(active);
+        }, Qt::QueuedConnection);
+    }
+    if (effort_changed && agent_->set_reasoning_effort(norm_effort)) {
+        const QString eff = QString::fromStdString(agent_->reasoning_effort());
+        QMetaObject::invokeMethod(this, [this, eff]() {
+            emit effortChanged(eff);
+        }, Qt::QueuedConnection);
+    }
 }
 
 void AgentBridge::killJob(int job_id) {

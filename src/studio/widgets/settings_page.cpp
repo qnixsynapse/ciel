@@ -1,5 +1,7 @@
 #include "widgets/settings_page.hpp"
 
+#include "agent.hpp"
+
 #include <QFormLayout>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -140,9 +142,12 @@ SettingsPage::SettingsPage(ThemeManager* theme, QWidget* parent)
     effort_combo_ = new QComboBox(col);
     effort_combo_->addItem(QStringLiteral("Server Default"), QStringLiteral(""));
     effort_combo_->addItem(QStringLiteral("Off (none)"), QStringLiteral("none"));
+    effort_combo_->addItem(QStringLiteral("Minimal"), QStringLiteral("minimal"));
     effort_combo_->addItem(QStringLiteral("Low"), QStringLiteral("low"));
     effort_combo_->addItem(QStringLiteral("Medium"), QStringLiteral("medium"));
     effort_combo_->addItem(QStringLiteral("High"), QStringLiteral("high"));
+    effort_combo_->addItem(QStringLiteral("Extra High (xhigh)"), QStringLiteral("xhigh"));
+    effort_combo_->addItem(QStringLiteral("Max"), QStringLiteral("max"));
 
     ctx_spin_ = new QSpinBox(col);
     ctx_spin_->setRange(0, 1048576);
@@ -198,7 +203,11 @@ void SettingsPage::loadConfig(const ciel::Config& cfg) {
     url_edit_->setText(QString::fromStdString(cfg.llama_url));
     model_edit_->setText(QString::fromStdString(cfg.model));
 
-    const int eff_idx = effort_combo_->findData(QString::fromStdString(cfg.reasoning_effort));
+    std::string norm_effort;
+    if (!ciel::Agent::normalize_reasoning_effort(cfg.reasoning_effort, norm_effort)) {
+        norm_effort.clear();
+    }
+    const int eff_idx = effort_combo_->findData(QString::fromStdString(norm_effort));
     effort_combo_->setCurrentIndex(eff_idx >= 0 ? eff_idx : 0);
 
     ctx_spin_->setValue(cfg.context_length);

@@ -121,4 +121,14 @@ bool save_settings(const Config& cfg, const std::string& path) {
     }
 }
 
+std::optional<fs::file_time_type> settings_mtime(const Config& cfg, const std::string& path) {
+    std::string target = resolve_settings_path(cfg, path);
+    std::error_code ec;
+    auto tp = fs::last_write_time(target, ec);
+    if (ec) {
+        return std::nullopt;
+    }
+    return tp;
+}
+
 } // namespace ciel

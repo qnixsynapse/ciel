@@ -161,6 +161,7 @@ private:
                          const QStringList& attached_files = {});
     void workerLoop();
     void createAgent();
+    void syncSettingsIfChanged();
     void mergeSessionDiffs(const QVector<ToolDiffItem>& diffs);
     [[nodiscard]] QVector<ThreadSummary> loadThreadSummaries() const;
     [[nodiscard]] QVector<JobSummary> snapshotJobs() const;
@@ -174,6 +175,7 @@ private:
 
     mutable std::mutex config_mutex_;
     ciel::Config config_;
+    std::optional<std::filesystem::file_time_type> last_settings_mtime_;
     std::unique_ptr<ciel::Agent> agent_;
 
     std::mutex queue_mutex_;
