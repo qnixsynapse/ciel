@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -135,6 +136,15 @@ public:
     void refresh_jobs_view();
     bool is_jobs_view_open() const;
 
+    // Modal confirmation popup for file deletion/modification outside current workspace.
+    // Blocks calling thread until user responds (or returns false if TUI quits).
+    bool confirm_outside_workspace(
+        const std::string& action,
+        const std::string& path,
+        const std::string& workspace
+    );
+    bool is_confirm_open() const;
+
     // Event loop: polls stdin (and wakeup pipe) with 100ms tick.
     // Calls on_submit(input), on_cancel(), on_idle_tick(idle_seconds).
     void run(
@@ -234,6 +244,15 @@ private:
     int jobs_output_scroll_ = 0; // lines scrolled up from bottom
     std::function<std::vector<BgJobSnapshot>()> jobs_fetch_cb_;
     std::function<bool(int)> jobs_kill_cb_;
+
+    bool confirm_open_ = false;
+    std::string confirm_action_;
+    std::string confirm_path_;
+    std::string confirm_workspace_;
+    bool confirm_selected_allow_ = false;
+    bool confirm_done_ = false;
+    bool confirm_result_ = false;
+    std::condition_variable confirm_cv_;
 
     int rows_ = 24;
     int cols_ = 80;

@@ -115,6 +115,14 @@ Agent::Agent(Config config, AgentCallbacks callbacks)
     conversation_start_time_ = format_current_time();
     reset_thread_state_locked();
     normalize_reasoning_effort(config_.reasoning_effort, reasoning_effort_);
+    shell_.set_confirm_outside_workspace_callback(
+        [this](const std::string& action, const std::string& path, const std::string& workspace) -> bool {
+            if (callbacks_.on_confirm_outside_workspace) {
+                return callbacks_.on_confirm_outside_workspace(action, path, workspace);
+            }
+            return false;
+        }
+    );
 }
 
 bool Agent::normalize_reasoning_effort(const std::string& raw, std::string& out_normalized) {
@@ -1914,6 +1922,7 @@ void Agent::run_turn_with_message(json initial_message) {
                             {"is_new", d.is_new},
                             {"is_deleted", d.is_deleted},
                             {"is_binary", d.is_binary},
+                            {"is_outside_workspace", d.is_outside_workspace},
                             {"added_lines", d.added_lines},
                             {"removed_lines", d.removed_lines}
                         });

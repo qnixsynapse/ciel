@@ -830,6 +830,15 @@ void Tui::set_header(const TuiHeaderState& header) {
 
 void Tui::request_quit() {
     quit_.store(true);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (confirm_open_) {
+            confirm_open_ = false;
+            confirm_result_ = false;
+            confirm_done_ = true;
+            confirm_cv_.notify_all();
+        }
+    }
     notify_redraw();
 }
 
@@ -1354,6 +1363,74 @@ void Tui::render_visible() {
         frame << "┘\x1b[0m";
 
         frame << "\x1b[?25l\x1b[?2026l";
+    } else if (confirm_open_ && rows_ >= 9 && cols_ >= 34) {
+        int box_w = std::min(cols_ - 4, 82);
+        int box_h = 9;
+        int top_row = std::max(2, (rows_ - box_h) / 2 + 1);
+        int left_col = std::max(1, (cols_ - box_w) / 2 + 1);
+        int inner_w = std::max(20, box_w - 2);
+
+        auto pad_or_clip = [](const std::string& s, int w) {
+            std::string t = truncate_command(s, w);
+            int len = utf8_cols(t);
+            if (len < w) t.append(static_cast<size_t>(w - len), ' ');
+            return t;
+        };
+
+        std::string title = " Confirm Action Outside Workspace ";
+        std::string top_title = truncate_command(title, inner_w);
+        int top_dashes = std::max(0, inner_w - utf8_cols(top_title));
+        frame << "\x1b[" << top_row << ";" << left_col << "H\x1b[33m┌─"
+              << "\x1b[1m" << top_title << "\x1b[0;33m";
+        for (int i = 0; i < top_dashes - 1; ++i) frame << "─";
+        frame << "┐\x1b[0m";
+
+        std::vector<std::string> body_lines = {
+            " Action   : " + confirm_action_,
+            " Target   : " + confirm_path_,
+            " Workspace: " + confirm_workspace_,
+            "",
+            " Allow this modification/deletion outside the current workspace?",
+            ""
+        };
+        for (int i = 0; i < static_cast<int>(body_lines.size()); ++i) {
+            int scr_r = top_row + 1 + i;
+            frame << "\x1b[" << scr_r << ";" << left_col << "H\x1b[33m│\x1b[0m";
+            if (i == 1) {
+                frame << "\x1b[1;31m" << pad_or_clip(body_lines[static_cast<size_t>(i)], inner_w) << "\x1b[0m";
+            } else {
+                frame << pad_or_clip(body_lines[static_cast<size_t>(i)], inner_w);
+            }
+            frame << "\x1b[33m│\x1b[0m";
+        }
+
+        // Button row
+        int btn_row = top_row + 1 + static_cast<int>(body_lines.size());
+        frame << "\x1b[" << btn_row << ";" << left_col << "H\x1b[33m│\x1b[0m";
+        std::string allow_btn = confirm_selected_allow_
+            ? "\x1b[7;32m [ Allow (y) ] \x1b[0m"
+            : "\x1b[32m [ Allow (y) ] \x1b[0m";
+        std::string deny_btn = !confirm_selected_allow_
+            ? "\x1b[7;31m [ Deny (n) ] \x1b[0m"
+            : "\x1b[31m [ Deny (n) ] \x1b[0m";
+        int btn_vis_w = 15 + 3 + 14;
+        int left_pad = std::max(1, (inner_w - btn_vis_w) / 2);
+        int right_pad = std::max(0, inner_w - left_pad - btn_vis_w);
+        frame << std::string(static_cast<size_t>(left_pad), ' ')
+              << allow_btn << "   " << deny_btn
+              << std::string(static_cast<size_t>(right_pad), ' ')
+              << "\x1b[33m│\x1b[0m";
+
+        int bot_row = btn_row + 1;
+        std::string hint = " ←/→:select · y:allow · n/Esc:deny · Enter:confirm ";
+        std::string clipped_hint = truncate_command(hint, inner_w);
+        int bot_dashes = std::max(0, inner_w - utf8_cols(clipped_hint));
+        frame << "\x1b[" << bot_row << ";" << left_col << "H\x1b[33m└\x1b[90m"
+              << clipped_hint << "\x1b[33m";
+        for (int i = 0; i < bot_dashes; ++i) frame << "─";
+        frame << "┘\x1b[0m";
+
+        frame << "\x1b[?25l\x1b[?2026l";
     } else {
         int cursor_x = 1 + 2 + (cursor_col_offset - hscroll);
         cursor_x = std::clamp(cursor_x, 3, cols_);
@@ -1488,6 +1565,35 @@ void Tui::refresh_jobs_view() {
 bool Tui::is_jobs_view_open() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return jobs_view_open_;
+}
+
+bool Tui::confirm_outside_workspace(
+    const std::string& action,
+    const std::string& path,
+    const std::string& workspace
+) {
+    if (quit_.load()) return false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        confirm_open_ = true;
+        confirm_action_ = action;
+        confirm_path_ = path;
+        confirm_workspace_ = workspace;
+        confirm_selected_allow_ = false; // Default to Deny
+        confirm_done_ = false;
+        confirm_result_ = false;
+    }
+    notify_redraw();
+    std::unique_lock<std::mutex> lock(mutex_);
+    confirm_cv_.wait(lock, [this]() { return confirm_done_ || quit_.load(); });
+    bool res = confirm_done_ ? confirm_result_ : false;
+    confirm_open_ = false;
+    return res;
+}
+
+bool Tui::is_confirm_open() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return confirm_open_;
 }
 
 bool Tui::handle_picker_key_locked(
@@ -1924,6 +2030,37 @@ bool Tui::handle_input_byte_seq(
     const std::function<void()>& on_cancel
 ) {
     if (seq.empty()) return false;
+
+    {
+        bool handled_confirm = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (confirm_open_) {
+                handled_confirm = true;
+                if (seq == "y" || seq == "Y") {
+                    confirm_result_ = true;
+                    confirm_done_ = true;
+                    confirm_open_ = false;
+                    confirm_cv_.notify_all();
+                } else if (seq == "n" || seq == "N" || seq == "\x1b" || (seq.size() == 1 && seq[0] == 3)) {
+                    confirm_result_ = false;
+                    confirm_done_ = true;
+                    confirm_open_ = false;
+                    confirm_cv_.notify_all();
+                } else if (seq == "\x1b[D" || seq == "\x1b[C" || seq == "\t") {
+                    confirm_selected_allow_ = !confirm_selected_allow_;
+                } else if (seq == "\r" || seq == "\n") {
+                    confirm_result_ = confirm_selected_allow_;
+                    confirm_done_ = true;
+                    confirm_open_ = false;
+                    confirm_cv_.notify_all();
+                }
+            }
+        }
+        if (handled_confirm) {
+            return true;
+        }
+    }
 
     {
         std::function<void(const ModelPickerItem&)> on_select_cb;

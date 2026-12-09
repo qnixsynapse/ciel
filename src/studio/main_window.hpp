@@ -3,6 +3,7 @@
 #include "bridge/agent_bridge.hpp"
 #include "ui/theme_manager.hpp"
 #include "widgets/chat_view.hpp"
+#include "widgets/diff_sidebar_widget.hpp"
 #include "widgets/settings_page.hpp"
 #include "widgets/sidebar_widget.hpp"
 
@@ -41,6 +42,7 @@ private:
     AgentBridge* bridge_ = nullptr;
 
     SidebarWidget* sidebar_ = nullptr;
+    SessionDiffSidebarWidget* diff_sidebar_ = nullptr;
     QPushButton* sidebar_toggle_btn_ = nullptr;
     QLabel* title_label_ = nullptr;
     QWidget* top_bar_ = nullptr;

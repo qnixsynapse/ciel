@@ -171,6 +171,13 @@ ComposerBar::ComposerBar(ThemeManager* theme, QWidget* parent)
     connect(jobs_btn_, &QPushButton::clicked, this, &ComposerBar::toggleJobsPopover);
     meta_row->addWidget(jobs_btn_);
 
+    changed_files_btn_ = new QPushButton(this);
+    changed_files_btn_->setCursor(Qt::PointingHandCursor);
+    changed_files_btn_->setToolTip(QStringLiteral("Toggle session changes sidebar"));
+    changed_files_btn_->hide();
+    connect(changed_files_btn_, &QPushButton::clicked, this, &ComposerBar::sessionDiffsClicked);
+    meta_row->addWidget(changed_files_btn_);
+
     meta_row->addStretch(1);
     context_label_ = new QLabel(QStringLiteral("0/32768"), this);
     context_label_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
@@ -491,6 +498,32 @@ void ComposerBar::setJobs(const QVector<JobSummary>& jobs) {
         QWidget* anchor = jobs_btn_->isVisible() ? static_cast<QWidget*>(jobs_btn_) : static_cast<QWidget*>(attach_btn_);
         positionPopover(jobs_popover_, anchor, false);
     }
+}
+
+void ComposerBar::setSessionDiffs(const QVector<ToolDiffItem>& diffs) {
+    session_diffs_ = diffs;
+    updateChangedFilesBadge();
+}
+
+void ComposerBar::updateChangedFilesBadge() {
+    if (!changed_files_btn_) return;
+    if (session_diffs_.isEmpty()) {
+        changed_files_btn_->hide();
+        return;
+    }
+    int total_added = 0;
+    int total_removed = 0;
+    for (const auto& d : session_diffs_) {
+        total_added += d.addedLines;
+        total_removed += d.removedLines;
+    }
+    const qsizetype file_count = session_diffs_.size();
+    changed_files_btn_->setText(QStringLiteral("+%1, -%2, %3 %4")
+        .arg(total_added)
+        .arg(total_removed)
+        .arg(file_count)
+        .arg(file_count == 1 ? QStringLiteral("file") : QStringLiteral("files")));
+    changed_files_btn_->show();
 }
 
 void ComposerBar::updateJobsBadge() {
@@ -878,6 +911,14 @@ void ComposerBar::applyTheme() {
             "padding: 2px 8px; font-size: 11px; font-weight: 500; }"
             "QPushButton:hover { background-color: %3; }"
         ).arg(bg.name(QColor::HexArgb), fg.name(), pal.border.name()));
+    }
+
+    if (changed_files_btn_) {
+        changed_files_btn_->setStyleSheet(QStringLiteral(
+            "QPushButton { background-color: %1; color: %2; border: 1px solid %3; border-radius: 7px; "
+            "padding: 2px 8px; font-family: monospace; font-size: 11px; font-weight: 500; }"
+            "QPushButton:hover { background-color: %4; }"
+        ).arg(pal.hoverBg.name(), pal.textPrimary.name(), pal.borderSubtle.name(), pal.border.name()));
     }
 
     context_label_->setStyleSheet(QStringLiteral(

@@ -5,6 +5,7 @@
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QKeySequence>
+#include <QMessageBox>
 #include <QProcess>
 #include <QResizeEvent>
 #include <QShortcut>
@@ -66,6 +67,10 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
 
     right_v->addWidget(stack_, 1);
     root_h->addWidget(right_col, 1);
+
+    diff_sidebar_ = new SessionDiffSidebarWidget(theme_, central);
+    diff_sidebar_->hide();
+    root_h->addWidget(diff_sidebar_);
 
     setCentralWidget(central);
 
@@ -142,6 +147,11 @@ void MainWindow::wireSignals() {
     connect(composer, &ComposerBar::refreshJobsRequested, bridge_, &AgentBridge::refreshJobs);
     connect(composer, &ComposerBar::dreamRequested, bridge_, &AgentBridge::triggerDream);
     connect(composer, &ComposerBar::compactRequested, bridge_, &AgentBridge::triggerCompact);
+    connect(composer, &ComposerBar::sessionDiffsClicked, this, [this]() {
+        if (!diff_sidebar_) return;
+        diff_sidebar_->setVisible(!diff_sidebar_->isVisible());
+    });
+    connect(diff_sidebar_, &SessionDiffSidebarWidget::closeRequested, diff_sidebar_, &QWidget::hide);
 
     // Message actions (Edit / Retry)
     connect(chat_view_, &ChatView::editUserTurnRequested, this,
@@ -183,9 +193,37 @@ void MainWindow::wireSignals() {
     });
 
     connect(bridge_, &AgentBridge::jobsUpdated, chat_view_->composer(), &ComposerBar::setJobs);
+    connect(bridge_, &AgentBridge::sessionDiffsChanged, this, [this](const QVector<ToolDiffItem>& diffs) {
+        chat_view_->composer()->setSessionDiffs(diffs);
+        if (diff_sidebar_) {
+            diff_sidebar_->setDiffs(diffs);
+            if (diffs.isEmpty()) {
+                diff_sidebar_->hide();
+            }
+        }
+    });
     connect(bridge_, &AgentBridge::modelChanged, chat_view_->composer(), &ComposerBar::setActiveModel);
     connect(bridge_, &AgentBridge::effortChanged, chat_view_->composer(), &ComposerBar::setReasoningEffort);
     connect(bridge_, &AgentBridge::workingDirectoryUpdated, chat_view_->composer(), &ComposerBar::setWorkingDirectory);
+
+    connect(bridge_, &AgentBridge::outsideWorkspaceConfirmRequested, this,
+            [this](const QString& action, const QString& path, const QString& workspace, bool* out_approved) {
+        if (!out_approved) return;
+        QMessageBox box(this);
+        box.setIcon(QMessageBox::Warning);
+        box.setWindowTitle(QStringLiteral("Confirm Action Outside Workspace"));
+        box.setText(QStringLiteral("The agent wants to <b>%1</b> a file outside the current workspace.")
+                        .arg(action.toHtmlEscaped()));
+        box.setInformativeText(QStringLiteral(
+            "Target path:\n%1\n\nCurrent workspace:\n%2\n\nDo you want to allow this action?")
+            .arg(path, workspace));
+        QPushButton* allow_btn = box.addButton(QStringLiteral("Allow"), QMessageBox::AcceptRole);
+        QPushButton* deny_btn = box.addButton(QStringLiteral("Deny"), QMessageBox::RejectRole);
+        box.setDefaultButton(deny_btn);
+        box.setEscapeButton(deny_btn);
+        box.exec();
+        *out_approved = (box.clickedButton() == allow_btn);
+    });
 
     connect(bridge_, &AgentBridge::promptProgress, this, [this](int processed, int total, int cache) {
         chat_view_->onPromptProgress(processed, total, cache);

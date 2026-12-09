@@ -30,6 +30,7 @@ import difflib
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import traceback
@@ -37,6 +38,7 @@ import traceback
 os.environ.setdefault("MPLBACKEND", "Agg")
 
 ctrl_fd = 3
+_workspace_root = os.path.realpath(os.environ.get("CIEL_WORKSPACE_ROOT") or os.getcwd())
 _pending_images = []
 _MAX_IMAGES = 8
 _MAX_IMAGE_BYTES = 10 * 1024 * 1024
@@ -45,6 +47,7 @@ _SKIP_BACKUP = object()
 _diff_tracking_active = False
 _touched_backups = {}
 _touched_order = []
+_approved_outside_paths = set()
 
 _real_open = builtins.open
 _real_io_open = io.open
@@ -53,12 +56,69 @@ _real_os_replace = os.replace
 _real_os_rename = os.rename
 _real_os_remove = os.remove
 _real_os_unlink = os.unlink
+_real_os_rmdir = os.rmdir
+_real_os_truncate = os.truncate
 
 def _should_track_path(abs_path: str) -> bool:
     return not (
         abs_path.startswith("/dev/")
         or abs_path.startswith("/proc/")
         or abs_path.startswith("/sys/")
+    )
+
+def _resolve_target_path(path_like):
+    if isinstance(path_like, int):
+        return None
+    try:
+        path = os.fspath(path_like)
+        if isinstance(path, bytes):
+            path = os.fsdecode(path)
+        if not isinstance(path, str) or not path or "\x00" in path:
+            return None
+        return os.path.realpath(os.path.abspath(path))
+    except (TypeError, ValueError, OSError):
+        return None
+
+def _is_within_workspace(real_path: str) -> bool:
+    if not _workspace_root:
+        return True
+    try:
+        return os.path.commonpath([_workspace_root, real_path]) == _workspace_root
+    except ValueError:
+        return False
+
+def _confirm_outside_workspace(action: str, path_like):
+    if not _diff_tracking_active:
+        return
+    real_path = _resolve_target_path(path_like)
+    if real_path is None or not _should_track_path(real_path):
+        return
+    if _is_within_workspace(real_path):
+        return
+    # Only existing file modifications and deletions trigger confirmation; new file creation is allowed.
+    if not os.path.lexists(real_path):
+        return
+    if real_path in _approved_outside_paths:
+        return
+    req_msg = {
+        "type": "confirm_outside_workspace",
+        "action": action,
+        "path": real_path,
+        "workspace": _workspace_root,
+    }
+    os.write(ctrl_fd, (json.dumps(req_msg) + "\n").encode("utf-8"))
+    resp_line = sys.stdin.readline()
+    approved = False
+    if resp_line:
+        try:
+            approved = bool(json.loads(resp_line).get("approved", False))
+        except Exception:
+            approved = False
+    if approved:
+        _approved_outside_paths.add(real_path)
+        return
+    raise PermissionError(
+        f"Blocked {action} outside workspace '{_workspace_root}': {real_path}"
     )
 
 def _backup_file(path_like):
@@ -94,38 +154,56 @@ def _backup_file(path_like):
 def _tracked_open(file, mode="r", *args, **kwargs):
     m = kwargs.get("mode", mode) if isinstance(mode, str) else mode
     if isinstance(m, str) and any(ch in m for ch in ("w", "a", "x", "+")):
+        _confirm_outside_workspace("modify", file)
         _backup_file(file)
     return _real_open(file, mode, *args, **kwargs)
 
 def _tracked_io_open(file, mode="r", *args, **kwargs):
     m = kwargs.get("mode", mode) if isinstance(mode, str) else mode
     if isinstance(m, str) and any(ch in m for ch in ("w", "a", "x", "+")):
+        _confirm_outside_workspace("modify", file)
         _backup_file(file)
     return _real_io_open(file, mode, *args, **kwargs)
 
 def _tracked_os_open(path, flags, *args, **kwargs):
     write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | getattr(os, "O_APPEND", 0)
     if flags & write_flags:
+        _confirm_outside_workspace("modify", path)
         _backup_file(path)
     return _real_os_open(path, flags, *args, **kwargs)
 
 def _tracked_os_replace(src, dst, *args, **kwargs):
+    _confirm_outside_workspace("move/replace", src)
+    _confirm_outside_workspace("replace", dst)
     _backup_file(src)
     _backup_file(dst)
     return _real_os_replace(src, dst, *args, **kwargs)
 
 def _tracked_os_rename(src, dst, *args, **kwargs):
+    _confirm_outside_workspace("rename", src)
+    _confirm_outside_workspace("rename", dst)
     _backup_file(src)
     _backup_file(dst)
     return _real_os_rename(src, dst, *args, **kwargs)
 
 def _tracked_os_remove(path, *args, **kwargs):
+    _confirm_outside_workspace("delete", path)
     _backup_file(path)
     return _real_os_remove(path, *args, **kwargs)
 
 def _tracked_os_unlink(path, *args, **kwargs):
+    _confirm_outside_workspace("delete", path)
     _backup_file(path)
     return _real_os_unlink(path, *args, **kwargs)
+
+def _tracked_os_rmdir(path, *args, **kwargs):
+    _confirm_outside_workspace("delete directory", path)
+    return _real_os_rmdir(path, *args, **kwargs)
+
+def _tracked_os_truncate(path, length, *args, **kwargs):
+    _confirm_outside_workspace("truncate", path)
+    _backup_file(path)
+    return _real_os_truncate(path, length, *args, **kwargs)
 
 builtins.open = _tracked_open
 io.open = _tracked_io_open
@@ -134,6 +212,8 @@ os.replace = _tracked_os_replace
 os.rename = _tracked_os_rename
 os.remove = _tracked_os_remove
 os.unlink = _tracked_os_unlink
+os.rmdir = _tracked_os_rmdir
+os.truncate = _tracked_os_truncate
 
 def _compute_file_diffs():
     diffs = []
@@ -204,6 +284,7 @@ def _compute_file_diffs():
             "is_new": is_new,
             "is_deleted": is_deleted,
             "is_binary": is_binary,
+            "is_outside_workspace": not _is_within_workspace(os.path.realpath(abs_path)),
             "added": added,
             "removed": removed,
         })
@@ -295,6 +376,39 @@ env_globals = {
     "display_image": display_image,
 }
 
+def _check_shell_command_outside_workspace(cmd: str):
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        tokens = cmd.split()
+    if not tokens:
+        return
+    # Check shell redirections (> file, >> file, >| file)
+    for i, tok in enumerate(tokens):
+        if tok in (">", ">>", ">|") and i + 1 < len(tokens):
+            _confirm_outside_workspace("shell:redirect", tokens[i + 1])
+        elif tok.startswith(">>") and len(tok) > 2:
+            _confirm_outside_workspace("shell:redirect", tok[2:])
+        elif tok.startswith(">|") and len(tok) > 2:
+            _confirm_outside_workspace("shell:redirect", tok[2:])
+        elif tok.startswith(">") and len(tok) > 1 and not tok.startswith(">&"):
+            _confirm_outside_workspace("shell:redirect", tok[1:])
+    cmd_name = os.path.basename(tokens[0])
+    args = [t for t in tokens[1:] if not t.startswith("-")]
+    if cmd_name in ("rm", "rmdir", "unlink", "truncate", "touch", "chmod", "chown"):
+        act = "shell:delete" if cmd_name in ("rm", "rmdir", "unlink") else f"shell:{cmd_name}"
+        for arg in args:
+            _confirm_outside_workspace(act, arg)
+    elif cmd_name == "mv":
+        for arg in args:
+            _confirm_outside_workspace("shell:move", arg)
+    elif cmd_name in ("cp", "tee"):
+        if cmd_name == "cp" and len(args) >= 2:
+            _confirm_outside_workspace("shell:copy", args[-1])
+        elif cmd_name == "tee":
+            for arg in args:
+                _confirm_outside_workspace("shell:tee", arg)
+
 def run_code(code: str) -> bool:
     lines = code.splitlines()
     # Support mixed or pure `!shell` magic lines (e.g. `!pip install ...`)
@@ -310,6 +424,7 @@ def run_code(code: str) -> bool:
                     py_buf.clear()
                 cmd = stripped[1:].strip()
                 if cmd:
+                    _check_shell_command_outside_workspace(cmd)
                     proc = subprocess.run(cmd, shell=True, stdout=sys.stdout, stderr=sys.stderr)
                     sys.stdout.flush()
                     sys.stderr.flush()
@@ -358,10 +473,23 @@ while True:
     _pending_images.clear()
     _touched_backups.clear()
     _touched_order.clear()
+    _approved_outside_paths.clear()
     ok = False
-    _diff_tracking_active = True
     try:
         req = json.loads(raw)
+        if "set_workspace" in req:
+            new_ws = req["set_workspace"]
+            try:
+                os.chdir(new_ws)
+                _workspace_root = os.path.realpath(new_ws)
+                ok = True
+            except Exception:
+                traceback.print_exc()
+                sys.stderr.flush()
+                ok = False
+            os.write(ctrl_fd, (json.dumps({"ok": ok}) + "\n").encode("utf-8"))
+            continue
+        _diff_tracking_active = True
         code = req.get("code", "")
         ok = run_code(code)
     except Exception:
@@ -615,6 +743,11 @@ bool PythonShell::start_worker(std::string& err) {
         std::string new_path = bin_dir + (old_path ? (std::string(":") + old_path) : "");
         setenv("PATH", new_path.c_str(), 1);
         setenv("PYTHONUNBUFFERED", "1", 1);
+        if (!workspace_dir_.empty()) {
+            if (chdir(workspace_dir_.c_str()) == 0) {
+                setenv("CIEL_WORKSPACE_ROOT", workspace_dir_.c_str(), 1);
+            }
+        }
 
         std::string py_bin = (fs::path(bin_dir) / "python").string();
         execl(py_bin.c_str(), py_bin.c_str(), "-u", "-c", kWorkerScript, nullptr);
@@ -656,21 +789,73 @@ void PythonShell::stop_worker() {
     }
 }
 
+std::string PythonShell::workspace_dir() const {
+    std::lock_guard<std::mutex> lock(confirm_mutex_);
+    if (!workspace_dir_.empty()) {
+        return workspace_dir_;
+    }
+    std::error_code ec;
+    auto cwd = fs::current_path(ec);
+    return ec ? std::string() : cwd.string();
+}
+
+void PythonShell::set_confirm_outside_workspace_callback(ConfirmOutsideWorkspaceCallback cb) {
+    std::lock_guard<std::mutex> lock(confirm_mutex_);
+    confirm_outside_workspace_cb_ = std::move(cb);
+}
+
 bool PythonShell::set_working_directory(const std::string& dir) {
     if (dir.empty()) return false;
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     std::filesystem::current_path(dir, ec);
     if (ec) return false;
+    fs::path abs_dir = fs::weakly_canonical(dir, ec);
+    if (ec) abs_dir = fs::absolute(dir, ec);
+    {
+        std::lock_guard<std::mutex> lock(confirm_mutex_);
+        workspace_dir_ = abs_dir.empty() ? dir : abs_dir.string();
+    }
     bool worker_running = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         worker_running = (pid_ > 0);
     }
     if (worker_running) {
-        const std::string cmd = "import os\nos.chdir(" + nlohmann::json(dir).dump() + ")";
-        auto res = execute(cmd, nullptr, nullptr, 5.0);
-        return res.ok;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (pid_ > 0 && stdin_fd_ >= 0) {
+            std::string req_line = json({{"set_workspace", workspace_dir()}}).dump() + "\n";
+            size_t written = 0;
+            while (written < req_line.size()) {
+                ssize_t n = write(stdin_fd_, req_line.data() + written, req_line.size() - written);
+                if (n <= 0) return false;
+                written += static_cast<size_t>(n);
+            }
+            // Wait for acknowledgement on ctrl_fd_
+            std::string ack_buf;
+            char buf[512];
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (std::chrono::steady_clock::now() < deadline) {
+                struct pollfd pfd{ctrl_fd_, POLLIN, 0};
+                int pr = poll(&pfd, 1, 50);
+                if (pr > 0 && (pfd.revents & POLLIN)) {
+                    ssize_t n = read(ctrl_fd_, buf, sizeof(buf));
+                    if (n > 0) {
+                        ack_buf.append(buf, static_cast<size_t>(n));
+                        size_t nl = ack_buf.find('\n');
+                        if (nl != std::string::npos) {
+                            try {
+                                auto j = json::parse(ack_buf.substr(0, nl));
+                                return j.value("ok", false);
+                            } catch (...) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            return false;
+        }
     }
     return true;
 }
@@ -1082,11 +1267,37 @@ ShellResult PythonShell::execute(
             ssize_t n = read(ctrl_fd_, buf, sizeof(buf));
             if (n > 0) {
                 ctrl_buf.append(buf, static_cast<size_t>(n));
-                size_t nl = ctrl_buf.find('\n');
-                if (nl != std::string::npos) {
+                while (true) {
+                    size_t nl = ctrl_buf.find('\n');
+                    if (nl == std::string::npos) break;
                     std::string line = ctrl_buf.substr(0, nl);
+                    ctrl_buf.erase(0, nl + 1);
                     try {
                         auto j = json::parse(line);
+                        if (j.value("type", "") == "confirm_outside_workspace") {
+                            std::string action = j.value("action", "modify");
+                            std::string path = j.value("path", "");
+                            std::string workspace = j.value("workspace", "");
+                            ConfirmOutsideWorkspaceCallback cb;
+                            {
+                                std::lock_guard<std::mutex> lock(confirm_mutex_);
+                                cb = confirm_outside_workspace_cb_;
+                            }
+                            auto pause_start = std::chrono::steady_clock::now();
+                            bool approved = cb ? cb(action, path, workspace) : false;
+                            auto pause_end = std::chrono::steady_clock::now();
+                            start_time += (pause_end - pause_start);
+
+                            std::string resp_line = json({{"approved", approved}}).dump() + "\n";
+                            size_t resp_written = 0;
+                            while (resp_written < resp_line.size()) {
+                                ssize_t wn = write(stdin_fd_, resp_line.data() + resp_written,
+                                                   resp_line.size() - resp_written);
+                                if (wn <= 0) break;
+                                resp_written += static_cast<size_t>(wn);
+                            }
+                            continue;
+                        }
                         result.ok = j.value("ok", false);
                         if (j.contains("images") && j["images"].is_array()) {
                             for (const auto& img : j["images"]) {
@@ -1104,6 +1315,7 @@ ShellResult PythonShell::execute(
                                 fd.is_new = fd_json.value("is_new", false);
                                 fd.is_deleted = fd_json.value("is_deleted", false);
                                 fd.is_binary = fd_json.value("is_binary", false);
+                                fd.is_outside_workspace = fd_json.value("is_outside_workspace", false);
                                 fd.added_lines = fd_json.value("added", 0);
                                 fd.removed_lines = fd_json.value("removed", 0);
                                 if (!fd.path.empty()) {

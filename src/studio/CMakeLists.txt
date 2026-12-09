@@ -27,6 +27,8 @@ add_executable(ciel-studio
     widgets/transformer_orb_widget.cpp
     widgets/sidebar_widget.hpp
     widgets/sidebar_widget.cpp
+    widgets/diff_sidebar_widget.hpp
+    widgets/diff_sidebar_widget.cpp
     widgets/composer_bar.hpp
     widgets/composer_bar.cpp
     widgets/chat_view.hpp

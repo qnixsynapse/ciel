@@ -22,6 +22,7 @@ add_library(ciel_core STATIC
     src/http_client.cpp
     src/markdown.cpp
     src/memory.cpp
+    src/path_security.cpp
     src/python_shell.cpp
     src/provider.cpp
     src/provider/llama-provider.cpp

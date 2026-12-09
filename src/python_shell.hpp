@@ -15,6 +15,7 @@ struct FileDiff {
     bool is_new = false;
     bool is_deleted = false;
     bool is_binary = false;
+    bool is_outside_workspace = false;
     int added_lines = 0;
     int removed_lines = 0;
 };
@@ -64,15 +65,23 @@ public:
         const std::string& task_description = ""
     );
 
+    using ConfirmOutsideWorkspaceCallback = std::function<bool(
+        const std::string& action,
+        const std::string& path,
+        const std::string& workspace
+    )>;
+
     void set_bg_callbacks(
         std::function<void(const BgJobSnapshot& job)> on_job_done,
         std::function<void()> on_jobs_changed = nullptr
     );
+    void set_confirm_outside_workspace_callback(ConfirmOutsideWorkspaceCallback cb);
     std::vector<BgJobSnapshot> list_jobs() const;
     bool kill_job(int job_id);
     int running_job_count() const;
 
     const std::string& venv_dir() const { return venv_dir_; }
+    std::string workspace_dir() const;
     bool set_working_directory(const std::string& dir);
     void shutdown();
 
@@ -94,7 +103,10 @@ private:
     );
 
     std::string venv_dir_;
+    std::string workspace_dir_;
     std::mutex mutex_;
+    mutable std::mutex confirm_mutex_;
+    ConfirmOutsideWorkspaceCallback confirm_outside_workspace_cb_;
     int pid_ = -1;
     int stdin_fd_ = -1;
     int out_fd_ = -1;

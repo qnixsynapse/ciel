@@ -41,6 +41,7 @@ public:
     void setActiveModel(const QString& model);
     void setReasoningEffort(const QString& effort);
     void setJobs(const QVector<JobSummary>& jobs);
+    void setSessionDiffs(const QVector<ToolDiffItem>& diffs);
     void setContextStats(int used_tokens, int max_tokens);
     void setWorkingDirectory(const QString& dir);
     void setGenerating(bool generating);
@@ -57,6 +58,7 @@ signals:
     void refreshJobsRequested();
     void dreamRequested();
     void compactRequested();
+    void sessionDiffsClicked();
 
 private slots:
     void adjustInputHeight();
@@ -78,6 +80,7 @@ private:
     void rebuildModelPopover();
     void rebuildJobsPopover();
     void updateJobsBadge();
+    void updateChangedFilesBadge();
     void positionPopover(QFrame* popup, QWidget* anchor, bool align_right);
     [[nodiscard]] QString formattedEffortLabel(const QString& raw) const;
 
@@ -92,6 +95,7 @@ private:
     QWidget* dir_chip_slot_ = nullptr;
     QHBoxLayout* dir_chip_layout_ = nullptr;
     QPushButton* jobs_btn_ = nullptr;
+    QPushButton* changed_files_btn_ = nullptr;
     QLabel* context_label_ = nullptr;
 
     QFrame* model_popover_ = nullptr;
@@ -108,6 +112,7 @@ private:
 
     QVector<ModelItem> models_;
     QVector<JobSummary> jobs_;
+    QVector<ToolDiffItem> session_diffs_;
     QString active_model_;
     QString effort_ = QStringLiteral("Auto");
     bool generating_ = false;

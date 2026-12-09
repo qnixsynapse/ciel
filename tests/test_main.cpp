@@ -3,6 +3,7 @@
 #include "http_client.hpp"
 #include "markdown.hpp"
 #include "memory.hpp"
+#include "path_security.hpp"
 #include "python_shell.hpp"
 #include "tui.hpp"
 
@@ -2731,6 +2732,185 @@ int main() {
         srv_thread.join();
         ::close(srv_fd);
         fs::remove_all(tmp_dir);
+    }
+
+    // Security Test 1: Path traversal / .. directory escape / symlink escape / prefix collision
+    {
+        fs::path base_dir = fs::temp_directory_path() / ("ciel_sec_path_" + std::to_string(getpid()));
+        fs::remove_all(base_dir);
+        fs::path ws_dir = base_dir / "ws";
+        fs::path ws_sibling = base_dir / "ws_sibling";
+        fs::path outside_dir = base_dir / "outside";
+        fs::create_directories(ws_dir / "sub");
+        fs::create_directories(ws_sibling);
+        fs::create_directories(outside_dir);
+        {
+            std::ofstream ofs(outside_dir / "secret.txt");
+            ofs << "secret\n";
+        }
+        std::error_code ec;
+        fs::create_directory_symlink(outside_dir, ws_dir / "link_out", ec);
+
+        // Allowed inside-workspace paths
+        assert(ciel::is_path_within_workspace(ws_dir, "file.txt"));
+        assert(ciel::is_path_within_workspace(ws_dir, "sub/file.txt"));
+        assert(ciel::is_path_within_workspace(ws_dir, "sub/../file.txt"));
+        assert(!ciel::has_directory_escape(ws_dir, "sub/../inside.txt"));
+        assert(ciel::resolve_safe_workspace_path(ws_dir, "sub/../inside.txt").has_value());
+
+        // .. directory escape attempts
+        assert(!ciel::is_path_within_workspace(ws_dir, "../outside/secret.txt"));
+        assert(ciel::has_directory_escape(ws_dir, "../outside/secret.txt"));
+        assert(!ciel::resolve_safe_workspace_path(ws_dir, "../outside/secret.txt").has_value());
+        assert(!ciel::is_path_within_workspace(ws_dir, "sub/../../outside/secret.txt"));
+        assert(!ciel::is_path_within_workspace(ws_dir, ws_dir / ".." / "outside" / "secret.txt"));
+
+        // Prefix collision (/tmp/.../ws vs /tmp/.../ws_sibling)
+        assert(!ciel::is_path_within_workspace(ws_dir, ws_sibling / "file.txt"));
+        assert(ciel::has_directory_escape(ws_dir, ws_sibling / "file.txt"));
+
+        // Embedded NUL byte
+        std::string nul_path = std::string("file.txt") + '\0' + ".png";
+        assert(ciel::has_embedded_null(nul_path));
+        assert(!ciel::is_path_within_workspace(ws_dir, nul_path));
+
+        // Symlink escape
+        if (!ec) {
+            assert(!ciel::is_path_within_workspace(ws_dir, "link_out/secret.txt"));
+            assert(ciel::has_directory_escape(ws_dir, ws_dir / "link_out" / "secret.txt"));
+            assert(!ciel::resolve_safe_workspace_path(ws_dir, "link_out/secret.txt").has_value());
+        }
+
+        fs::remove_all(base_dir);
+    }
+
+    // Security Test 2: PythonShell outside-workspace modification/deletion confirmation & .. escape prevention
+    {
+        fs::path prev_cwd = fs::current_path();
+        fs::path base_dir = fs::temp_directory_path() / ("ciel_sec_shell_" + std::to_string(getpid()));
+        fs::remove_all(base_dir);
+        fs::path ws_dir = base_dir / "ws";
+        fs::path outside_dir = base_dir / "outside";
+        fs::create_directories(ws_dir / "sub");
+        fs::create_directories(outside_dir);
+        {
+            std::ofstream ofs(outside_dir / "keep.txt");
+            ofs << "do not delete\n";
+        }
+        {
+            std::ofstream ofs(outside_dir / "existing.txt");
+            ofs << "original content\n";
+        }
+        std::error_code sym_ec;
+        fs::create_directory_symlink(outside_dir, ws_dir / "escape_link", sym_ec);
+
+        ciel::PythonShell shell;
+        std::string init_err = shell.initialize();
+        assert(init_err.empty());
+        assert(shell.set_working_directory(ws_dir.string()));
+
+        int confirm_calls = 0;
+        std::string last_action;
+        std::string last_path;
+        bool allow_flag = false;
+
+        shell.set_confirm_outside_workspace_callback(
+            [&](const std::string& action, const std::string& path, const std::string& /*workspace*/) {
+                ++confirm_calls;
+                last_action = action;
+                last_path = path;
+                return allow_flag;
+            }
+        );
+
+        // 1. Inside workspace write -> no confirmation needed
+        auto r1 = shell.execute("with open('inside.txt', 'w') as f:\n    f.write('ok\\n')", nullptr);
+        assert(r1.ok);
+        assert(confirm_calls == 0);
+        assert(fs::exists(ws_dir / "inside.txt"));
+        assert(!r1.file_diffs.empty());
+        assert(!r1.file_diffs[0].is_outside_workspace);
+
+        // 1b. New file creation outside workspace -> should NOT trigger confirmation popup
+        auto r1b = shell.execute("with open('../outside/brand_new.txt', 'w') as f:\n    f.write('new\\n')", nullptr);
+        assert(r1b.ok);
+        assert(confirm_calls == 0);
+        assert(fs::exists(outside_dir / "brand_new.txt"));
+        assert(!r1b.file_diffs.empty());
+        assert(r1b.file_diffs[0].is_new);
+        assert(r1b.file_diffs[0].is_outside_workspace);
+
+        // 2. .. escape modifying EXISTING file, denied
+        allow_flag = false;
+        auto r2 = shell.execute("with open('../outside/existing.txt', 'w') as f:\n    f.write('pwn')", nullptr);
+        assert(!r2.ok);
+        assert(confirm_calls == 1);
+        assert(last_action == "modify");
+        {
+            std::ifstream ifs(outside_dir / "existing.txt");
+            std::string content;
+            std::getline(ifs, content);
+            assert(content == "original content");
+        }
+
+        // 3. Nested sub/../../ escape modifying EXISTING file, denied
+        auto r3 = shell.execute("with open('sub/../../outside/existing.txt', 'w') as f:\n    f.write('pwn')", nullptr);
+        assert(!r3.ok);
+        assert(confirm_calls == 2);
+
+        // 4. Outside delete via os.remove, denied
+        auto r4 = shell.execute("import os\nos.remove('../outside/keep.txt')", nullptr);
+        assert(!r4.ok);
+        assert(confirm_calls == 3);
+        assert(last_action == "delete");
+        assert(fs::exists(outside_dir / "keep.txt"));
+
+        // 5. Outside delete via !rm shell magic, denied
+        auto r5 = shell.execute("!rm ../outside/keep.txt", nullptr);
+        assert(!r5.ok);
+        assert(confirm_calls == 4);
+        assert(fs::exists(outside_dir / "keep.txt"));
+
+        // 6. os.chdir bypass attempt modifying EXISTING file, still caught and denied
+        auto r6 = shell.execute(
+            "import os\nos.chdir(" + nlohmann::json(outside_dir.string()).dump() + ")\n"
+            "with open('existing.txt', 'w') as f:\n    f.write('pwn')",
+            nullptr
+        );
+        assert(!r6.ok);
+        assert(confirm_calls == 5);
+        // Restore cwd in worker for subsequent tests
+        assert(shell.set_working_directory(ws_dir.string()));
+
+        // 7. Symlink escape modifying EXISTING file, denied
+        if (!sym_ec) {
+            auto r7 = shell.execute("with open('escape_link/existing.txt', 'w') as f:\n    f.write('pwn')", nullptr);
+            assert(!r7.ok);
+            assert(confirm_calls == 6);
+        }
+
+        // 8. Approved outside modification and deletion of existing file
+        allow_flag = true;
+        int prev_calls = confirm_calls;
+        auto r8 = shell.execute("with open('../outside/existing.txt', 'w') as f:\n    f.write('allowed\\n')", nullptr);
+        assert(r8.ok);
+        assert(confirm_calls == prev_calls + 1);
+        assert(!r8.file_diffs.empty());
+        assert(r8.file_diffs[0].is_outside_workspace);
+
+        auto r9 = shell.execute("import os\nos.remove('../outside/existing.txt')", nullptr);
+        assert(r9.ok);
+        assert(!fs::exists(outside_dir / "existing.txt"));
+
+        // 9. Fail-closed when no callback is set on existing file
+        shell.set_confirm_outside_workspace_callback(nullptr);
+        auto r10 = shell.execute("with open('../outside/keep.txt', 'w') as f:\n    f.write('fail')", nullptr);
+        assert(!r10.ok);
+        assert(fs::exists(outside_dir / "keep.txt"));
+
+        shell.shutdown();
+        fs::current_path(prev_cwd);
+        fs::remove_all(base_dir);
     }
 
     std::cout << "All ciel tests passed!\n";

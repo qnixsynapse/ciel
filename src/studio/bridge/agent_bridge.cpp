@@ -155,18 +155,31 @@ void AgentBridge::createAgent() {
                 d.is_new,
                 d.is_deleted,
                 d.is_binary,
+                d.is_outside_workspace,
                 d.added_lines,
                 d.removed_lines
             });
         }
         QMetaObject::invokeMethod(this, [this, idx = static_cast<qulonglong>(call_idx), qdiffs = std::move(qdiffs)]() {
             emit toolDiffs(idx, qdiffs);
+            mergeSessionDiffs(qdiffs);
+            emit sessionDiffsChanged(session_diffs_);
         }, Qt::QueuedConnection);
     };
     cb.on_tool_end = [this](size_t call_idx, bool ok) {
         QMetaObject::invokeMethod(this, [this, idx = static_cast<qulonglong>(call_idx), ok]() {
             emit toolEnded(idx, ok);
         }, Qt::QueuedConnection);
+    };
+    cb.on_confirm_outside_workspace = [this](const std::string& action, const std::string& path, const std::string& workspace) -> bool {
+        bool approved = false;
+        const QString qaction = QString::fromStdString(action);
+        const QString qpath = QString::fromStdString(path);
+        const QString qws = QString::fromStdString(workspace);
+        QMetaObject::invokeMethod(this, [this, &approved, qaction, qpath, qws]() {
+            emit outsideWorkspaceConfirmRequested(qaction, qpath, qws, &approved);
+        }, Qt::BlockingQueuedConnection);
+        return approved;
     };
     cb.on_prompt_progress = [this](int processed, int total, int cache) {
         QMetaObject::invokeMethod(this, [this, processed, total, cache]() {
@@ -621,6 +634,8 @@ void AgentBridge::resetConversation() {
         agent_->set_working_directory(defaultWorkspaceDir().toStdString());
         const auto st = agent_->context_stats();
         QMetaObject::invokeMethod(this, [this, st]() {
+            session_diffs_.clear();
+            emit sessionDiffsChanged(session_diffs_);
             emit workingDirectoryUpdated(QString());
             emit statsUpdated(st.used_tokens, st.max_tokens, st.cache_tokens, st.predicted_tps);
         }, Qt::QueuedConnection);
@@ -681,6 +696,7 @@ void AgentBridge::resumeThread(const QString& thread_id) {
                                 fd.value("is_new", false),
                                 fd.value("is_deleted", false),
                                 fd.value("is_binary", false),
+                                fd.value("is_outside_workspace", false),
                                 fd.value("added_lines", 0),
                                 fd.value("removed_lines", 0)
                             });
@@ -847,6 +863,15 @@ void AgentBridge::resumeThread(const QString& thread_id) {
         const QString title = first_user.isEmpty() ? qtid : first_user.left(64);
         const auto st = agent_->context_stats();
         QMetaObject::invokeMethod(this, [this, qtid, title, items = std::move(items), st, active_pinned_ws]() {
+            session_diffs_.clear();
+            for (const auto& msg : items) {
+                for (const auto& ev : msg.reactEvents) {
+                    if (!ev.diffs.isEmpty()) {
+                        mergeSessionDiffs(ev.diffs);
+                    }
+                }
+            }
+            emit sessionDiffsChanged(session_diffs_);
             emit workingDirectoryUpdated(active_pinned_ws);
             emit threadLoaded(qtid, title, items);
             emit statsUpdated(st.used_tokens, st.max_tokens, st.cache_tokens, st.predicted_tps);
@@ -888,6 +913,8 @@ void AgentBridge::deleteThread(const QString& thread_id) {
         QMetaObject::invokeMethod(this, [this, threads = std::move(threads), was_active]() {
             emit threadsRefreshed(threads);
             if (was_active) {
+                session_diffs_.clear();
+                emit sessionDiffsChanged(session_diffs_);
                 emit threadDeletedActive();
             }
         }, Qt::QueuedConnection);
@@ -1141,6 +1168,42 @@ QVector<ThreadSummary> AgentBridge::loadThreadSummaries() const {
         out.push_back(std::move(item));
     }
     return out;
+}
+
+void AgentBridge::mergeSessionDiffs(const QVector<ToolDiffItem>& diffs) {
+    for (const auto& d : diffs) {
+        if (d.path.isEmpty()) continue;
+        bool found = false;
+        for (auto& existing : session_diffs_) {
+            if (existing.path == d.path) {
+                existing.addedLines += d.addedLines;
+                existing.removedLines += d.removedLines;
+                existing.isBinary = d.isBinary;
+                existing.isOutsideWorkspace = existing.isOutsideWorkspace || d.isOutsideWorkspace;
+                if (d.isDeleted) {
+                    existing.isDeleted = true;
+                    existing.isNew = false;
+                } else if (existing.isDeleted && !d.isDeleted) {
+                    existing.isDeleted = false;
+                }
+                if (!d.diff.isEmpty()) {
+                    if (existing.diff.isEmpty()) {
+                        existing.diff = d.diff;
+                    } else if (existing.diff != d.diff) {
+                        if (!existing.diff.endsWith(QLatin1Char('\n'))) {
+                            existing.diff += QLatin1Char('\n');
+                        }
+                        existing.diff += d.diff;
+                    }
+                }
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            session_diffs_.push_back(d);
+        }
+    }
 }
 
 } // namespace ciel::studio

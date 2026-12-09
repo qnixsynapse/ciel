@@ -32,6 +32,7 @@ struct ToolDiffItem {
     bool isNew = false;
     bool isDeleted = false;
     bool isBinary = false;
+    bool isOutsideWorkspace = false;
     int addedLines = 0;
     int removedLines = 0;
 };
@@ -125,7 +126,9 @@ signals:
     void toolUpdated(qulonglong call_idx, const QString& description, const QString& command);
     void toolOutput(qulonglong call_idx, const QString& chunk);
     void toolDiffs(qulonglong call_idx, const QVector<ciel::studio::ToolDiffItem>& diffs);
+    void sessionDiffsChanged(const QVector<ciel::studio::ToolDiffItem>& diffs);
     void toolEnded(qulonglong call_idx, bool ok);
+    void outsideWorkspaceConfirmRequested(const QString& action, const QString& path, const QString& workspace, bool* out_approved);
 
     void promptProgress(int processed, int total, int cache);
     void compactStarted(const QString& reason);
@@ -158,6 +161,7 @@ private:
                          const QStringList& attached_files = {});
     void workerLoop();
     void createAgent();
+    void mergeSessionDiffs(const QVector<ToolDiffItem>& diffs);
     [[nodiscard]] QVector<ThreadSummary> loadThreadSummaries() const;
     [[nodiscard]] QVector<JobSummary> snapshotJobs() const;
     [[nodiscard]] QString attachmentsDir() const;
@@ -184,6 +188,7 @@ private:
     std::chrono::steady_clock::time_point last_dream_check_tp_{std::chrono::steady_clock::now()};
     bool compacted_this_idle_ = false;
     std::atomic<bool> auto_dream_queued_{false};
+    QVector<ToolDiffItem> session_diffs_;
     void touchActivity();
 };
 
