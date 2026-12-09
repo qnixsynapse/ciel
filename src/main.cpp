@@ -192,6 +192,12 @@ int run_dream_cli(const ciel::Config& cfg) {
     if (!cfg.model.empty()) {
         memory.set_preferred_model(cfg.model);
     }
+    {
+        std::string norm_effort;
+        if (ciel::Agent::normalize_reasoning_effort(cfg.reasoning_effort, norm_effort)) {
+            memory.set_reasoning_effort(norm_effort);
+        }
+    }
 
     auto ms = memory.get_status();
     if (!ms.reachable) {

@@ -731,12 +731,27 @@ void test_reasoning_effort_and_compaction_request() {
     auto req_high = ciel::Agent::build_chat_request(msgs, tools, "my-model", "high");
     assert(req_high["reasoning_effort"] == "high");
 
-    auto req_compact = ciel::Agent::build_compaction_request(msgs, "my-model");
-    // compaction must NOT send reasoning_effort — it invalidates KV cache on some models
-    assert(!req_compact.contains("reasoning_effort"));
-    assert(req_compact["tool_choice"] == "none");
-    assert(req_compact["stream"] == true);
-    assert(req_compact["return_progress"] == true);
+    auto req_compact_default = ciel::Agent::build_compaction_request(msgs, "my-model");
+    assert(!req_compact_default.contains("reasoning_effort"));
+    assert(req_compact_default["tool_choice"] == "none");
+    assert(req_compact_default["stream"] == true);
+    assert(req_compact_default["return_progress"] == true);
+
+    auto req_compact_high = ciel::Agent::build_compaction_request(msgs, "my-model", "high");
+    // compaction must send the same reasoning_effort as chat requests to hit the KV cache
+    assert(req_compact_high["reasoning_effort"] == "high");
+    assert(req_compact_high["tool_choice"] == "none");
+    assert(req_compact_high["stream"] == true);
+    assert(req_compact_high["return_progress"] == true);
+
+    auto llama_prov = ciel::Provider::create("http://127.0.0.1:1", "llama");
+    auto prov_compact = llama_prov->build_compaction_request(msgs, tools, "my-model", "medium");
+    assert(prov_compact["reasoning_effort"] == "medium");
+    assert(prov_compact["return_progress"] == true);
+
+    ciel::MemoryManager mem_mgr("/tmp/ciel_test_mem_effort_unused", "http://127.0.0.1:1", {}, false);
+    mem_mgr.set_reasoning_effort("xhigh");
+    assert(mem_mgr.reasoning_effort() == "xhigh");
 
     ciel::Config cfg;
     cfg.reasoning_effort = "Medium";

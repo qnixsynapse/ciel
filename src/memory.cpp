@@ -1178,6 +1178,10 @@ void MemoryManager::set_provider(std::string provider_name) {
     provider_ = Provider::create(llama_url_, provider_name);
 }
 
+void MemoryManager::set_reasoning_effort(std::string effort) {
+    reasoning_effort_ = std::move(effort);
+}
+
 MemoryStatus MemoryManager::get_status() {
     MemoryStatus st;
     st.reachable = store_.is_initialized();
@@ -1953,7 +1957,8 @@ bool compact_dream_messages(
     const json& dream_tools,
     const DreamToolState& tool_state,
     std::vector<json>& messages,
-    const DreamCallbacks& callbacks
+    const DreamCallbacks& callbacks,
+    const std::string& reasoning_effort = ""
 ) {
     const size_t tail_start = dream_compaction_tail_start(messages);
     if (tail_start <= 1) {
@@ -1975,7 +1980,7 @@ bool compact_dream_messages(
              "(3) what remaining journal items or housekeeping tasks still need to be completed before calling `dream_finish`."}
         });
 
-        json req = provider.build_compaction_request(summarize_msgs, dream_tools, model_name);
+        json req = provider.build_compaction_request(summarize_msgs, dream_tools, model_name, reasoning_effort);
         summary.clear();
         ProviderStreamCallbacks scbs;
         scbs.on_content_delta = [&](const std::string& tok) {
@@ -2238,7 +2243,7 @@ DreamResult MemoryManager::trigger_dream(
             est_tokens > static_cast<int>(dream_max_tokens * 0.80) &&
             dream_compaction_tail_start(messages) > 1 && provider_) {
             emit_status("compacting dream context...", true);
-            if (compact_dream_messages(*provider_, http_, model_name, dream_tools, tool_state, messages, callbacks)) {
+            if (compact_dream_messages(*provider_, http_, model_name, dream_tools, tool_state, messages, callbacks, reasoning_effort_)) {
                 last_used_tokens = estimate_dream_messages_tokens(messages);
             }
         }
@@ -2269,6 +2274,9 @@ DreamResult MemoryManager::trigger_dream(
             };
             if (provider_ && provider_->capabilities().supports_prefill_progress) {
                 payload["return_progress"] = true;
+            }
+            if (!reasoning_effort_.empty() && provider_ && provider_->capabilities().supports_reasoning_effort) {
+                payload["reasoning_effort"] = reasoning_effort_;
             }
 
             size_t reasoning_tokens = 0;
@@ -2407,7 +2415,7 @@ DreamResult MemoryManager::trigger_dream(
                 if (server_ctx > 0) dream_max_tokens = server_ctx;
                 if (dream_compaction_tail_start(messages) > 1) {
                     emit_status("context exceeded; compacting dream context...", true);
-                    if (compact_dream_messages(*provider_, http_, model_name, dream_tools, tool_state, messages, callbacks)) {
+                    if (compact_dream_messages(*provider_, http_, model_name, dream_tools, tool_state, messages, callbacks, reasoning_effort_)) {
                         last_used_tokens = estimate_dream_messages_tokens(messages);
                         continue;
                     }

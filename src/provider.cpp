@@ -119,7 +119,8 @@ nlohmann::json Provider::build_chat_request(
 nlohmann::json Provider::build_compaction_request(
     const std::vector<nlohmann::json>& summarize_messages,
     const nlohmann::json& tools,
-    const std::string& model
+    const std::string& model,
+    const std::string& reasoning_effort
 ) const {
     nlohmann::json req = {
         {"messages", summarize_messages},
@@ -130,6 +131,9 @@ nlohmann::json Provider::build_compaction_request(
     };
     if (!model.empty()) {
         req["model"] = model;
+    }
+    if (!reasoning_effort.empty() && capabilities().supports_reasoning_effort) {
+        req["reasoning_effort"] = reasoning_effort;
     }
     return req;
 }

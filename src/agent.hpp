@@ -143,7 +143,8 @@ public:
     );
     static nlohmann::json build_compaction_request(
         const std::vector<nlohmann::json>& summarize_messages,
-        const std::string& model
+        const std::string& model,
+        const std::string& reasoning_effort = ""
     );
     static nlohmann::json build_user_message(
         const std::string& text,

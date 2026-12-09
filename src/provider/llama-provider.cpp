@@ -153,9 +153,10 @@ nlohmann::json LlamaProvider::build_chat_request(
 nlohmann::json LlamaProvider::build_compaction_request(
     const std::vector<nlohmann::json>& summarize_messages,
     const nlohmann::json& tools,
-    const std::string& model
+    const std::string& model,
+    const std::string& reasoning_effort
 ) const {
-    auto req = Provider::build_compaction_request(summarize_messages, tools, model);
+    auto req = Provider::build_compaction_request(summarize_messages, tools, model, reasoning_effort);
     req["return_progress"] = true;
     return req;
 }

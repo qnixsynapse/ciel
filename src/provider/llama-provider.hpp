@@ -31,7 +31,8 @@ public:
     nlohmann::json build_compaction_request(
         const std::vector<nlohmann::json>& summarize_messages,
         const nlohmann::json& tools,
-        const std::string& model
+        const std::string& model,
+        const std::string& reasoning_effort = ""
     ) const override;
 
     bool is_context_exceeded_error(const HttpResponse& resp, int* out_server_ctx = nullptr) const override;

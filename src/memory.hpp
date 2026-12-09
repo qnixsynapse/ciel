@@ -212,6 +212,8 @@ public:
     void set_preferred_model(std::string model);
     void set_llama_url(std::string url);
     void set_provider(std::string provider_name);
+    void set_reasoning_effort(std::string effort);
+    const std::string& reasoning_effort() const { return reasoning_effort_; }
 
     MemoryStatus get_status();
     std::string read_memory();
@@ -253,6 +255,7 @@ private:
     std::unique_ptr<Provider> provider_;
     std::string llama_url_;
     std::string preferred_model_;
+    std::string reasoning_effort_;
     std::vector<std::string> dream_times_;
     bool auto_dream_enabled_ = true;
 

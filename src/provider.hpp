@@ -78,7 +78,8 @@ public:
     virtual nlohmann::json build_compaction_request(
         const std::vector<nlohmann::json>& summarize_messages,
         const nlohmann::json& tools,
-        const std::string& model
+        const std::string& model,
+        const std::string& reasoning_effort = ""
     ) const;
 
     virtual ChatStreamResult stream_chat_completion(

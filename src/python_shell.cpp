@@ -8,11 +8,13 @@
 #include <deque>
 #include <fcntl.h>
 #include <filesystem>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <poll.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <unordered_set>
 #include <vector>
 
 namespace ciel {
@@ -552,6 +554,150 @@ void write_all_fd(int fd, const char* data, size_t len) {
     }
 }
 
+std::string sh_single_quote(const std::string& s) {
+    std::string out = "'";
+    for (char c : s) {
+        if (c == '\'') {
+            out += "'\\''";
+        } else {
+            out += c;
+        }
+    }
+    out += "'";
+    return out;
+}
+
+std::string merge_colon_paths(const std::string& primary, const std::string& secondary) {
+    std::string result;
+    std::unordered_set<std::string> seen;
+    auto append_list = [&](const std::string& list) {
+        size_t start = 0;
+        while (start <= list.size()) {
+            size_t end = list.find(':', start);
+            std::string entry = (end == std::string::npos)
+                ? list.substr(start)
+                : list.substr(start, end - start);
+            if (!entry.empty() && seen.insert(entry).second) {
+                if (!result.empty()) result += ':';
+                result += entry;
+            }
+            if (end == std::string::npos) break;
+            start = end + 1;
+        }
+    };
+    append_list(primary);
+    append_list(secondary);
+    return result;
+}
+
+const std::vector<std::pair<std::string, std::string>>& get_os_shell_env(const std::string& py_bin) {
+    static std::once_flag once;
+    static std::vector<std::pair<std::string, std::string>> cached;
+    std::call_once(once, [&]() {
+        std::string shell = "/bin/sh";
+        const char* sh_env = std::getenv("SHELL");
+        if (sh_env && *sh_env && access(sh_env, X_OK) == 0) {
+            shell = sh_env;
+        } else if (access("/bin/bash", X_OK) == 0) {
+            shell = "/bin/bash";
+        }
+
+        int out_pipe[2]{-1, -1};
+        if (pipe(out_pipe) != 0) {
+            return;
+        }
+
+        pid_t pid = fork();
+        if (pid < 0) {
+            close(out_pipe[0]);
+            close(out_pipe[1]);
+            return;
+        }
+        if (pid == 0) {
+            setsid();
+            int devnull = open("/dev/null", O_RDWR);
+            if (devnull >= 0) {
+                dup2(devnull, STDIN_FILENO);
+                dup2(devnull, STDERR_FILENO);
+                if (devnull > STDERR_FILENO) close(devnull);
+            }
+            dup2(out_pipe[1], STDOUT_FILENO);
+            close(out_pipe[0]);
+            close(out_pipe[1]);
+            std::string cmd = sh_single_quote(py_bin) +
+                " -c 'import os,json; print(\"__CIEL_ENV__\"+json.dumps(dict(os.environ)))'";
+            execl(shell.c_str(), shell.c_str(), "-ilc", cmd.c_str(), nullptr);
+            _exit(127);
+        }
+
+        close(out_pipe[1]);
+        set_nonblocking(out_pipe[0]);
+
+        std::string stdout_buf;
+        char buf[4096];
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+        bool timed_out = false;
+        while (true) {
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                timed_out = true;
+                break;
+            }
+            int rem_ms = static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()
+            );
+            struct pollfd pfd{out_pipe[0], POLLIN | POLLHUP, 0};
+            int pr = poll(&pfd, 1, rem_ms);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (pr == 0) {
+                timed_out = true;
+                break;
+            }
+            ssize_t n = read(out_pipe[0], buf, sizeof(buf));
+            if (n > 0) {
+                stdout_buf.append(buf, static_cast<size_t>(n));
+            } else if (n == 0) {
+                break;
+            } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                break;
+            }
+        }
+        close(out_pipe[0]);
+        if (timed_out) {
+            kill(-pid, SIGKILL);
+        }
+        int st = 0;
+        waitpid(pid, &st, 0);
+
+        const std::string marker = "__CIEL_ENV__";
+        size_t pos = stdout_buf.rfind(marker);
+        if (pos == std::string::npos) {
+            return;
+        }
+        size_t json_start = pos + marker.size();
+        size_t json_end = stdout_buf.find('\n', json_start);
+        std::string json_str = (json_end == std::string::npos)
+            ? stdout_buf.substr(json_start)
+            : stdout_buf.substr(json_start, json_end - json_start);
+        if (!json_str.empty() && json_str.back() == '\r') {
+            json_str.pop_back();
+        }
+        auto parsed = json::parse(json_str, nullptr, false);
+        if (!parsed.is_object()) {
+            return;
+        }
+        for (auto it = parsed.begin(); it != parsed.end(); ++it) {
+            if (it.value().is_string()) {
+                cached.emplace_back(it.key(), it.value().get<std::string>());
+            }
+        }
+    });
+    return cached;
+}
+
 constexpr size_t kMaxJobRingLines = 1000;
 
 } // namespace
@@ -703,6 +849,10 @@ bool PythonShell::start_worker(std::string& err) {
         return false;
     }
 
+    std::string bin_dir = (fs::path(venv_dir_) / "bin").string();
+    std::string py_bin = (fs::path(bin_dir) / "python").string();
+    const auto& os_shell_env = get_os_shell_env(py_bin);
+
     pid_t pid = fork();
     if (pid < 0) {
         err = "fork() failed starting Python worker";
@@ -737,10 +887,27 @@ bool PythonShell::start_worker(std::string& err) {
             if (fd > 3) close(fd);
         }
 
-        std::string bin_dir = (fs::path(venv_dir_) / "bin").string();
+        std::string shell_path;
+        for (const auto& [k, v] : os_shell_env) {
+            if (k == "PATH") {
+                shell_path = v;
+                continue;
+            }
+            if (k == "VIRTUAL_ENV" || k == "PYTHONUNBUFFERED" || k == "CIEL_WORKSPACE_ROOT" ||
+                k == "MPLBACKEND" || k == "SHLVL" || k == "_" || k == "PWD" ||
+                k == "OLDPWD" || k == "PS1" || k == "PROMPT_COMMAND") {
+                continue;
+            }
+            const char* cur = std::getenv(k.c_str());
+            if (cur == nullptr || *cur == '\0') {
+                setenv(k.c_str(), v.c_str(), 1);
+            }
+        }
+
         setenv("VIRTUAL_ENV", venv_dir_.c_str(), 1);
         const char* old_path = std::getenv("PATH");
-        std::string new_path = bin_dir + (old_path ? (std::string(":") + old_path) : "");
+        std::string base_path = merge_colon_paths(old_path ? old_path : "", shell_path);
+        std::string new_path = merge_colon_paths(bin_dir, base_path);
         setenv("PATH", new_path.c_str(), 1);
         setenv("PYTHONUNBUFFERED", "1", 1);
         if (!workspace_dir_.empty()) {
@@ -749,7 +916,6 @@ bool PythonShell::start_worker(std::string& err) {
             }
         }
 
-        std::string py_bin = (fs::path(bin_dir) / "python").string();
         execl(py_bin.c_str(), py_bin.c_str(), "-u", "-c", kWorkerScript, nullptr);
         _exit(127);
     }

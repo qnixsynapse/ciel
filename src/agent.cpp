@@ -115,6 +115,7 @@ Agent::Agent(Config config, AgentCallbacks callbacks)
     conversation_start_time_ = format_current_time();
     reset_thread_state_locked();
     normalize_reasoning_effort(config_.reasoning_effort, reasoning_effort_);
+    memory_.set_reasoning_effort(reasoning_effort_);
     shell_.set_confirm_outside_workspace_callback(
         [this](const std::string& action, const std::string& path, const std::string& workspace) -> bool {
             if (callbacks_.on_confirm_outside_workspace) {
@@ -172,7 +173,8 @@ json Agent::build_chat_request(
 
 json Agent::build_compaction_request(
     const std::vector<json>& summarize_messages,
-    const std::string& model
+    const std::string& model,
+    const std::string& reasoning_effort
 ) {
     json req = {
         {"messages", summarize_messages},
@@ -184,6 +186,9 @@ json Agent::build_compaction_request(
     };
     if (!model.empty()) {
         req["model"] = model;
+    }
+    if (!reasoning_effort.empty()) {
+        req["reasoning_effort"] = reasoning_effort;
     }
     return req;
 }
@@ -1112,6 +1117,7 @@ bool Agent::set_reasoning_effort(const std::string& effort) {
     std::lock_guard<std::mutex> lock(state_mutex_);
     config_.reasoning_effort = normalized;
     reasoning_effort_ = normalized;
+    memory_.set_reasoning_effort(reasoning_effort_);
     return true;
 }
 
@@ -2045,7 +2051,7 @@ bool Agent::run_compaction(const std::string& reason, bool keep_tail, bool clear
             downgrade_non_initial_system_messages(sum_prefix);
         }
         auto summarize_msgs = build_summarize_messages(sum_prefix, use_sys_role);
-        json req = provider_->build_compaction_request(summarize_msgs, tools, model);
+        json req = provider_->build_compaction_request(summarize_msgs, tools, model, reasoning_effort_);
 
         ProviderStreamCallbacks stream_cbs;
         stream_cbs.on_content_delta = [&](const std::string& tok) {
