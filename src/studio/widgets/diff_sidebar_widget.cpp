@@ -58,6 +58,16 @@ SessionDiffSidebarWidget::SessionDiffSidebarWidget(ThemeManager* theme, QWidget*
     scroll_->setWidget(list_container_);
     root_v->addWidget(scroll_, 1);
 
+    jobs_refresh_timer_ = new QTimer(this);
+    jobs_refresh_timer_->setInterval(2000);
+    connect(jobs_refresh_timer_, &QTimer::timeout, this, [this]() {
+        if (!isVisible() || !hasRunningJobs()) {
+            jobs_refresh_timer_->stop();
+            return;
+        }
+        emit refreshJobsRequested();
+    });
+
     connect(theme_, &ThemeManager::themeChanged, this, &SessionDiffSidebarWidget::applyTheme);
     applyTheme();
 }
@@ -65,6 +75,37 @@ SessionDiffSidebarWidget::SessionDiffSidebarWidget(ThemeManager* theme, QWidget*
 void SessionDiffSidebarWidget::setDiffs(const QVector<ToolDiffItem>& diffs) {
     diffs_ = diffs;
     rebuildList();
+}
+
+void SessionDiffSidebarWidget::setJobs(const QVector<JobSummary>& jobs) {
+    jobs_ = jobs;
+    if (isVisible() && hasRunningJobs()) {
+        if (!jobs_refresh_timer_->isActive()) {
+            jobs_refresh_timer_->start();
+        }
+    } else {
+        jobs_refresh_timer_->stop();
+    }
+    rebuildList();
+}
+
+bool SessionDiffSidebarWidget::hasRunningJobs() const {
+    return std::any_of(jobs_.cbegin(), jobs_.cend(), [](const JobSummary& j) {
+        return j.status == QStringLiteral("running");
+    });
+}
+
+void SessionDiffSidebarWidget::showEvent(QShowEvent* event) {
+    QWidget::showEvent(event);
+    emit refreshJobsRequested();
+    if (hasRunningJobs() && !jobs_refresh_timer_->isActive()) {
+        jobs_refresh_timer_->start();
+    }
+}
+
+void SessionDiffSidebarWidget::hideEvent(QHideEvent* event) {
+    jobs_refresh_timer_->stop();
+    QWidget::hideEvent(event);
 }
 
 void SessionDiffSidebarWidget::applyTheme() {
@@ -104,11 +145,13 @@ void SessionDiffSidebarWidget::rebuildList() {
     const bool is_dark = theme_->isDark();
     const QString add_fg = is_dark ? QStringLiteral("#4ade80") : QStringLiteral("#15803d");
     const QString del_fg = is_dark ? QStringLiteral("#f87171") : QStringLiteral("#b91c1c");
-    const QString warn_fg = is_dark ? QStringLiteral("#fbbf24") : QStringLiteral("#b45309");
-    const QColor add_bg = is_dark ? QColor(34, 197, 94, 28) : QColor(22, 163, 74, 22);
-    const QColor del_bg = is_dark ? QColor(239, 68, 68, 28) : QColor(220, 38, 38, 22);
-    const QColor hunk_bg = ThemeManager::withAlpha(pal.accent, is_dark ? 0.14 : 0.10);
-    const QColor hunk_fg = pal.accent;
+
+    QVector<JobSummary> running_jobs;
+    for (const auto& j : jobs_) {
+        if (j.status == QStringLiteral("running")) {
+            running_jobs.push_back(j);
+        }
+    }
 
     int total_add = 0;
     int total_del = 0;
@@ -117,10 +160,15 @@ void SessionDiffSidebarWidget::rebuildList() {
         total_del += d.removedLines;
     }
 
-    if (diffs_.isEmpty()) {
+    const bool has_jobs = !running_jobs.isEmpty();
+    const bool has_diffs = !diffs_.isEmpty();
+
+    if (!has_jobs && !has_diffs) {
+        title_label_->setText(QStringLiteral("Session Changes"));
         summary_label_->setText(QString());
-        auto* empty_lbl = new QLabel(QStringLiteral("No files changed in this session."), list_container_);
+        auto* empty_lbl = new QLabel(QStringLiteral("No running background jobs or file changes in this session."), list_container_);
         empty_lbl->setAlignment(Qt::AlignCenter);
+        empty_lbl->setWordWrap(true);
         empty_lbl->setStyleSheet(QStringLiteral(
             "font-size: 12px; color: %1; padding: 24px 12px;"
         ).arg(pal.textMuted.name()));
@@ -129,17 +177,175 @@ void SessionDiffSidebarWidget::rebuildList() {
         return;
     }
 
-    summary_label_->setText(QStringLiteral(
+    const QString jobs_summary = QStringLiteral("<span style='color:%1;'>%2 running</span>")
+        .arg(pal.accent.name())
+        .arg(running_jobs.size());
+    const QString diffs_summary = QStringLiteral(
         "<span style='color:%1;'>+%2</span> <span style='color:%3;'>-%4</span>"
         " <span style='color:%5;'>· %6 %7</span>")
         .arg(add_fg).arg(total_add)
         .arg(del_fg).arg(total_del)
         .arg(pal.textMuted.name())
         .arg(diffs_.size())
-        .arg(diffs_.size() == 1 ? QStringLiteral("file") : QStringLiteral("files")));
+        .arg(diffs_.size() == 1 ? QStringLiteral("file") : QStringLiteral("files"));
+
+    if (has_jobs && has_diffs) {
+        title_label_->setText(QStringLiteral("Session Activity"));
+        summary_label_->setText(QStringLiteral("%1 <span style='color:%2;'>·</span> %3")
+            .arg(jobs_summary, pal.textMuted.name(), diffs_summary));
+    } else if (has_jobs) {
+        title_label_->setText(QStringLiteral("Background Jobs"));
+        summary_label_->setText(jobs_summary);
+    } else {
+        title_label_->setText(QStringLiteral("Session Changes"));
+        summary_label_->setText(diffs_summary);
+    }
     summary_label_->setStyleSheet(QStringLiteral("font-family: monospace; font-size: 11px; font-weight: 600;"));
 
-    for (const auto& d : diffs_) {
+    if (has_jobs) {
+        addSectionHeader(QStringLiteral("RUNNING JOBS"), jobs_summary);
+        for (auto it = running_jobs.crbegin(); it != running_jobs.crend(); ++it) {
+            addJobCard(*it);
+        }
+    }
+
+    if (has_jobs && has_diffs) {
+        list_layout_->addSpacing(4);
+        auto* divider = new QFrame(list_container_);
+        divider->setFrameShape(QFrame::NoFrame);
+        divider->setFixedHeight(1);
+        divider->setStyleSheet(QStringLiteral("background-color: %1; border: none;").arg(pal.border.name()));
+        list_layout_->addWidget(divider);
+        list_layout_->addSpacing(4);
+    }
+
+    if (has_diffs) {
+        if (has_jobs) {
+            addSectionHeader(QStringLiteral("EDITED & NEW FILES"), diffs_summary);
+        }
+        for (const auto& d : diffs_) {
+            addDiffCard(d);
+        }
+    }
+
+    list_layout_->addStretch(1);
+}
+
+void SessionDiffSidebarWidget::addSectionHeader(const QString& title, const QString& right_rich_text) {
+    const auto& pal = theme_->palette();
+    auto* hdr_w = new QWidget(list_container_);
+    hdr_w->setStyleSheet(QStringLiteral("background: transparent;"));
+    auto* hdr_h = new QHBoxLayout(hdr_w);
+    hdr_h->setContentsMargins(2, 2, 2, 0);
+    hdr_h->setSpacing(6);
+
+    auto* title_lbl = new QLabel(title, hdr_w);
+    title_lbl->setStyleSheet(QStringLiteral(
+        "font-size: 10.5px; font-weight: 700; letter-spacing: 0.5px; color: %1; background: transparent;"
+    ).arg(pal.textMuted.name()));
+    hdr_h->addWidget(title_lbl);
+
+    hdr_h->addStretch(1);
+
+    if (!right_rich_text.isEmpty()) {
+        auto* right_lbl = new QLabel(right_rich_text, hdr_w);
+        right_lbl->setTextFormat(Qt::RichText);
+        right_lbl->setStyleSheet(QStringLiteral(
+            "font-family: monospace; font-size: 10.5px; font-weight: 600; background: transparent;"
+        ));
+        hdr_h->addWidget(right_lbl);
+    }
+
+    list_layout_->addWidget(hdr_w);
+}
+
+void SessionDiffSidebarWidget::addJobCard(const JobSummary& job) {
+    const auto& pal = theme_->palette();
+
+    auto* card = new QFrame(list_container_);
+    card->setStyleSheet(QStringLiteral(
+        "QFrame { background-color: %1; border: 1px solid %2; border-radius: 10px; }"
+    ).arg(pal.windowBg.name(), pal.borderSubtle.name()));
+    auto* card_v = new QVBoxLayout(card);
+    card_v->setContentsMargins(10, 8, 10, 8);
+    card_v->setSpacing(5);
+
+    auto* top = new QHBoxLayout();
+    top->setSpacing(6);
+    const QString title = job.description.trimmed().isEmpty()
+        ? job.command.simplified().left(48)
+        : job.description.trimmed();
+    auto* title_lbl = new QLabel(QStringLiteral("#%1 · %2").arg(job.id).arg(title), card);
+    title_lbl->setWordWrap(true);
+    title_lbl->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    title_lbl->setStyleSheet(QStringLiteral(
+        "border: none; background: transparent; font-size: 12px; font-weight: 600; color: %1;"
+    ).arg(pal.textPrimary.name()));
+    top->addWidget(title_lbl, 1, Qt::AlignTop);
+
+    auto* status_lbl = new QLabel(
+        QStringLiteral("%1 · %2s").arg(job.status).arg(static_cast<int>(job.elapsedSeconds)),
+        card
+    );
+    status_lbl->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    status_lbl->setStyleSheet(QStringLiteral(
+        "border: none; border-radius: 6px; padding: 2px 6px; font-size: 10.5px; font-weight: 600; "
+        "background-color: %1; color: %2;"
+    ).arg(ThemeManager::withAlpha(pal.accent, 0.16).name(QColor::HexArgb), pal.accent.name()));
+    top->addWidget(status_lbl, 0, Qt::AlignTop);
+
+    auto* kill_btn = new QPushButton(QStringLiteral("Kill"), card);
+    kill_btn->setCursor(Qt::PointingHandCursor);
+    kill_btn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    kill_btn->setStyleSheet(QStringLiteral(
+        "QPushButton { border: none; border-radius: 6px; padding: 2px 8px; font-size: 10.5px; font-weight: 600; "
+        "background-color: %1; color: %2; }"
+        "QPushButton:hover { background-color: %3; }"
+    ).arg(pal.hoverBg.name(), pal.textPrimary.name(), pal.border.name()));
+    connect(kill_btn, &QPushButton::clicked, this, [this, id = job.id]() {
+        emit killJobRequested(id);
+    });
+    top->addWidget(kill_btn, 0, Qt::AlignTop);
+    card_v->addLayout(top);
+
+    if (job.totalLines > 0 || !job.logPath.isEmpty()) {
+        QString meta = QStringLiteral("%1 lines").arg(job.totalLines);
+        if (!job.logPath.isEmpty()) {
+            meta += QStringLiteral(" · log: %1").arg(job.logPath);
+        }
+        auto* meta_lbl = new QLabel(meta, card);
+        meta_lbl->setWordWrap(true);
+        meta_lbl->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        meta_lbl->setStyleSheet(QStringLiteral(
+            "border: none; background: transparent; font-family: monospace; font-size: 10px; color: %1;"
+        ).arg(pal.textMuted.name()));
+        card_v->addWidget(meta_lbl);
+    }
+
+    if (!job.outputTail.trimmed().isEmpty()) {
+        auto* tail_lbl = new QLabel(job.outputTail.trimmed(), card);
+        tail_lbl->setWordWrap(true);
+        tail_lbl->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        tail_lbl->setStyleSheet(QStringLiteral(
+            "border: none; border-radius: 6px; padding: 6px 8px; background-color: %1; "
+            "font-family: monospace; font-size: 10.5px; color: %2;"
+        ).arg(pal.elevatedBg.name(), pal.textSecondary.name()));
+        card_v->addWidget(tail_lbl);
+    }
+
+    list_layout_->addWidget(card);
+}
+
+void SessionDiffSidebarWidget::addDiffCard(const ToolDiffItem& d) {
+    const auto& pal = theme_->palette();
+    const bool is_dark = theme_->isDark();
+    const QString add_fg = is_dark ? QStringLiteral("#4ade80") : QStringLiteral("#15803d");
+    const QString del_fg = is_dark ? QStringLiteral("#f87171") : QStringLiteral("#b91c1c");
+    const QString warn_fg = is_dark ? QStringLiteral("#fbbf24") : QStringLiteral("#b45309");
+    const QColor add_bg = is_dark ? QColor(34, 197, 94, 28) : QColor(22, 163, 74, 22);
+    const QColor del_bg = is_dark ? QColor(239, 68, 68, 28) : QColor(220, 38, 38, 22);
+    const QColor hunk_bg = ThemeManager::withAlpha(pal.accent, is_dark ? 0.14 : 0.10);
+    const QColor hunk_fg = pal.accent;
         auto* card = new QFrame(list_container_);
         card->setStyleSheet(QStringLiteral(
             "QFrame { background-color: %1; border: 1px solid %2; border-radius: 10px; }"
@@ -264,10 +470,7 @@ void SessionDiffSidebarWidget::rebuildList() {
             chev_lbl->setText(next_vis ? QStringLiteral("▾") : QStringLiteral("▸"));
         });
 
-        list_layout_->addWidget(card);
-    }
-
-    list_layout_->addStretch(1);
+    list_layout_->addWidget(card);
 }
 
 } // namespace ciel::studio

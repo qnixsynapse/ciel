@@ -149,15 +149,17 @@ void MainWindow::wireSignals() {
     connect(chat_view_, &ChatView::cancelQueuedSteeringRequested, bridge_, &AgentBridge::cancelQueuedSteering);
     connect(composer, &ComposerBar::modelSelected, bridge_, &AgentBridge::setModel);
     connect(composer, &ComposerBar::effortSelected, bridge_, &AgentBridge::setReasoningEffort);
-    connect(composer, &ComposerBar::killJobRequested, bridge_, &AgentBridge::killJob);
-    connect(composer, &ComposerBar::refreshJobsRequested, bridge_, &AgentBridge::refreshJobs);
     connect(composer, &ComposerBar::dreamRequested, bridge_, &AgentBridge::triggerDream);
     connect(composer, &ComposerBar::compactRequested, bridge_, &AgentBridge::triggerCompact);
-    connect(composer, &ComposerBar::sessionDiffsClicked, this, [this]() {
+    auto toggleRightPanel = [this]() {
         if (!diff_sidebar_) return;
         diff_sidebar_->setVisible(!diff_sidebar_->isVisible());
-    });
+    };
+    connect(composer, &ComposerBar::backgroundJobsClicked, this, toggleRightPanel);
+    connect(composer, &ComposerBar::sessionDiffsClicked, this, toggleRightPanel);
     connect(diff_sidebar_, &SessionDiffSidebarWidget::closeRequested, diff_sidebar_, &QWidget::hide);
+    connect(diff_sidebar_, &SessionDiffSidebarWidget::killJobRequested, bridge_, &AgentBridge::killJob);
+    connect(diff_sidebar_, &SessionDiffSidebarWidget::refreshJobsRequested, bridge_, &AgentBridge::refreshJobs);
 
     // Message actions (Edit / Retry)
     connect(chat_view_, &ChatView::editUserTurnRequested, this,
@@ -198,12 +200,20 @@ void MainWindow::wireSignals() {
         chat_view_->composer()->setModels(models);
     });
 
-    connect(bridge_, &AgentBridge::jobsUpdated, chat_view_->composer(), &ComposerBar::setJobs);
+    connect(bridge_, &AgentBridge::jobsUpdated, this, [this](const QVector<JobSummary>& jobs) {
+        chat_view_->composer()->setJobs(jobs);
+        if (diff_sidebar_) {
+            diff_sidebar_->setJobs(jobs);
+            if (diff_sidebar_->diffs().isEmpty() && !diff_sidebar_->hasRunningJobs()) {
+                diff_sidebar_->hide();
+            }
+        }
+    });
     connect(bridge_, &AgentBridge::sessionDiffsChanged, this, [this](const QVector<ToolDiffItem>& diffs) {
         chat_view_->composer()->setSessionDiffs(diffs);
         if (diff_sidebar_) {
             diff_sidebar_->setDiffs(diffs);
-            if (diffs.isEmpty()) {
+            if (diffs.isEmpty() && !diff_sidebar_->hasRunningJobs()) {
                 diff_sidebar_->hide();
             }
         }

@@ -55,17 +55,15 @@ signals:
     void cancelRequested();
     void modelSelected(const QString& model);
     void effortSelected(const QString& effort);
-    void killJobRequested(int job_id);
-    void refreshJobsRequested();
     void dreamRequested();
     void compactRequested();
+    void backgroundJobsClicked();
     void sessionDiffsClicked();
 
 private slots:
     void adjustInputHeight();
     void showAttachMenu();
     void toggleModelPopover();
-    void toggleJobsPopover();
     void applyTheme();
 
 private:
@@ -79,7 +77,6 @@ private:
     void attachDirectory();
     void rebuildAttachmentChips();
     void rebuildModelPopover();
-    void rebuildJobsPopover();
     void updateJobsBadge();
     void updateChangedFilesBadge();
     void positionPopover(QFrame* popup, QWidget* anchor, bool align_right);
@@ -100,8 +97,6 @@ private:
     QLabel* context_label_ = nullptr;
 
     QFrame* model_popover_ = nullptr;
-    QFrame* jobs_popover_ = nullptr;
-    QTimer* jobs_refresh_timer_ = nullptr;
 
     struct AttachedImage {
         QString name;
