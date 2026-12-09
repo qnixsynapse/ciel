@@ -4,6 +4,7 @@
 
 #include <QClipboard>
 #include <QCoreApplication>
+#include <QKeyEvent>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QFileInfo>
@@ -1036,6 +1037,7 @@ void ChatView::loadMessages(const QVector<ChatMessageItem>& messages) {
         }
     }
     QTimer::singleShot(15, this, [this]() { scrollToBottom(false); });
+    composer_->focusInput();
 }
 
 void ChatView::prepareForShutdown() {
@@ -2171,6 +2173,17 @@ void ChatView::resizeEvent(QResizeEvent* event) {
         orb_->setGeometry(rect());
     }
     syncOrbPosition();
+}
+
+void ChatView::keyPressEvent(QKeyEvent* event) {
+    if (event && !event->text().isEmpty() &&
+        !(event->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier)) &&
+        composer_ && composer_->isVisible()) {
+        composer_->forwardKeyPress(event);
+        event->accept();
+        return;
+    }
+    QWidget::keyPressEvent(event);
 }
 
 bool ChatView::eventFilter(QObject* watched, QEvent* event) {

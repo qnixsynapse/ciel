@@ -701,7 +701,13 @@ void ComposerBar::setGenerating(bool generating) {
 }
 
 void ComposerBar::focusInput() {
-    input_->setFocus();
+    input_->setFocus(Qt::OtherFocusReason);
+}
+
+void ComposerBar::forwardKeyPress(QKeyEvent* event) {
+    if (!event) return;
+    focusInput();
+    QCoreApplication::sendEvent(input_, event);
 }
 
 QString ComposerBar::formattedEffortLabel(const QString& raw) const {
@@ -776,6 +782,7 @@ void ComposerBar::rebuildModelPopover() {
             connect(btn, &QPushButton::clicked, this, [this, id = m.id]() {
                 setActiveModel(id);
                 model_popover_->hide();
+                focusInput();
                 emit modelSelected(id);
             });
             layout->addWidget(btn);
@@ -812,6 +819,7 @@ void ComposerBar::rebuildModelPopover() {
         connect(ebtn, &QPushButton::clicked, this, [this, eff]() {
             setReasoningEffort(eff);
             model_popover_->hide();
+            focusInput();
             emit effortSelected(eff);
         });
         eff_row->addWidget(ebtn);

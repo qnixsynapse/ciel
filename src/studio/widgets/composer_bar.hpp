@@ -46,6 +46,7 @@ public:
     void setWorkingDirectory(const QString& dir);
     void setGenerating(bool generating);
     void focusInput();
+    void forwardKeyPress(QKeyEvent* event);
 
 signals:
     void submitMessage(const QString& text, const QStringList& image_data_uris, const QStringList& file_paths);

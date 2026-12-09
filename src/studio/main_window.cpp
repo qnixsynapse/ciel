@@ -1,6 +1,7 @@
 #include "main_window.hpp"
 
 #include <QCloseEvent>
+#include <QKeyEvent>
 #include <QApplication>
 #include <QFileInfo>
 #include <QHBoxLayout>
@@ -97,6 +98,11 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
     }
 
     bridge_->start();
+    QTimer::singleShot(0, this, [this]() {
+        if (stack_->currentWidget() == chat_view_) {
+            chat_view_->composer()->focusInput();
+        }
+    });
 }
 
 void MainWindow::wireSignals() {
@@ -300,12 +306,16 @@ void MainWindow::handleOpenSettings() {
 
 void MainWindow::handleBackFromSettings() {
     stack_->setCurrentWidget(chat_view_);
+    chat_view_->composer()->focusInput();
 }
 
 void MainWindow::handleToggleSidebar() {
     const bool next_visible = !sidebar_->isVisible();
     user_collapsed_sidebar_ = !next_visible;
     sidebar_->setVisible(next_visible);
+    if (stack_->currentWidget() == chat_view_) {
+        chat_view_->composer()->focusInput();
+    }
 }
 
 void MainWindow::handleConfigApplied(const ciel::Config& cfg) {
@@ -313,6 +323,17 @@ void MainWindow::handleConfigApplied(const ciel::Config& cfg) {
     user_collapsed_sidebar_ = hide;
     auto_collapsed_ = false;
     sidebar_->setVisible(!hide);
+}
+
+void MainWindow::keyPressEvent(QKeyEvent* event) {
+    if (event && !event->text().isEmpty() &&
+        !(event->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier)) &&
+        stack_->currentWidget() == chat_view_) {
+        chat_view_->composer()->forwardKeyPress(event);
+        event->accept();
+        return;
+    }
+    QMainWindow::keyPressEvent(event);
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
