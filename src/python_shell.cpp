@@ -723,6 +723,24 @@ struct PythonShell::BgJob {
     std::string log_path;
     int log_fd = -1;
 
+    void ensure_log_opened() {
+        if (log_fd >= 0) return;
+        std::string path = "/tmp/ciel-job-" + std::to_string(id) + "-" + std::to_string(getpid()) + ".log";
+        int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            set_cloexec(fd);
+            log_fd = fd;
+            log_path = path;
+            for (const auto& line : line_ring) {
+                write_all_fd(fd, line.data(), line.size());
+                write_all_fd(fd, "\n", 1);
+            }
+            if (!partial_line.empty()) {
+                write_all_fd(fd, partial_line.data(), partial_line.size());
+            }
+        }
+    }
+
     void append_output(const std::string& chunk) {
         if (chunk.empty()) return;
         if (log_fd >= 0) {
@@ -743,20 +761,7 @@ struct PythonShell::BgJob {
         }
         size_t total_lines = completed_lines + (partial_line.empty() ? 0 : 1);
         if (log_fd < 0 && total_lines > kMaxJobRingLines) {
-            std::string path = "/tmp/ciel-job-" + std::to_string(id) + "-" + std::to_string(getpid()) + ".log";
-            int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-            if (fd >= 0) {
-                set_cloexec(fd);
-                log_fd = fd;
-                log_path = path;
-                for (const auto& line : line_ring) {
-                    write_all_fd(fd, line.data(), line.size());
-                    write_all_fd(fd, "\n", 1);
-                }
-                if (!partial_line.empty()) {
-                    write_all_fd(fd, partial_line.data(), partial_line.size());
-                }
-            }
+            ensure_log_opened();
         }
     }
 
@@ -1167,7 +1172,9 @@ void PythonShell::notify_watcher() {
 int PythonShell::detach_current_worker_as_job(
     const std::string& command,
     const std::string& task_description,
-    const std::string& initial_output
+    const std::string& initial_output,
+    int* out_pid,
+    std::string* out_log_path
 ) {
     ensure_watcher_started();
     if (stdin_fd_ >= 0) {
@@ -1187,7 +1194,10 @@ int PythonShell::detach_current_worker_as_job(
         job->pid = pid_;
         job->out_fd = out_fd_;
         job->ctrl_fd = ctrl_fd_;
+        job->ensure_log_opened();
         job->append_output(initial_output);
+        if (out_pid) *out_pid = job->pid;
+        if (out_log_path) *out_log_path = job->log_path;
         jobs_.push_back(std::move(job));
         changed_cb = on_jobs_changed_;
     }
@@ -1507,7 +1517,8 @@ ShellResult PythonShell::execute(
             drain_out();
             return result;
         }
-        result.bg_job_id = detach_current_worker_as_job(command, task_description, result.output);
+        result.bg_job_id = detach_current_worker_as_job(
+            command, task_description, result.output, &result.bg_pid, &result.bg_log_path);
         result.backgrounded = true;
         result.ok = true;
         return result;
@@ -1527,7 +1538,8 @@ ShellResult PythonShell::execute(
                     done = true;
                     break;
                 }
-                result.bg_job_id = detach_current_worker_as_job(command, task_description, result.output);
+                result.bg_job_id = detach_current_worker_as_job(
+                    command, task_description, result.output, &result.bg_pid, &result.bg_log_path);
                 result.backgrounded = true;
                 result.ok = true;
                 return result;

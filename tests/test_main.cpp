@@ -32,9 +32,12 @@ void test_tool_schema() {
     assert(schema[0]["type"] == "function");
     assert(schema[0]["function"]["name"] == "python_shell");
     auto props = schema[0]["function"]["parameters"]["properties"];
+    assert(props.size() == 3);
     assert(props.contains("brief"));
     assert(props.contains("code"));
     assert(props.contains("timeout"));
+    assert(!props.contains("list_jobs"));
+    assert(!props.contains("kill_job_id"));
     // Verify serialized property key order: brief -> code -> timeout
     std::string dumped_props = props.dump();
     auto pos_brief = dumped_props.find("\"brief\"");
@@ -2702,6 +2705,8 @@ int main() {
         assert(r1.ok);
         assert(r1.backgrounded);
         assert(r1.bg_job_id == 1);
+        assert(r1.bg_pid > 0);
+        assert(!r1.bg_log_path.empty());
 
         // Job 2: immediate background (timeout = 0) running concurrently with Job 1
         auto r2 = shell.execute(
@@ -2716,6 +2721,8 @@ int main() {
         assert(r2.ok);
         assert(r2.backgrounded);
         assert(r2.bg_job_id == 2);
+        assert(r2.bg_pid > 0);
+        assert(!r2.bg_log_path.empty());
 
         // Foreground REPL still works immediately while both jobs are running
         auto fg = shell.execute("print(6 * 7)", nullptr, nullptr, 5.0, "Foreground math");
@@ -2751,6 +2758,9 @@ int main() {
                 saw_job2 = true;
                 assert(!j.lines.empty());
                 assert(j.lines.back() == "job2_done");
+                if (!j.log_path.empty() && std::filesystem::exists(j.log_path)) {
+                    std::filesystem::remove(j.log_path);
+                }
             }
         }
         assert(saw_spill && saw_job2);

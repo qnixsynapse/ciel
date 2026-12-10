@@ -24,6 +24,8 @@ struct ShellResult {
     bool ok = false;
     bool backgrounded = false;
     int bg_job_id = 0;
+    int bg_pid = -1;
+    std::string bg_log_path;
     std::string output;
     std::string error;
     std::vector<std::string> images; // data:image/...;base64,... URIs
@@ -38,7 +40,7 @@ struct BgJobSnapshot {
     bool ok = false;
     double elapsed_seconds = 0.0;
     size_t total_lines = 0;
-    std::string log_path; // non-empty if spilled to /tmp (>1000 lines)
+    std::string log_path; // /tmp log file path for backgrounded job
     std::vector<std::string> lines; // live ring buffer (up to 1000 lines)
 };
 
@@ -99,7 +101,9 @@ private:
     int detach_current_worker_as_job(
         const std::string& command,
         const std::string& task_description,
-        const std::string& initial_output
+        const std::string& initial_output,
+        int* out_pid = nullptr,
+        std::string* out_log_path = nullptr
     );
 
     std::string venv_dir_;

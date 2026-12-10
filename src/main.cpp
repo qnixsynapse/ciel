@@ -637,7 +637,7 @@ int main(int argc, char** argv) {
                 " in " + std::to_string(static_cast<int>(job.elapsed_seconds)) + "s" +
                 " (" + std::to_string(job.total_lines) + " lines).";
             if (!job.log_path.empty()) {
-                ev += "\nFull output log (>1000 lines): " + job.log_path;
+                ev += "\nFull output log: " + job.log_path;
             }
             if (!job.lines.empty()) {
                 size_t start = job.lines.size() > 25 ? (job.lines.size() - 25) : 0;
