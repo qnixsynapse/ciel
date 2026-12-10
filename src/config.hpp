@@ -27,6 +27,10 @@ struct Config {
     int max_tool_iterations = 0; // <= 0 means unlimited (bounded only by context/tokens & cancel)
     int max_request_retries = 10;
     int retry_base_sec = 3;
+    std::string jobs_registry_dir = ""; // empty = $XDG_DATA_HOME/ciel/jobs (not persisted to settings)
+    int bg_job_stall_min = 10;      // notify once when a bg job stays in D state this many minutes (0 = off)
+    int bg_job_max_runtime_sec = 0; // notify once when a bg job exceeds this background runtime (0 = off)
+    bool bg_job_auto_kill = false;  // auto-kill jobs exceeding bg_job_max_runtime_sec instead of notifying
 };
 
 std::string default_settings_path();

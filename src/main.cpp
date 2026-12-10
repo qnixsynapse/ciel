@@ -632,10 +632,14 @@ int main(int argc, char** argv) {
 
     agent.set_bg_callbacks(
         [&](const ciel::BgJobSnapshot& job) {
+            int fg_sec = static_cast<int>(job.elapsed_seconds) - static_cast<int>(job.bg_seconds);
+            if (fg_sec < 0) fg_sec = 0;
             std::string ev = "Background Python job #" + std::to_string(job.id) +
                 " (" + job.task_description + ") finished with status=" + job.status +
-                " in " + std::to_string(static_cast<int>(job.elapsed_seconds)) + "s" +
-                " (" + std::to_string(job.total_lines) + " lines).";
+                " in " + std::to_string(static_cast<int>(job.elapsed_seconds)) + "s total (" +
+                std::to_string(fg_sec) + "s foreground, " +
+                std::to_string(static_cast<int>(job.bg_seconds)) + "s backgrounded, " +
+                std::to_string(job.total_lines) + " lines).";
             if (!job.log_path.empty()) {
                 ev += "\nFull output log: " + job.log_path;
             }
@@ -655,6 +659,9 @@ int main(int argc, char** argv) {
         [&]() {
             update_bg_hint();
             tui.refresh_jobs_view();
+        },
+        [&](const ciel::BgJobSnapshot& job, const std::string& message) {
+            dispatch_system_event("Background job #" + std::to_string(job.id) + " notice: " + message);
         }
     );
 

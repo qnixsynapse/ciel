@@ -117,9 +117,13 @@ public:
     int running_job_count() const { return shell_.running_job_count(); }
     void set_bg_callbacks(
         std::function<void(const BgJobSnapshot& job)> on_job_done,
-        std::function<void()> on_jobs_changed = nullptr
+        std::function<void()> on_jobs_changed = nullptr,
+        std::function<void(const BgJobSnapshot& job, const std::string& message)> on_job_notice = nullptr
     ) {
-        shell_.set_bg_callbacks(std::move(on_job_done), std::move(on_jobs_changed));
+        shell_.set_bg_callbacks(std::move(on_job_done), std::move(on_jobs_changed), std::move(on_job_notice));
+    }
+    void set_watchdog_limits(int stall_min, int max_runtime_sec, bool auto_kill) {
+        shell_.set_watchdog_limits(stall_min, max_runtime_sec, auto_kill);
     }
     const Provider& provider() const { return *provider_; }
     std::string current_thread_id() const;

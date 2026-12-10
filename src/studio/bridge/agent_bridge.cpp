@@ -270,10 +270,14 @@ void AgentBridge::createAgent() {
     agent_->set_bg_callbacks(
         [this](const ciel::BgJobSnapshot& job) {
             if (busy_.load()) {
+                int fg_sec = static_cast<int>(job.elapsed_seconds) - static_cast<int>(job.bg_seconds);
+                if (fg_sec < 0) fg_sec = 0;
                 std::string ev = "Background Python job #" + std::to_string(job.id) +
                     " (" + job.task_description + ") finished with status=" + job.status +
-                    " in " + std::to_string(static_cast<int>(job.elapsed_seconds)) + "s" +
-                    " (" + std::to_string(job.total_lines) + " lines).";
+                    " in " + std::to_string(static_cast<int>(job.elapsed_seconds)) + "s total (" +
+                    std::to_string(fg_sec) + "s foreground, " +
+                    std::to_string(static_cast<int>(job.bg_seconds)) + "s backgrounded, " +
+                    std::to_string(job.total_lines) + " lines).";
                 if (!job.log_path.empty()) {
                     ev += "\nFull output log: " + job.log_path;
                 }
@@ -301,6 +305,15 @@ void AgentBridge::createAgent() {
             auto jobs = snapshotJobs();
             QMetaObject::invokeMethod(this, [this, jobs = std::move(jobs)]() {
                 emit jobsUpdated(jobs);
+            }, Qt::QueuedConnection);
+        },
+        [this](const ciel::BgJobSnapshot& job, const std::string& message) {
+            if (busy_.load()) {
+                agent_->enqueue_system_event("Background job #" + std::to_string(job.id) + " notice: " + message);
+            }
+            auto notice = QString::fromStdString("Background job #" + std::to_string(job.id) + ": " + message);
+            QMetaObject::invokeMethod(this, [this, notice]() {
+                emit noticeMessage(notice);
             }, Qt::QueuedConnection);
         }
     );

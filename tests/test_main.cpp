@@ -170,6 +170,7 @@ void test_python_shell_isolated_venv_and_state() {
     fs::remove_all(tmp, ec);
 
     ciel::PythonShell shell(tmp.string());
+    shell.set_jobs_registry_dir((tmp / "jobs").string());
     std::string init_err = shell.initialize();
     assert(init_err.empty());
     assert(fs::exists(tmp / "bin" / "python"));
@@ -247,6 +248,7 @@ void test_python_shell_images_and_multimodal_tool_msg() {
     fs::remove_all(tmp, ec);
 
     ciel::PythonShell shell(tmp.string());
+    shell.set_jobs_registry_dir((tmp / "jobs").string());
     std::string init_err = shell.initialize();
     assert(init_err.empty());
 
@@ -1722,6 +1724,7 @@ void test_python_shell_file_diffs_and_tui_collapsed_layout() {
     }
 
     ciel::PythonShell shell((tmp / "venv").string());
+    shell.set_jobs_registry_dir((tmp / "jobs").string());
     assert(shell.initialize().empty());
 
     // 1. Reading or writing identical content produces no diffs
@@ -2039,6 +2042,7 @@ void test_agent_persistent_thread_lifecycle() {
         ciel::Config cfg;
         cfg.llama_url = "http://127.0.0.1:" + std::to_string(port);
         cfg.memory_dir = tmp_dir.string();
+        cfg.jobs_registry_dir = (tmp_dir / "jobs").string();
         cfg.auto_dream_enabled = false;
         cfg.max_request_retries = 1;
 
@@ -2175,6 +2179,7 @@ void test_agent_resume_and_continue_session() {
         ciel::Config cfg;
         cfg.llama_url = "http://127.0.0.1:" + std::to_string(port);
         cfg.memory_dir = tmp_dir.string();
+        cfg.jobs_registry_dir = (tmp_dir / "jobs").string();
         cfg.auto_dream_enabled = false;
         cfg.max_request_retries = 1;
 
@@ -2331,6 +2336,7 @@ void test_agent_memory_read_excludes_current_thread() {
         ciel::Config cfg;
         cfg.llama_url = "http://127.0.0.1:" + std::to_string(port);
         cfg.memory_dir = tmp_dir.string();
+        cfg.jobs_registry_dir = (tmp_dir / "jobs").string();
         cfg.auto_dream_enabled = false;
         cfg.max_request_retries = 1;
 
@@ -2542,6 +2548,7 @@ void test_sse_resilience_and_null_tool_index() {
         cfg.llama_url = base_url;
         cfg.provider = "openai";
         cfg.memory_dir = tmp_dir.string();
+        cfg.jobs_registry_dir = (tmp_dir / "jobs").string();
         cfg.max_request_retries = 3;
         cfg.retry_base_sec = 0; // immediate retry in test
 
@@ -2565,6 +2572,113 @@ void test_sse_resilience_and_null_tool_index() {
     ::close(srv_fd);
 }
 
+void test_python_shell_jobs_registry_and_helper() {
+    namespace fs = std::filesystem;
+    fs::path tmp = fs::temp_directory_path() / (
+        "ciel_test_jobsreg_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+    );
+    fs::remove_all(tmp);
+    std::string reg_dir = (tmp / "jobs").string();
+
+    ciel::PythonShell shell;
+    shell.set_jobs_registry_dir(reg_dir);
+    assert(shell.initialize().empty());
+
+    // Worker sees the registry path via CIEL_JOBS_REGISTRY
+    auto r_env = shell.execute(
+        "import os\nprint('REG=' + (os.environ.get('CIEL_JOBS_REGISTRY') or ''))", nullptr);
+    assert(r_env.ok);
+    assert(r_env.output.find("REG=" + reg_dir + "/" + std::to_string(getpid()) + ".json") != std::string::npos);
+
+    std::mutex cb_mu;
+    std::condition_variable cb_cv;
+    std::vector<ciel::BgJobSnapshot> completed;
+    shell.set_bg_callbacks([&](const ciel::BgJobSnapshot& job) {
+        std::lock_guard<std::mutex> lk(cb_mu);
+        completed.push_back(job);
+        cb_cv.notify_all();
+    });
+
+    // Foreground phase then detach: total elapsed must exceed background-only elapsed
+    auto r1 = shell.execute(
+        "import time\n"
+        "time.sleep(1.2)\n"
+        "print('done1')\n",
+        nullptr, nullptr, 0.2, "Total time job");
+    assert(r1.ok);
+    assert(r1.backgrounded);
+    assert(r1.bg_job_id == 1);
+
+    // jobs helper lists the running job with live info
+    auto r_list = shell.execute(
+        "recs = jobs.list()\n"
+        "print('N=', len(recs))\n"
+        "print('ID=', recs[0]['id'] if recs else -1)\n"
+        "print('STATUS=', recs[0]['status'] if recs else '')\n"
+        "print('LIVE=', recs[0].get('live') if recs else None)",
+        nullptr);
+    assert(r_list.ok);
+    assert(r_list.output.find("N= 1") != std::string::npos);
+    assert(r_list.output.find("STATUS= running") != std::string::npos);
+
+    // jobs.wait blocks until completion; jobs.tail shows output
+    auto r_wait = shell.execute(
+        "rec = jobs.wait(1, timeout=15)\n"
+        "print('WSTATUS=', rec['status'] if rec else 'none')\n"
+        "print('WOK=', rec['ok'] if rec else '')\n"
+        "print('TAIL=', jobs.tail(1, 5))",
+        nullptr, nullptr, 20.0);
+    assert(r_wait.ok);
+    assert(r_wait.output.find("WSTATUS= done") != std::string::npos);
+    assert(r_wait.output.find("WOK= True") != std::string::npos);
+    assert(r_wait.output.find("done1") != std::string::npos);
+
+    // Completion callback: elapsed_seconds is TOTAL and includes the foreground phase
+    {
+        std::unique_lock<std::mutex> lk(cb_mu);
+        bool ok_wait = cb_cv.wait_for(lk, std::chrono::seconds(10), [&]() { return completed.size() == 1; });
+        assert(ok_wait);
+    }
+    auto snap = completed[0];
+    assert(snap.status == "done");
+    assert(snap.bg_seconds > 0.5);
+    assert(snap.elapsed_seconds > snap.bg_seconds + 0.1);
+    assert(snap.submitted_epoch > 0);
+    assert(snap.detached_epoch >= snap.submitted_epoch);
+    assert(snap.ended_epoch >= snap.detached_epoch);
+
+    // Registry file reflects final state
+    std::string reg_file = reg_dir + "/" + std::to_string(getpid()) + ".json";
+    {
+        std::ifstream ifs(reg_file);
+        auto j = nlohmann::json::parse(ifs);
+        assert(j["harness_pid"] == static_cast<long>(getpid()));
+        assert(j["jobs"].size() == 1);
+        assert(j["jobs"][0]["status"] == "done");
+        assert(j["jobs"][0]["submitted_epoch"].get<int64_t>() > 0);
+    }
+
+    // Kill path via the jobs helper: SIGTERM to the process group, status refined to "killed"
+    auto r2 = shell.execute(
+        "import time\ntime.sleep(60)\nprint('never')\n",
+        nullptr, nullptr, 0.0, "Kill me");
+    assert(r2.ok);
+    assert(r2.backgrounded);
+    assert(r2.bg_job_id == 2);
+    auto r_kill = shell.execute(
+        "res = jobs.kill(2)\n"
+        "print('KILLED=', res)\n"
+        "rec = jobs.wait(2, timeout=10)\n"
+        "print('KSTATUS=', rec['status'] if rec else 'none')",
+        nullptr, nullptr, 15.0);
+    assert(r_kill.ok);
+    assert(r_kill.output.find("KILLED= True") != std::string::npos);
+    assert(r_kill.output.find("KSTATUS= killed") != std::string::npos);
+
+    shell.shutdown();
+    fs::remove_all(tmp);
+}
+
 int main() {
     test_tool_schema();
     test_summarize_preserves_prefix();
@@ -2575,6 +2689,7 @@ int main() {
     test_partial_json_extraction();
     test_tui_bracketed_paste();
     test_python_shell_images_and_multimodal_tool_msg();
+    test_python_shell_jobs_registry_and_helper();
     test_http_post_json_cancel();
     test_agent_steering_queue();
     test_separated_identity_system_prompt();
@@ -2679,7 +2794,11 @@ int main() {
 
     {
         // Multi-job PythonShell backgrounding on timeout, foreground usability, >1000-line /tmp spillover, and wakeup callback
+        fs::path jobs_tmp = fs::temp_directory_path() / (
+            "ciel_test_bj_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::remove_all(jobs_tmp);
         ciel::PythonShell shell;
+        shell.set_jobs_registry_dir(jobs_tmp.string());
         assert(shell.initialize().empty());
 
         std::mutex cb_mu;
@@ -2764,6 +2883,8 @@ int main() {
             }
         }
         assert(saw_spill && saw_job2);
+        shell.shutdown();
+        fs::remove_all(jobs_tmp);
     }
 
     {
@@ -3034,6 +3155,7 @@ int main() {
         fs::create_directory_symlink(outside_dir, ws_dir / "escape_link", sym_ec);
 
         ciel::PythonShell shell;
+        shell.set_jobs_registry_dir((ws_dir / "jobs_reg").string());
         std::string init_err = shell.initialize();
         assert(init_err.empty());
         assert(shell.set_working_directory(ws_dir.string()));

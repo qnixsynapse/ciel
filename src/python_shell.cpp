@@ -8,6 +8,7 @@
 #include <deque>
 #include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <poll.h>
@@ -33,8 +34,10 @@ import io
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
+import time
 import traceback
 
 os.environ.setdefault("MPLBACKEND", "Agg")
@@ -373,9 +376,131 @@ def _collect_matplotlib_figures():
     except Exception:
         pass
 
+_jobs_registry_path = os.environ.get("CIEL_JOBS_REGISTRY") or ""
+
+def _proc_state(pid):
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            data = f.read()
+        rp = data.rfind(b")")
+        if rp < 0:
+            return None
+        fields = data[rp + 1:].split()
+        return fields[0].decode("ascii", "replace") if fields else None
+    except OSError:
+        return None
+
+class _Jobs:
+    """Handle for background Python jobs: jobs.list(), jobs.get(id), jobs.kill(id, escalate=False), jobs.wait(id, timeout=120), jobs.tail(id, n=50)."""
+
+    @staticmethod
+    def _load():
+        if not _jobs_registry_path:
+            return []
+        try:
+            with open(_jobs_registry_path, "r") as f:
+                data = json.load(f)
+            recs = [dict(r) for r in data.get("jobs", []) if isinstance(r, dict)]
+        except Exception:
+            return []
+        now = time.time()
+        for rec in recs:
+            pid = rec.get("pid") or -1
+            live = pid > 0 and os.path.exists(f"/proc/{pid}")
+            rec["live"] = live
+            if rec.get("status") == "running" and live:
+                rec["proc_state"] = _proc_state(pid)
+                sub = rec.get("submitted_epoch") or 0
+                det = rec.get("detached_epoch") or 0
+                if sub:
+                    rec["elapsed_total"] = round(now - sub, 1)
+                if det:
+                    rec["elapsed_bg"] = round(now - det, 1)
+        recs.sort(key=lambda r: r.get("id", 0))
+        return recs
+
+    @classmethod
+    def list(cls):
+        return cls._load()
+
+    @classmethod
+    def get(cls, job_id):
+        for rec in cls._load():
+            if rec.get("id") == job_id:
+                return rec
+        return None
+
+    @classmethod
+    def kill(cls, job_id, escalate=False):
+        rec = cls.get(job_id)
+        if not rec or rec.get("status") != "running":
+            return False
+        pid = rec.get("pid") or -1
+        if pid <= 0 or not rec.get("live", False):
+            return False
+        def _alive():
+            return os.path.exists(f"/proc/{pid}")
+        def _send(sig):
+            try:
+                os.killpg(pid, sig)
+            except OSError:
+                try:
+                    os.kill(pid, sig)
+                except OSError:
+                    return False
+            return True
+        if not _send(signal.SIGTERM):
+            return False
+        deadline = time.time() + 2.0
+        while time.time() < deadline and _alive():
+            time.sleep(0.1)
+        if _alive() and escalate:
+            _send(signal.SIGKILL)
+            deadline = time.time() + 2.0
+            while time.time() < deadline and _alive():
+                time.sleep(0.1)
+        return not _alive()
+
+    @classmethod
+    def wait(cls, job_id, timeout=120.0):
+        deadline = time.time() + timeout
+        while True:
+            rec = cls.get(job_id)
+            if rec is None:
+                return None
+            if rec.get("status") != "running":
+                return rec
+            if time.time() >= deadline:
+                return rec
+            # If the process is gone the harness registry update is imminent; poll faster.
+            time.sleep(0.25 if rec.get("live", False) else 0.05)
+
+    @classmethod
+    def tail(cls, job_id, n=50):
+        rec = cls.get(job_id)
+        if not rec:
+            return []
+        path = rec.get("log_path") or ""
+        if not path or not os.path.exists(path):
+            return []
+        try:
+            with open(path, "rb") as f:
+                f.seek(0, 2)
+                size = f.tell()
+                chunk = min(size, 64 * 1024)
+                f.seek(size - chunk)
+                data = f.read()
+            lines = data.decode("utf-8", "replace").splitlines()
+            return lines[-n:] if n > 0 else lines
+        except OSError:
+            return []
+
+jobs = _Jobs()
+
 env_globals = {
     "__name__": "__main__",
     "display_image": display_image,
+    "jobs": jobs,
 }
 
 def _check_shell_command_outside_workspace(cmd: str):
@@ -699,6 +824,17 @@ const std::vector<std::pair<std::string, std::string>>& get_os_shell_env(const s
 }
 
 constexpr size_t kMaxJobRingLines = 1000;
+constexpr size_t kMaxFinishedJobs = 100;
+
+// Maps a steady_clock time point to unix epoch seconds using anchors captured at construction.
+int64_t steady_epoch_sec(
+    std::chrono::steady_clock::time_point tp,
+    const std::chrono::steady_clock::time_point& anchor_tp,
+    const std::chrono::system_clock::time_point& anchor_sys_tp) {
+    auto base = std::chrono::duration_cast<std::chrono::seconds>(anchor_sys_tp.time_since_epoch()).count();
+    auto delta = std::chrono::duration_cast<std::chrono::seconds>(tp - anchor_tp).count();
+    return static_cast<int64_t>(base + delta);
+}
 
 } // namespace
 
@@ -708,7 +844,8 @@ struct PythonShell::BgJob {
     std::string command;
     std::string status = "running"; // "running", "done", "error", "killed"
     bool ok = false;
-    std::chrono::steady_clock::time_point started_at;
+    std::chrono::steady_clock::time_point submitted_tp;
+    std::chrono::steady_clock::time_point started_at; // detach time
     std::chrono::steady_clock::time_point ended_at;
     bool finished = false;
 
@@ -773,7 +910,8 @@ struct PythonShell::BgJob {
         snap.status = status;
         snap.ok = ok;
         auto end_tp = finished ? ended_at : std::chrono::steady_clock::now();
-        snap.elapsed_seconds = std::chrono::duration<double>(end_tp - started_at).count();
+        snap.elapsed_seconds = std::chrono::duration<double>(end_tp - submitted_tp).count();
+        snap.bg_seconds = std::chrono::duration<double>(end_tp - started_at).count();
         snap.total_lines = completed_lines + (partial_line.empty() ? 0 : 1);
         snap.log_path = log_path;
         snap.lines.assign(line_ring.begin(), line_ring.end());
@@ -785,7 +923,9 @@ struct PythonShell::BgJob {
 };
 
 PythonShell::PythonShell(std::string venv_dir)
-    : venv_dir_(venv_dir.empty() ? default_venv_dir() : std::move(venv_dir)) {}
+    : venv_dir_(venv_dir.empty() ? default_venv_dir() : std::move(venv_dir)),
+      construction_tp_(std::chrono::steady_clock::now()),
+      construction_sys_tp_(std::chrono::system_clock::now()) {}
 
 PythonShell::~PythonShell() {
     shutdown();
@@ -797,6 +937,11 @@ std::string PythonShell::initialize() {
     if (!ensure_venv(err)) {
         return err;
     }
+    {
+        std::error_code ec;
+        fs::create_directories(fs::path(registry_file_path()).parent_path(), ec);
+    }
+    recover_orphaned_jobs();
     if (pid_ < 0 && !start_worker(err)) {
         return err;
     }
@@ -915,6 +1060,7 @@ bool PythonShell::start_worker(std::string& err) {
         std::string new_path = merge_colon_paths(bin_dir, base_path);
         setenv("PATH", new_path.c_str(), 1);
         setenv("PYTHONUNBUFFERED", "1", 1);
+        setenv("CIEL_JOBS_REGISTRY", registry_file_path().c_str(), 1);
         if (!workspace_dir_.empty()) {
             if (chdir(workspace_dir_.c_str()) == 0) {
                 setenv("CIEL_WORKSPACE_ROOT", workspace_dir_.c_str(), 1);
@@ -1060,15 +1206,31 @@ void PythonShell::shutdown() {
         if (job->ctrl_fd >= 0) { close(job->ctrl_fd); job->ctrl_fd = -1; }
         if (job->log_fd >= 0) { close(job->log_fd); job->log_fd = -1; }
     }
+    if (!jobs_.empty()) {
+        persist_registry_locked();
+    }
 }
 
 void PythonShell::set_bg_callbacks(
     std::function<void(const BgJobSnapshot& job)> on_job_done,
-    std::function<void()> on_jobs_changed
+    std::function<void()> on_jobs_changed,
+    std::function<void(const BgJobSnapshot& job, const std::string& message)> on_job_notice
 ) {
     std::lock_guard<std::mutex> lock(jobs_mutex_);
     on_job_done_ = std::move(on_job_done);
     on_jobs_changed_ = std::move(on_jobs_changed);
+    on_job_notice_ = std::move(on_job_notice);
+}
+
+void PythonShell::set_watchdog_limits(int stall_min, int max_runtime_sec, bool auto_kill) {
+    std::lock_guard<std::mutex> lock(jobs_mutex_);
+    bg_job_stall_min_ = stall_min;
+    bg_job_max_runtime_sec_ = max_runtime_sec;
+    bg_job_auto_kill_ = auto_kill;
+}
+
+void PythonShell::set_jobs_registry_dir(std::string dir) {
+    jobs_registry_dir_ = std::move(dir);
 }
 
 std::vector<BgJobSnapshot> PythonShell::list_jobs() const {
@@ -1116,6 +1278,7 @@ bool PythonShell::kill_job(int job_id) {
                 job->ok = false;
                 job->status = "killed";
                 job->ended_at = std::chrono::steady_clock::now();
+                persist_registry_locked();
                 killed = true;
                 changed_cb = on_jobs_changed_;
                 break;
@@ -1169,10 +1332,145 @@ void PythonShell::notify_watcher() {
     }
 }
 
+std::string PythonShell::registry_file_path() const {
+    std::string dir = jobs_registry_dir_;
+    if (dir.empty()) {
+        const char* xdg = std::getenv("XDG_DATA_HOME");
+        fs::path base;
+        if (xdg && *xdg) {
+            base = fs::path(xdg);
+        } else {
+            const char* home = std::getenv("HOME");
+            base = home ? (fs::path(home) / ".local" / "share") : fs::temp_directory_path();
+        }
+        dir = (base / "ciel" / "jobs").string();
+    }
+    return (fs::path(dir) / (std::to_string(static_cast<long>(getpid())) + ".json")).string();
+}
+
+void PythonShell::persist_registry_locked() {
+    // Caller must hold jobs_mutex_. Atomic tmp+rename write of this harness's job registry.
+    std::string path = registry_file_path();
+    std::error_code ec;
+    fs::path p(path);
+    if (p.has_parent_path()) {
+        fs::create_directories(p.parent_path(), ec);
+    }
+    json j;
+    j["harness_pid"] = static_cast<long>(getpid());
+    j["updated"] = steady_epoch_sec(std::chrono::steady_clock::now(), construction_tp_, construction_sys_tp_);
+    j["jobs"] = json::array();
+    for (const auto& job : jobs_) {
+        json r;
+        r["id"] = job->id;
+        r["task"] = job->task_description;
+        r["command"] = job->command;
+        r["status"] = job->status;
+        r["ok"] = job->ok;
+        r["submitted_epoch"] = steady_epoch_sec(job->submitted_tp, construction_tp_, construction_sys_tp_);
+        r["detached_epoch"] = steady_epoch_sec(job->started_at, construction_tp_, construction_sys_tp_);
+        r["ended_epoch"] = job->finished
+            ? steady_epoch_sec(job->ended_at, construction_tp_, construction_sys_tp_)
+            : 0;
+        r["pid"] = job->pid > 0 ? job->pid : 0;
+        r["pgid"] = job->pid > 0 ? job->pid : 0;
+        r["log_path"] = job->log_path;
+        r["total_lines"] = job->completed_lines + (job->partial_line.empty() ? 0 : 1);
+        j["jobs"].push_back(std::move(r));
+    }
+    std::string tmp = path + ".tmp." + std::to_string(static_cast<long>(getpid()));
+    {
+        std::ofstream ofs(tmp, std::ios::trunc);
+        if (!ofs.is_open()) return;
+        ofs << j.dump(2) << "\n";
+        ofs.flush();
+    }
+    fs::rename(tmp, path, ec);
+    if (ec) {
+        std::error_code ec2;
+        fs::remove(tmp, ec2);
+    }
+}
+
+void PythonShell::recover_orphaned_jobs() {
+    // Called from initialize(): scan registry files of other (dead) harness instances,
+    // kill any still-running job process groups they owned, mark them killed, and
+    // prune files whose jobs all finished or that are very old.
+    std::string own_path = registry_file_path();
+    std::error_code ec;
+    fs::path dir(fs::path(own_path).parent_path());
+    std::string own_name = fs::path(own_path).filename().string();
+    if (!fs::is_directory(dir, ec)) return;
+    int64_t now_epoch = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        if (ec || !entry.is_regular_file()) continue;
+        std::string name = entry.path().filename().string();
+        if (name == own_name || name.size() < 6 || name.compare(name.size() - 5, 5, ".json") != 0) continue;
+        json j;
+        {
+            std::ifstream ifs(entry.path());
+            try {
+                j = json::parse(ifs);
+            } catch (...) {
+                continue;
+            }
+        }
+        if (!j.is_object()) continue;
+        int harness_pid = j.value("harness_pid", 0);
+        if (harness_pid > 0 && fs::exists(fs::path("/proc") / std::to_string(harness_pid), ec)) {
+            continue; // live harness still owns this registry
+        }
+        bool changed = false;
+        bool any_running = false;
+        if (j.contains("jobs") && j["jobs"].is_array()) {
+            for (auto& r : j["jobs"]) {
+                if (!r.is_object()) continue;
+                if (r.value("status", "") != "running") continue;
+                any_running = true;
+                int pid = r.value("pid", 0);
+                if (pid > 0 && fs::exists(fs::path("/proc") / std::to_string(pid), ec)) {
+                    ::kill(-pid, SIGTERM);
+                    usleep(50000);
+                    if (fs::exists(fs::path("/proc") / std::to_string(pid), ec)) {
+                        ::kill(-pid, SIGKILL);
+                    }
+                }
+                r["status"] = "killed";
+                r["ok"] = false;
+                r["ended_epoch"] = now_epoch;
+                changed = true;
+            }
+        }
+        if (changed) {
+            std::string tmp = entry.path().string() + ".tmp";
+            {
+                std::ofstream ofs(tmp, std::ios::trunc);
+                ofs << j.dump(2) << "\n";
+            }
+            fs::rename(tmp, entry.path(), ec);
+        }
+        if (!any_running) {
+            std::error_code rec;
+            fs::remove(entry.path(), rec);
+            continue;
+        }
+        auto mtime = fs::last_write_time(entry.path(), ec);
+        if (!ec) {
+            auto age = fs::file_time_type::clock::now() - mtime;
+            if (age > std::chrono::hours(24 * 30)) {
+                std::error_code rec;
+                fs::remove(entry.path(), rec);
+            }
+        }
+    }
+}
+
 int PythonShell::detach_current_worker_as_job(
     const std::string& command,
     const std::string& task_description,
     const std::string& initial_output,
+    std::chrono::steady_clock::time_point submitted_tp,
     int* out_pid,
     std::string* out_log_path
 ) {
@@ -1190,6 +1488,7 @@ int PythonShell::detach_current_worker_as_job(
         job->id = job_id;
         job->task_description = task_description.empty() ? "Background Python job" : task_description;
         job->command = command;
+        job->submitted_tp = submitted_tp;
         job->started_at = std::chrono::steady_clock::now();
         job->pid = pid_;
         job->out_fd = out_fd_;
@@ -1199,6 +1498,25 @@ int PythonShell::detach_current_worker_as_job(
         if (out_pid) *out_pid = job->pid;
         if (out_log_path) *out_log_path = job->log_path;
         jobs_.push_back(std::move(job));
+        // Cap memory: keep all unfinished jobs plus the newest kMaxFinishedJobs finished ones.
+        size_t finished_cnt = 0;
+        for (const auto& j : jobs_) {
+            if (j->finished) ++finished_cnt;
+        }
+        if (finished_cnt > kMaxFinishedJobs) {
+            size_t to_remove = finished_cnt - kMaxFinishedJobs;
+            std::vector<std::unique_ptr<BgJob>> kept;
+            kept.reserve(jobs_.size());
+            for (auto& j : jobs_) {
+                if (j->finished && to_remove > 0) {
+                    --to_remove;
+                    continue;
+                }
+                kept.push_back(std::move(j));
+            }
+            jobs_ = std::move(kept);
+        }
+        persist_registry_locked();
         changed_cb = on_jobs_changed_;
     }
     pid_ = -1;
@@ -1330,16 +1648,23 @@ void PythonShell::watcher_loop() {
                         if (job->out_fd >= 0) { close(job->out_fd); job->out_fd = -1; }
                         if (job->ctrl_fd >= 0) { close(job->ctrl_fd); job->ctrl_fd = -1; }
                         if (job->log_fd >= 0) { close(job->log_fd); job->log_fd = -1; }
+                        bool signaled_kill = false;
                         if (job->pid > 0) {
                             int st = 0;
                             pid_t wp = waitpid(job->pid, &st, WNOHANG);
+                            if (wp > 0 && WIFSIGNALED(st)) {
+                                int sig = WTERMSIG(st);
+                                if (sig == SIGTERM || sig == SIGKILL) signaled_kill = true;
+                            }
                             if (wp > 0 || (wp < 0 && errno == ECHILD)) {
                                 job->pid = -1;
                             }
                         }
                         job->finished = true;
-                        job->status = job->ok ? "done" : "error";
+                        if (signaled_kill) job->ok = false;
+                        job->status = signaled_kill ? "killed" : (job->ok ? "done" : "error");
                         job->ended_at = std::chrono::steady_clock::now();
+                        persist_registry_locked();
                         newly_done.push_back(job->snapshot());
                     }
                 }
@@ -1351,6 +1676,87 @@ void PythonShell::watcher_loop() {
                     pid_t wp = waitpid(job->pid, &st, WNOHANG);
                     if (wp > 0 || (wp < 0 && errno == ECHILD)) {
                         job->pid = -1;
+                    }
+                }
+            }
+
+            // Periodic watchdog (~every 15s): D-state stall detection and background
+            // runtime limits. Notifications fire at most once per job.
+            auto now_tp = std::chrono::steady_clock::now();
+            if (now_tp - last_watchdog_check_ >= std::chrono::seconds(15)) {
+                last_watchdog_check_ = now_tp;
+                std::function<void(const BgJobSnapshot&, const std::string&)> notice_cb = on_job_notice_;
+                for (auto& job : jobs_) {
+                    if (job->finished || job->pid <= 0) continue;
+                    WatchState& ws = watch_state_[job->id];
+                    char state = 0;
+                    {
+                        std::ifstream statf(std::string("/proc/") + std::to_string(job->pid) + "/stat");
+                        if (statf.is_open()) {
+                            std::string statline;
+                            std::getline(statf, statline);
+                            size_t rp = statline.rfind(')');
+                            if (rp != std::string::npos && rp + 2 < statline.size()) {
+                                state = statline[rp + 2];
+                            }
+                        }
+                    }
+                    if (state == 0) continue; // process gone; pipe events will finalize it
+                    if (state == 'D') {
+                        if (bg_job_stall_min_ > 0 && !ws.stall_notified) {
+                            if (!ws.in_d) {
+                                ws.in_d = true;
+                                ws.d_since = now_tp;
+                            }
+                            double d_min = std::chrono::duration<double>(now_tp - ws.d_since).count() / 60.0;
+                            if (d_min >= static_cast<double>(bg_job_stall_min_)) {
+                                ws.stall_notified = true;
+                                if (notice_cb) {
+                                    notice_cb(job->snapshot(),
+                                        "Job #" + std::to_string(job->id) + " ('" + job->task_description +
+                                        "') has been in uninterruptible sleep (state D) for ~" +
+                                        std::to_string(static_cast<int>(d_min)) +
+                                        " min; it may be stuck on I/O. Inspect with jobs.get(id)/jobs.tail(id) or stop it with jobs.kill(id).");
+                                }
+                            }
+                        }
+                    } else {
+                        ws.in_d = false;
+                    }
+                    if (bg_job_max_runtime_sec_ > 0 && !ws.runtime_notified) {
+                        double bg_sec = std::chrono::duration<double>(now_tp - job->started_at).count();
+                        if (bg_sec >= static_cast<double>(bg_job_max_runtime_sec_)) {
+                            ws.runtime_notified = true;
+                            if (bg_job_auto_kill_) {
+                                kill(-job->pid, SIGTERM);
+                                int st2 = 0;
+                                if (waitpid(job->pid, &st2, WNOHANG) == 0) {
+                                    usleep(30000);
+                                    if (waitpid(job->pid, &st2, WNOHANG) == 0) {
+                                        kill(-job->pid, SIGKILL);
+                                        waitpid(job->pid, &st2, 0);
+                                    }
+                                }
+                                bool sig_kill = WIFSIGNALED(st2) &&
+                                    (WTERMSIG(st2) == SIGTERM || WTERMSIG(st2) == SIGKILL);
+                                if (job->out_fd >= 0) { close(job->out_fd); job->out_fd = -1; }
+                                if (job->ctrl_fd >= 0) { close(job->ctrl_fd); job->ctrl_fd = -1; }
+                                if (job->log_fd >= 0) { close(job->log_fd); job->log_fd = -1; }
+                                job->pid = -1;
+                                job->finished = true;
+                                job->ok = false;
+                                job->status = sig_kill ? "killed" : "error";
+                                job->ended_at = now_tp;
+                                persist_registry_locked();
+                                newly_done.push_back(job->snapshot());
+                            } else if (notice_cb) {
+                                notice_cb(job->snapshot(),
+                                    "Job #" + std::to_string(job->id) + " ('" + job->task_description +
+                                    "') has been running in background for " +
+                                    std::to_string(static_cast<int>(bg_sec)) + "s, exceeding the configured limit of " +
+                                    std::to_string(bg_job_max_runtime_sec_) + "s.");
+                            }
+                        }
                     }
                 }
             }
@@ -1518,7 +1924,7 @@ ShellResult PythonShell::execute(
             return result;
         }
         result.bg_job_id = detach_current_worker_as_job(
-            command, task_description, result.output, &result.bg_pid, &result.bg_log_path);
+            command, task_description, result.output, start_time, &result.bg_pid, &result.bg_log_path);
         result.backgrounded = true;
         result.ok = true;
         return result;
@@ -1539,7 +1945,7 @@ ShellResult PythonShell::execute(
                     break;
                 }
                 result.bg_job_id = detach_current_worker_as_job(
-                    command, task_description, result.output, &result.bg_pid, &result.bg_log_path);
+                    command, task_description, result.output, start_time, &result.bg_pid, &result.bg_log_path);
                 result.backgrounded = true;
                 result.ok = true;
                 return result;

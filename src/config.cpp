@@ -70,6 +70,15 @@ bool load_settings(Config& cfg, const std::string& path) {
         if (j.contains("hide_sidebar_by_default") && j["hide_sidebar_by_default"].is_boolean()) {
             cfg.hide_sidebar_by_default = j["hide_sidebar_by_default"].get<bool>();
         }
+        if (j.contains("bg_job_stall_min") && j["bg_job_stall_min"].is_number_integer()) {
+            cfg.bg_job_stall_min = j["bg_job_stall_min"].get<int>();
+        }
+        if (j.contains("bg_job_max_runtime_sec") && j["bg_job_max_runtime_sec"].is_number_integer()) {
+            cfg.bg_job_max_runtime_sec = j["bg_job_max_runtime_sec"].get<int>();
+        }
+        if (j.contains("bg_job_auto_kill") && j["bg_job_auto_kill"].is_boolean()) {
+            cfg.bg_job_auto_kill = j["bg_job_auto_kill"].get<bool>();
+        }
         if (j.contains("dream_times") && j["dream_times"].is_array()) {
             std::vector<std::string> times;
             for (const auto& item : j["dream_times"]) {
@@ -112,6 +121,9 @@ bool save_settings(const Config& cfg, const std::string& path) {
         j["auto_dream_enabled"] = cfg.auto_dream_enabled;
         j["dream_times"] = cfg.dream_times;
         j["hide_sidebar_by_default"] = cfg.hide_sidebar_by_default;
+        j["bg_job_stall_min"] = cfg.bg_job_stall_min;
+        j["bg_job_max_runtime_sec"] = cfg.bg_job_max_runtime_sec;
+        j["bg_job_auto_kill"] = cfg.bg_job_auto_kill;
 
         std::ofstream ofs(target, std::ios::trunc);
         if (!ofs.is_open()) {

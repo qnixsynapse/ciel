@@ -121,6 +121,10 @@ Agent::Agent(Config config, AgentCallbacks callbacks)
     }
     provider_->set_base_url(config_.llama_url);
     memory_.set_llama_url(config_.llama_url);
+    shell_.set_watchdog_limits(config_.bg_job_stall_min, config_.bg_job_max_runtime_sec, config_.bg_job_auto_kill);
+    if (!config_.jobs_registry_dir.empty()) {
+        shell_.set_jobs_registry_dir(config_.jobs_registry_dir);
+    }
     memory_.set_provider(config_.provider);
     conversation_start_time_ = format_current_time();
     reset_thread_state_locked();
@@ -544,6 +548,7 @@ std::string Agent::build_agent_system_prompt(const std::string& env_info,
         << "- Reply concisely `[NO_OP]` if no action or owner notification is needed.\n\n"
         << "## Harness Tools\n"
         << "- `python_shell`: stateful Python REPL (CodeAct) in an isolated venv; `subprocess` for bash/pip. Supports `display_image(...)`, `_repr_png_()`/`_repr_jpeg_()`, `matplotlib.pyplot.show()`.\n"
+        << "  Background jobs (timeout=0 or timed-out calls) keep running after the tool returns; manage them with the preloaded `jobs` helper: `jobs.list()`, `jobs.get(id)`, `jobs.kill(id, escalate=False)`, `jobs.wait(id, timeout)`, `jobs.tail(id, n)`. Job IDs survive compaction: call `jobs.list()` to re-orient.\n"
         << "\n" << env_info;
 
     if (memory_reachable) {
@@ -1823,13 +1828,13 @@ void Agent::run_turn_with_message(json initial_message) {
                         }
                     }
                     if (res.backgrounded) {
-                        std::string bg_note = "[Job backgrounded, running as PID " + std::to_string(res.bg_pid) +
+                        std::string bg_note = "[Job #" + std::to_string(res.bg_job_id) +
+                            " backgrounded, running as PID " + std::to_string(res.bg_pid) +
                             " (timeout=" + std::to_string(static_cast<int>(timeout_sec)) + "s)";
                         if (!res.bg_log_path.empty()) {
                             bg_note += ", output piped to " + res.bg_log_path;
                         }
-                        bg_note += "; foreground REPL reset. For managing, use kill/terminate (e.g. kill " +
-                            std::to_string(res.bg_pid) + " or os.killpg) or read the log file. You will also be woken with results when it completes.]";
+                        bg_note += "; foreground REPL reset. Manage it with the jobs helper: jobs.list(), jobs.get(id), jobs.kill(id), jobs.wait(id), jobs.tail(id) (or os.killpg on the PID). You will also be woken with results when it completes. After compaction, recover running jobs with jobs.list().]";
                         if (!tool_output.empty() && tool_output.back() != '\n') tool_output += '\n';
                         tool_output += bg_note;
                         if (callbacks_.on_tool_output) {
