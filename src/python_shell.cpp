@@ -902,7 +902,9 @@ struct PythonShell::BgJob {
         }
     }
 
-    BgJobSnapshot snapshot() const {
+    BgJobSnapshot snapshot(
+        const std::chrono::steady_clock::time_point& anchor_tp,
+        const std::chrono::system_clock::time_point& anchor_sys_tp) const {
         BgJobSnapshot snap;
         snap.id = id;
         snap.task_description = task_description;
@@ -912,6 +914,9 @@ struct PythonShell::BgJob {
         auto end_tp = finished ? ended_at : std::chrono::steady_clock::now();
         snap.elapsed_seconds = std::chrono::duration<double>(end_tp - submitted_tp).count();
         snap.bg_seconds = std::chrono::duration<double>(end_tp - started_at).count();
+        snap.submitted_epoch = steady_epoch_sec(submitted_tp, anchor_tp, anchor_sys_tp);
+        snap.detached_epoch = steady_epoch_sec(started_at, anchor_tp, anchor_sys_tp);
+        snap.ended_epoch = finished ? steady_epoch_sec(ended_at, anchor_tp, anchor_sys_tp) : 0;
         snap.total_lines = completed_lines + (partial_line.empty() ? 0 : 1);
         snap.log_path = log_path;
         snap.lines.assign(line_ring.begin(), line_ring.end());
@@ -1003,6 +1008,10 @@ bool PythonShell::start_worker(std::string& err) {
     std::string py_bin = (fs::path(bin_dir) / "python").string();
     const auto& os_shell_env = get_os_shell_env(py_bin);
 
+    // Resolve in the parent: registry_file_path() is keyed on the harness PID,
+    // but getpid() inside the forked child returns the worker PID.
+    const std::string jobs_registry_path = registry_file_path();
+
     pid_t pid = fork();
     if (pid < 0) {
         err = "fork() failed starting Python worker";
@@ -1060,7 +1069,7 @@ bool PythonShell::start_worker(std::string& err) {
         std::string new_path = merge_colon_paths(bin_dir, base_path);
         setenv("PATH", new_path.c_str(), 1);
         setenv("PYTHONUNBUFFERED", "1", 1);
-        setenv("CIEL_JOBS_REGISTRY", registry_file_path().c_str(), 1);
+        setenv("CIEL_JOBS_REGISTRY", jobs_registry_path.c_str(), 1);
         if (!workspace_dir_.empty()) {
             if (chdir(workspace_dir_.c_str()) == 0) {
                 setenv("CIEL_WORKSPACE_ROOT", workspace_dir_.c_str(), 1);
@@ -1238,7 +1247,7 @@ std::vector<BgJobSnapshot> PythonShell::list_jobs() const {
     std::vector<BgJobSnapshot> out;
     out.reserve(jobs_.size());
     for (const auto& job : jobs_) {
-        out.push_back(job->snapshot());
+        out.push_back(job->snapshot(construction_tp_, construction_sys_tp_));
     }
     return out;
 }
@@ -1665,7 +1674,7 @@ void PythonShell::watcher_loop() {
                         job->status = signaled_kill ? "killed" : (job->ok ? "done" : "error");
                         job->ended_at = std::chrono::steady_clock::now();
                         persist_registry_locked();
-                        newly_done.push_back(job->snapshot());
+                        newly_done.push_back(job->snapshot(construction_tp_, construction_sys_tp_));
                     }
                 }
             }
@@ -1712,7 +1721,7 @@ void PythonShell::watcher_loop() {
                             if (d_min >= static_cast<double>(bg_job_stall_min_)) {
                                 ws.stall_notified = true;
                                 if (notice_cb) {
-                                    notice_cb(job->snapshot(),
+                                    notice_cb(job->snapshot(construction_tp_, construction_sys_tp_),
                                         "Job #" + std::to_string(job->id) + " ('" + job->task_description +
                                         "') has been in uninterruptible sleep (state D) for ~" +
                                         std::to_string(static_cast<int>(d_min)) +
@@ -1748,9 +1757,9 @@ void PythonShell::watcher_loop() {
                                 job->status = sig_kill ? "killed" : "error";
                                 job->ended_at = now_tp;
                                 persist_registry_locked();
-                                newly_done.push_back(job->snapshot());
+                                newly_done.push_back(job->snapshot(construction_tp_, construction_sys_tp_));
                             } else if (notice_cb) {
-                                notice_cb(job->snapshot(),
+                                notice_cb(job->snapshot(construction_tp_, construction_sys_tp_),
                                     "Job #" + std::to_string(job->id) + " ('" + job->task_description +
                                     "') has been running in background for " +
                                     std::to_string(static_cast<int>(bg_sec)) + "s, exceeding the configured limit of " +

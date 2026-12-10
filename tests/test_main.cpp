@@ -345,8 +345,8 @@ void test_agent_steering_queue() {
 void test_separated_identity_system_prompt() {
     const std::string id_named = ciel::Agent::build_identity_system_prompt("qwen3-32b");
     assert(id_named.find("You're qwen3-32b.") != std::string::npos);
-    assert(id_named.find("Ciel is a harness in which you're running") != std::string::npos);
-    assert(id_named.find("equipment for you to take action, research, and do things") != std::string::npos);
+    assert(id_named.find("Ciel is your harness") != std::string::npos);
+    assert(id_named.find("equipment for taking action, researching, and getting things done") != std::string::npos);
     assert(id_named.find("# System Instructions") == std::string::npos);
 
     const std::string id_empty = ciel::Agent::build_identity_system_prompt("");
