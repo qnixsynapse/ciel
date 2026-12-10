@@ -43,7 +43,7 @@ private:
     void rebuildList();
     void addSectionHeader(const QString& title, const QString& right_rich_text);
     void addJobCard(const JobSummary& job);
-    void addDiffCard(const ToolDiffItem& d);
+    void addDiffCard(const ToolDiffItem& d, bool expanded = false);
 
     ThemeManager* theme_ = nullptr;
     QLabel* title_label_ = nullptr;

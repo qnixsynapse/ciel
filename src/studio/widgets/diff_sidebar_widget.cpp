@@ -1,14 +1,48 @@
 #include "widgets/diff_sidebar_widget.hpp"
 
+#include <QAbstractTextDocumentLayout>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QPlainTextEdit>
+#include <QResizeEvent>
+#include <QTextDocument>
 #include <QTextBlockFormat>
 #include <QTextCharFormat>
 #include <QTextCursor>
 #include <algorithm>
 
 namespace ciel::studio {
+
+namespace {
+
+// Single-line path label that middle-elides to fit the available width.
+class ElidedPathLabel final : public QLabel {
+public:
+    explicit ElidedPathLabel(QWidget* parent = nullptr) : QLabel(parent) {}
+
+    void setFullPath(const QString& path) {
+        full_path_ = path;
+        reElide();
+    }
+
+protected:
+    void resizeEvent(QResizeEvent* event) override {
+        QLabel::resizeEvent(event);
+        reElide();
+    }
+
+private:
+    void reElide() {
+        if (full_path_.isEmpty()) {
+            return;
+        }
+        setText(fontMetrics().elidedText(full_path_, Qt::ElideMiddle, width()));
+    }
+
+    QString full_path_;
+};
+
+} // namespace
 
 SessionDiffSidebarWidget::SessionDiffSidebarWidget(ThemeManager* theme, QWidget* parent)
     : QWidget(parent)
@@ -224,7 +258,7 @@ void SessionDiffSidebarWidget::rebuildList() {
             addSectionHeader(QStringLiteral("EDITED & NEW FILES"), diffs_summary);
         }
         for (const auto& d : diffs_) {
-            addDiffCard(d);
+            addDiffCard(d, diffs_.size() == 1);
         }
     }
 
@@ -336,7 +370,7 @@ void SessionDiffSidebarWidget::addJobCard(const JobSummary& job) {
     list_layout_->addWidget(card);
 }
 
-void SessionDiffSidebarWidget::addDiffCard(const ToolDiffItem& d) {
+void SessionDiffSidebarWidget::addDiffCard(const ToolDiffItem& d, bool expanded) {
     const auto& pal = theme_->palette();
     const bool is_dark = theme_->isDark();
     const QString add_fg = is_dark ? QStringLiteral("#4ade80") : QStringLiteral("#15803d");
@@ -346,129 +380,148 @@ void SessionDiffSidebarWidget::addDiffCard(const ToolDiffItem& d) {
     const QColor del_bg = is_dark ? QColor(239, 68, 68, 28) : QColor(220, 38, 38, 22);
     const QColor hunk_bg = ThemeManager::withAlpha(pal.accent, is_dark ? 0.14 : 0.10);
     const QColor hunk_fg = pal.accent;
-        auto* card = new QFrame(list_container_);
-        card->setStyleSheet(QStringLiteral(
-            "QFrame { background-color: %1; border: 1px solid %2; border-radius: 10px; }"
-        ).arg(pal.windowBg.name(), pal.borderSubtle.name()));
-        auto* cl = new QVBoxLayout(card);
-        cl->setContentsMargins(0, 0, 0, 0);
-        cl->setSpacing(0);
 
-        auto* hdr_btn = new QPushButton(card);
-        hdr_btn->setCursor(Qt::PointingHandCursor);
-        hdr_btn->setFlat(true);
-        hdr_btn->setStyleSheet(QStringLiteral(
-            "QPushButton { background-color: %1; border: none; border-bottom: 1px solid %2; "
-            "border-top-left-radius: 10px; border-top-right-radius: 10px; padding: 6px 8px; text-align: left; }"
-            "QPushButton:hover { background-color: %3; }"
-        ).arg(pal.surfaceBg.name(), pal.borderSubtle.name(), pal.hoverBg.name()));
+    auto* card = new QFrame(list_container_);
+    card->setStyleSheet(QStringLiteral(
+        "QFrame { background-color: %1; border: 1px solid %2; border-radius: 10px; }"
+    ).arg(pal.windowBg.name(), pal.borderSubtle.name()));
+    auto* cl = new QVBoxLayout(card);
+    cl->setContentsMargins(0, 0, 0, 0);
+    cl->setSpacing(0);
 
-        auto* hl = new QHBoxLayout(hdr_btn);
-        hl->setContentsMargins(8, 6, 8, 6);
-        hl->setSpacing(6);
+    auto* hdr_btn = new QPushButton(card);
+    hdr_btn->setCursor(Qt::PointingHandCursor);
+    hdr_btn->setFlat(true);
+    hdr_btn->setStyleSheet(QStringLiteral(
+        "QPushButton { background-color: %1; border: none; border-bottom: 1px solid %2; "
+        "border-top-left-radius: 10px; border-top-right-radius: 10px; padding: 7px 10px; text-align: left; }"
+        "QPushButton:hover { background-color: %3; }"
+    ).arg(pal.surfaceBg.name(), pal.borderSubtle.name(), pal.hoverBg.name()));
 
-        const QString status_txt = d.isNew ? QStringLiteral("NEW")
-            : (d.isDeleted ? QStringLiteral("DEL") : QStringLiteral("MOD"));
-        const QString status_col = d.isNew ? add_fg : (d.isDeleted ? del_fg : pal.accent.name());
-        auto* badge = new QLabel(status_txt, hdr_btn);
-        badge->setAttribute(Qt::WA_TransparentForMouseEvents);
-        badge->setStyleSheet(QStringLiteral(
+    auto* hl = new QHBoxLayout(hdr_btn);
+    hl->setContentsMargins(5, 0, 0, 0); // QSS padding does not apply to button content; keep pills off the rounded border
+    hl->setSpacing(8);
+
+    auto* badge = new QLabel(d.isNew ? QStringLiteral("NEW")
+        : (d.isDeleted ? QStringLiteral("DEL") : QStringLiteral("MOD")), hdr_btn);
+    badge->setAttribute(Qt::WA_TransparentForMouseEvents);
+    badge->setStyleSheet(QStringLiteral(
+        "background: transparent; border: none; font-family: monospace; font-size: 10px; font-weight: 700; color: %1;"
+    ).arg(d.isNew ? add_fg : (d.isDeleted ? del_fg : pal.accent.name())));
+    hl->addWidget(badge);
+
+    if (d.isOutsideWorkspace) {
+        auto* out_badge = new QLabel(QStringLiteral("OUT"), hdr_btn);
+        out_badge->setAttribute(Qt::WA_TransparentForMouseEvents);
+        out_badge->setStyleSheet(QStringLiteral(
             "background: transparent; border: none; font-family: monospace; font-size: 10px; font-weight: 700; color: %1;"
-        ).arg(status_col));
-        hl->addWidget(badge);
+        ).arg(warn_fg));
+        hl->addWidget(out_badge);
+    }
 
-        if (d.isOutsideWorkspace) {
-            auto* out_badge = new QLabel(QStringLiteral("OUT"), hdr_btn);
-            out_badge->setAttribute(Qt::WA_TransparentForMouseEvents);
-            out_badge->setStyleSheet(QStringLiteral(
-                "background: transparent; border: none; font-family: monospace; font-size: 10px; font-weight: 700; color: %1;"
-            ).arg(warn_fg));
-            hl->addWidget(out_badge);
-        }
+    auto* path_lbl = new ElidedPathLabel(hdr_btn);
+    path_lbl->setAttribute(Qt::WA_TransparentForMouseEvents);
+    path_lbl->setToolTip(d.path);
+    path_lbl->setStyleSheet(QStringLiteral(
+        "background: transparent; border: none; font-family: \"JetBrains Mono\", \"Fira Code\", monospace; "
+        "font-size: 11px; font-weight: 600; color: %1;"
+    ).arg(pal.textPrimary.name()));
+    path_lbl->setFullPath(d.path);
+    hl->addWidget(path_lbl, 1);
 
-        auto* path_lbl = new QLabel(d.path, hdr_btn);
-        path_lbl->setAttribute(Qt::WA_TransparentForMouseEvents);
-        path_lbl->setToolTip(d.path);
-        path_lbl->setWordWrap(true);
-        path_lbl->setStyleSheet(QStringLiteral(
-            "background: transparent; border: none; font-family: \"JetBrains Mono\", \"Fira Code\", monospace; "
-            "font-size: 11px; font-weight: 600; color: %1;"
-        ).arg(pal.textPrimary.name()));
-        hl->addWidget(path_lbl, 1);
+    auto* counts_lbl = new QLabel(
+        QStringLiteral("<span style='color:%1;'>+%2</span> <span style='color:%3;'>-%4</span>")
+            .arg(add_fg).arg(d.addedLines).arg(del_fg).arg(d.removedLines),
+        hdr_btn
+    );
+    counts_lbl->setAttribute(Qt::WA_TransparentForMouseEvents);
+    counts_lbl->setTextFormat(Qt::RichText);
+    counts_lbl->setStyleSheet(QStringLiteral(
+        "background: transparent; border: none; font-family: monospace; font-size: 11px; font-weight: 600;"
+    ));
+    hl->addWidget(counts_lbl);
 
-        auto* counts_lbl = new QLabel(
-            QStringLiteral("<span style='color:%1;'>+%2</span> <span style='color:%3;'>-%4</span>")
-                .arg(add_fg).arg(d.addedLines).arg(del_fg).arg(d.removedLines),
-            hdr_btn
-        );
-        counts_lbl->setAttribute(Qt::WA_TransparentForMouseEvents);
-        counts_lbl->setTextFormat(Qt::RichText);
-        counts_lbl->setStyleSheet(QStringLiteral(
-            "background: transparent; border: none; font-family: monospace; font-size: 11px; font-weight: 600;"
-        ));
-        hl->addWidget(counts_lbl);
+    auto* chev_lbl = new QLabel(expanded ? QStringLiteral("▾") : QStringLiteral("▸"), hdr_btn);
+    chev_lbl->setAttribute(Qt::WA_TransparentForMouseEvents);
+    chev_lbl->setStyleSheet(QStringLiteral(
+        "background: transparent; border: none; font-size: 11px; color: %1;"
+    ).arg(pal.textMuted.name()));
+    hl->addWidget(chev_lbl);
 
-        auto* chev_lbl = new QLabel(QStringLiteral("▾"), hdr_btn);
-        chev_lbl->setAttribute(Qt::WA_TransparentForMouseEvents);
-        chev_lbl->setStyleSheet(QStringLiteral(
-            "background: transparent; border: none; font-size: 11px; color: %1;"
-        ).arg(pal.textMuted.name()));
-        hl->addWidget(chev_lbl);
+    cl->addWidget(hdr_btn);
 
-        cl->addWidget(hdr_btn);
+    auto* diff_view = new QPlainTextEdit(card);
+    diff_view->setReadOnly(true);
+    diff_view->setFrameShape(QFrame::NoFrame);
+    diff_view->setLineWrapMode(QPlainTextEdit::WidgetWidth);
+    diff_view->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    diff_view->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    diff_view->setStyleSheet(QStringLiteral(
+        "QPlainTextEdit { background: transparent; border: none; padding: 6px 8px; "
+        "font-family: \"JetBrains Mono\", \"Fira Code\", monospace; font-size: 11px; color: %1; }"
+    ).arg(pal.textSecondary.name()));
+    cl->addWidget(diff_view);
 
-        auto* diff_view = new QPlainTextEdit(card);
-        diff_view->setReadOnly(true);
-        diff_view->setFrameShape(QFrame::NoFrame);
-        diff_view->setLineWrapMode(QPlainTextEdit::NoWrap);
-        diff_view->setStyleSheet(QStringLiteral(
-            "QPlainTextEdit { background: transparent; border: none; padding: 6px 8px; "
-            "font-family: \"JetBrains Mono\", \"Fira Code\", monospace; font-size: 11px; color: %1; }"
-        ).arg(pal.textSecondary.name()));
-
-        if (d.isBinary) {
-            diff_view->setPlainText(QStringLiteral("(binary file modified)"));
-        } else if (d.diff.trimmed().isEmpty()) {
-            diff_view->setPlainText(QStringLiteral("(no textual diff)"));
-        } else {
-            const QStringList lines = d.diff.split(QLatin1Char('\n'));
-            QTextCursor cur(diff_view->document());
-            for (int i = 0; i < lines.size(); ++i) {
-                const QString& ln = lines[i];
-                if (i > 0) cur.insertBlock();
-                QTextBlockFormat bf;
-                QTextCharFormat cf;
-                if (ln.startsWith(QLatin1String("@@"))) {
-                    bf.setBackground(hunk_bg);
-                    cf.setForeground(hunk_fg);
-                    cf.setFontWeight(QFont::DemiBold);
-                } else if (ln.startsWith(QLatin1Char('+')) && !ln.startsWith(QLatin1String("+++"))) {
-                    bf.setBackground(add_bg);
-                    cf.setForeground(QColor(add_fg));
-                } else if (ln.startsWith(QLatin1Char('-')) && !ln.startsWith(QLatin1String("---"))) {
-                    bf.setBackground(del_bg);
-                    cf.setForeground(QColor(del_fg));
-                } else if (ln.startsWith(QLatin1String("+++")) || ln.startsWith(QLatin1String("---"))) {
-                    cf.setForeground(pal.textMuted);
-                } else {
-                    cf.setForeground(pal.textSecondary);
-                }
-                cur.setBlockFormat(bf);
-                cur.setCharFormat(cf);
-                cur.insertText(ln);
+    if (d.isBinary) {
+        diff_view->setPlainText(QStringLiteral("(binary file modified)"));
+    } else if (d.diff.trimmed().isEmpty()) {
+        diff_view->setPlainText(QStringLiteral("(no textual diff)"));
+    } else {
+        const QStringList lines = d.diff.split(QLatin1Char('\n'));
+        QTextCursor cur(diff_view->document());
+        for (int i = 0; i < lines.size(); ++i) {
+            const QString& ln = lines[i];
+            if (i > 0) cur.insertBlock();
+            QTextBlockFormat bf;
+            QTextCharFormat cf;
+            if (ln.startsWith(QLatin1String("@@"))) {
+                bf.setBackground(hunk_bg);
+                cf.setForeground(hunk_fg);
+                cf.setFontWeight(QFont::DemiBold);
+            } else if (ln.startsWith(QLatin1Char('+')) && !ln.startsWith(QLatin1String("+++"))) {
+                bf.setBackground(add_bg);
+                cf.setForeground(QColor(add_fg));
+            } else if (ln.startsWith(QLatin1Char('-')) && !ln.startsWith(QLatin1String("---"))) {
+                bf.setBackground(del_bg);
+                cf.setForeground(QColor(del_fg));
+            } else if (ln.startsWith(QLatin1String("+++")) || ln.startsWith(QLatin1String("---"))) {
+                cf.setForeground(pal.textMuted);
+            } else {
+                cf.setForeground(pal.textSecondary);
             }
+            cur.setBlockFormat(bf);
+            cur.setCharFormat(cf);
+            cur.insertText(ln);
         }
+    }
 
-        const int line_cnt = std::max(1, diff_view->document()->blockCount());
-        const int line_h = std::max(15, diff_view->fontMetrics().lineSpacing());
-        diff_view->setFixedHeight(std::clamp(line_cnt * line_h + 16, 40, 320));
-        cl->addWidget(diff_view);
+    // Fit the view to its wrapped content height so cards never clip text and
+    // the panel stays scannable; long diffs cap out and scroll internally.
+    // Note: QPlainTextDocumentLayout::documentSize().height() is the *line
+    // count* (post-wrap), not pixels, so multiply by the line spacing.
+    auto fit_height = [diff_view]() {
+        const int lines = qMax(1, diff_view->document()->lineCount());
+        const int line_h = qMax(1, diff_view->fontMetrics().lineSpacing());
+        const int h = lines * line_h + 16;
+        const int clamped = std::clamp(h, 40, 340);
+        if (diff_view->height() != clamped) {
+            diff_view->setFixedHeight(clamped);
+        }
+    };
+    connect(diff_view->document()->documentLayout(), &QAbstractTextDocumentLayout::documentSizeChanged,
+            diff_view, [fit_height](const QSizeF&) { fit_height(); });
+    fit_height();
 
-        connect(hdr_btn, &QPushButton::clicked, this, [diff_view, chev_lbl]() {
-            const bool next_vis = !diff_view->isVisible();
-            diff_view->setVisible(next_vis);
-            chev_lbl->setText(next_vis ? QStringLiteral("▾") : QStringLiteral("▸"));
-        });
+    diff_view->setVisible(expanded);
+
+    connect(hdr_btn, &QPushButton::clicked, this, [diff_view, chev_lbl, fit_height]() {
+        const bool next_vis = !diff_view->isVisible();
+        diff_view->setVisible(next_vis);
+        chev_lbl->setText(next_vis ? QStringLiteral("▾") : QStringLiteral("▸"));
+        if (next_vis) {
+            fit_height();
+        }
+    });
 
     list_layout_->addWidget(card);
 }
