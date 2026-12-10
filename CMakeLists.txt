@@ -64,4 +64,6 @@ add_executable(ciel_tests
 )
 target_link_libraries(ciel_tests PRIVATE ciel_core)
 target_compile_options(ciel_tests PRIVATE -Wall -Wextra -Wpedantic)
+# Keep asserts live in tests regardless of CMAKE_BUILD_TYPE (RelWithDebInfo defines NDEBUG).
+target_compile_options(ciel_tests PRIVATE -UNDEBUG -g)
 add_test(NAME ciel_tests COMMAND ciel_tests)

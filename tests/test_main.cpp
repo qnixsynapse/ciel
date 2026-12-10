@@ -1386,7 +1386,7 @@ void test_dreamer_exclusive_tools_and_housekeeping() {
                     };
                     nlohmann::json tcs = nlohmann::json::array({
                         make_tc(0, "dc_0", "dream_list_topics", "{}"),
-                        make_tc(1, "dc_1", "dream_read_topic", R"({"topic":"old_notes","start_line":2,"end_line":2})"),
+                        make_tc(1, "dc_1", "dream_read_topic", R"({"topic":"old_notes","start_line":4,"end_line":4})"),
                         make_tc(2, "dc_2", "dream_search", R"({"query":"PostgreSQL"})")
                     });
                     send_sse({{"choices", nlohmann::json::array({{
@@ -1397,7 +1397,7 @@ void test_dreamer_exclusive_tools_and_housekeeping() {
                     ::send(cli, done.data(), done.size(), 0);
                 } else {
                     std::string dump_msgs = j["messages"].dump();
-                    if (dump_msgs.find("L2: Legacy scratchpad") != std::string::npos &&
+                    if (dump_msgs.find("L4: Legacy scratchpad") != std::string::npos &&
                         dump_msgs.find("Line1") == std::string::npos &&
                         dump_msgs.find("Line3") == std::string::npos &&
                         dump_msgs.find("PostgreSQL") != std::string::npos) {
@@ -1726,6 +1726,11 @@ void test_python_shell_file_diffs_and_tui_collapsed_layout() {
     ciel::PythonShell shell((tmp / "venv").string());
     shell.set_jobs_registry_dir((tmp / "jobs").string());
     assert(shell.initialize().empty());
+    // Treat the sandbox as the workspace so file ops there aren't gated
+    // by the confirm-outside-workspace check. set_working_directory also
+    // chdirs this process; restore afterwards (like the workspace-escape test).
+    fs::path prev_cwd = fs::current_path();
+    assert(shell.set_working_directory(tmp.string()));
 
     // 1. Reading or writing identical content produces no diffs
     std::string read_cmd =
@@ -1768,6 +1773,7 @@ void test_python_shell_file_diffs_and_tui_collapsed_layout() {
     assert(r_multi.file_diffs[1].removed_lines == 1);
 
     shell.shutdown();
+    std::filesystem::current_path(prev_cwd, ec);
     fs::remove_all(tmp, ec);
 
     // 4. TUI collapsed view: 1 file changed shows diff below task description
