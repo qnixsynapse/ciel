@@ -233,13 +233,17 @@ void ComposerBar::showAttachMenu() {
     if (!attached_dir_.isEmpty()) {
         reset_dir_act = menu.addAction(QStringLiteral("Reset to Default Workspace"));
     }
-    menu.addSeparator();
-    QAction* compact_act = menu.addAction(QStringLiteral("Compact Context"));
+    QAction* compact_act = nullptr;
+    if (context_max_ > 0 && static_cast<double>(context_used_) / context_max_ >= 0.5) {
+        menu.addSeparator();
+        compact_act = menu.addAction(QStringLiteral("Compact Context"));
+    }
     QAction* jobs_act = nullptr;
     const auto running_count = std::count_if(jobs_.cbegin(), jobs_.cend(), [](const JobSummary& j) {
         return j.status == QStringLiteral("running");
     });
     if (running_count > 0) {
+        if (!compact_act) menu.addSeparator();
         jobs_act = menu.addAction(QStringLiteral("Background Jobs (%1)").arg(running_count));
     }
 
@@ -520,6 +524,8 @@ void ComposerBar::updateJobsBadge() {
 }
 
 void ComposerBar::setContextStats(int used_tokens, int max_tokens) {
+    context_used_ = used_tokens;
+    context_max_ = max_tokens;
     context_label_->setText(QStringLiteral("%1/%2").arg(used_tokens).arg(max_tokens));
 }
 

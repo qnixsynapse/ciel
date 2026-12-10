@@ -112,6 +112,8 @@ private:
     QString active_model_;
     QString effort_ = QStringLiteral("Auto");
     bool generating_ = false;
+    int context_used_ = 0;
+    int context_max_ = 0;
 };
 
 } // namespace ciel::studio
