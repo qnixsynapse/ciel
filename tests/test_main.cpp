@@ -2358,6 +2358,210 @@ void test_agent_memory_read_excludes_current_thread() {
     fs::remove_all(tmp_dir);
 }
 
+void test_sse_resilience_and_null_tool_index() {
+    int srv_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(srv_fd >= 0);
+    int opt = 1;
+    setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    assert(::bind(srv_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    assert(::listen(srv_fd, 8) == 0);
+
+    socklen_t len = sizeof(addr);
+    int gsn_rc = ::getsockname(srv_fd, reinterpret_cast<sockaddr*>(&addr), &len);
+    assert(gsn_rc == 0);
+    (void)gsn_rc;
+    int port = ntohs(addr.sin_port);
+
+    std::atomic<bool> stop_server{false};
+    std::atomic<int> mode{0}; // 0: null index tool_call, 1: premature EOF, 2: 429 Retry-After, 3: agent flow
+    std::atomic<int> agent_step{0};
+    std::atomic<bool> saw_bearer_header{false};
+
+    std::thread srv_thread([&]() {
+        while (!stop_server.load()) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(srv_fd, &rfds);
+            timeval tv{0, 50000};
+            int r = ::select(srv_fd + 1, &rfds, nullptr, nullptr, &tv);
+            if (r <= 0) continue;
+            int cli = ::accept(srv_fd, nullptr, nullptr);
+            if (cli < 0) continue;
+
+            std::string req;
+            char buf[4096];
+            while (true) {
+                ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                req.append(buf, static_cast<size_t>(n));
+                size_t hdr_end = req.find("\r\n\r\n");
+                if (hdr_end != std::string::npos) {
+                    size_t cl_pos = req.find("Content-Length:");
+                    size_t cl = 0;
+                    if (cl_pos != std::string::npos && cl_pos < hdr_end) {
+                        cl = static_cast<size_t>(std::stoul(req.substr(cl_pos + 15)));
+                    }
+                    if (req.size() >= hdr_end + 4 + cl) break;
+                }
+            }
+            if (req.find("Authorization: Bearer test-secret-token") != std::string::npos) {
+                saw_bearer_header.store(true);
+            }
+
+            int m = mode.load();
+            if (m == 0) {
+                std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                ::send(cli, hdr.data(), hdr.size(), 0);
+                std::string ev1 = "data: " + nlohmann::json({
+                    {"choices", nlohmann::json::array({
+                        {{"index", 0}, {"delta", {{"tool_calls", nlohmann::json::array({
+                            {{"index", nullptr}, {"id", "call_null_idx"}, {"function", {{"name", "memory_read"}, {"arguments", "{}"}}}}
+                        })}}}}
+                    })}
+                }).dump() + "\n\n";
+                std::string ev2 = "data: " + nlohmann::json({
+                    {"choices", nlohmann::json::array({{{"index", 0}, {"finish_reason", "tool_calls"}}})}
+                }).dump() + "\n\n";
+                std::string done = "data: [DONE]\n\n";
+                ::send(cli, ev1.data(), ev1.size(), 0);
+                ::send(cli, ev2.data(), ev2.size(), 0);
+                ::send(cli, done.data(), done.size(), 0);
+            } else if (m == 1) {
+                std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                ::send(cli, hdr.data(), hdr.size(), 0);
+                std::string ev1 = "data: " + nlohmann::json({
+                    {"choices", nlohmann::json::array({{{"index", 0}, {"delta", {{"content", "partial"}}}}})}
+                }).dump() + "\n\n";
+                ::send(cli, ev1.data(), ev1.size(), 0);
+            } else if (m == 2) {
+                std::string body = R"({"error":{"message":"rate limited"}})";
+                std::string resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3\r\nContent-Type: application/json\r\nContent-Length: " +
+                                   std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                ::send(cli, resp.data(), resp.size(), 0);
+            } else if (m == 3) {
+                int step = agent_step.fetch_add(1);
+                std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                ::send(cli, hdr.data(), hdr.size(), 0);
+                if (step == 0) {
+                    std::string ev1 = "data: " + nlohmann::json({
+                        {"choices", nlohmann::json::array({
+                            {{"index", 0}, {"delta", {{"tool_calls", nlohmann::json::array({
+                                {{"index", 0}, {"id", "call_1"}, {"function", {{"name", "memory_read"}, {"arguments", "{}"}}}}
+                            })}}}}
+                        })}
+                    }).dump() + "\n\n";
+                    std::string ev2 = "data: " + nlohmann::json({
+                        {"choices", nlohmann::json::array({{{"index", 0}, {"finish_reason", "tool_calls"}}})}
+                    }).dump() + "\n\n";
+                    std::string done = "data: [DONE]\n\n";
+                    ::send(cli, ev1.data(), ev1.size(), 0);
+                    ::send(cli, ev2.data(), ev2.size(), 0);
+                    ::send(cli, done.data(), done.size(), 0);
+                } else if (step == 1) {
+                    // Simulate premature EOF right after tool execution (no [DONE], no finish_reason)
+                } else {
+                    std::string ev1 = "data: " + nlohmann::json({
+                        {"choices", nlohmann::json::array({{{"index", 0}, {"delta", {{"content", "Recovered after tool call."}}}}})}
+                    }).dump() + "\n\n";
+                    std::string ev2 = "data: " + nlohmann::json({
+                        {"choices", nlohmann::json::array({{{"index", 0}, {"finish_reason", "stop"}}})}
+                    }).dump() + "\n\n";
+                    std::string done = "data: [DONE]\n\n";
+                    ::send(cli, ev1.data(), ev1.size(), 0);
+                    ::send(cli, ev2.data(), ev2.size(), 0);
+                    ::send(cli, done.data(), done.size(), 0);
+                }
+            }
+            ::close(cli);
+        }
+    });
+
+    const std::string base_url = "http://127.0.0.1:" + std::to_string(port);
+    ciel::HttpClient http;
+    http.set_bearer_token("test-secret-token");
+    auto prov = ciel::Provider::create(base_url, "openai");
+
+    // 1. Null tool_calls index does not throw or drop the tool call
+    {
+        mode.store(0);
+        std::string got_id, got_name, got_args;
+        ciel::ProviderStreamCallbacks cbs;
+        cbs.on_tool_call_delta = [&](size_t idx, const std::string& id, const std::string& name, const std::string& args) {
+            assert(idx == 0);
+            if (!id.empty()) got_id = id;
+            got_name += name;
+            got_args += args;
+        };
+        auto res = prov->stream_chat_completion(http, {{"messages", nlohmann::json::array()}}, cbs, nullptr);
+        assert(res.response.ok());
+        assert(res.received_done);
+        assert(res.malformed_chunks == 0);
+        assert(got_id == "call_null_idx");
+        assert(got_name == "memory_read");
+        assert(got_args == "{}");
+        assert(saw_bearer_header.load());
+    }
+
+    // 2. Premature SSE EOF without [DONE] or finish_reason is treated as an error
+    {
+        mode.store(1);
+        ciel::ProviderStreamCallbacks cbs;
+        auto res = prov->stream_chat_completion(http, {{"messages", nlohmann::json::array()}}, cbs, nullptr);
+        assert(!res.response.ok());
+        assert(!res.response.error.empty());
+        assert(!res.received_done);
+        assert(res.finish_reason.empty());
+    }
+
+    // 3. Retry-After header parsing
+    {
+        mode.store(2);
+        auto resp = http.post_json(base_url + "/v1/chat/completions", "{}");
+        assert(!resp.ok());
+        assert(resp.status == 429);
+        assert(resp.retry_after_seconds == 3);
+    }
+
+    // 4. Agent recovers from premature SSE EOF after a tool call instead of stopping silently
+    {
+        mode.store(3);
+        agent_step.store(0);
+        fs::path tmp_dir = fs::temp_directory_path() / "ciel_test_sse_recovery";
+        fs::remove_all(tmp_dir);
+        fs::create_directories(tmp_dir);
+
+        ciel::Config cfg;
+        cfg.llama_url = base_url;
+        cfg.provider = "openai";
+        cfg.memory_dir = tmp_dir.string();
+        cfg.max_request_retries = 3;
+        cfg.retry_base_sec = 0; // immediate retry in test
+
+        std::string final_prose;
+        std::string err_msg;
+        ciel::AgentCallbacks acbs;
+        acbs.on_prose_delta = [&](const std::string& d) { final_prose += d; };
+        acbs.on_error = [&](const std::string& e) { err_msg = e; };
+
+        ciel::Agent agent(cfg, acbs);
+        agent.run_user_turn("read memory and summarize");
+        assert(err_msg.empty());
+        assert(final_prose == "Recovered after tool call.");
+        assert(agent_step.load() == 3);
+
+        fs::remove_all(tmp_dir);
+    }
+
+    stop_server.store(true);
+    srv_thread.join();
+    ::close(srv_fd);
+}
+
 int main() {
     test_tool_schema();
     test_summarize_preserves_prefix();
@@ -2927,6 +3131,8 @@ int main() {
         fs::current_path(prev_cwd);
         fs::remove_all(base_dir);
     }
+
+    test_sse_resilience_and_null_tool_index();
 
     std::cout << "All ciel tests passed!\n";
     return 0;

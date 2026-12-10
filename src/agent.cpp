@@ -109,6 +109,16 @@ Agent::Agent(Config config, AgentCallbacks callbacks)
     while (!config_.llama_url.empty() && config_.llama_url.back() == '/') {
         config_.llama_url.pop_back();
     }
+    if (config_.api_key.empty()) {
+        if (const char* k = std::getenv("CIEL_API_KEY"); k && *k) {
+            config_.api_key = k;
+        } else if (const char* k2 = std::getenv("OPENAI_API_KEY"); k2 && *k2) {
+            config_.api_key = k2;
+        }
+    }
+    if (!config_.api_key.empty()) {
+        http_.set_bearer_token(config_.api_key);
+    }
     provider_->set_base_url(config_.llama_url);
     memory_.set_llama_url(config_.llama_url);
     memory_.set_provider(config_.provider);
@@ -1272,9 +1282,13 @@ void Agent::run_turn_with_message(json initial_message) {
 
     const json tools = build_tool_schema();
     int continuation_nudges = 0;
+    bool exited_early = false;
 
-    for (int iter = 0; iter < config_.max_tool_iterations; ++iter) {
-        if (is_cancelled()) break;
+    for (int iter = 0; config_.max_tool_iterations <= 0 || iter < config_.max_tool_iterations; ++iter) {
+        if (is_cancelled()) {
+            exited_early = true;
+            break;
+        }
 
         // Trigger autocompaction when context usage crosses 80% before sending the next request
         bool should_auto_compact = false;
@@ -1559,7 +1573,10 @@ void Agent::run_turn_with_message(json initial_message) {
             std::string err_msg = format_server_error(resp.status, resp.error, resp.body);
             if (!is_non_retryable_http_status(resp.status) && error_retries < config_.max_request_retries) {
                 ++error_retries;
-                int delay_sec = retry_delay_seconds(error_retries, config_.retry_base_sec);
+                int delay_sec = std::max(
+                    retry_delay_seconds(error_retries, config_.retry_base_sec),
+                    resp.retry_after_seconds
+                );
                 if (callbacks_.on_notice) {
                     callbacks_.on_notice(
                         "LLM request failed (" + err_msg + "). Retrying in " +
@@ -1581,6 +1598,7 @@ void Agent::run_turn_with_message(json initial_message) {
         }
 
         if (!step_succeeded) {
+            exited_early = true;
             break;
         }
 
@@ -1638,15 +1656,18 @@ void Agent::run_turn_with_message(json initial_message) {
                 continue;
             }
             bool truncated = (finish_reason == "length");
-            bool empty_after_compact = (compacted_this_iter && assistant_text.empty());
-            if (!is_cancelled() && (truncated || empty_after_compact) && continuation_nudges < 2) {
+            bool empty_response = assistant_text.empty();
+            if (!is_cancelled() && (truncated || empty_response) && continuation_nudges < 2) {
                 ++continuation_nudges;
                 {
                     std::lock_guard<std::mutex> lock(state_mutex_);
+                    const char* nudge_msg = truncated
+                        ? "Your previous response hit the token limit before completing. Continue from where you left off."
+                        : (compacted_this_iter
+                            ? "Context was just compacted and no response or tool call was emitted. Continue the task from the compacted summary and latest tool result."
+                            : "Your previous response returned no text or tool call. Continue the task or provide your final answer.");
                     json nudge = build_system_event_message(
-                        truncated
-                            ? "Your previous response hit the token limit before completing. Continue from where you left off."
-                            : "Context was just compacted and no response or tool call was emitted. Continue the task from the compacted summary and latest tool result.",
+                        nudge_msg,
                         system_events_supported_.load()
                     );
                     record_thread_message_locked(nudge);
@@ -1660,11 +1681,14 @@ void Agent::run_turn_with_message(json initial_message) {
                 if (callbacks_.on_notice) {
                     callbacks_.on_notice(
                         truncated ? "Response hit token limit; continuing..."
-                                  : "Empty response after compaction; nudging continuation..."
+                                  : (compacted_this_iter
+                                        ? "Empty response after compaction; nudging continuation..."
+                                        : "Empty response from model; nudging continuation...")
                     );
                 }
                 continue;
             }
+            exited_early = true;
             break;
         }
         continuation_nudges = 0;
@@ -1983,6 +2007,11 @@ void Agent::run_turn_with_message(json initial_message) {
         if (callbacks_.on_stats_updated) {
             callbacks_.on_stats_updated();
         }
+    }
+    if (!exited_early && !is_cancelled() && config_.max_tool_iterations > 0 && callbacks_.on_notice) {
+        callbacks_.on_notice(
+            "Reached maximum tool iterations (" + std::to_string(config_.max_tool_iterations) + ")."
+        );
     }
     if (is_cancelled()) {
         clear_steering();

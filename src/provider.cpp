@@ -240,9 +240,13 @@ ChatStreamResult Provider::stream_chat_completion(
         base_url_ + "/v1/chat/completions",
         request.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace),
         [&](const std::string& data) {
-            if (data == "[DONE]") return;
+            if (data == "[DONE]") {
+                result.received_done = true;
+                return;
+            }
             try {
                 auto chunk = nlohmann::json::parse(data);
+                result.received_any_chunk = true;
                 long err_status = 0;
                 std::string err_msg;
                 if (extract_sse_chunk_error(chunk, err_status, &err_msg)) {
@@ -290,7 +294,14 @@ ChatStreamResult Provider::stream_chat_completion(
                 }
                 if (delta.contains("tool_calls") && delta["tool_calls"].is_array() && callbacks.on_tool_call_delta) {
                     for (const auto& tc : delta["tool_calls"]) {
-                        size_t idx = tc.value("index", 0);
+                        if (!tc.is_object()) continue;
+                        size_t idx = 0;
+                        if (tc.contains("index") && tc["index"].is_number_integer()) {
+                            const long long raw_idx = tc["index"].get<long long>();
+                            if (raw_idx >= 0) {
+                                idx = static_cast<size_t>(raw_idx);
+                            }
+                        }
                         std::string id = (tc.contains("id") && tc["id"].is_string()) ? tc["id"].get<std::string>() : "";
                         std::string name;
                         std::string args;
@@ -306,7 +317,9 @@ ChatStreamResult Provider::stream_chat_completion(
                         callbacks.on_tool_call_delta(idx, id, name, args);
                     }
                 }
-            } catch (...) {}
+            } catch (...) {
+                ++result.malformed_chunks;
+            }
         },
         should_cancel
     );
@@ -326,6 +339,15 @@ ChatStreamResult Provider::stream_chat_completion(
                 result.sse_error_message = std::move(err_msg);
             }
         } catch (...) {}
+    }
+
+    // A 200 OK SSE stream that closes without [DONE] or finish_reason indicates a premature EOF
+    // (unless cancelled by caller). Mark it as a transport error so the agent loop can retry.
+    const bool cancelled = (should_cancel && should_cancel());
+    if (result.response.ok() && !cancelled && !result.received_done && result.finish_reason.empty()) {
+        result.response.error = result.received_any_chunk
+            ? "SSE stream closed prematurely before completion ([DONE] / finish_reason missing)"
+            : "Server returned empty SSE stream";
     }
 
     return result;

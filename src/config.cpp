@@ -55,6 +55,9 @@ bool load_settings(Config& cfg, const std::string& path) {
         if (j.contains("provider") && j["provider"].is_string() && !j["provider"].get<std::string>().empty()) {
             cfg.provider = j["provider"].get<std::string>();
         }
+        if (j.contains("api_key") && j["api_key"].is_string()) {
+            cfg.api_key = j["api_key"].get<std::string>();
+        }
         if (j.contains("model") && j["model"].is_string()) {
             cfg.model = j["model"].get<std::string>();
         }

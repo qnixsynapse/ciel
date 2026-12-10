@@ -1,5 +1,8 @@
 #include "http_client.hpp"
 
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <curl/curl.h>
 #include <mutex>
 
@@ -8,6 +11,39 @@ namespace ciel {
 namespace {
 
 std::once_flag g_curl_init_flag;
+
+struct HeaderContext {
+    int retry_after_seconds = 0;
+};
+
+size_t header_cb(char* buffer, size_t size, size_t nitems, void* userdata) {
+    const size_t total = size * nitems;
+    auto* ctx = static_cast<HeaderContext*>(userdata);
+    if (!ctx || total == 0) return total;
+
+    std::string line(buffer, total);
+    auto colon = line.find(':');
+    if (colon == std::string::npos) return total;
+
+    std::string name = line.substr(0, colon);
+    for (char& ch : name) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    if (name == "retry-after") {
+        std::string val = line.substr(colon + 1);
+        size_t s = val.find_first_not_of(" \t\r\n");
+        if (s != std::string::npos) {
+            size_t e = val.find_last_not_of(" \t\r\n");
+            val = val.substr(s, e - s + 1);
+            char* endptr = nullptr;
+            long parsed = std::strtol(val.c_str(), &endptr, 10);
+            if (endptr != val.c_str() && *endptr == '\0' && parsed > 0) {
+                ctx->retry_after_seconds = static_cast<int>(std::min<long>(parsed, 300));
+            }
+        }
+    }
+    return total;
+}
 
 size_t write_string_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
     auto* out = static_cast<std::string*>(userdata);
@@ -106,18 +142,70 @@ HttpClient::HttpClient() {
     });
 }
 
-HttpClient::~HttpClient() = default;
+HttpClient::~HttpClient() {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (curl_handle_) {
+        curl_easy_cleanup(static_cast<CURL*>(curl_handle_));
+        curl_handle_ = nullptr;
+    }
+}
+
+void HttpClient::set_bearer_token(std::string token) {
+    std::lock_guard<std::mutex> lock(mu_);
+    bearer_token_ = std::move(token);
+}
+
+void HttpClient::set_extra_headers(std::vector<std::string> headers) {
+    std::lock_guard<std::mutex> lock(mu_);
+    extra_headers_ = std::move(headers);
+}
+
+void* HttpClient::ensure_curl_handle() {
+    if (!curl_handle_) {
+        curl_handle_ = curl_easy_init();
+    } else {
+        curl_easy_reset(static_cast<CURL*>(curl_handle_));
+    }
+    return curl_handle_;
+}
+
+::curl_slist* HttpClient::build_headers(bool is_post, bool is_sse) const {
+    ::curl_slist* headers = nullptr;
+    if (is_post) {
+        headers = curl_slist_append(headers, "Content-Type: application/json");
+        headers = curl_slist_append(headers, is_sse ? "Accept: text/event-stream" : "Accept: application/json");
+    }
+    if (!bearer_token_.empty()) {
+        std::string auth = "Authorization: Bearer " + bearer_token_;
+        headers = curl_slist_append(headers, auth.c_str());
+    }
+    for (const auto& h : extra_headers_) {
+        if (!h.empty()) {
+            headers = curl_slist_append(headers, h.c_str());
+        }
+    }
+    return headers;
+}
 
 HttpResponse HttpClient::get(const std::string& url, long timeout_ms) {
+    std::lock_guard<std::mutex> lock(mu_);
     HttpResponse resp;
-    CURL* curl = curl_easy_init();
+    CURL* curl = static_cast<CURL*>(ensure_curl_handle());
     if (!curl) {
         resp.error = "Failed to initialize CURL";
         return resp;
     }
+    HeaderContext hctx;
+    struct curl_slist* headers = build_headers(/*is_post=*/false, /*is_sse=*/false);
+
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    if (headers) {
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    }
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_string_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp.body);
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &hctx);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, timeout_ms);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 3000L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
@@ -128,7 +216,10 @@ HttpResponse HttpClient::get(const std::string& url, long timeout_ms) {
     } else {
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &resp.status);
     }
-    curl_easy_cleanup(curl);
+    resp.retry_after_seconds = hctx.retry_after_seconds;
+    if (headers) {
+        curl_slist_free_all(headers);
+    }
     return resp;
 }
 
@@ -143,15 +234,15 @@ HttpResponse HttpClient::post_json(
         resp.error = "Cancelled";
         return resp;
     }
-    CURL* curl = curl_easy_init();
+    std::lock_guard<std::mutex> lock(mu_);
+    CURL* curl = static_cast<CURL*>(ensure_curl_handle());
     if (!curl) {
         resp.error = "Failed to initialize CURL";
         return resp;
     }
 
-    struct curl_slist* headers = nullptr;
-    headers = curl_slist_append(headers, "Content-Type: application/json");
-    headers = curl_slist_append(headers, "Accept: application/json");
+    HeaderContext hctx;
+    struct curl_slist* headers = build_headers(/*is_post=*/true, /*is_sse=*/false);
 
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
@@ -159,6 +250,8 @@ HttpResponse HttpClient::post_json(
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(json_body.size()));
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_string_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp.body);
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &hctx);
     if (should_cancel) {
         curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
         curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, xfer_info_cb);
@@ -178,8 +271,8 @@ HttpResponse HttpClient::post_json(
     } else {
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &resp.status);
     }
+    resp.retry_after_seconds = hctx.retry_after_seconds;
     curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
     return resp;
 }
 
@@ -195,7 +288,8 @@ HttpResponse HttpClient::post_sse(
         resp.error = "Cancelled";
         return resp;
     }
-    CURL* curl = curl_easy_init();
+    std::lock_guard<std::mutex> lock(mu_);
+    CURL* curl = static_cast<CURL*>(ensure_curl_handle());
     if (!curl) {
         resp.error = "Failed to initialize CURL";
         return resp;
@@ -205,10 +299,9 @@ HttpResponse HttpClient::post_sse(
     ctx.on_data = on_data;
     ctx.should_cancel = should_cancel;
     ctx.curl = curl;
+    HeaderContext hctx;
 
-    struct curl_slist* headers = nullptr;
-    headers = curl_slist_append(headers, "Content-Type: application/json");
-    headers = curl_slist_append(headers, "Accept: text/event-stream");
+    struct curl_slist* headers = build_headers(/*is_post=*/true, /*is_sse=*/true);
 
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
@@ -216,10 +309,15 @@ HttpResponse HttpClient::post_sse(
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(json_body.size()));
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_sse_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &hctx);
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, xfer_info_cb);
     curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &ctx.should_cancel);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 5000L);
+    // Abort stalled SSE streams that emit 0 bytes for 120s instead of hanging indefinitely.
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 120L);
     if (timeout_ms > 0) {
         curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, timeout_ms);
     }
@@ -235,6 +333,7 @@ HttpResponse HttpClient::post_sse(
         }
     }
     resp.body = std::move(ctx.raw_body);
+    resp.retry_after_seconds = hctx.retry_after_seconds;
     if (res != CURLE_OK) {
         if (res == CURLE_ABORTED_BY_CALLBACK || res == CURLE_WRITE_ERROR) {
             if (should_cancel && should_cancel()) {
@@ -254,7 +353,6 @@ HttpResponse HttpClient::post_sse(
         }
     }
     curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
     return resp;
 }
 

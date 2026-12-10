@@ -44,6 +44,9 @@ struct ChatStreamResult {
     std::string sse_error_body;
     std::string sse_error_message;
     long sse_error_status = 0;
+    bool received_done = false;
+    bool received_any_chunk = false;
+    size_t malformed_chunks = 0;
 };
 
 class Provider {

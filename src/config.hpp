@@ -10,6 +10,7 @@ namespace ciel {
 struct Config {
     std::string llama_url = "http://127.0.0.1:8912";
     std::string provider = "llama"; // "llama" (llama.cpp) or "openai"
+    std::string api_key = "";       // optional Bearer token (or CIEL_API_KEY / OPENAI_API_KEY)
     std::string memory_dir = ""; // empty = $XDG_DATA_HOME/ciel/memories
     bool auto_dream_enabled = true;
     std::vector<std::string> dream_times = {"03:00"}; // HH:MM local time
@@ -23,7 +24,7 @@ struct Config {
     bool hide_sidebar_by_default = false; // studio UI: start with the left sidebar hidden
     double compact_threshold = 0.50;
     double auto_compact_threshold = 0.80;
-    int max_tool_iterations = 24;
+    int max_tool_iterations = 0; // <= 0 means unlimited (bounded only by context/tokens & cancel)
     int max_request_retries = 10;
     int retry_base_sec = 3;
 };
