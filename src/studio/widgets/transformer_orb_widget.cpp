@@ -55,7 +55,6 @@ TransformerOrbWidget::TransformerOrbWidget(ThemeManager* theme, QWidget* parent)
     setAttribute(Qt::WA_TransparentForMouseEvents, true);
     setAttribute(Qt::WA_TranslucentBackground, true);
     setAttribute(Qt::WA_NoSystemBackground, true);
-    setAttribute(Qt::WA_NativeWindow, true);
     setFocusPolicy(Qt::NoFocus);
 
     timer_.setTimerType(Qt::PreciseTimer);
@@ -126,8 +125,8 @@ void TransformerOrbWidget::setState(OrbState state) {
 
 void TransformerOrbWidget::syncOverlayBounds() {
     if (!has_pos_) return;
-    const double max_r = std::max({radius_, target_radius_, 24.0});
-    const int half = static_cast<int>(std::ceil(max_r * 2.6)) + 4;
+    const double max_r = std::max({radius_, target_radius_, 8.0});
+    const int half = static_cast<int>(std::ceil(max_r * 2.0)) + 4;
     const QRect target_rect(
         static_cast<int>(std::floor(x_)) - half,
         static_cast<int>(std::floor(y_)) - half,

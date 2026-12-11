@@ -32,6 +32,7 @@ struct ThemePalette {
     QColor accent;
     QColor accentHover;
     QColor accentText;
+    QColor accentFg;
 
     QColor windowBg;
     QColor sidebarBg;

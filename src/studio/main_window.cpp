@@ -519,7 +519,7 @@ void MainWindow::showToast(const QString& text, int duration_ms) {
         }
         QLabel { background: transparent; border: none; font-size: 12.5px; color: %4; }
     )").arg(pal.elevatedBg.name(), pal.border.name(), pal.accent.name(), pal.textPrimary.name()));
-    dot->setStyleSheet(QStringLiteral("color: %1; font-size: 8px;").arg(pal.accent.name()));
+    dot->setStyleSheet(QStringLiteral("color: %1; font-size: 8px;").arg(pal.accentFg.name()));
 
     const int card_w = std::min(420, std::max(240, width() - 48));
     card->setFixedWidth(card_w);
@@ -616,7 +616,7 @@ void MainWindow::applyTheme() {
         )").arg(pal.elevatedBg.name(), pal.border.name(), pal.accent.name(), pal.textPrimary.name()));
         for (auto* lbl : card->findChildren<QLabel*>()) {
             if (lbl->objectName() == QLatin1String("toastDot")) {
-                lbl->setStyleSheet(QStringLiteral("color: %1; font-size: 8px;").arg(pal.accent.name()));
+                lbl->setStyleSheet(QStringLiteral("color: %1; font-size: 8px;").arg(pal.accentFg.name()));
             }
         }
     }

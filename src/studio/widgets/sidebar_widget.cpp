@@ -445,7 +445,7 @@ void SidebarWidget::applyTheme() {
     )").arg(pal.textPrimary.name(), pal.hoverBg.name(), pal.textPrimary.name()));
     theme_btn_->setText(theme_->isDark() ? QStringLiteral("\u263E") : QStringLiteral("\u2600")); // ☾ / ☀
 
-    model_icon_->setStyleSheet(QStringLiteral("background: transparent; color: %1; font-size: 11px;").arg(pal.accent.name()));
+    model_icon_->setStyleSheet(QStringLiteral("background: transparent; color: %1; font-size: 11px;").arg(pal.accentFg.name()));
     model_label_->setStyleSheet(QStringLiteral("background: transparent; font-size: 12px; font-weight: 500; color: %1;").arg(pal.textPrimary.name()));
 
     const QString caps_css = QStringLiteral("background: transparent; font-size: 10px; font-weight: 600; letter-spacing: 0.6px; color: %1;").arg(pal.textMuted.name());

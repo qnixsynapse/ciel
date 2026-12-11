@@ -85,7 +85,7 @@ void copyTextWithFeedback(const QString& text, QPushButton* btn, ThemeManager* t
         cb->setText(text);
     }
     if (!btn || !theme) return;
-    btn->setIcon(makeActionIcon(ActionIcon::Check, theme->palette().accent));
+    btn->setIcon(makeActionIcon(ActionIcon::Check, theme->palette().accentFg));
     btn->setToolTip(QStringLiteral("Copied"));
     QTimer::singleShot(1500, btn, [btn, theme]() {
         btn->setIcon(makeActionIcon(ActionIcon::Copy, theme->palette().textMuted));
@@ -337,8 +337,14 @@ void AutoHeightProseBrowser::setThemePalette(const ThemePalette& pal) {
     if (page_ready_) {
         const QString css = MarkdownRenderer::buildThemeCss(pal);
         const QString js_arg = QString::fromUtf8(QJsonDocument(QJsonArray{css}).toJson(QJsonDocument::Compact));
-        page()->runJavaScript(QStringLiteral("window.setCielThemeCss(%1[0]);").arg(js_arg));
+        page()->runJavaScript(QStringLiteral("window.setCielThemeCss(%1[0]); if(window.setCielOrbTheme) window.setCielOrbTheme('%2', %3);")
+            .arg(js_arg, pal.accent.name(), pal.mode == ThemeMode::Dark ? QStringLiteral("true") : QStringLiteral("false")));
     }
+}
+
+void AutoHeightProseBrowser::pulseStreamingOrb() {
+    if (!page_ready_) return;
+    page()->runJavaScript(QStringLiteral("if(window.cielOrbPulse)window.cielOrbPulse();"));
 }
 
 void AutoHeightProseBrowser::setMarkdownContent(const QString& markdown, const ThemePalette& pal, bool streaming) {
@@ -1066,6 +1072,7 @@ void ChatView::clearThread() {
     active_prose_raw_.clear();
     full_turn_prose_raw_.clear();
     has_emitted_prose_ = false;
+    prose_streaming_active_ = false;
     reasoning_segment_ended_ = false;
     compact_row_.clear();
     compact_orb_anchor_.clear();
@@ -1520,6 +1527,7 @@ void ChatView::finalizeActiveSegmentProse() {
     }
     active_prose_raw_.clear();
     has_emitted_prose_ = false;
+    prose_streaming_active_ = false;
 }
 
 void ChatView::startNewSegmentIfNeeded() {
@@ -1533,7 +1541,8 @@ void ChatView::startNewSegmentIfNeeded() {
     in_reasoning_ = false;
     tool_call_count_ = 0;
     reasoning_segment_ended_ = false;
-    QTimer::singleShot(10, this, &ChatView::syncOrbPosition);
+    snap_orb_on_layout_ = true;
+    QTimer::singleShot(0, this, &ChatView::syncOrbPosition);
 }
 
 void ChatView::populateMarkdownSegments(QVBoxLayout* target_layout, QWidget* parent, const QString& markdown) {
@@ -1619,6 +1628,7 @@ void ChatView::beginAssistantTurnOnly(size_t user_turn_idx, const QString& user_
     active_prose_raw_.clear();
     full_turn_prose_raw_.clear();
     has_emitted_prose_ = false;
+    prose_streaming_active_ = false;
     reasoning_segment_ended_ = false;
 
     turn_timer_.restart();
@@ -1695,10 +1705,16 @@ void ChatView::onReasoningDelta(const QString& delta) {
     active_turn_.event_orb_anchor->show();
 
     if (orb_->state() != OrbState::Reasoning) {
+        if (orb_->state() == OrbState::Vanished) {
+            snap_orb_on_layout_ = true;
+        }
         orb_->setState(OrbState::Reasoning);
     }
     orb_->onTokenChunk();
     syncOrbPosition();
+    if (snap_orb_on_layout_) {
+        QTimer::singleShot(0, this, &ChatView::syncOrbPosition);
+    }
 }
 
 void ChatView::onToolStart(qulonglong call_idx, const QString& description, const QString& command) {
@@ -1728,10 +1744,16 @@ void ChatView::onToolStart(qulonglong call_idx, const QString& description, cons
     active_turn_.event_orb_anchor->show();
 
     if (orb_->state() != OrbState::ToolCalling) {
+        if (orb_->state() == OrbState::Vanished) {
+            snap_orb_on_layout_ = true;
+        }
         orb_->setState(OrbState::ToolCalling);
     }
     orb_->onTokenChunk();
     syncOrbPosition();
+    if (snap_orb_on_layout_) {
+        QTimer::singleShot(0, this, &ChatView::syncOrbPosition);
+    }
     scrollToBottom();
 }
 
@@ -1802,13 +1824,14 @@ void ChatView::onProseStart() {
             active_turn_.event_row->show();
         }
     }
-    orb_->setState(OrbState::Streaming);
+    prose_streaming_active_ = true;
+    orb_->setState(OrbState::Vanished);
     syncOrbPosition();
 }
 
 void ChatView::onProseDelta(const QString& delta) {
     if (!active_turn_.prose) return;
-    if (orb_->state() != OrbState::Streaming) {
+    if (!prose_streaming_active_) {
         onProseStart();
     }
     has_emitted_prose_ = true;
@@ -1818,7 +1841,7 @@ void ChatView::onProseDelta(const QString& delta) {
         flushMarkdownRender();
         render_throttle_.start();
     }
-    orb_->onTokenChunk();
+    active_turn_.prose->pulseStreamingOrb();
 }
 
 void ChatView::flushMarkdownRender() {
@@ -1829,6 +1852,7 @@ void ChatView::flushMarkdownRender() {
 }
 
 void ChatView::onProseEnd() {
+    prose_streaming_active_ = false;
     render_throttle_.stop();
     if (render_dirty_) {
         render_dirty_ = false;
@@ -2116,9 +2140,14 @@ void ChatView::syncOrbPosition() {
     if (st == OrbState::Prefill || st == OrbState::Reasoning || st == OrbState::ToolCalling) {
         if (active_turn_.event_orb_anchor && active_turn_.event_orb_anchor->isVisible()) {
             const QPoint center = active_turn_.event_orb_anchor->mapTo(this, active_turn_.event_orb_anchor->rect().center());
-            orb_->setTargetPosition(center, false);
+            const bool laid_out = active_turn_.event_orb_anchor->height() > 0 && center.y() > 0;
+            const bool snap = snap_orb_on_layout_ && laid_out;
+            if (snap) {
+                snap_orb_on_layout_ = false;
+            }
+            orb_->setTargetPosition(center, snap);
         }
-    } else if (st == OrbState::Streaming) {
+    } else if (st == OrbState::Streaming && !prose_streaming_active_) {
         if (active_turn_.prose->hasCursorPos()) {
             const QPointF cp = active_turn_.prose->lastCursorPos();
             const QPoint cursor_center = active_turn_.prose->mapTo(

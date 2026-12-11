@@ -156,13 +156,36 @@ void ThemeManager::rebuildPalette() {
 
     // Pick crisp foreground contrast on accent (linearized WCAG relative luminance;
     // keep white text on medium-saturated accents like Breeze/teal, switching to dark only on very light pastels)
-    auto linearize = [](double c) {
-        return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
+    auto relativeLuminance = [](const QColor& c) {
+        auto linearize = [](double v) {
+            return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * linearize(c.redF())
+             + 0.7152 * linearize(c.greenF())
+             + 0.0722 * linearize(c.blueF());
     };
-    const double lum = 0.2126 * linearize(palette_.accent.redF())
-                     + 0.7152 * linearize(palette_.accent.greenF())
-                     + 0.0722 * linearize(palette_.accent.blueF());
+    const double lum = relativeLuminance(palette_.accent);
     palette_.accentText = lum > 0.65 ? QColor(15, 23, 42) : QColor(255, 255, 255);
+
+    // Ensure accentFg has >= 4.5:1 WCAG contrast when rendered as text/icons on surfaceBg/elevatedBg.
+    palette_.accentFg = palette_.accent;
+    if (mode_ == ThemeMode::Dark && lum < 0.30) {
+        float h = 0.0f, s = 0.0f, l = 0.0f, a = 1.0f;
+        palette_.accent.getHslF(&h, &s, &l, &a);
+        if (h < 0.0f) { h = 0.0f; s = 0.0f; }
+        for (int step = 0; step < 24 && relativeLuminance(palette_.accentFg) < 0.30; ++step) {
+            l = std::min(0.92f, l + 0.03f);
+            palette_.accentFg = QColor::fromHslF(h, s, l, a);
+        }
+    } else if (mode_ == ThemeMode::Light && lum > 0.18) {
+        float h = 0.0f, s = 0.0f, l = 0.0f, a = 1.0f;
+        palette_.accent.getHslF(&h, &s, &l, &a);
+        if (h < 0.0f) { h = 0.0f; s = 0.0f; }
+        for (int step = 0; step < 24 && relativeLuminance(palette_.accentFg) > 0.18; ++step) {
+            l = std::max(0.12f, l - 0.03f);
+            palette_.accentFg = QColor::fromHslF(h, s, l, a);
+        }
+    }
 
     if (mode_ == ThemeMode::Dark) {
         palette_.windowBg     = QColor(18, 19, 22);     // #121316

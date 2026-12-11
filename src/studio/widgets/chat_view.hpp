@@ -28,6 +28,7 @@ public:
     explicit AutoHeightProseBrowser(QWidget* parent = nullptr);
     void setMarkdownContent(const QString& markdown, const ThemePalette& pal, bool streaming = false);
     void setThemePalette(const ThemePalette& pal);
+    void pulseStreamingOrb();
     [[nodiscard]] QPointF lastCursorPos() const noexcept { return last_cursor_pos_; }
     [[nodiscard]] bool hasCursorPos() const noexcept { return has_cursor_pos_; }
     void syncHeight();
@@ -221,6 +222,8 @@ private:
     QString active_prose_raw_;
     QString full_turn_prose_raw_;
     bool has_emitted_prose_ = false;
+    bool prose_streaming_active_ = false;
+    bool snap_orb_on_layout_ = false;
     bool reasoning_segment_ended_ = false;
     QTimer render_throttle_;
     bool render_dirty_ = false;

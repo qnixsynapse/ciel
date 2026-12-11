@@ -656,7 +656,7 @@ void ComposerBar::rebuildModelPopover() {
                 "QPushButton:hover { background-color: %4; }"
             ).arg(
                 selected ? ThemeManager::withAlpha(pal.accent, 0.16).name(QColor::HexArgb) : QStringLiteral("transparent"),
-                selected ? pal.accent.name() : pal.textPrimary.name(),
+                selected ? pal.accentFg.name() : pal.textPrimary.name(),
                 selected ? QStringLiteral("600") : QStringLiteral("400"),
                 pal.hoverBg.name()
             ));
