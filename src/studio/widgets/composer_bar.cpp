@@ -5,10 +5,13 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QIcon>
 #include <QImage>
 #include <QKeyEvent>
 #include <QMenu>
 #include <QMimeData>
+#include <QPainter>
+#include <QPixmap>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QUrl>
@@ -17,6 +20,32 @@
 #include <cmath>
 
 namespace ciel::studio {
+
+namespace {
+
+QIcon makeStatusDotIcon(const QColor& fill, const QColor& stroke = QColor()) {
+    constexpr int kSize = 10;
+    constexpr int kDpr = 2;
+    QPixmap pm(kSize * kDpr, kSize * kDpr);
+    pm.setDevicePixelRatio(kDpr);
+    pm.fill(Qt::transparent);
+
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    const QRectF r(1.5, 1.5, kSize - 3.0, kSize - 3.0);
+    if (fill.isValid() && fill.alpha() > 0) {
+        p.setPen(Qt::NoPen);
+        p.setBrush(fill);
+        p.drawEllipse(r);
+    } else if (stroke.isValid()) {
+        p.setPen(QPen(stroke, 1.25));
+        p.setBrush(Qt::NoBrush);
+        p.drawEllipse(r);
+    }
+    return QIcon(pm);
+}
+
+} // namespace
 
 ComposerTextEdit::ComposerTextEdit(QWidget* parent)
     : QPlainTextEdit(parent) {
@@ -436,10 +465,21 @@ void ComposerBar::dispatchComposerPayload(bool as_steering) {
 
 void ComposerBar::setModels(const QVector<ModelItem>& models) {
     models_ = models;
+    for (const auto& m : models_) {
+        const QString pending = pending_model_actions_.value(m.id);
+        if (pending == QStringLiteral("load") && m.isLoaded) {
+            pending_model_actions_.remove(m.id);
+        } else if (pending == QStringLiteral("unload") && !m.isLoaded) {
+            pending_model_actions_.remove(m.id);
+        }
+    }
     if (active_model_.isEmpty() && !models_.isEmpty()) {
         active_model_ = models_.front().id;
     }
     setActiveModel(active_model_);
+    if (model_popover_ && model_popover_->isVisible()) {
+        rebuildModelPopover();
+    }
 }
 
 void ComposerBar::setActiveModel(const QString& model) {
@@ -448,6 +488,27 @@ void ComposerBar::setActiveModel(const QString& model) {
         ? QStringLiteral("Auto")
         : (active_model_.size() > 22 ? active_model_.left(21) + QStringLiteral("…") : active_model_);
     model_btn_->setText(QStringLiteral("%1  %2 ▾").arg(short_name, formattedEffortLabel(effort_)));
+
+    bool active_loaded_with_status = false;
+    for (const auto& m : models_) {
+        if (m.id == active_model_) {
+            active_loaded_with_status = (m.hasStatus && m.isLoaded);
+            break;
+        }
+    }
+    if (active_loaded_with_status) {
+        model_btn_->setIcon(makeStatusDotIcon(theme_->palette().toolColor));
+        model_btn_->setIconSize(QSize(8, 8));
+    } else {
+        model_btn_->setIcon(QIcon());
+    }
+}
+
+void ComposerBar::onModelActionFinished(const QString& model, bool /*is_load*/, bool /*ok*/, const QString& /*error*/) {
+    pending_model_actions_.remove(model);
+    if (model_popover_ && model_popover_->isVisible()) {
+        rebuildModelPopover();
+    }
 }
 
 void ComposerBar::setReasoningEffort(const QString& effort) {
@@ -535,6 +596,7 @@ void ComposerBar::toggleModelPopover() {
         model_popover_->hide();
         return;
     }
+    emit refreshModelsRequested();
     rebuildModelPopover();
     positionPopover(model_popover_, model_btn_, true);
 }
@@ -543,7 +605,11 @@ void ComposerBar::rebuildModelPopover() {
     if (model_popover_->layout()) {
         QLayoutItem* child = nullptr;
         while ((child = model_popover_->layout()->takeAt(0)) != nullptr) {
-            delete child->widget();
+            if (auto* w = child->widget()) {
+                w->hide();
+                w->setParent(nullptr);
+                w->deleteLater();
+            }
             delete child;
         }
         delete model_popover_->layout();
@@ -565,8 +631,25 @@ void ComposerBar::rebuildModelPopover() {
     } else {
         for (const auto& m : models_) {
             const bool selected = (m.id == active_model_);
-            auto* btn = new QPushButton(m.id, model_popover_);
+            auto* row_w = new QWidget(model_popover_);
+            auto* row_l = new QHBoxLayout(row_w);
+            row_l->setContentsMargins(0, 0, 0, 0);
+            row_l->setSpacing(6);
+
+            auto* btn = new QPushButton(m.id, row_w);
+            btn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
             btn->setCursor(Qt::PointingHandCursor);
+            if (m.hasStatus) {
+                const QString pending = pending_model_actions_.value(m.id);
+                if (m.isLoaded) {
+                    btn->setIcon(makeStatusDotIcon(pal.toolColor));
+                } else if (m.status == QStringLiteral("loading") || pending == QStringLiteral("load")) {
+                    btn->setIcon(makeStatusDotIcon(pal.reasoningColor));
+                } else {
+                    btn->setIcon(makeStatusDotIcon(QColor(), ThemeManager::withAlpha(pal.textMuted, 0.5)));
+                }
+                btn->setIconSize(QSize(10, 10));
+            }
             btn->setStyleSheet(QStringLiteral(
                 "QPushButton { text-align: left; padding: 6px 8px; border-radius: 8px; border: none; "
                 "background-color: %1; color: %2; font-size: 12px; font-weight: %3; }"
@@ -583,7 +666,58 @@ void ComposerBar::rebuildModelPopover() {
                 focusInput();
                 emit modelSelected(id);
             });
-            layout->addWidget(btn);
+            row_l->addWidget(btn, 1);
+
+            if (m.canManage) {
+                const QString pending = pending_model_actions_.value(m.id);
+                const bool is_loading = (pending == QStringLiteral("load") || m.status == QStringLiteral("loading"));
+                const bool is_unloading = (pending == QStringLiteral("unload"));
+
+                QString action_text;
+                bool enabled = true;
+                if (is_loading) {
+                    action_text = QStringLiteral("Loading…");
+                    enabled = false;
+                } else if (is_unloading) {
+                    action_text = QStringLiteral("Unloading…");
+                    enabled = false;
+                } else if (m.isLoaded) {
+                    action_text = QStringLiteral("Unload");
+                } else {
+                    action_text = QStringLiteral("Load");
+                }
+
+                auto* act_btn = new QPushButton(action_text, row_w);
+                act_btn->setEnabled(enabled);
+                act_btn->setCursor(enabled ? Qt::PointingHandCursor : Qt::ArrowCursor);
+                act_btn->setToolTip(m.isLoaded ? QStringLiteral("Unload model from memory") : QStringLiteral("Load model into memory"));
+                act_btn->setStyleSheet(QStringLiteral(
+                    "QPushButton { padding: 3px 8px; border-radius: 6px; border: 1px solid %1; "
+                    "background-color: transparent; color: %2; font-size: 10px; font-weight: 500; }"
+                    "QPushButton:hover:enabled { background-color: %3; color: %4; border-color: %4; }"
+                    "QPushButton:disabled { color: %5; border-color: %6; }"
+                ).arg(
+                    pal.borderSubtle.name(),
+                    m.isLoaded ? pal.textSecondary.name() : pal.toolColor.name(),
+                    pal.hoverBg.name(),
+                    m.isLoaded ? pal.textPrimary.name() : pal.toolColor.name(),
+                    pal.textMuted.name(),
+                    pal.borderSubtle.name()
+                ));
+                const bool do_unload = m.isLoaded;
+                connect(act_btn, &QPushButton::clicked, this, [this, id = m.id, do_unload]() {
+                    pending_model_actions_[id] = do_unload ? QStringLiteral("unload") : QStringLiteral("load");
+                    rebuildModelPopover();
+                    if (do_unload) {
+                        emit unloadModelRequested(id);
+                    } else {
+                        emit loadModelRequested(id);
+                    }
+                });
+                row_l->addWidget(act_btn, 0);
+            }
+
+            layout->addWidget(row_w);
         }
     }
 
@@ -597,12 +731,14 @@ void ComposerBar::rebuildModelPopover() {
     e_hdr->setStyleSheet(QStringLiteral("font-size: 10px; font-weight: 600; color: %1; padding-left: 4px;").arg(pal.textMuted.name()));
     layout->addWidget(e_hdr);
 
-    auto* eff_row = new QHBoxLayout();
+    auto* eff_w = new QWidget(model_popover_);
+    auto* eff_row = new QHBoxLayout(eff_w);
+    eff_row->setContentsMargins(0, 0, 0, 0);
     eff_row->setSpacing(4);
     const QString curr_eff = formattedEffortLabel(effort_);
     for (const QString& eff : {QStringLiteral("Auto"), QStringLiteral("Off"), QStringLiteral("Low"), QStringLiteral("Medium"), QStringLiteral("High")}) {
         const bool active = (eff == curr_eff);
-        auto* ebtn = new QPushButton(eff, model_popover_);
+        auto* ebtn = new QPushButton(eff, eff_w);
         ebtn->setCursor(Qt::PointingHandCursor);
         ebtn->setStyleSheet(QStringLiteral(
             "QPushButton { padding: 5px 8px; border-radius: 7px; border: none; font-size: 11px; font-weight: %1; "
@@ -622,7 +758,16 @@ void ComposerBar::rebuildModelPopover() {
         });
         eff_row->addWidget(ebtn);
     }
-    layout->addLayout(eff_row);
+    layout->addWidget(eff_w);
+
+    if (model_popover_->isVisible()) {
+        for (int i = 0; i < layout->count(); ++i) {
+            if (auto* w = layout->itemAt(i)->widget()) {
+                w->show();
+            }
+        }
+        positionPopover(model_popover_, model_btn_, true);
+    }
 }
 
 void ComposerBar::applyTheme() {

@@ -107,6 +107,8 @@ public:
     bool set_reasoning_effort(const std::string& effort);
     std::vector<std::string> available_models(std::string* out_error = nullptr);
     std::vector<ProviderModelInfo> available_model_infos(std::string* out_error = nullptr);
+    bool load_model(const std::string& model_name, std::string* out_error = nullptr);
+    bool unload_model(const std::string& model_name, std::string* out_error = nullptr);
     ContextStats context_stats() const;
     MemoryStatus memory_status() const;
     void touch_activity(const std::string& client_id, std::time_t now = 0);

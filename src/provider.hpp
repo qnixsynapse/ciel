@@ -15,6 +15,7 @@ struct ProviderCapabilities {
     bool supports_prefill_progress = false;
     bool supports_timings = false;
     bool supports_slots = false;
+    bool supports_model_management = false;
     bool supports_reasoning_effort = true;
     bool supports_mid_system_role = true;
 };
@@ -23,6 +24,8 @@ struct ProviderModelInfo {
     std::string id;
     int context_length = 0;
     bool is_loaded = false;
+    bool has_status = false;
+    std::string status;
     bool is_embedding = false;
 };
 
@@ -74,6 +77,8 @@ public:
     virtual std::optional<int> find_idle_slot(HttpClient& http, const std::string& model_name) const;
     virtual bool save_slot(HttpClient& http, const std::string& model_name, int slot_id, const std::string& filename) const;
     virtual bool restore_slot(HttpClient& http, const std::string& model_name, int slot_id, const std::string& filename) const;
+    virtual bool load_model(HttpClient& http, const std::string& model_name, std::string* out_error = nullptr) const;
+    virtual bool unload_model(HttpClient& http, const std::string& model_name, std::string* out_error = nullptr) const;
 
     virtual nlohmann::json build_chat_request(
         const std::vector<nlohmann::json>& messages,

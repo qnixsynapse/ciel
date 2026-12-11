@@ -980,24 +980,126 @@ void AgentBridge::refreshThreads() {
     });
 }
 
+static QVector<ModelItem> fetchModelItems(Agent* agent, QString* out_err) {
+    std::string err;
+    const auto infos = agent->available_model_infos(&err);
+    const bool can_manage = agent->provider().capabilities().supports_model_management;
+    QVector<ModelItem> models;
+    models.reserve(static_cast<qsizetype>(infos.size()));
+    for (const auto& m : infos) {
+        if (m.is_embedding) continue;
+        models.push_back({
+            QString::fromStdString(m.id),
+            m.context_length,
+            m.is_loaded,
+            m.has_status,
+            m.has_status && can_manage,
+            QString::fromStdString(m.status),
+            m.is_embedding
+        });
+    }
+    if (out_err) *out_err = QString::fromStdString(err);
+    return models;
+}
+
 void AgentBridge::refreshModels() {
     enqueueTask([this]() {
-        std::string err;
-        const auto infos = agent_->available_model_infos(&err);
-        QVector<ModelItem> models;
-        models.reserve(static_cast<qsizetype>(infos.size()));
-        for (const auto& m : infos) {
-            if (m.is_embedding) continue;
-            models.push_back({
-                QString::fromStdString(m.id),
-                m.context_length,
-                m.is_loaded,
-                m.is_embedding
-            });
-        }
-        QString qerr = QString::fromStdString(err);
+        QString qerr;
+        QVector<ModelItem> models = fetchModelItems(agent_.get(), &qerr);
         QMetaObject::invokeMethod(this, [this, models = std::move(models), qerr]() {
             emit modelsRefreshed(models, qerr);
+        }, Qt::QueuedConnection);
+    });
+}
+
+void AgentBridge::loadModel(const QString& model) {
+    const std::string m = model.toStdString();
+    enqueueTask([this, model, m]() {
+        std::string err;
+        const bool ok = agent_->load_model(m, &err);
+        QString list_err;
+        QVector<ModelItem> models = fetchModelItems(agent_.get(), &list_err);
+        bool needs_poll = false;
+        if (ok) {
+            for (const auto& item : models) {
+                if (item.id == model && !item.isLoaded) {
+                    needs_poll = true;
+                    break;
+                }
+            }
+        }
+        const QString qerr = QString::fromStdString(err);
+        QMetaObject::invokeMethod(this, [this, model, ok, qerr, models = std::move(models), list_err, needs_poll]() {
+            emit modelsRefreshed(models, list_err);
+            if (needs_poll) {
+                QTimer::singleShot(1000, this, [this, model]() {
+                    pollModelTransition(model, true, 30);
+                });
+            } else {
+                emit modelActionFinished(model, true, ok, qerr);
+                if (!ok && !qerr.isEmpty()) {
+                    emit errorMessage(qerr);
+                }
+            }
+        }, Qt::QueuedConnection);
+    });
+}
+
+void AgentBridge::unloadModel(const QString& model) {
+    const std::string m = model.toStdString();
+    enqueueTask([this, model, m]() {
+        std::string err;
+        const bool ok = agent_->unload_model(m, &err);
+        QString list_err;
+        QVector<ModelItem> models = fetchModelItems(agent_.get(), &list_err);
+        bool needs_poll = false;
+        if (ok) {
+            for (const auto& item : models) {
+                if (item.id == model && item.isLoaded) {
+                    needs_poll = true;
+                    break;
+                }
+            }
+        }
+        const QString qerr = QString::fromStdString(err);
+        QMetaObject::invokeMethod(this, [this, model, ok, qerr, models = std::move(models), list_err, needs_poll]() {
+            emit modelsRefreshed(models, list_err);
+            if (needs_poll) {
+                QTimer::singleShot(350, this, [this, model]() {
+                    pollModelTransition(model, false, 15);
+                });
+            } else {
+                emit modelActionFinished(model, false, ok, qerr);
+                if (!ok && !qerr.isEmpty()) {
+                    emit errorMessage(qerr);
+                }
+            }
+        }, Qt::QueuedConnection);
+    });
+}
+
+void AgentBridge::pollModelTransition(const QString& model, bool expect_loaded, int attempts_left) {
+    enqueueTask([this, model, expect_loaded, attempts_left]() {
+        QString list_err;
+        QVector<ModelItem> models = fetchModelItems(agent_.get(), &list_err);
+        bool done = true;
+        for (const auto& item : models) {
+            if (item.id == model) {
+                done = expect_loaded ? (item.isLoaded || item.status != QStringLiteral("loading"))
+                                     : !item.isLoaded;
+                break;
+            }
+        }
+        QMetaObject::invokeMethod(this, [this, model, expect_loaded, attempts_left, done, models = std::move(models), list_err]() {
+            if (done || attempts_left <= 1) {
+                emit modelsRefreshed(models, list_err);
+                emit modelActionFinished(model, expect_loaded, true, QString());
+            } else {
+                const int delay_ms = expect_loaded ? 1000 : 350;
+                QTimer::singleShot(delay_ms, this, [this, model, expect_loaded, attempts_left]() {
+                    pollModelTransition(model, expect_loaded, attempts_left - 1);
+                });
+            }
         }, Qt::QueuedConnection);
     });
 }

@@ -5,6 +5,7 @@
 
 #include <QFrame>
 #include <QHBoxLayout>
+#include <QHash>
 #include <QLabel>
 #include <QPlainTextEdit>
 #include <QPushButton>
@@ -39,6 +40,7 @@ public:
 
     void setModels(const QVector<ModelItem>& models);
     void setActiveModel(const QString& model);
+    void onModelActionFinished(const QString& model, bool is_load, bool ok, const QString& error);
     void setReasoningEffort(const QString& effort);
     void setSessionDiffs(const QVector<ToolDiffItem>& diffs);
     void setContextStats(int used_tokens, int max_tokens);
@@ -53,6 +55,9 @@ signals:
     void workingDirectoryChanged(const QString& dir);
     void cancelRequested();
     void modelSelected(const QString& model);
+    void refreshModelsRequested();
+    void loadModelRequested(const QString& model);
+    void unloadModelRequested(const QString& model);
     void effortSelected(const QString& effort);
     void dreamRequested();
     void compactRequested();
@@ -102,6 +107,7 @@ private:
     QString attached_dir_;
 
     QVector<ModelItem> models_;
+    QHash<QString, QString> pending_model_actions_; // model_id -> "load" | "unload"
     QVector<ToolDiffItem> session_diffs_;
     QString active_model_;
     QString effort_ = QStringLiteral("Auto");

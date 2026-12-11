@@ -1048,6 +1048,14 @@ std::vector<std::string> Agent::available_models(std::string* out_error) {
     return models;
 }
 
+bool Agent::load_model(const std::string& model_name, std::string* out_error) {
+    return provider_ && provider_->load_model(http_, model_name, out_error);
+}
+
+bool Agent::unload_model(const std::string& model_name, std::string* out_error) {
+    return provider_ && provider_->unload_model(http_, model_name, out_error);
+}
+
 ContextStats Agent::context_stats() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
     return ContextStats{used_tokens_, max_tokens_, cache_tokens_, predicted_tps_};

@@ -60,6 +60,9 @@ struct ModelItem {
     QString id;
     int contextLength = 0;
     bool isLoaded = false;
+    bool hasStatus = false;
+    bool canManage = false;
+    QString status;
     bool isEmbedding = false;
 };
 
@@ -104,6 +107,8 @@ public:
     void deleteThread(const QString& thread_id);
     void refreshThreads();
     void refreshModels();
+    void loadModel(const QString& model);
+    void unloadModel(const QString& model);
     void setModel(const QString& model);
     void setReasoningEffort(const QString& effort);
     void applyConfig(const ciel::Config& cfg);
@@ -153,6 +158,7 @@ signals:
     void threadLoaded(const QString& thread_id, const QString& title, const QVector<ciel::studio::ChatMessageItem>& messages);
     void threadDeletedActive();
     void modelsRefreshed(const QVector<ciel::studio::ModelItem>& models, const QString& error);
+    void modelActionFinished(const QString& model, bool is_load, bool ok, const QString& error);
     void jobsUpdated(const QVector<ciel::studio::JobSummary>& jobs);
     void modelChanged(const QString& model);
     void effortChanged(const QString& effort);
@@ -168,6 +174,7 @@ private:
     void createAgent();
     void syncSettingsIfChanged();
     void mergeSessionDiffs(const QVector<ToolDiffItem>& diffs);
+    void pollModelTransition(const QString& model, bool expect_loaded, int attempts_left);
     [[nodiscard]] QVector<ThreadSummary> loadThreadSummaries() const;
     [[nodiscard]] QVector<JobSummary> snapshotJobs() const;
     [[nodiscard]] QString attachmentsDir() const;

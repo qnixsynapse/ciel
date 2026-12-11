@@ -33,6 +33,7 @@ ProviderCapabilities LlamaProvider::capabilities() const {
     caps.supports_prefill_progress = true;
     caps.supports_timings = true;
     caps.supports_slots = true;
+    caps.supports_model_management = true;
     caps.supports_reasoning_effort = true;
     caps.supports_mid_system_role = true;
     return caps;
@@ -99,7 +100,9 @@ std::vector<ProviderModelInfo> LlamaProvider::list_models(
 
             int arg_ctx = 0;
             if (m.contains("status") && m["status"].is_object()) {
-                info.is_loaded = (m["status"].value("value", "") == "loaded");
+                info.has_status = true;
+                info.status = m["status"].value("value", "");
+                info.is_loaded = (info.status == "loaded");
                 if (m["status"].contains("args")) {
                     arg_ctx = parse_ctx_from_args(m["status"]["args"]);
                     if (m["status"]["args"].is_array()) {
@@ -177,6 +180,38 @@ bool LlamaProvider::restore_slot(HttpClient& http, const std::string& model_name
     const std::string url = base_url_ + "/slots/" + std::to_string(slot_id) + "?action=restore";
     auto resp = http.post_json(url, body.dump(), 15000);
     return resp.ok();
+}
+
+bool LlamaProvider::load_model(HttpClient& http, const std::string& model_name, std::string* out_error) const {
+    if (base_url_.empty() || model_name.empty()) {
+        if (out_error) *out_error = "Invalid server URL or model name";
+        return false;
+    }
+    nlohmann::json body = {{"model", model_name}};
+    auto resp = http.post_json(base_url_ + "/models/load", body.dump(), 60000);
+    if (!resp.ok()) {
+        if (out_error) {
+            *out_error = format_server_error(resp.status, resp.error, resp.body);
+        }
+        return false;
+    }
+    return true;
+}
+
+bool LlamaProvider::unload_model(HttpClient& http, const std::string& model_name, std::string* out_error) const {
+    if (base_url_.empty() || model_name.empty()) {
+        if (out_error) *out_error = "Invalid server URL or model name";
+        return false;
+    }
+    nlohmann::json body = {{"model", model_name}};
+    auto resp = http.post_json(base_url_ + "/models/unload", body.dump(), 15000);
+    if (!resp.ok()) {
+        if (out_error) {
+            *out_error = format_server_error(resp.status, resp.error, resp.body);
+        }
+        return false;
+    }
+    return true;
 }
 
 nlohmann::json LlamaProvider::build_chat_request(

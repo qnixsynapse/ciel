@@ -83,7 +83,9 @@ std::vector<ProviderModelInfo> Provider::list_models(
                 info.context_length = m["context_length"].get<int>();
             }
             if (m.contains("status") && m["status"].is_object()) {
-                info.is_loaded = (m["status"].value("value", "") == "loaded");
+                info.has_status = true;
+                info.status = m["status"].value("value", "");
+                info.is_loaded = (info.status == "loaded");
             }
             out.push_back(std::move(info));
         }
@@ -104,6 +106,20 @@ bool Provider::save_slot(HttpClient& /*http*/, const std::string& /*model_name*/
 }
 
 bool Provider::restore_slot(HttpClient& /*http*/, const std::string& /*model_name*/, int /*slot_id*/, const std::string& /*filename*/) const {
+    return false;
+}
+
+bool Provider::load_model(HttpClient& /*http*/, const std::string& /*model_name*/, std::string* out_error) const {
+    if (out_error) {
+        *out_error = "Model loading is not supported by this provider";
+    }
+    return false;
+}
+
+bool Provider::unload_model(HttpClient& /*http*/, const std::string& /*model_name*/, std::string* out_error) const {
+    if (out_error) {
+        *out_error = "Model unloading is not supported by this provider";
+    }
     return false;
 }
 

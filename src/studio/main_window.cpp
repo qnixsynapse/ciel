@@ -185,6 +185,10 @@ void MainWindow::wireSignals() {
     connect(composer, &ComposerBar::cancelRequested, bridge_, &AgentBridge::cancelTurn);
     connect(chat_view_, &ChatView::cancelQueuedSteeringRequested, bridge_, &AgentBridge::cancelQueuedSteering);
     connect(composer, &ComposerBar::modelSelected, bridge_, &AgentBridge::setModel);
+    connect(composer, &ComposerBar::refreshModelsRequested, bridge_, &AgentBridge::refreshModels);
+    connect(composer, &ComposerBar::loadModelRequested, bridge_, &AgentBridge::loadModel);
+    connect(composer, &ComposerBar::unloadModelRequested, bridge_, &AgentBridge::unloadModel);
+    connect(bridge_, &AgentBridge::modelActionFinished, composer, &ComposerBar::onModelActionFinished);
     connect(composer, &ComposerBar::effortSelected, bridge_, &AgentBridge::setReasoningEffort);
     connect(composer, &ComposerBar::dreamRequested, bridge_, &AgentBridge::triggerDream);
     connect(composer, &ComposerBar::compactRequested, bridge_, &AgentBridge::triggerCompact);
