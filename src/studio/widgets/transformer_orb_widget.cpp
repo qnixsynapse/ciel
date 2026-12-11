@@ -75,12 +75,19 @@ void TransformerOrbWidget::ensureTimerRunning() {
     }
 }
 
+void TransformerOrbWidget::setCustomRadius(std::optional<double> radius) {
+    custom_radius_ = radius;
+    if (custom_radius_.has_value() && state_ != OrbState::Vanished) {
+        target_radius_ = *custom_radius_;
+    }
+}
+
 void TransformerOrbWidget::setState(OrbState state) {
     state_ = state;
     switch (state_) {
     case OrbState::Resting:
         target_opacity_ = 1.0;
-        target_radius_ = 23.0; // ~46px diameter
+        target_radius_ = custom_radius_.value_or(23.0); // ~46px diameter
         throughput_.reset();
         show();
         raise();
@@ -94,14 +101,14 @@ void TransformerOrbWidget::setState(OrbState state) {
     case OrbState::Compacting:
     case OrbState::Dreaming:
         target_opacity_ = 1.0;
-        target_radius_ = 11.5;
+        target_radius_ = custom_radius_.value_or(11.5);
         show();
         raise();
         ensureTimerRunning();
         break;
     case OrbState::Streaming:
         target_opacity_ = 1.0;
-        target_radius_ = 7.0; // ~14px true cursor height matching 15px prose
+        target_radius_ = custom_radius_.value_or(7.0); // ~14px true cursor height matching 15px prose
         show();
         raise();
         ensureTimerRunning();
@@ -369,7 +376,7 @@ void TransformerOrbWidget::paintEvent(QPaintEvent* /*event*/) {
     const double w_wait = std::min(1.0, w_prefill_ + w_reasoning_ + w_tool_);
     const double breathe_pulse = 1.0 + w_wait * (0.04 + 0.14 * std::sin(phase_ * 2.2));
     const double resting_hover = (state_ == OrbState::Resting) ? std::sin(phase_ * 1.8) * 3.0 : 0.0;
-    const double dream_bob = w_dreaming_ * std::sin(phase_ * 1.1) * 1.4;
+    const double dream_bob = w_dreaming_ * std::sin(phase_ * 1.1) * std::max(1.4, radius_ * 0.08);
     const double R = radius_ * breathe_pulse + 2.2 * token_pulse_;
 
     // Compacting: rhythmic effortful squeeze + micro-tremor at peak compression

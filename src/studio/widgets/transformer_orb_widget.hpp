@@ -10,6 +10,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <optional>
 #include <vector>
 
 namespace ciel::studio {
@@ -122,6 +123,7 @@ public:
     [[nodiscard]] double liveTps() const noexcept { return throughput_.tpsEma(); }
 
     void setState(OrbState state);
+    void setCustomRadius(std::optional<double> radius);
     void setTargetPosition(const QPointF& pos, bool snap = false);
     void onTokenChunk();
     void onPrefillProgress(int processed, int total, int cache);
@@ -166,6 +168,7 @@ private:
 
     double radius_ = 23.0;       // ~46px diameter in Resting
     double target_radius_ = 23.0;
+    std::optional<double> custom_radius_;
 
     double phase_ = 0.0;
     double w_prefill_ = 0.0;

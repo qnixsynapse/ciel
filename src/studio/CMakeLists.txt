@@ -31,6 +31,8 @@ add_executable(ciel-studio
     widgets/diff_sidebar_widget.cpp
     widgets/composer_bar.hpp
     widgets/composer_bar.cpp
+    widgets/dream_view.hpp
+    widgets/dream_view.cpp
     widgets/chat_view.hpp
     widgets/chat_view.cpp
     widgets/code_block_widget.hpp

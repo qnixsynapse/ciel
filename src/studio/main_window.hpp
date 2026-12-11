@@ -4,9 +4,11 @@
 #include "ui/theme_manager.hpp"
 #include "widgets/chat_view.hpp"
 #include "widgets/diff_sidebar_widget.hpp"
+#include "widgets/dream_view.hpp"
 #include "widgets/settings_page.hpp"
 #include "widgets/sidebar_widget.hpp"
 
+#include <QEvent>
 #include <QFrame>
 #include <QLabel>
 #include <QMainWindow>
@@ -15,6 +17,7 @@
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QVector>
+#include <chrono>
 
 namespace ciel::studio {
 
@@ -25,6 +28,7 @@ public:
     explicit MainWindow(ThemeManager* theme, QWidget* parent = nullptr);
 
 protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     void closeEvent(QCloseEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
@@ -36,6 +40,8 @@ private slots:
     void handleToggleSidebar();
     void handleConfigApplied(const ciel::Config& cfg);
     void applyTheme();
+    void enterDreamView(bool trigger_if_due = false);
+    void exitDreamView();
 
 private:
     void wireSignals();
@@ -52,6 +58,10 @@ private:
     QLabel* title_label_ = nullptr;
     QWidget* top_bar_ = nullptr;
 
+    QStackedWidget* window_stack_ = nullptr;
+    QWidget* main_shell_ = nullptr;
+    DreamView* dream_view_ = nullptr;
+
     QStackedWidget* stack_ = nullptr;
     ChatView* chat_view_ = nullptr;
     SettingsPage* settings_page_ = nullptr;
@@ -59,6 +69,10 @@ private:
     QWidget* toast_layer_ = nullptr;
     QVBoxLayout* toast_layout_ = nullptr;
     QVector<QFrame*> toast_cards_;
+
+    QTimer* dream_idle_timer_ = nullptr;
+    std::chrono::steady_clock::time_point last_ui_activity_tp_{std::chrono::steady_clock::now()};
+    bool in_dream_view_ = false;
 
     bool user_collapsed_sidebar_ = false;
     bool auto_collapsed_ = false;

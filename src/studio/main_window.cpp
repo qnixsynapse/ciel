@@ -24,15 +24,16 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
     resize(1120, 760);
     setMinimumSize(520, 480);
 
-    auto* central = new QWidget(this);
-    auto* root_h = new QHBoxLayout(central);
+    window_stack_ = new QStackedWidget(this);
+    main_shell_ = new QWidget(window_stack_);
+    auto* root_h = new QHBoxLayout(main_shell_);
     root_h->setContentsMargins(0, 0, 0, 0);
     root_h->setSpacing(0);
 
-    sidebar_ = new SidebarWidget(theme_, central);
+    sidebar_ = new SidebarWidget(theme_, main_shell_);
     root_h->addWidget(sidebar_);
 
-    auto* right_col = new QWidget(central);
+    auto* right_col = new QWidget(main_shell_);
     right_col->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     auto* right_v = new QVBoxLayout(right_col);
     right_v->setContentsMargins(0, 0, 0, 0);
@@ -70,14 +71,45 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
     right_v->addWidget(stack_, 1);
     root_h->addWidget(right_col, 1);
 
-    diff_sidebar_ = new SessionDiffSidebarWidget(theme_, central);
+    diff_sidebar_ = new SessionDiffSidebarWidget(theme_, main_shell_);
     diff_sidebar_->hide();
     root_h->addWidget(diff_sidebar_);
 
-    setCentralWidget(central);
+    dream_view_ = new DreamView(theme_, window_stack_);
+    connect(dream_view_, &DreamView::wakeRequested, this, &MainWindow::exitDreamView);
+
+    window_stack_->addWidget(main_shell_);
+    window_stack_->addWidget(dream_view_);
+    window_stack_->setCurrentWidget(main_shell_);
+    setCentralWidget(window_stack_);
 
     auto* new_chat_shortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+N")), this);
     connect(new_chat_shortcut, &QShortcut::activated, this, &MainWindow::handleNewChat);
+
+    auto* dream_preview_shortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+D")), this);
+    connect(dream_preview_shortcut, &QShortcut::activated, this, [this]() {
+        if (in_dream_view_) {
+            exitDreamView();
+        } else {
+            enterDreamView(false);
+        }
+    });
+
+    qApp->installEventFilter(this);
+
+    dream_idle_timer_ = new QTimer(this);
+    dream_idle_timer_->setInterval(10000);
+    connect(dream_idle_timer_, &QTimer::timeout, this, [this]() {
+        if (in_dream_view_ || bridge_->isBusy()) return;
+        const auto now_tp = std::chrono::steady_clock::now();
+        const auto idle_sec = std::chrono::duration_cast<std::chrono::seconds>(
+            now_tp - last_ui_activity_tp_).count();
+        constexpr qint64 kFullScreenDreamIdleSec = 600; // 10 minutes
+        if (idle_sec >= kFullScreenDreamIdleSec) {
+            bridge_->requestDreamViewCheck();
+        }
+    });
+    dream_idle_timer_->start();
 
     // Notification layer: top-right stack of toast cards.
     // WA_NativeWindow + WA_TranslucentBackground ensures the overlay composites
@@ -256,10 +288,32 @@ void MainWindow::wireSignals() {
     connect(bridge_, &AgentBridge::compactToken, chat_view_, &ChatView::onCompactToken);
     connect(bridge_, &AgentBridge::compactEnded, chat_view_, &ChatView::onCompactEnd);
     connect(bridge_, &AgentBridge::steeringApplied, chat_view_, &ChatView::onSteeringApplied);
-    connect(bridge_, &AgentBridge::dreamStarted, chat_view_, &ChatView::onDreamStart);
-    connect(bridge_, &AgentBridge::dreamStatus, chat_view_, &ChatView::onDreamStatus);
-    connect(bridge_, &AgentBridge::dreamToken, chat_view_, &ChatView::onDreamToken);
-    connect(bridge_, &AgentBridge::dreamEnded, chat_view_, &ChatView::onDreamEnd);
+    connect(bridge_, &AgentBridge::dreamStarted, this, [this]() {
+        chat_view_->onDreamStart();
+        if (dream_view_) {
+            dream_view_->setDreamingActive(true);
+            dream_view_->setStatusText(QStringLiteral("Consolidating episodic memories..."));
+        }
+    });
+    connect(bridge_, &AgentBridge::dreamStatus, this, [this](const QString& status) {
+        chat_view_->onDreamStatus(status);
+        if (dream_view_) {
+            dream_view_->setStatusText(status);
+        }
+    });
+    connect(bridge_, &AgentBridge::dreamToken, this, [this]() {
+        chat_view_->onDreamToken();
+        if (dream_view_) {
+            dream_view_->pulseDreamToken();
+        }
+    });
+    connect(bridge_, &AgentBridge::dreamEnded, this, [this]() {
+        chat_view_->onDreamEnd();
+        if (dream_view_) {
+            dream_view_->setDreamingActive(false);
+        }
+    });
+    connect(bridge_, &AgentBridge::dreamViewReady, this, &MainWindow::enterDreamView);
     connect(bridge_, &AgentBridge::reasoningDelta, chat_view_, &ChatView::onReasoningDelta);
     connect(bridge_, &AgentBridge::reasoningCleared, chat_view_, &ChatView::onReasoningCleared);
     connect(bridge_, &AgentBridge::toolStarted, chat_view_, &ChatView::onToolStart);
@@ -343,6 +397,56 @@ void MainWindow::handleConfigApplied(const ciel::Config& cfg) {
     user_collapsed_sidebar_ = hide;
     auto_collapsed_ = false;
     sidebar_->setVisible(!hide);
+}
+
+bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
+    if (event) {
+        switch (event->type()) {
+        case QEvent::MouseMove:
+        case QEvent::MouseButtonPress:
+        case QEvent::KeyPress:
+        case QEvent::Wheel:
+            last_ui_activity_tp_ = std::chrono::steady_clock::now();
+            break;
+        default:
+            break;
+        }
+    }
+    return QMainWindow::eventFilter(watched, event);
+}
+
+void MainWindow::enterDreamView(bool trigger_if_due) {
+    if (in_dream_view_ || !dream_view_ || !window_stack_) return;
+    in_dream_view_ = true;
+
+    if (toast_layer_) {
+        toast_layer_->hide();
+    }
+
+    window_stack_->setCurrentWidget(dream_view_);
+    dream_view_->start(bridge_->isDreaming());
+
+    if (trigger_if_due && !bridge_->isDreaming()) {
+        bridge_->triggerDream();
+    }
+}
+
+void MainWindow::exitDreamView() {
+    if (!in_dream_view_ || !dream_view_ || !window_stack_) return;
+    in_dream_view_ = false;
+    last_ui_activity_tp_ = std::chrono::steady_clock::now();
+
+    dream_view_->stop();
+    window_stack_->setCurrentWidget(main_shell_);
+
+    if (!toast_cards_.isEmpty() && toast_layer_) {
+        repositionToast();
+        toast_layer_->show();
+        toast_layer_->raise();
+    }
+    if (stack_->currentWidget() == chat_view_) {
+        chat_view_->composer()->focusInput();
+    }
 }
 
 void MainWindow::keyPressEvent(QKeyEvent* event) {

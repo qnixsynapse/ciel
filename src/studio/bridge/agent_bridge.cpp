@@ -58,7 +58,7 @@ AgentBridge::AgentBridge(QObject* parent)
             if (agent_->should_auto_dream()) {
                 auto_dream_queued_.store(true);
                 enqueueTask([this]() {
-                    if (busy_.load() || !agent_) {
+                    if (busy_.load() || !agent_ || !agent_->is_selected_model_loaded()) {
                         auto_dream_queued_.store(false);
                         return;
                     }
@@ -68,6 +68,7 @@ AgentBridge::AgentBridge(QObject* parent)
                     busy_.store(false);
                     auto_dream_queued_.store(false);
                     if (res.status == "success" || res.status == "partial") {
+                        auto_dream_ran_this_idle_.store(true);
                         QString qmsg = QStringLiteral("Scheduled dream: %1")
                             .arg(QString::fromStdString(msg.empty() ? res.message : msg));
                         QMetaObject::invokeMethod(this, [this, qmsg]() {
@@ -220,6 +221,7 @@ void AgentBridge::createAgent() {
         }, Qt::QueuedConnection);
     };
     cb.on_dream_start = [this]() {
+        dreaming_.store(true);
         QMetaObject::invokeMethod(this, [this]() {
             emit dreamStarted();
         }, Qt::QueuedConnection);
@@ -236,6 +238,7 @@ void AgentBridge::createAgent() {
         }, Qt::QueuedConnection);
     };
     cb.on_dream_end = [this]() {
+        dreaming_.store(false);
         QMetaObject::invokeMethod(this, [this]() {
             emit dreamEnded();
         }, Qt::QueuedConnection);
@@ -536,9 +539,36 @@ void AgentBridge::sendUserTurn(const QString& text, const QStringList& image_dat
 void AgentBridge::touchActivity() {
     last_activity_tp_ = std::chrono::steady_clock::now();
     compacted_this_idle_ = false;
+    auto_dream_ran_this_idle_.store(false);
     if (agent_) {
         agent_->touch_activity("studio");
     }
+}
+
+bool AgentBridge::isDreaming() const noexcept {
+    return dreaming_.load();
+}
+
+bool AgentBridge::isDreamConditionFulfilled() const {
+    return agent_ && agent_->should_auto_dream();
+}
+
+bool AgentBridge::autoDreamRanThisIdle() const noexcept {
+    return auto_dream_ran_this_idle_.load();
+}
+
+void AgentBridge::requestDreamViewCheck() {
+    if (busy_.load() || !agent_) return;
+    enqueueTask([this]() {
+        if (busy_.load() || !agent_) return;
+        if (!agent_->is_selected_model_loaded()) return;
+        const bool due = agent_->should_auto_dream();
+        if (due || auto_dream_ran_this_idle_.load() || dreaming_.load()) {
+            QMetaObject::invokeMethod(this, [this, due]() {
+                emit dreamViewReady(due);
+            }, Qt::QueuedConnection);
+        }
+    });
 }
 
 void AgentBridge::steerUserTurn(const QString& text, const QStringList& image_data_uris, const QStringList& attached_files) {

@@ -84,6 +84,9 @@ public:
 
     [[nodiscard]] ciel::Config config() const;
     [[nodiscard]] bool isBusy() const;
+    [[nodiscard]] bool isDreaming() const noexcept;
+    [[nodiscard]] bool isDreamConditionFulfilled() const;
+    [[nodiscard]] bool autoDreamRanThisIdle() const noexcept;
     [[nodiscard]] QString activeModel() const;
     [[nodiscard]] QString reasoningEffort() const;
     [[nodiscard]] QString currentThreadId() const;
@@ -107,6 +110,7 @@ public:
     void killJob(int job_id);
     void refreshJobs();
     void triggerDream();
+    void requestDreamViewCheck();
     void triggerCompact();
 
 signals:
@@ -139,6 +143,7 @@ signals:
     void dreamStatus(const QString& status);
     void dreamToken();
     void dreamEnded();
+    void dreamViewReady(bool trigger_if_due);
     void statusMessage(const QString& status);
     void noticeMessage(const QString& notice);
     void errorMessage(const QString& error);
@@ -190,6 +195,8 @@ private:
     std::chrono::steady_clock::time_point last_dream_check_tp_{std::chrono::steady_clock::now()};
     bool compacted_this_idle_ = false;
     std::atomic<bool> auto_dream_queued_{false};
+    std::atomic<bool> dreaming_{false};
+    std::atomic<bool> auto_dream_ran_this_idle_{false};
     QVector<ToolDiffItem> session_diffs_;
     void touchActivity();
 };
