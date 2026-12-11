@@ -1701,7 +1701,8 @@ void test_dream_edit_tools() {
 }
 
 void test_python_shell_file_diffs_and_tui_collapsed_layout() {
-    fs::path tmp = fs::temp_directory_path() / "ciel_test_file_diffs";
+    fs::path prev_cwd = fs::current_path();
+    fs::path tmp = prev_cwd / "ciel_test_file_diffs";
     std::error_code ec;
     fs::remove_all(tmp, ec);
     fs::create_directories(tmp, ec);
@@ -1724,7 +1725,6 @@ void test_python_shell_file_diffs_and_tui_collapsed_layout() {
     // Treat the sandbox as the workspace so file ops there aren't gated
     // by the confirm-outside-workspace check. set_working_directory also
     // chdirs this process; restore afterwards (like the workspace-escape test).
-    fs::path prev_cwd = fs::current_path();
     assert(shell.set_working_directory(tmp.string()));
 
     // 1. Reading or writing identical content produces no diffs
@@ -3138,7 +3138,7 @@ int main() {
     // Security Test 2: PythonShell outside-workspace modification/deletion confirmation & .. escape prevention
     {
         fs::path prev_cwd = fs::current_path();
-        fs::path base_dir = fs::temp_directory_path() / ("ciel_sec_shell_" + std::to_string(getpid()));
+        fs::path base_dir = prev_cwd / ("ciel_sec_shell_" + std::to_string(getpid()));
         fs::remove_all(base_dir);
         fs::path ws_dir = base_dir / "ws";
         fs::path outside_dir = base_dir / "outside";
