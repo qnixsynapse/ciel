@@ -65,11 +65,20 @@ _real_os_rmdir = os.rmdir
 _real_os_truncate = os.truncate
 
 def _should_track_path(abs_path: str) -> bool:
-    return not (
+    if (
         abs_path.startswith("/dev/")
         or abs_path.startswith("/proc/")
         or abs_path.startswith("/sys/")
-    )
+    ):
+        return False
+    excluded = {
+        ".cache",
+        "__pycache__",
+        "site-packages",
+        "dist-packages",
+        "node_modules",
+    }
+    return not any(part in excluded for part in abs_path.split(os.sep))
 
 def _resolve_target_path(path_like):
     if isinstance(path_like, int):
