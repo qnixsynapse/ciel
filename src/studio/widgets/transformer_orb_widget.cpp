@@ -55,6 +55,7 @@ TransformerOrbWidget::TransformerOrbWidget(ThemeManager* theme, QWidget* parent)
     setAttribute(Qt::WA_TransparentForMouseEvents, true);
     setAttribute(Qt::WA_TranslucentBackground, true);
     setAttribute(Qt::WA_NoSystemBackground, true);
+    setAttribute(Qt::WA_NativeWindow, true);
     setFocusPolicy(Qt::NoFocus);
 
     timer_.setTimerType(Qt::PreciseTimer);

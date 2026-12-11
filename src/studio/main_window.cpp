@@ -79,9 +79,14 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
     auto* new_chat_shortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+N")), this);
     connect(new_chat_shortcut, &QShortcut::activated, this, &MainWindow::handleNewChat);
 
-    // Notification layer: top-right stack of toast cards
+    // Notification layer: top-right stack of toast cards.
+    // WA_NativeWindow + WA_TranslucentBackground ensures the overlay composites
+    // above QWebEngineView's native child window instead of bleeding through behind it.
     toast_layer_ = new QWidget(this);
     toast_layer_->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    toast_layer_->setAttribute(Qt::WA_TranslucentBackground, true);
+    toast_layer_->setAttribute(Qt::WA_NoSystemBackground, true);
+    toast_layer_->setAttribute(Qt::WA_NativeWindow, true);
     toast_layout_ = new QVBoxLayout(toast_layer_);
     toast_layout_->setContentsMargins(0, 0, 0, 0);
     toast_layout_->setSpacing(6);
@@ -465,6 +470,9 @@ void MainWindow::repositionToast() {
     const int x = width() - card_w - margin;
     const int top_y = (top_bar_ ? top_bar_->height() : 42) + 10;
     toast_layer_->move(x, top_y);
+    if (toast_layer_->isVisible()) {
+        toast_layer_->raise();
+    }
 }
 
 void MainWindow::applyTheme() {
