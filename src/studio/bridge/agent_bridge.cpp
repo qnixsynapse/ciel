@@ -1391,6 +1391,10 @@ QVector<ThreadSummary> AgentBridge::loadThreadSummaries() const {
 void AgentBridge::mergeSessionDiffs(const QVector<ToolDiffItem>& diffs) {
     for (const auto& d : diffs) {
         if (d.path.isEmpty()) continue;
+        const QString clean_path = QDir::cleanPath(d.path);
+        if (clean_path == QLatin1String("/tmp") || clean_path.startsWith(QLatin1String("/tmp/"))) {
+            continue;
+        }
         bool found = false;
         for (auto& existing : session_diffs_) {
             if (existing.path == d.path) {
