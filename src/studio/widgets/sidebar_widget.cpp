@@ -87,12 +87,15 @@ SidebarWidget::SidebarWidget(ThemeManager* theme, QWidget* parent)
     // Activity: background jobs
     auto* jobs_hdr_row = new QHBoxLayout();
     jobs_hdr_row->setContentsMargins(6, 2, 6, 0);
-    jobs_hdr_label_ = new QLabel(QStringLiteral("ACTIVITY"), this);
-    jobs_hdr_label_->setStyleSheet(QStringLiteral("background: transparent; font-size: 10px; font-weight: 600; letter-spacing: 0.6px;"));
+    jobs_hdr_btn_ = new QPushButton(QStringLiteral("ACTIVITY"), this);
+    jobs_hdr_btn_->setFlat(true);
+    jobs_hdr_btn_->setCursor(Qt::PointingHandCursor);
+    jobs_hdr_btn_->setToolTip(QStringLiteral("Toggle activity & diffs panel"));
+    connect(jobs_hdr_btn_, &QPushButton::clicked, this, &SidebarWidget::jobsPanelRequested);
     jobs_count_badge_ = new QLabel(QString(), this);
     jobs_count_badge_->setAlignment(Qt::AlignCenter);
     jobs_count_badge_->hide();
-    jobs_hdr_row->addWidget(jobs_hdr_label_);
+    jobs_hdr_row->addWidget(jobs_hdr_btn_);
     jobs_hdr_row->addStretch(1);
     jobs_hdr_row->addWidget(jobs_count_badge_);
     root->addLayout(jobs_hdr_row);
@@ -447,7 +450,21 @@ void SidebarWidget::applyTheme() {
 
     const QString caps_css = QStringLiteral("background: transparent; font-size: 10px; font-weight: 600; letter-spacing: 0.6px; color: %1;").arg(pal.textMuted.name());
     ctx_label_->setStyleSheet(caps_css);
-    jobs_hdr_label_->setStyleSheet(caps_css);
+    jobs_hdr_btn_->setStyleSheet(QStringLiteral(R"(
+        QPushButton {
+            background: transparent;
+            border: none;
+            padding: 0;
+            text-align: left;
+            font-size: 10px;
+            font-weight: 600;
+            letter-spacing: 0.6px;
+            color: %1;
+        }
+        QPushButton:hover {
+            color: %2;
+        }
+    )").arg(pal.textMuted.name(), pal.textPrimary.name()));
     jobs_empty_->setStyleSheet(QStringLiteral("background: transparent; font-size: 11.5px; color: %1;").arg(pal.textMuted.name()));
 
     ctx_value_->setStyleSheet(QStringLiteral("background: transparent; font-size: 10px; font-family: monospace; color: %1;").arg(pal.textSecondary.name()));

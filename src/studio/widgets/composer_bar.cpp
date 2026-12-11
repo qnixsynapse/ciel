@@ -164,24 +164,14 @@ ComposerBar::ComposerBar(ThemeManager* theme, QWidget* parent)
     dir_chip_slot_->hide();
     meta_row->addWidget(dir_chip_slot_);
 
-    jobs_btn_ = new QPushButton(this);
-    jobs_btn_->setCursor(Qt::PointingHandCursor);
-    jobs_btn_->setToolTip(QStringLiteral("Toggle background jobs in right sidebar"));
-    jobs_btn_->hide();
-    connect(jobs_btn_, &QPushButton::clicked, this, &ComposerBar::backgroundJobsClicked);
-    meta_row->addWidget(jobs_btn_);
-
     changed_files_btn_ = new QPushButton(this);
     changed_files_btn_->setCursor(Qt::PointingHandCursor);
     changed_files_btn_->setToolTip(QStringLiteral("Toggle session changes sidebar"));
     changed_files_btn_->hide();
     connect(changed_files_btn_, &QPushButton::clicked, this, &ComposerBar::sessionDiffsClicked);
     meta_row->addWidget(changed_files_btn_);
-
     meta_row->addStretch(1);
-    context_label_ = new QLabel(QStringLiteral("0/32768"), this);
-    context_label_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    meta_row->addWidget(context_label_);
+
     outer->addLayout(meta_row);
 
     model_popover_ = new QFrame(this, Qt::Popup | Qt::FramelessWindowHint);
@@ -238,14 +228,6 @@ void ComposerBar::showAttachMenu() {
         menu.addSeparator();
         compact_act = menu.addAction(QStringLiteral("Compact Context"));
     }
-    QAction* jobs_act = nullptr;
-    const auto running_count = std::count_if(jobs_.cbegin(), jobs_.cend(), [](const JobSummary& j) {
-        return j.status == QStringLiteral("running");
-    });
-    if (running_count > 0) {
-        if (!compact_act) menu.addSeparator();
-        jobs_act = menu.addAction(QStringLiteral("Background Jobs (%1)").arg(running_count));
-    }
 
     const QPoint pos = attach_btn_->mapToGlobal(QPoint(0, -menu.sizeHint().height() - 6));
     QAction* chosen = menu.exec(pos);
@@ -262,8 +244,6 @@ void ComposerBar::showAttachMenu() {
         emit workingDirectoryChanged(QString());
     } else if (chosen == compact_act) {
         emit compactRequested();
-    } else if (jobs_act && chosen == jobs_act) {
-        emit backgroundJobsClicked();
     }
 }
 
@@ -475,11 +455,6 @@ void ComposerBar::setReasoningEffort(const QString& effort) {
     setActiveModel(active_model_);
 }
 
-void ComposerBar::setJobs(const QVector<JobSummary>& jobs) {
-    jobs_ = jobs;
-    updateJobsBadge();
-}
-
 void ComposerBar::setSessionDiffs(const QVector<ToolDiffItem>& diffs) {
     session_diffs_ = diffs;
     updateChangedFilesBadge();
@@ -506,27 +481,12 @@ void ComposerBar::updateChangedFilesBadge() {
     changed_files_btn_->show();
 }
 
-void ComposerBar::updateJobsBadge() {
-    if (!jobs_btn_) return;
-    int running = 0;
-    for (const auto& j : jobs_) {
-        if (j.status == QStringLiteral("running")) {
-            ++running;
-        }
-    }
-    if (running == 0) {
-        jobs_btn_->hide();
-        return;
-    }
-    jobs_btn_->setText(QStringLiteral("● %1 bg %2").arg(running).arg(running == 1 ? QStringLiteral("job") : QStringLiteral("jobs")));
-    jobs_btn_->show();
-    applyTheme();
-}
 
 void ComposerBar::setContextStats(int used_tokens, int max_tokens) {
+    // Stored only; the display lives in the left sidebar session card.
+    // These feed the >=50% gate for the "Compact Context" attach-menu item.
     context_used_ = used_tokens;
     context_max_ = max_tokens;
-    context_label_->setText(QStringLiteral("%1/%2").arg(used_tokens).arg(max_tokens));
 }
 
 void ComposerBar::setGenerating(bool generating) {
@@ -745,19 +705,6 @@ void ComposerBar::applyTheme() {
     )").arg(pal.elevatedBg.name(), pal.border.name());
     model_popover_->setStyleSheet(popover_css);
 
-    if (jobs_btn_) {
-        const bool any_running = std::any_of(jobs_.cbegin(), jobs_.cend(), [](const JobSummary& j) {
-            return j.status == QStringLiteral("running");
-        });
-        const QColor fg = any_running ? pal.accent : pal.textSecondary;
-        const QColor bg = any_running ? ThemeManager::withAlpha(pal.accent, 0.14) : pal.hoverBg;
-        jobs_btn_->setStyleSheet(QStringLiteral(
-            "QPushButton { background-color: %1; color: %2; border: none; border-radius: 7px; "
-            "padding: 2px 8px; font-size: 11px; font-weight: 500; }"
-            "QPushButton:hover { background-color: %3; }"
-        ).arg(bg.name(QColor::HexArgb), fg.name(), pal.border.name()));
-    }
-
     if (changed_files_btn_) {
         changed_files_btn_->setStyleSheet(QStringLiteral(
             "QPushButton { background-color: %1; color: %2; border: 1px solid %3; border-radius: 7px; "
@@ -765,10 +712,6 @@ void ComposerBar::applyTheme() {
             "QPushButton:hover { background-color: %4; }"
         ).arg(pal.hoverBg.name(), pal.textPrimary.name(), pal.borderSubtle.name(), pal.border.name()));
     }
-
-    context_label_->setStyleSheet(QStringLiteral(
-        "font-family: monospace; font-size: 11px; color: %1;"
-    ).arg(pal.textMuted.name()));
 
     rebuildAttachmentChips();
 }

@@ -155,7 +155,6 @@ void MainWindow::wireSignals() {
         if (!diff_sidebar_) return;
         diff_sidebar_->setVisible(!diff_sidebar_->isVisible());
     };
-    connect(composer, &ComposerBar::backgroundJobsClicked, this, toggleRightPanel);
     connect(composer, &ComposerBar::sessionDiffsClicked, this, toggleRightPanel);
     connect(sidebar_, &SidebarWidget::jobsPanelRequested, this, toggleRightPanel);
     connect(diff_sidebar_, &SessionDiffSidebarWidget::closeRequested, diff_sidebar_, &QWidget::hide);
@@ -204,7 +203,6 @@ void MainWindow::wireSignals() {
     });
 
     connect(bridge_, &AgentBridge::jobsUpdated, this, [this](const QVector<JobSummary>& jobs) {
-        chat_view_->composer()->setJobs(jobs);
         sidebar_->setJobs(jobs);
         if (diff_sidebar_) {
             diff_sidebar_->setJobs(jobs);

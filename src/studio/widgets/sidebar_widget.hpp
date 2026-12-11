@@ -40,7 +40,6 @@ private:
     void rebuildJobs();
     void applyJobsTheme();
     void addJobRow(const JobSummary& job);
-    void addSectionHeader(const QString& title, QWidget* trailing = nullptr);
 
     ThemeManager* theme_ = nullptr;
     QPushButton* new_chat_btn_ = nullptr;
@@ -53,7 +52,7 @@ private:
     QLabel* ctx_value_ = nullptr;
     QProgressBar* ctx_bar_ = nullptr;
 
-    QLabel* jobs_hdr_label_ = nullptr;
+    QPushButton* jobs_hdr_btn_ = nullptr;
     QLabel* jobs_count_badge_ = nullptr;
     QLabel* jobs_empty_ = nullptr;
     QWidget* jobs_container_ = nullptr;
