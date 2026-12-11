@@ -130,13 +130,19 @@ AgentBridge::~AgentBridge() {
 void AgentBridge::createAgent() {
     ciel::AgentCallbacks cb;
     cb.on_prose_start = [this]() {
+        current_prose_block_.clear();
         QMetaObject::invokeMethod(this, [this]() { emit proseStarted(); }, Qt::QueuedConnection);
     };
     cb.on_prose_delta = [this](const std::string& delta) {
         QString qd = QString::fromStdString(delta);
+        current_prose_block_ += qd;
         QMetaObject::invokeMethod(this, [this, qd = std::move(qd)]() { emit proseDelta(qd); }, Qt::QueuedConnection);
     };
     cb.on_prose_end = [this]() {
+        if (!current_prose_block_.trimmed().isEmpty()) {
+            last_turn_prose_ = current_prose_block_;
+        }
+        current_prose_block_.clear();
         QMetaObject::invokeMethod(this, [this]() { emit proseEnded(); }, Qt::QueuedConnection);
     };
     cb.on_reasoning_delta = [this](const std::string& delta) {
@@ -646,6 +652,8 @@ void AgentBridge::drainAndRunPendingSystemEvents() {
         return;
     }
 
+    current_prose_block_.clear();
+    last_turn_prose_.clear();
     syncSettingsIfChanged();
     QMetaObject::invokeMethod(this, [this]() { emit turnStarted(); }, Qt::QueuedConnection);
 
@@ -653,15 +661,16 @@ void AgentBridge::drainAndRunPendingSystemEvents() {
     drainTurnQueues();
 
     const bool cancelled = agent_->is_cancelled();
+    const QString notification_body = formatNotificationBody(last_turn_prose_);
     auto threads = loadThreadSummaries();
     const double tps = agent_->context_stats().predicted_tps;
 
     busy_.store(false);
-    QMetaObject::invokeMethod(this, [this, threads = std::move(threads), tps, cancelled]() {
+    QMetaObject::invokeMethod(this, [this, threads = std::move(threads), tps, cancelled, notification_body]() {
         emit threadsRefreshed(threads);
         emit turnFinished(tps);
         if (!cancelled) {
-            emit turnNotificationRequested();
+            emit turnNotificationRequested(notification_body);
         }
     }, Qt::QueuedConnection);
 
@@ -683,6 +692,8 @@ void AgentBridge::runUserTurnImpl(std::optional<size_t> rewind_user_turn_idx,
     }
     enqueueTask([this, rewind_user_turn_idx, prompt, images = std::move(images), image_data_uris, attached_files]() {
         busy_.store(true);
+        current_prose_block_.clear();
+        last_turn_prose_.clear();
         syncSettingsIfChanged();
         QMetaObject::invokeMethod(this, [this]() { emit turnStarted(); }, Qt::QueuedConnection);
 
@@ -706,16 +717,17 @@ void AgentBridge::runUserTurnImpl(std::optional<size_t> rewind_user_turn_idx,
         agent_->run_user_turn(prompt, images);
         drainTurnQueues();
         const bool cancelled = agent_->is_cancelled();
+        const QString notification_body = formatNotificationBody(last_turn_prose_);
         auto threads = loadThreadSummaries();
         const double tps = agent_->context_stats().predicted_tps;
 
         busy_.store(false);
-        QMetaObject::invokeMethod(this, [this, threads = std::move(threads), tps, cancelled]() {
+        QMetaObject::invokeMethod(this, [this, threads = std::move(threads), tps, cancelled, notification_body]() {
             touchActivity();
             emit threadsRefreshed(threads);
             emit turnFinished(tps);
             if (!cancelled) {
-                emit turnNotificationRequested();
+                emit turnNotificationRequested(notification_body);
             }
         }, Qt::QueuedConnection);
 
@@ -744,6 +756,8 @@ void AgentBridge::resetConversation() {
         agent_->request_cancel();
     }
     enqueueTask([this]() {
+        current_prose_block_.clear();
+        last_turn_prose_.clear();
         agent_->reset_conversation();
         has_custom_working_dir_ = false;
         agent_->set_working_directory(defaultWorkspaceDir().toStdString());
@@ -1365,6 +1379,15 @@ QVector<JobSummary> AgentBridge::snapshotJobs() const {
         });
     }
     return out;
+}
+
+QString AgentBridge::formatNotificationBody(const QString& prose) {
+    constexpr qsizetype kMaxNotificationBodyChars = 400;
+    QString formatted = prose.simplified();
+    if (formatted.size() > kMaxNotificationBodyChars) {
+        formatted = formatted.left(kMaxNotificationBodyChars - 1).trimmed() + QStringLiteral("…");
+    }
+    return formatted;
 }
 
 QString AgentBridge::formatTimestampMmDdHhMm(const std::string& iso_utc) {

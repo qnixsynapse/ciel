@@ -2,6 +2,7 @@
 
 #include <QCoreApplication>
 #include <QEventLoop>
+#include <QStringList>
 #include <QTimer>
 
 #include <arpa/inet.h>
@@ -182,6 +183,7 @@ void test_studio_idle_wakeup(const fs::path& base_tmp) {
     ciel::studio::AgentBridge bridge(cfg);
     int started_cnt = 0;
     int finished_cnt = 0;
+    QStringList notif_bodies;
     bool initialized_done = false;
     QObject::connect(&bridge, &ciel::studio::AgentBridge::initialized, &bridge, [&]() {
         initialized_done = true;
@@ -191,6 +193,9 @@ void test_studio_idle_wakeup(const fs::path& base_tmp) {
     });
     QObject::connect(&bridge, &ciel::studio::AgentBridge::turnFinished, &bridge, [&]() {
         ++finished_cnt;
+    });
+    QObject::connect(&bridge, &ciel::studio::AgentBridge::turnNotificationRequested, &bridge, [&](const QString& body) {
+        notif_bodies.push_back(body);
     });
 
     bridge.start();
@@ -210,6 +215,9 @@ void test_studio_idle_wakeup(const fs::path& base_tmp) {
 
     assert(started_cnt == 2);
     assert(finished_cnt == 2);
+    assert(notif_bodies.size() == 2);
+    assert(notif_bodies[0] == QStringLiteral("Detached; ending turn."));
+    assert(notif_bodies[1] == QStringLiteral("Handled studio idle job."));
     assert(chat_step.load() == 3);
     assert(saw_detach_note.load());
     assert(saw_idle_event.load());
@@ -282,6 +290,7 @@ void test_studio_inflight_no_duplicate(const fs::path& base_tmp) {
     ciel::studio::AgentBridge bridge(cfg);
     int started_cnt = 0;
     int finished_cnt = 0;
+    QStringList notif_bodies;
     bool initialized_done = false;
     QObject::connect(&bridge, &ciel::studio::AgentBridge::initialized, &bridge, [&]() {
         initialized_done = true;
@@ -291,6 +300,9 @@ void test_studio_inflight_no_duplicate(const fs::path& base_tmp) {
     });
     QObject::connect(&bridge, &ciel::studio::AgentBridge::turnFinished, &bridge, [&]() {
         ++finished_cnt;
+    });
+    QObject::connect(&bridge, &ciel::studio::AgentBridge::turnNotificationRequested, &bridge, [&](const QString& body) {
+        notif_bodies.push_back(body);
     });
 
     bridge.start();
@@ -306,6 +318,124 @@ void test_studio_inflight_no_duplicate(const fs::path& base_tmp) {
     assert(finished_cnt == 1);
     assert(chat_step.load() == 3);
     assert(event_seen_count.load() == 1);
+}
+
+void test_studio_notification_body(const fs::path& base_tmp) {
+    std::atomic<int> chat_step{0};
+
+    MockServer srv;
+    srv.start([&](int cli, const std::string& req) {
+        if (req.find("GET /v1/models ") == 0) {
+            std::string body = R"({"data":[{"id":"mock-studio-model"}]})";
+            std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                               std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            ::send(cli, resp.data(), resp.size(), 0);
+            return;
+        }
+        if (req.find("POST /v1/chat/completions ") == 0) {
+            int step = chat_step.fetch_add(1);
+            std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+            ::send(cli, hdr.data(), hdr.size(), 0);
+
+            if (step == 0) {
+                // Turn 1, step 0: initial prose + tool call (must NOT be used as final notification body)
+                nlohmann::json tcs = nlohmann::json::array({{
+                    {"index", 0}, {"id", "tc_notif_0"}, {"type", "function"},
+                    {"function", {
+                        {"name", "python_shell"},
+                        {"arguments", nlohmann::json({
+                            {"brief", "Check value"},
+                            {"code", "print('tool_ok')\n"}
+                        }).dump()}
+                    }}
+                }});
+                nlohmann::json chunk = {{"choices", nlohmann::json::array({{{"index", 0}, {"delta", {{"content", "Let me run a check first."}, {"tool_calls", tcs}}}}})}};
+                std::string line = "data: " + chunk.dump() + "\n\ndata: [DONE]\n\n";
+                ::send(cli, line.data(), line.size(), 0);
+            } else if (step == 1) {
+                // Turn 1, step 1: reasoning + final prose with newlines/tabs/spaces
+                nlohmann::json r_chunk = {{"choices", nlohmann::json::array({{{"index", 0}, {"delta", {{"reasoning_content", "Hidden thinking process"}}}}})}};
+                nlohmann::json p1 = {{"choices", nlohmann::json::array({{{"index", 0}, {"delta", {{"content", "  Final line one\n\n\t"}}}}})}};
+                nlohmann::json p2 = {{"choices", nlohmann::json::array({{{"index", 0}, {"delta", {{"content", "Final line two   done.  "}}}}})}};
+                std::string line = "data: " + r_chunk.dump() + "\n\n"
+                                 + "data: " + p1.dump() + "\n\n"
+                                 + "data: " + p2.dump() + "\n\ndata: [DONE]\n\n";
+                ::send(cli, line.data(), line.size(), 0);
+            } else if (step == 2) {
+                // Turn 2, step 0: reasoning + tool call (ReAct-only turn, no prose)
+                nlohmann::json tcs = nlohmann::json::array({{
+                    {"index", 0}, {"id", "tc_notif_1"}, {"type", "function"},
+                    {"function", {
+                        {"name", "python_shell"},
+                        {"arguments", nlohmann::json({
+                            {"brief", "Silent check"},
+                            {"code", "print('silent_ok')\n"}
+                        }).dump()}
+                    }}
+                }});
+                nlohmann::json r_chunk = {{"choices", nlohmann::json::array({{{"index", 0}, {"delta", {{"reasoning_content", "Thinking before tool"}}}}})}};
+                nlohmann::json tc_chunk = {{"choices", nlohmann::json::array({{{"index", 0}, {"delta", {{"tool_calls", tcs}}}}})}};
+                std::string line = "data: " + r_chunk.dump() + "\n\n"
+                                 + "data: " + tc_chunk.dump() + "\n\ndata: [DONE]\n\n";
+                ::send(cli, line.data(), line.size(), 0);
+            } else if (step >= 3 && step <= 5) {
+                // Turn 2, trailing steps (including 2 continuation nudges): reasoning-only, no prose
+                nlohmann::json r_chunk = {{"choices", nlohmann::json::array({{{"index", 0}, {"delta", {{"reasoning_content", "Only reasoning, no final prose"}}}}})}};
+                std::string line = "data: " + r_chunk.dump() + "\n\ndata: [DONE]\n\n";
+                ::send(cli, line.data(), line.size(), 0);
+            } else {
+                // Turn 3: long prose > 400 chars -> collapsed and truncated with trailing ellipsis
+                std::string long_text(450, 'x');
+                long_text[10] = '\n';
+                long_text[11] = '\t';
+                nlohmann::json chunk = {{"choices", nlohmann::json::array({{{"index", 0}, {"delta", {{"content", long_text}}}}})}};
+                std::string line = "data: " + chunk.dump() + "\n\ndata: [DONE]\n\n";
+                ::send(cli, line.data(), line.size(), 0);
+            }
+        }
+    });
+
+    ciel::Config cfg;
+    cfg.provider = "openai";
+    cfg.llama_url = "http://127.0.0.1:" + std::to_string(srv.port);
+    cfg.memory_dir = (base_tmp / "mem_notif").string();
+    cfg.jobs_registry_dir = (base_tmp / "jobs_notif").string();
+    cfg.settings_path = (base_tmp / "settings_notif.json").string();
+
+    ciel::studio::AgentBridge bridge(cfg);
+    int finished_cnt = 0;
+    QStringList notif_bodies;
+    bool initialized_done = false;
+    QObject::connect(&bridge, &ciel::studio::AgentBridge::initialized, &bridge, [&]() {
+        initialized_done = true;
+    });
+    QObject::connect(&bridge, &ciel::studio::AgentBridge::turnFinished, &bridge, [&]() {
+        ++finished_cnt;
+    });
+    QObject::connect(&bridge, &ciel::studio::AgentBridge::turnNotificationRequested, &bridge, [&](const QString& body) {
+        notif_bodies.push_back(body);
+    });
+
+    bridge.start();
+    assert(pumpUntil([&]() { return initialized_done; }, 10000));
+
+    // Turn 1: multi-prose interleaved with tool call + reasoning
+    bridge.sendUserTurn(QStringLiteral("Run check and summarize"));
+    assert(pumpUntil([&]() { return finished_cnt >= 1 && notif_bodies.size() >= 1 && !bridge.isBusy(); }, 10000));
+    assert(notif_bodies[0] == QStringLiteral("Final line one Final line two done."));
+
+    // Turn 2: no prose emitted -> empty body (resets previous turn's prose)
+    bridge.sendUserTurn(QStringLiteral("Think quietly"));
+    assert(pumpUntil([&]() { return finished_cnt >= 2 && notif_bodies.size() >= 2 && !bridge.isBusy(); }, 10000));
+    assert(notif_bodies[1].isEmpty());
+
+    // Turn 3: long prose -> collapsed and truncated to <= 400 chars ending with ellipsis
+    bridge.sendUserTurn(QStringLiteral("Write long prose"));
+    assert(pumpUntil([&]() { return finished_cnt >= 3 && notif_bodies.size() >= 3 && !bridge.isBusy(); }, 10000));
+    assert(notif_bodies[2].size() == 400);
+    assert(notif_bodies[2].endsWith(QStringLiteral("…")));
+    assert(!notif_bodies[2].contains(QLatin1Char('\n')));
+    assert(!notif_bodies[2].contains(QLatin1Char('\t')));
 }
 
 } // namespace
@@ -326,6 +456,7 @@ int main(int argc, char** argv) {
 
     test_studio_idle_wakeup(base_tmp);
     test_studio_inflight_no_duplicate(base_tmp);
+    test_studio_notification_body(base_tmp);
 
     fs::current_path(prev_cwd);
     fs::remove_all(base_tmp);

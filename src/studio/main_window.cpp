@@ -337,15 +337,16 @@ void MainWindow::wireSignals() {
         chat_view_->onTurnFinished(tps);
         chat_view_->composer()->setGenerating(false);
     });
-    connect(bridge_, &AgentBridge::turnNotificationRequested, this, [this]() {
+    connect(bridge_, &AgentBridge::turnNotificationRequested, this, [this](const QString& body) {
         QApplication::beep();
         if (!isActiveWindow()) {
             QApplication::alert(this, 0);
             const QString notify_bin = QStandardPaths::findExecutable(QStringLiteral("notify-send"));
             if (!notify_bin.isEmpty()) {
-                const QString summary = title_label_->text().isEmpty()
+                const QString fallback = title_label_->text().isEmpty()
                     ? QStringLiteral("Response ready")
                     : title_label_->text();
+                const QString summary = !body.isEmpty() ? body : fallback;
                 QProcess::startDetached(notify_bin, {
                     QStringLiteral("-a"), QStringLiteral("Ciel Studio"),
                     QStringLiteral("Ciel Studio"),

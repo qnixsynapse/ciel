@@ -123,7 +123,7 @@ signals:
     void initialized(const QString& active_model, const QString& effort, int used_tokens, int max_tokens, double tps);
     void turnStarted();
     void turnFinished(double tps);
-    void turnNotificationRequested();
+    void turnNotificationRequested(const QString& body);
 
     void proseStarted();
     void proseDelta(const QString& delta);
@@ -187,6 +187,7 @@ private:
     [[nodiscard]] QString threadWorkspaceDir(const std::string& thread_id) const;
     void copyAttachmentsToThreadWorkspace(const std::string& thread_id, const QStringList& attached_files);
     void saveTurnImages(const std::string& thread_id, size_t user_turn_idx, const QStringList& image_data_uris) const;
+    [[nodiscard]] static QString formatNotificationBody(const QString& prose);
     [[nodiscard]] static QString formatTimestampMmDdHhMm(const std::string& iso_utc);
     [[nodiscard]] static QString extractMessageText(const nlohmann::json& msg);
     [[nodiscard]] static QStringList extractMessageImages(const nlohmann::json& msg);
@@ -212,6 +213,8 @@ private:
     std::atomic<bool> dreaming_{false};
     std::atomic<bool> auto_dream_ran_this_idle_{false};
     QVector<ToolDiffItem> session_diffs_;
+    QString current_prose_block_;
+    QString last_turn_prose_;
     void touchActivity();
 };
 
