@@ -143,6 +143,7 @@ private:
     };
 
     void ensureTimerRunning();
+    void syncOverlayBounds();
     [[nodiscard]] QColor blendedStateColor() const;
     [[nodiscard]] double approach(double curr, double target, double rate, double dt) const noexcept;
     [[nodiscard]] double rand01() noexcept;

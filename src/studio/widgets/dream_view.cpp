@@ -133,7 +133,6 @@ QPointF DreamView::orbCenter() const noexcept {
 
 void DreamView::updateOrbPosition() {
     if (!orb_) return;
-    orb_->setGeometry(rect());
     orb_->setTargetPosition(orbCenter(), true);
 }
 

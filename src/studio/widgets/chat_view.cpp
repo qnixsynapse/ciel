@@ -885,9 +885,9 @@ ChatView::ChatView(ThemeManager* theme, QWidget* parent)
     web_warmup_->move(-10, -10);
     web_warmup_->setAttribute(Qt::WA_TransparentForMouseEvents, true);
 
-    // Translucent TransformerOrbWidget overlay
+    // Translucent TransformerOrbWidget overlay (self-sized around orb center)
     orb_ = new TransformerOrbWidget(theme_, this);
-    orb_->setGeometry(rect());
+    orb_->setGeometry(0, 0, 1, 1);
 
     QScrollBar* vsb = scroll_area_->verticalScrollBar();
     connect(vsb, &QScrollBar::valueChanged, this, [this, vsb](int val) {
@@ -2169,9 +2169,6 @@ void ChatView::tickSmoothScroll() {
 
 void ChatView::resizeEvent(QResizeEvent* event) {
     QWidget::resizeEvent(event);
-    if (orb_) {
-        orb_->setGeometry(rect());
-    }
     syncOrbPosition();
 }
 
