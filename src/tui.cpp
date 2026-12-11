@@ -371,6 +371,51 @@ std::string Tui::resolve_header_status(const TuiHeaderState& header, bool has_tr
     return header.busy ? "Working" : "Idle";
 }
 
+BgJobsBadge Tui::format_bg_jobs_badge(const BgJobBadgeCounts& counts) {
+    if (counts.running > 0) {
+        std::string run_str = std::to_string(counts.running) +
+            (counts.running == 1 ? " bg job" : " bg jobs");
+        if (counts.warnings > 0) {
+            return {BgBadgeTone::Warning, "⚠ " + run_str + " · /jobs"};
+        }
+        return {BgBadgeTone::Running, run_str + " · /jobs"};
+    }
+    if (counts.failed > 0 && counts.done > 0) {
+        return {BgBadgeTone::Failed,
+                "✖ " + std::to_string(counts.failed) + " failed, " +
+                std::to_string(counts.done) + " done · /jobs"};
+    }
+    if (counts.failed > 0) {
+        return {BgBadgeTone::Failed, "✖ " + std::to_string(counts.failed) + " failed · /jobs"};
+    }
+    if (counts.done > 0) {
+        return {BgBadgeTone::Done, "✔ " + std::to_string(counts.done) + " done · /jobs"};
+    }
+    if (counts.warnings > 0) {
+        return {BgBadgeTone::Warning,
+                "⚠ " + std::to_string(counts.warnings) +
+                (counts.warnings == 1 ? " notice" : " notices") + " · /jobs"};
+    }
+    return {BgBadgeTone::None, ""};
+}
+
+std::string Tui::format_jobs_overlay_row(const BgJobSnapshot& jb, bool selected) {
+    std::string timing;
+    if (jb.status == "running") {
+        timing = std::to_string(static_cast<int>(jb.elapsed_seconds)) + "s";
+    } else {
+        timing = std::to_string(static_cast<int>(jb.elapsed_seconds)) + "s total, " +
+                 std::to_string(static_cast<int>(jb.bg_seconds)) + "s bg";
+    }
+    std::string line_meta = std::to_string(jb.total_lines) + "L";
+    if (!jb.log_path.empty()) {
+        line_meta += " →file";
+    }
+    std::string task = jb.task_description.empty() ? "Background Python job" : jb.task_description;
+    return std::string(selected ? " ▸ #" : "   #") + std::to_string(jb.id) +
+        " [" + jb.status + " " + timing + " · " + line_meta + "] " + task;
+}
+
 std::string Tui::truncate_command(const std::string& cmd, int max_chars) {
     if (max_chars < 8) max_chars = 8;
     std::string flat;
@@ -611,6 +656,13 @@ std::vector<VisualLine> Tui::layout_block(const DisplayBlock& b, int width) {
             }
             break;
         }
+        case BlockKind::Warning: {
+            auto wrapped = wrap_text(b.text, body_width);
+            for (size_t i = 0; i < wrapped.size(); ++i) {
+                lines.push_back(VisualLine{i == 0 ? "└ " : "  ", wrapped[i], i == 0, false});
+            }
+            break;
+        }
         case BlockKind::Error: {
             int err_width = std::max(10, width - 9);
             auto wrapped = wrap_text(b.text, err_width);
@@ -741,6 +793,17 @@ void Tui::add_notice(const std::string& text) {
     notify_redraw();
 }
 
+void Tui::add_warning(const std::string& text) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        DisplayBlock b;
+        b.kind = BlockKind::Warning;
+        b.text = text;
+        blocks_.push_back(std::move(b));
+    }
+    notify_redraw();
+}
+
 void Tui::add_error(const std::string& text) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -858,6 +921,21 @@ void Tui::ring_bell() {
 
 void Tui::render_visible() {
     if (!raw_active_) return;
+
+    // Fetch jobs snapshot before acquiring mutex_ so jobs_fetch_cb_ never nests inside mutex_.
+    std::vector<BgJobSnapshot> jobs_snapshot;
+    {
+        std::function<std::vector<BgJobSnapshot>()> fetch_cb;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (jobs_view_open_) {
+                fetch_cb = jobs_fetch_cb_;
+            }
+        }
+        if (fetch_cb) {
+            jobs_snapshot = fetch_cb();
+        }
+    }
 
     std::lock_guard<std::mutex> lock(mutex_);
     if (rows_ < 5 || cols_ < 20) return;
@@ -1049,6 +1127,10 @@ void Tui::render_visible() {
                     frame << "\x1b[90m" << vl.prefix << vl.text << "\x1b[0m";
                     break;
                 }
+                case BlockKind::Warning: {
+                    frame << "\x1b[33m" << vl.prefix << vl.text << "\x1b[0m";
+                    break;
+                }
                 case BlockKind::Error: {
                     frame << "\x1b[91m" << vl.prefix << vl.text << "\x1b[0m";
                     break;
@@ -1089,7 +1171,7 @@ void Tui::render_visible() {
 
     // 3. Separator row (rows_ - 1)
     int sep_row = rows_ - 1;
-    std::string jobs_badge = bg_jobs_hint_.empty() ? "" : (" [" + bg_jobs_hint_ + "]");
+    std::string jobs_badge = bg_jobs_badge_.text.empty() ? "" : (" [" + bg_jobs_badge_.text + "]");
     std::string sep_hint = scroll_from_bottom_ > 0
         ? (" [scrolled +" + std::to_string(scroll_from_bottom_) + " lines · PgDn to bottom] ")
         : (" [Enter: send · Ctrl+V: image · Ctrl+O: " +
@@ -1099,7 +1181,15 @@ void Tui::render_visible() {
     int dash_count = std::max(0, cols_ - used_cols);
     frame << "\x1b[" << sep_row << ";1H";
     if (!jobs_badge.empty()) {
-        frame << "\x1b[36m" << jobs_badge << "\x1b[90m";
+        const char* badge_color = "\x1b[36m";
+        switch (bg_jobs_badge_.tone) {
+            case BgBadgeTone::Running: badge_color = "\x1b[36m"; break;
+            case BgBadgeTone::Done:    badge_color = "\x1b[32m"; break;
+            case BgBadgeTone::Failed:  badge_color = "\x1b[91m"; break;
+            case BgBadgeTone::Warning: badge_color = "\x1b[33m"; break;
+            case BgBadgeTone::None:    badge_color = "\x1b[90m"; break;
+        }
+        frame << badge_color << jobs_badge << "\x1b[90m";
     } else {
         frame << "\x1b[90m";
     }
@@ -1228,7 +1318,7 @@ void Tui::render_visible() {
 
         frame << "\x1b[?25l\x1b[?2026l";
     } else if (jobs_view_open_ && rows_ >= 10 && cols_ >= 30 && jobs_fetch_cb_) {
-        auto jobs = jobs_fetch_cb_();
+        const auto& jobs = jobs_snapshot;
         int box_w = std::min(cols_ - 4, 100);
         int box_h = std::min(rows_ - 4, std::max(10, rows_ - 6));
         int top_row = std::max(2, (rows_ - box_h) / 2 + 1);
@@ -1243,8 +1333,17 @@ void Tui::render_visible() {
         };
 
         int running_cnt = 0;
+        bool confirm_target_running = false;
         for (const auto& j : jobs) {
-            if (j.status == "running") ++running_cnt;
+            if (j.status == "running") {
+                ++running_cnt;
+                if (j.id == jobs_confirm_kill_id_) {
+                    confirm_target_running = true;
+                }
+            }
+        }
+        if (!confirm_target_running) {
+            jobs_confirm_kill_id_ = 0;
         }
         std::string title = " Background Jobs (" + std::to_string(running_cnt) + " running / " +
                             std::to_string(jobs.size()) + " total) ";
@@ -1290,10 +1389,7 @@ void Tui::render_visible() {
                 if (idx < static_cast<int>(jobs.size())) {
                     const auto& jb = jobs[static_cast<size_t>(idx)];
                     bool sel = (idx == sel_idx);
-                    std::string elapsed = std::to_string(static_cast<int>(jb.elapsed_seconds)) + "s";
-                    std::string line = std::string(sel ? " ▸ #" : "   #") + std::to_string(jb.id) +
-                        " [" + jb.status + " " + elapsed + "] " + jb.task_description +
-                        " (" + std::to_string(jb.total_lines) + "L)";
+                    std::string line = format_jobs_overlay_row(jb, sel);
                     if (sel) {
                         frame << "\x1b[7;36m" << pad_or_clip(line, inner_w) << "\x1b[0m";
                     } else if (jb.status == "running") {
@@ -1354,13 +1450,23 @@ void Tui::render_visible() {
         }
 
         int bot_row = top_row + 1 + content_h;
-        std::string hint = " ↑/↓:job · PgUp/Dn:scroll · k:kill · Esc/q:close ";
-        std::string clipped_hint = truncate_command(hint, inner_w);
-        int bot_dashes = std::max(0, inner_w - utf8_cols(clipped_hint));
-        frame << "\x1b[" << bot_row << ";" << left_col << "H\x1b[36m└\x1b[90m"
-              << clipped_hint << "\x1b[36m";
-        for (int i = 0; i < bot_dashes; ++i) frame << "─";
-        frame << "┘\x1b[0m";
+        if (jobs_confirm_kill_id_ > 0) {
+            std::string confirm_hint = " Kill running job #" + std::to_string(jobs_confirm_kill_id_) + "? (y/N) ";
+            std::string clipped_hint = truncate_command(confirm_hint, inner_w);
+            int bot_dashes = std::max(0, inner_w - utf8_cols(clipped_hint));
+            frame << "\x1b[" << bot_row << ";" << left_col << "H\x1b[36m└\x1b[1;33m"
+                  << clipped_hint << "\x1b[0;36m";
+            for (int i = 0; i < bot_dashes; ++i) frame << "─";
+            frame << "┘\x1b[0m";
+        } else {
+            std::string hint = " ↑/↓:job · PgUp/Dn:scroll · k:kill · Esc/q:close ";
+            std::string clipped_hint = truncate_command(hint, inner_w);
+            int bot_dashes = std::max(0, inner_w - utf8_cols(clipped_hint));
+            frame << "\x1b[" << bot_row << ";" << left_col << "H\x1b[36m└\x1b[90m"
+                  << clipped_hint << "\x1b[36m";
+            for (int i = 0; i < bot_dashes; ++i) frame << "─";
+            frame << "┘\x1b[0m";
+        }
 
         frame << "\x1b[?25l\x1b[?2026l";
     } else if (confirm_open_ && rows_ >= 9 && cols_ >= 34) {
@@ -1526,9 +1632,13 @@ bool Tui::is_model_picker_open() const {
 }
 
 void Tui::set_bg_jobs_hint(const std::string& hint) {
+    set_bg_jobs_badge({hint.empty() ? BgBadgeTone::None : BgBadgeTone::Running, hint});
+}
+
+void Tui::set_bg_jobs_badge(const BgJobsBadge& badge) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        bg_jobs_hint_ = hint;
+        bg_jobs_badge_ = badge;
     }
     notify_redraw();
 }
@@ -1537,12 +1647,29 @@ void Tui::open_jobs_view(
     std::function<std::vector<BgJobSnapshot>()> fetch_jobs,
     std::function<bool(int)> kill_job
 ) {
+    std::vector<BgJobSnapshot> initial_jobs;
+    if (fetch_jobs) {
+        initial_jobs = fetch_jobs();
+    }
     {
         std::lock_guard<std::mutex> lock(mutex_);
         picker_open_ = false;
         jobs_fetch_cb_ = std::move(fetch_jobs);
         jobs_kill_cb_ = std::move(kill_job);
+        jobs_confirm_kill_id_ = 0;
         jobs_output_scroll_ = 0;
+        if (!initial_jobs.empty()) {
+            bool found = false;
+            for (const auto& jb : initial_jobs) {
+                if (jb.id == jobs_selected_id_) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                jobs_selected_id_ = initial_jobs.back().id;
+            }
+        }
         jobs_view_open_ = true;
     }
     notify_redraw();
@@ -1552,6 +1679,7 @@ void Tui::close_jobs_view() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         jobs_view_open_ = false;
+        jobs_confirm_kill_id_ = 0;
         jobs_fetch_cb_ = nullptr;
         jobs_kill_cb_ = nullptr;
     }
@@ -1565,6 +1693,11 @@ void Tui::refresh_jobs_view() {
 bool Tui::is_jobs_view_open() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return jobs_view_open_;
+}
+
+bool Tui::is_jobs_kill_confirm_open() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return jobs_view_open_ && jobs_confirm_kill_id_ > 0;
 }
 
 bool Tui::confirm_outside_workspace(
@@ -2085,41 +2218,58 @@ bool Tui::handle_input_byte_seq(
         bool handled_jobs = false;
         int kill_id = 0;
         std::function<bool(int)> kill_cb;
+        std::function<std::vector<BgJobSnapshot>()> fetch_cb;
+        bool need_jobs_fetch = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (jobs_view_open_) {
                 handled_jobs = true;
-                if (seq == "\x1b" || seq == "q" || seq == "Q" || (seq.size() == 1 && seq[0] == 3)) {
+                if (jobs_confirm_kill_id_ > 0) {
+                    if (seq == "y" || seq == "Y") {
+                        kill_id = jobs_confirm_kill_id_;
+                        kill_cb = jobs_kill_cb_;
+                    }
+                    jobs_confirm_kill_id_ = 0;
+                } else if (seq == "\x1b" || seq == "q" || seq == "Q" || (seq.size() == 1 && seq[0] == 3)) {
                     jobs_view_open_ = false;
+                    jobs_confirm_kill_id_ = 0;
                     jobs_fetch_cb_ = nullptr;
                     jobs_kill_cb_ = nullptr;
-                } else if (seq == "\x1b[A" || seq == "\x1b[B") {
-                    if (jobs_fetch_cb_) {
-                        auto jobs = jobs_fetch_cb_();
-                        if (!jobs.empty()) {
-                            int idx = 0;
-                            for (int i = 0; i < static_cast<int>(jobs.size()); ++i) {
-                                if (jobs[static_cast<size_t>(i)].id == jobs_selected_id_) {
-                                    idx = i;
-                                    break;
-                                }
-                            }
-                            if (seq == "\x1b[A") {
-                                idx = std::max(0, idx - 1);
-                            } else {
-                                idx = std::min(static_cast<int>(jobs.size()) - 1, idx + 1);
-                            }
-                            jobs_selected_id_ = jobs[static_cast<size_t>(idx)].id;
-                            jobs_output_scroll_ = 0;
-                        }
-                    }
+                } else if (seq == "\x1b[A" || seq == "\x1b[B" || seq == "k" || seq == "K") {
+                    fetch_cb = jobs_fetch_cb_;
+                    need_jobs_fetch = true;
                 } else if (seq == "\x1b[5~") { // PgUp
                     jobs_output_scroll_ += 10;
                 } else if (seq == "\x1b[6~") { // PgDn
                     jobs_output_scroll_ = std::max(0, jobs_output_scroll_ - 10);
+                }
+            }
+        }
+        if (need_jobs_fetch && fetch_cb) {
+            auto jobs = fetch_cb();
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (jobs_view_open_ && !jobs.empty()) {
+                int idx = static_cast<int>(jobs.size()) - 1;
+                for (int i = 0; i < static_cast<int>(jobs.size()); ++i) {
+                    if (jobs[static_cast<size_t>(i)].id == jobs_selected_id_) {
+                        idx = i;
+                        break;
+                    }
+                }
+                if (seq == "\x1b[A") {
+                    idx = std::max(0, idx - 1);
+                    jobs_selected_id_ = jobs[static_cast<size_t>(idx)].id;
+                    jobs_output_scroll_ = 0;
+                } else if (seq == "\x1b[B") {
+                    idx = std::min(static_cast<int>(jobs.size()) - 1, idx + 1);
+                    jobs_selected_id_ = jobs[static_cast<size_t>(idx)].id;
+                    jobs_output_scroll_ = 0;
                 } else if (seq == "k" || seq == "K") {
-                    kill_id = jobs_selected_id_;
-                    kill_cb = jobs_kill_cb_;
+                    const auto& target = jobs[static_cast<size_t>(idx)];
+                    jobs_selected_id_ = target.id;
+                    if (target.status == "running") {
+                        jobs_confirm_kill_id_ = target.id;
+                    }
                 }
             }
         }

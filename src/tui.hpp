@@ -18,7 +18,28 @@ enum class BlockKind {
     AgentProse,
     ToolAction,
     Notice,
+    Warning,
     Error
+};
+
+enum class BgBadgeTone {
+    None,
+    Running,
+    Done,
+    Failed,
+    Warning
+};
+
+struct BgJobsBadge {
+    BgBadgeTone tone = BgBadgeTone::None;
+    std::string text;
+};
+
+struct BgJobBadgeCounts {
+    int running = 0;
+    int done = 0;
+    int failed = 0;
+    int warnings = 0;
 };
 
 struct VisualLine {
@@ -106,6 +127,7 @@ public:
     void set_tool_diffs(size_t block_idx, const std::vector<FileDiff>& diffs);
     void finish_tool_action(size_t block_idx, bool ok);
     void add_notice(const std::string& text);
+    void add_warning(const std::string& text);
     void add_error(const std::string& text);
     void clear_blocks();
     void toggle_expand_tools();
@@ -128,6 +150,7 @@ public:
 
     // Background jobs hint (line above input) & live /jobs overlay
     void set_bg_jobs_hint(const std::string& hint);
+    void set_bg_jobs_badge(const BgJobsBadge& badge);
     void open_jobs_view(
         std::function<std::vector<BgJobSnapshot>()> fetch_jobs,
         std::function<bool(int)> kill_job
@@ -135,6 +158,7 @@ public:
     void close_jobs_view();
     void refresh_jobs_view();
     bool is_jobs_view_open() const;
+    bool is_jobs_kill_confirm_open() const;
 
     // Modal confirmation popup for file deletion/modification outside current workspace.
     // Blocks calling thread until user responds (or returns false if TUI quits).
@@ -168,6 +192,8 @@ public:
     static std::vector<VisualLine> layout_block(const DisplayBlock& b, int width);
     static std::vector<std::string> layout_transient_reasoning(const std::string& text, int width);
     static std::string resolve_header_status(const TuiHeaderState& header, bool has_transient_reasoning = false);
+    [[nodiscard]] static BgJobsBadge format_bg_jobs_badge(const BgJobBadgeCounts& counts);
+    [[nodiscard]] static std::string format_jobs_overlay_row(const BgJobSnapshot& jb, bool selected);
     static std::string truncate_command(const std::string& cmd, int max_chars);
     static std::string base64_encode(const std::string& raw);
     static std::string infer_image_mime(const std::string& raw, const std::string& path_hint = "");
@@ -236,11 +262,12 @@ private:
     bool tools_expanded_default_ = false;
     std::string transient_reasoning_;
     std::string transient_status_;
-    std::string bg_jobs_hint_;
+    BgJobsBadge bg_jobs_badge_;
     int anim_frame_ = 0;
 
     bool jobs_view_open_ = false;
     int jobs_selected_id_ = 0;
+    int jobs_confirm_kill_id_ = 0;
     int jobs_output_scroll_ = 0; // lines scrolled up from bottom
     std::function<std::vector<BgJobSnapshot>()> jobs_fetch_cb_;
     std::function<bool(int)> jobs_kill_cb_;

@@ -988,6 +988,144 @@ std::string format_bg_job_completion_event(const BgJobSnapshot& job) {
     return ev;
 }
 
+std::string format_bg_job_watchdog_event(const BgJobSnapshot& job, const std::string& message) {
+    return "⚠ Watchdog notice (background Python job #" + std::to_string(job.id) + "): " + message;
+}
+
+std::string resolve_jobs_registry_dir(const std::string& override_dir) {
+    if (!override_dir.empty()) {
+        return override_dir;
+    }
+    const char* xdg = std::getenv("XDG_DATA_HOME");
+    fs::path base;
+    if (xdg && *xdg) {
+        base = fs::path(xdg);
+    } else {
+        const char* home = std::getenv("HOME");
+        base = home ? (fs::path(home) / ".local" / "share") : fs::temp_directory_path();
+    }
+    return (base / "ciel" / "jobs").string();
+}
+
+std::string format_jobs_registry_listing(const std::string& registry_dir, int64_t now_epoch) {
+    std::error_code ec;
+    if (registry_dir.empty() || !fs::is_directory(registry_dir, ec)) {
+        return "No background jobs in registry (" + registry_dir + ").\n";
+    }
+    if (now_epoch < 0) {
+        now_epoch = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+    }
+
+    struct RegistryEntry {
+        int id = 0;
+        std::string status;
+        std::string task;
+        int64_t elapsed_sec = 0;
+        int64_t bg_sec = 0;
+        size_t total_lines = 0;
+        std::string log_path;
+    };
+    struct HarnessGroup {
+        int harness_pid = 0;
+        std::vector<RegistryEntry> jobs;
+    };
+
+    std::vector<HarnessGroup> groups;
+    for (const auto& entry : fs::directory_iterator(registry_dir, ec)) {
+        if (ec || !entry.is_regular_file()) continue;
+        std::string name = entry.path().filename().string();
+        if (name.size() < 6 || name.compare(name.size() - 5, 5, ".json") != 0) continue;
+
+        std::ifstream ifs(entry.path());
+        if (!ifs.is_open()) continue;
+        json j;
+        try {
+            j = json::parse(ifs);
+        } catch (...) {
+            continue;
+        }
+        if (!j.is_object() || !j.contains("jobs") || !j["jobs"].is_array()) continue;
+
+        HarnessGroup grp;
+        grp.harness_pid = j.value("harness_pid", 0);
+        for (const auto& r : j["jobs"]) {
+            if (!r.is_object()) continue;
+            RegistryEntry re;
+            re.id = r.value("id", 0);
+            re.status = r.value("status", "unknown");
+            std::string raw_task = r.value("task", "");
+            for (char c : raw_task) {
+                re.task.push_back((c == '\n' || c == '\r' || c == '\t') ? ' ' : c);
+            }
+            if (re.task.empty()) re.task = "(untitled)";
+            int64_t submitted = r.value("submitted_epoch", int64_t{0});
+            int64_t detached = r.value("detached_epoch", int64_t{0});
+            int64_t ended = r.value("ended_epoch", int64_t{0});
+            int64_t end_ref = ended > 0 ? ended : now_epoch;
+            re.elapsed_sec = (submitted > 0 && end_ref >= submitted) ? (end_ref - submitted) : 0;
+            re.bg_sec = (detached > 0 && end_ref >= detached) ? (end_ref - detached) : 0;
+            re.total_lines = r.value("total_lines", size_t{0});
+            re.log_path = r.value("log_path", "");
+            grp.jobs.push_back(std::move(re));
+        }
+        if (!grp.jobs.empty()) {
+            std::sort(grp.jobs.begin(), grp.jobs.end(), [](const RegistryEntry& a, const RegistryEntry& b) {
+                return a.id < b.id;
+            });
+            groups.push_back(std::move(grp));
+        }
+    }
+
+    if (groups.empty()) {
+        return "No background jobs in registry (" + registry_dir + ").\n";
+    }
+
+    std::sort(groups.begin(), groups.end(), [](const HarnessGroup& a, const HarnessGroup& b) {
+        return a.harness_pid < b.harness_pid;
+    });
+
+    std::ostringstream oss;
+    for (const auto& grp : groups) {
+        oss << "Harness PID " << grp.harness_pid << " (" << grp.jobs.size()
+            << (grp.jobs.size() == 1 ? " job" : " jobs") << "):\n";
+        for (const auto& job : grp.jobs) {
+            oss << "  #" << job.id
+                << " [" << job.status << "] "
+                << job.elapsed_sec << "s (" << job.bg_sec << "s bg)"
+                << " · " << job.total_lines << "L"
+                << " · log: " << (job.log_path.empty() ? "(in-memory)" : job.log_path)
+                << " · " << job.task << "\n";
+        }
+    }
+    return oss.str();
+}
+
+std::string format_non_interactive_bg_jobs_summary(const std::vector<BgJobSnapshot>& jobs) {
+    if (jobs.empty()) return "";
+    std::ostringstream oss;
+    for (const auto& job : jobs) {
+        std::string task = job.task_description.empty() ? "Background Python job" : job.task_description;
+        if (job.status == "running") {
+            oss << "└ Detached background job #" << job.id << " (" << task << ") is still running"
+                << "; exiting one-shot mode will terminate its process group (SIGTERM/SIGKILL via PythonShell::shutdown, marked \"killed\" in registry; any ungracefully orphaned jobs are likewise killed on next ciel startup)";
+            if (!job.log_path.empty()) {
+                oss << " · log: " << job.log_path;
+            }
+            oss << "\n";
+        } else {
+            oss << "└ Detached background job #" << job.id << " (" << task << ") finished with status="
+                << job.status << " in " << static_cast<int>(job.elapsed_seconds) << "s total ("
+                << static_cast<int>(job.bg_seconds) << "s bg, " << job.total_lines << "L)";
+            if (!job.log_path.empty()) {
+                oss << " · log: " << job.log_path;
+            }
+            oss << "\n";
+        }
+    }
+    return oss.str();
+}
+
 PythonShell::PythonShell(std::string venv_dir)
     : venv_dir_(venv_dir.empty() ? default_venv_dir() : std::move(venv_dir)),
       construction_tp_(std::chrono::steady_clock::now()),
@@ -1403,18 +1541,7 @@ void PythonShell::notify_watcher() {
 }
 
 std::string PythonShell::registry_file_path() const {
-    std::string dir = jobs_registry_dir_;
-    if (dir.empty()) {
-        const char* xdg = std::getenv("XDG_DATA_HOME");
-        fs::path base;
-        if (xdg && *xdg) {
-            base = fs::path(xdg);
-        } else {
-            const char* home = std::getenv("HOME");
-            base = home ? (fs::path(home) / ".local" / "share") : fs::temp_directory_path();
-        }
-        dir = (base / "ciel" / "jobs").string();
-    }
+    const std::string dir = resolve_jobs_registry_dir(jobs_registry_dir_);
     return (fs::path(dir) / (std::to_string(static_cast<long>(getpid())) + ".json")).string();
 }
 
@@ -1653,15 +1780,18 @@ void PythonShell::watcher_loop() {
         }
 
         std::vector<BgJobSnapshot> newly_done;
+        std::vector<std::pair<BgJobSnapshot, std::string>> pending_notices;
         bool any_output = false;
         bool need_registry_persist = false;
         std::function<void(const BgJobSnapshot&)> done_cb;
         std::function<void()> changed_cb;
+        std::function<void(const BgJobSnapshot&, const std::string&)> notice_cb;
         {
             std::lock_guard<std::mutex> lock(jobs_mutex_);
             if (watcher_stop_) break;
             done_cb = on_job_done_;
             changed_cb = on_jobs_changed_;
+            notice_cb = on_job_notice_;
 
             auto find_job = [&](int id) -> BgJob* {
                 for (auto& j : jobs_) {
@@ -1775,7 +1905,6 @@ void PythonShell::watcher_loop() {
             auto now_tp = std::chrono::steady_clock::now();
             if (now_tp - last_watchdog_check_ >= std::chrono::seconds(15)) {
                 last_watchdog_check_ = now_tp;
-                std::function<void(const BgJobSnapshot&, const std::string&)> notice_cb = on_job_notice_;
                 for (auto& job : jobs_) {
                     if (job->finished || job->pid <= 0) continue;
                     WatchState& ws = watch_state_[job->id];
@@ -1802,11 +1931,13 @@ void PythonShell::watcher_loop() {
                             if (d_min >= static_cast<double>(bg_job_stall_min_)) {
                                 ws.stall_notified = true;
                                 if (notice_cb) {
-                                    notice_cb(job->snapshot(construction_tp_, construction_sys_tp_),
+                                    pending_notices.emplace_back(
+                                        job->snapshot(construction_tp_, construction_sys_tp_),
                                         "Job #" + std::to_string(job->id) + " ('" + job->task_description +
                                         "') has been in uninterruptible sleep (state D) for ~" +
                                         std::to_string(static_cast<int>(d_min)) +
-                                        " min; it may be stuck on I/O. Inspect with jobs.get(id)/jobs.tail(id) or stop it with jobs.kill(id).");
+                                        " min; it may be stuck on I/O. Inspect with jobs.get(id)/jobs.tail(id) or stop it with jobs.kill(id)."
+                                    );
                                 }
                             }
                         }
@@ -1840,11 +1971,13 @@ void PythonShell::watcher_loop() {
                                 persist_registry_locked();
                                 newly_done.push_back(job->snapshot(construction_tp_, construction_sys_tp_));
                             } else if (notice_cb) {
-                                notice_cb(job->snapshot(construction_tp_, construction_sys_tp_),
+                                pending_notices.emplace_back(
+                                    job->snapshot(construction_tp_, construction_sys_tp_),
                                     "Job #" + std::to_string(job->id) + " ('" + job->task_description +
                                     "') has been running in background for " +
                                     std::to_string(static_cast<int>(bg_sec)) + "s, exceeding the configured limit of " +
-                                    std::to_string(bg_job_max_runtime_sec_) + "s.");
+                                    std::to_string(bg_job_max_runtime_sec_) + "s."
+                                );
                             }
                         }
                     }
@@ -1857,6 +1990,11 @@ void PythonShell::watcher_loop() {
 
         if ((any_output || !newly_done.empty()) && changed_cb) {
             changed_cb();
+        }
+        if (notice_cb) {
+            for (const auto& [snap, msg] : pending_notices) {
+                notice_cb(snap, msg);
+            }
         }
         if (done_cb) {
             for (const auto& snap : newly_done) {

@@ -54,6 +54,10 @@ struct BgJobSnapshot {
 };
 
 [[nodiscard]] std::string format_bg_job_completion_event(const BgJobSnapshot& job);
+[[nodiscard]] std::string format_bg_job_watchdog_event(const BgJobSnapshot& job, const std::string& message);
+[[nodiscard]] std::string resolve_jobs_registry_dir(const std::string& override_dir = "");
+[[nodiscard]] std::string format_jobs_registry_listing(const std::string& registry_dir, int64_t now_epoch = -1);
+[[nodiscard]] std::string format_non_interactive_bg_jobs_summary(const std::vector<BgJobSnapshot>& jobs);
 
 class PythonShell {
 public:

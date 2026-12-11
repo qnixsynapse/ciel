@@ -27,6 +27,7 @@ void print_usage(const char* prog) {
               << "  --provider <name>          Provider backend: llama, openai (default: llama)\n"
               << "  --memory-dir <path>        Memory directory (default: ~/.local/share/ciel/memories)\n"
               << "  --dream                    Run memory consolidation (dreaming) non-interactively and exit\n"
+              << "  --jobs                     List background job registry contents and exit\n"
               << "  --dream-times <HH:MM,...>  Scheduled local dream times (default: 03:00)\n"
               << "  --no-auto-dream            Disable scheduled dreaming\n"
               << "  --model <name>             Model ID to use (default: auto-detect)\n"
@@ -83,6 +84,21 @@ int run_non_interactive(
     };
 
     ciel::Agent agent(cfg, cbs);
+    agent.set_bg_callbacks(
+        [&](const ciel::BgJobSnapshot& job) {
+            std::lock_guard<std::mutex> lock(io_mutex);
+            std::cerr << "└ Background job #" << job.id << " ("
+                      << (job.task_description.empty() ? "Background Python job" : job.task_description)
+                      << ") " << job.status << " in " << static_cast<int>(job.elapsed_seconds)
+                      << "s\n" << std::flush;
+        },
+        nullptr,
+        [&](const ciel::BgJobSnapshot& job, const std::string& message) {
+            std::lock_guard<std::mutex> lock(io_mutex);
+            std::cerr << "└ ⚠ Background job #" << job.id << " watchdog notice: "
+                      << message << "\n" << std::flush;
+        }
+    );
     agent.initialize();
     if (!resume_id.empty()) {
         std::string err;
@@ -103,6 +119,11 @@ int run_non_interactive(
         agent.run_system_event(prompt);
     } else {
         agent.run_user_turn(prompt);
+    }
+    auto bg_jobs = agent.list_jobs();
+    if (!bg_jobs.empty()) {
+        std::lock_guard<std::mutex> lock(io_mutex);
+        std::cerr << ciel::format_non_interactive_bg_jobs_summary(bg_jobs) << std::flush;
     }
     if (!agent.current_thread_path().empty()) {
         std::cerr << "└ Session: " << agent.current_thread_id() << "\n" << std::flush;
@@ -241,6 +262,7 @@ int main(int argc, char** argv) {
     bool cli_is_system_event = false;
     bool non_interactive = false;
     bool cli_dream = false;
+    bool cli_jobs = false;
     std::string resume_id;
     bool continue_latest = false;
 
@@ -275,6 +297,8 @@ int main(int argc, char** argv) {
             cfg.memory_dir = argv[++i];
         } else if (arg == "--dream") {
             cli_dream = true;
+        } else if (arg == "--jobs") {
+            cli_jobs = true;
         } else if (arg == "--dream-times" && i + 1 < argc) {
             cfg.dream_times.clear();
             std::stringstream ss(argv[++i]);
@@ -306,6 +330,14 @@ int main(int argc, char** argv) {
             print_usage(argv[0]);
             return 1;
         }
+    }
+
+    if (cli_jobs) {
+        // Read-only registry inspection: must execute and exit before Agent/PythonShell
+        // initialization so PythonShell::recover_orphaned_jobs() is never triggered.
+        std::cout << ciel::format_jobs_registry_listing(
+            ciel::resolve_jobs_registry_dir(cfg.jobs_registry_dir));
+        return 0;
     }
 
     if (cli_dream) {
@@ -621,19 +653,43 @@ int main(int argc, char** argv) {
         return "after_bg";
     };
 
+    std::mutex bg_badge_mutex;
+    ciel::BgJobBadgeCounts bg_badge_counts;
+
     auto update_bg_hint = [&]() {
         int running = agent.running_job_count();
-        if (running > 0) {
-            tui.set_bg_jobs_hint(std::to_string(running) + (running == 1 ? " bg job" : " bg jobs") + " · /jobs");
-        } else {
-            tui.set_bg_jobs_hint("");
+        ciel::BgJobsBadge badge;
+        {
+            std::lock_guard<std::mutex> lock(bg_badge_mutex);
+            bg_badge_counts.running = running;
+            badge = ciel::Tui::format_bg_jobs_badge(bg_badge_counts);
         }
+        tui.set_bg_jobs_badge(badge);
+    };
+
+    auto clear_bg_badge = [&]() {
+        {
+            std::lock_guard<std::mutex> lock(bg_badge_mutex);
+            bg_badge_counts.done = 0;
+            bg_badge_counts.failed = 0;
+            bg_badge_counts.warnings = 0;
+        }
+        update_bg_hint();
     };
 
     agent.set_bg_callbacks(
         [&](const ciel::BgJobSnapshot& job) {
             const std::string ev = ciel::format_bg_job_completion_event(job);
+            {
+                std::lock_guard<std::mutex> lock(bg_badge_mutex);
+                if (job.status == "done") {
+                    ++bg_badge_counts.done;
+                } else {
+                    ++bg_badge_counts.failed;
+                }
+            }
             update_bg_hint();
+            tui.ring_bell();
             tui.refresh_jobs_view();
             dispatch_system_event(ev);
         },
@@ -642,7 +698,13 @@ int main(int argc, char** argv) {
             tui.refresh_jobs_view();
         },
         [&](const ciel::BgJobSnapshot& job, const std::string& message) {
-            dispatch_system_event("Background job #" + std::to_string(job.id) + " notice: " + message);
+            {
+                std::lock_guard<std::mutex> lock(bg_badge_mutex);
+                ++bg_badge_counts.warnings;
+            }
+            update_bg_hint();
+            tui.add_warning("⚠ " + message);
+            dispatch_system_event(ciel::format_bg_job_watchdog_event(job, message));
         }
     );
 
@@ -803,6 +865,7 @@ int main(int argc, char** argv) {
                     return;
                 }
                 if (input.text == "/jobs") {
+                    clear_bg_badge();
                     tui.open_jobs_view(
                         [&]() { return agent.list_jobs(); },
                         [&](int id) { return agent.kill_job(id); }
@@ -1038,6 +1101,7 @@ int main(int argc, char** argv) {
                 }
             }
             agent.touch_activity("cli");
+            clear_bg_badge();
             if (busy.load()) {
                 if (running_user_turn.load()) {
                     tui.add_user_message(input.display);

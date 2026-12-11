@@ -3774,6 +3774,232 @@ int main() {
         fs::remove_all(tmp_dir);
     }
 
+    {
+        // Background job TUI badge formatting, /jobs row + kill confirm, watchdog notice,
+        // --jobs registry listing, and one-shot summary helpers.
+        namespace fs = std::filesystem;
+
+        // 1. Badge state formatting
+        {
+            auto b_empty = ciel::Tui::format_bg_jobs_badge({0, 0, 0, 0});
+            assert(b_empty.tone == ciel::BgBadgeTone::None);
+            assert(b_empty.text.empty());
+
+            auto b_run1 = ciel::Tui::format_bg_jobs_badge({1, 0, 0, 0});
+            assert(b_run1.tone == ciel::BgBadgeTone::Running);
+            assert(b_run1.text == "1 bg job · /jobs");
+
+            auto b_run2 = ciel::Tui::format_bg_jobs_badge({2, 1, 0, 0});
+            assert(b_run2.tone == ciel::BgBadgeTone::Running);
+            assert(b_run2.text == "2 bg jobs · /jobs");
+
+            auto b_warn_run = ciel::Tui::format_bg_jobs_badge({1, 0, 0, 1});
+            assert(b_warn_run.tone == ciel::BgBadgeTone::Warning);
+            assert(b_warn_run.text == "⚠ 1 bg job · /jobs");
+
+            auto b_done = ciel::Tui::format_bg_jobs_badge({0, 3, 0, 0});
+            assert(b_done.tone == ciel::BgBadgeTone::Done);
+            assert(b_done.text == "✔ 3 done · /jobs");
+
+            auto b_fail = ciel::Tui::format_bg_jobs_badge({0, 0, 2, 0});
+            assert(b_fail.tone == ciel::BgBadgeTone::Failed);
+            assert(b_fail.text == "✖ 2 failed · /jobs");
+
+            auto b_mixed = ciel::Tui::format_bg_jobs_badge({0, 1, 2, 0});
+            assert(b_mixed.tone == ciel::BgBadgeTone::Failed);
+            assert(b_mixed.text == "✖ 2 failed, 1 done · /jobs");
+        }
+
+        // 2. /jobs overlay row formatting (D3 split + →file marker)
+        {
+            ciel::BgJobSnapshot running;
+            running.id = 1;
+            running.status = "running";
+            running.elapsed_seconds = 7.9;
+            running.bg_seconds = 2.1;
+            running.total_lines = 12;
+            running.task_description = "Index repo";
+            std::string row_run = ciel::Tui::format_jobs_overlay_row(running, true);
+            assert(row_run.find("▸ #1 [running 7s · 12L] Index repo") != std::string::npos);
+            assert(row_run.find("→file") == std::string::npos);
+
+            ciel::BgJobSnapshot spilled_done;
+            spilled_done.id = 2;
+            spilled_done.status = "done";
+            spilled_done.ok = true;
+            spilled_done.elapsed_seconds = 15.0;
+            spilled_done.bg_seconds = 10.0;
+            spilled_done.total_lines = 1205;
+            spilled_done.log_path = "/tmp/ciel-job-2-123.log";
+            spilled_done.task_description = "Train model";
+            std::string row_done = ciel::Tui::format_jobs_overlay_row(spilled_done, false);
+            assert(row_done.find("#2 [done 15s total, 10s bg · 1205L →file] Train model") != std::string::npos);
+
+            ciel::BgJobSnapshot killed_job;
+            killed_job.id = 3;
+            killed_job.status = "killed";
+            killed_job.elapsed_seconds = 20.0;
+            killed_job.bg_seconds = 14.0;
+            killed_job.total_lines = 5;
+            killed_job.task_description = "Cancelled sleep";
+            std::string row_killed = ciel::Tui::format_jobs_overlay_row(killed_job, false);
+            assert(row_killed.find("#3 [killed 20s total, 14s bg · 5L] Cancelled sleep") != std::string::npos);
+        }
+
+        // 3. /jobs overlay kill confirmation (k -> y/N)
+        {
+            ciel::Tui tui;
+            std::vector<ciel::BgJobSnapshot> jobs(2);
+            jobs[0].id = 1;
+            jobs[0].status = "done";
+            jobs[0].ok = true;
+            jobs[0].task_description = "Finished task";
+            jobs[1].id = 2;
+            jobs[1].status = "running";
+            jobs[1].task_description = "Active task";
+
+            std::vector<int> killed_ids;
+            tui.open_jobs_view(
+                [&]() { return jobs; },
+                [&](int id) {
+                    killed_ids.push_back(id);
+                    for (auto& j : jobs) {
+                        if (j.id == id) {
+                            j.status = "killed";
+                        }
+                    }
+                    return true;
+                }
+            );
+            assert(tui.is_jobs_view_open());
+            assert(!tui.is_jobs_kill_confirm_open());
+
+            // Pressing 'k' on running job #2 asks for y/N confirmation; does not kill immediately
+            tui.feed_input_bytes("k", nullptr, nullptr);
+            assert(killed_ids.empty());
+            assert(tui.is_jobs_kill_confirm_open());
+
+            // Pressing 'n' cancels confirmation without killing or closing /jobs
+            tui.feed_input_bytes("n", nullptr, nullptr);
+            assert(killed_ids.empty());
+            assert(!tui.is_jobs_kill_confirm_open());
+            assert(tui.is_jobs_view_open());
+
+            // Pressing 'k' then 'y' confirms and kills job #2
+            tui.feed_input_bytes("k", nullptr, nullptr);
+            assert(tui.is_jobs_kill_confirm_open());
+            tui.feed_input_bytes("y", nullptr, nullptr);
+            assert(killed_ids.size() == 1 && killed_ids[0] == 2);
+            assert(!tui.is_jobs_kill_confirm_open());
+
+            // Pressing 'k' on already finished job #1 does not open kill confirm
+            tui.feed_input_bytes("\x1b[A", nullptr, nullptr);
+            tui.feed_input_bytes("k", nullptr, nullptr);
+            assert(!tui.is_jobs_kill_confirm_open());
+            assert(killed_ids.size() == 1);
+
+            tui.feed_input_bytes("q", nullptr, nullptr);
+            assert(!tui.is_jobs_view_open());
+        }
+
+        // 4. Watchdog notice formatting & Warning block layout
+        {
+            ciel::BgJobSnapshot job;
+            job.id = 7;
+            job.task_description = "Slow IO";
+            std::string ev = ciel::format_bg_job_watchdog_event(
+                job, "Job #7 ('Slow IO') has been in uninterruptible sleep (state D) for ~10 min.");
+            assert(ev.rfind("⚠ Watchdog notice (background Python job #7):", 0) == 0);
+            assert(ev.find("state D") != std::string::npos);
+
+            ciel::DisplayBlock wb;
+            wb.kind = ciel::BlockKind::Warning;
+            wb.text = "⚠ Job #7 stalled";
+            auto lines = ciel::Tui::layout_block(wb, 60);
+            assert(!lines.empty());
+            assert(lines[0].prefix == "└ ");
+            assert(lines[0].text == "⚠ Job #7 stalled");
+        }
+
+        // 5. --jobs read-only registry listing & non-interactive summary
+        {
+            const fs::path reg_dir = fs::temp_directory_path() / ("ciel_jobs_cli_test_" + std::to_string(::getpid()));
+            fs::remove_all(reg_dir);
+            assert(ciel::format_jobs_registry_listing(reg_dir.string(), 1000).find("No background jobs in registry") != std::string::npos);
+
+            fs::create_directories(reg_dir);
+            nlohmann::json reg1 = {
+                {"harness_pid", 999999},
+                {"updated", 1050},
+                {"jobs", nlohmann::json::array({
+                    {
+                        {"id", 1},
+                        {"task", "Short\nin-mem job"},
+                        {"status", "done"},
+                        {"ok", true},
+                        {"submitted_epoch", 1000},
+                        {"detached_epoch", 1005},
+                        {"ended_epoch", 1020},
+                        {"total_lines", 42},
+                        {"log_path", ""}
+                    },
+                    {
+                        {"id", 2},
+                        {"task", "Long spilled job"},
+                        {"status", "running"},
+                        {"ok", false},
+                        {"submitted_epoch", 1010},
+                        {"detached_epoch", 1015},
+                        {"ended_epoch", 0},
+                        {"total_lines", 1500},
+                        {"log_path", "/tmp/ciel-job-2-999999.log"}
+                    }
+                })}
+            };
+            const fs::path json_path = reg_dir / "999999.json";
+            {
+                std::ofstream ofs(json_path);
+                ofs << reg1.dump(2) << "\n";
+            }
+            // Temp files must be ignored
+            {
+                std::ofstream ofs(reg_dir / "888888.json.tmp.1");
+                ofs << "{bad json";
+            }
+
+            const std::string listing = ciel::format_jobs_registry_listing(reg_dir.string(), 1060);
+            assert(listing.find("Harness PID 999999 (2 jobs):") != std::string::npos);
+            assert(listing.find("#1 [done] 20s (15s bg) · 42L · log: (in-memory) · Short in-mem job") != std::string::npos);
+            assert(listing.find("#2 [running] 50s (45s bg) · 1500L · log: /tmp/ciel-job-2-999999.log · Long spilled job") != std::string::npos);
+            // Read-only check: file still exists and running job was NOT rewritten as killed
+            assert(fs::exists(json_path));
+            {
+                std::ifstream ifs(json_path);
+                auto reread = nlohmann::json::parse(ifs);
+                assert(reread["jobs"][1]["status"] == "running");
+            }
+
+            std::vector<ciel::BgJobSnapshot> one_shot_jobs(2);
+            one_shot_jobs[0].id = 1;
+            one_shot_jobs[0].task_description = "Still running job";
+            one_shot_jobs[0].status = "running";
+            one_shot_jobs[0].log_path = "/tmp/j1.log";
+            one_shot_jobs[1].id = 2;
+            one_shot_jobs[1].task_description = "Quick bg job";
+            one_shot_jobs[1].status = "done";
+            one_shot_jobs[1].elapsed_seconds = 8.0;
+            one_shot_jobs[1].bg_seconds = 3.0;
+            one_shot_jobs[1].total_lines = 10;
+            std::string summary = ciel::format_non_interactive_bg_jobs_summary(one_shot_jobs);
+            assert(summary.find("#1 (Still running job) is still running") != std::string::npos);
+            assert(summary.find("SIGTERM/SIGKILL") != std::string::npos);
+            assert(summary.find("log: /tmp/j1.log") != std::string::npos);
+            assert(summary.find("#2 (Quick bg job) finished with status=done in 8s total (3s bg, 10L)") != std::string::npos);
+
+            fs::remove_all(reg_dir);
+        }
+    }
+
     std::cout << "All ciel tests passed!\n";
     return 0;
 }
