@@ -77,22 +77,6 @@ static std::string system_environment_info(const std::string& conversation_start
     return env.str();
 }
 
-json strip_images_from_message(const json& msg) {
-    json copy = msg;
-    if (copy.contains("content") && copy["content"].is_array()) {
-        json sanitized_parts = json::array();
-        for (const auto& part : copy["content"]) {
-            if (part.is_object() && part.value("type", "") == "image_url") {
-                sanitized_parts.push_back({{"type", "text"}, {"text", "[image]"}});
-            } else {
-                sanitized_parts.push_back(part);
-            }
-        }
-        copy["content"] = std::move(sanitized_parts);
-    }
-    return copy;
-}
-
 } // namespace
 
 Agent::Agent(Config config, AgentCallbacks callbacks)
@@ -377,7 +361,7 @@ std::vector<json> Agent::build_summarize_messages(
 ) {
     std::vector<json> out = prefix_history;
     out.push_back(build_system_event_message(
-        "Context compaction is occurring. Write a concise, high-density self-summary for your future self so you can continue seamlessly after prior messages are cleared. Include: the user's goal, key facts and code/file details discovered, packages installed in the venv, actions completed, and exact next steps. Output plain text only; do not call any tools.",
+        "Context compaction is occurring. Write a concise, high-density self-summary for your future self covering the ENTIRE conversation so far, including all user messages and requests, so you can continue seamlessly after all prior messages are cleared. Include: every user request and the overall goal, key facts and code/file details discovered, packages installed in the venv, actions completed, and exact next steps. Output plain text only; do not call any tools.",
         use_system_role
     ));
     return out;
@@ -686,92 +670,29 @@ bool Agent::sanitize_tool_call_arguments(std::vector<json>& msgs) {
     return modified;
 }
 
-size_t Agent::compaction_tail_start(const std::vector<json>& msgs) {
-    if (msgs.size() <= 1) return msgs.size();
-    auto is_prompt_role = [](const json& m) {
-        if (!m.is_object()) return false;
-        const std::string role = m.value("role", "");
-        return role == "user" || role == "system";
-    };
-    size_t idx = msgs.size();
-    // Skip any trailing user/system messages (e.g., steering or system events injected after tool results)
-    while (idx > 1 && is_prompt_role(msgs[idx - 1])) {
-        --idx;
-    }
-    // If there are trailing tool results, walk back over all of them and their preceding assistant tool_calls
-    if (idx < msgs.size() || (idx > 1 && msgs[idx - 1].is_object() && msgs[idx - 1].value("role", "") == "tool")) {
-        size_t tool_end = idx;
-        while (idx > 1 && msgs[idx - 1].is_object() && msgs[idx - 1].value("role", "") == "tool") {
-            --idx;
-        }
-        if (idx < tool_end) {
-            if (idx > 1 && msgs[idx - 1].is_object() && msgs[idx - 1].value("role", "") == "assistant" &&
-                msgs[idx - 1].contains("tool_calls") && msgs[idx - 1]["tool_calls"].is_array() &&
-                !msgs[idx - 1]["tool_calls"].empty()) {
-                --idx;
-            }
-            return idx;
-        }
-    }
-    // Otherwise keep only trailing user/system messages if the conversation ends on a prompt/event turn
-    if (is_prompt_role(msgs.back())) {
-        size_t tail_start = msgs.size();
-        while (tail_start > 1 && is_prompt_role(msgs[tail_start - 1])) {
-            --tail_start;
-        }
-        return tail_start;
-    }
-    return msgs.size();
-}
-
 void Agent::apply_compaction_summary(
     std::vector<json>& msgs,
     const std::string& base_system_prompt,
     const std::string& summary,
-    const std::string& reason,
-    bool keep_tail,
-    bool use_system_role
+    const std::string& reason
 ) {
+    // Compact EVERYTHING (including user messages) into a single top-level system message:
+    // base system prompt + the compaction summary. Keeps the post-compaction history clean
+    // so the agent is not confused by leftover tails, preserved prompts, or mid-history markers.
     std::string sys_content = base_system_prompt.empty() && !msgs.empty()
         ? msgs[0].value("content", "")
         : base_system_prompt;
-
-    size_t tail_start = msgs.size();
-    std::vector<json> tail;
-    if (keep_tail && msgs.size() > 1) {
-        tail_start = compaction_tail_start(msgs);
-        if (tail_start < msgs.size()) {
-            tail.assign(msgs.begin() + static_cast<std::ptrdiff_t>(tail_start), msgs.end());
-        }
+    if (!sys_content.empty() && sys_content.back() != '\n') {
+        sys_content += '\n';
     }
-
-    // Preserve the initial user prompt when keeping an active assistant/tool tail so the
-    // model retains a user turn and the original goal, stripping any old images from it.
-    std::optional<json> preserved_user;
-    if (!tail.empty() && tail_start > 2 && msgs[1].is_object() && msgs[1].value("role", "") == "user") {
-        preserved_user = strip_images_from_message(msgs[1]);
-        preserved_user->erase("timestamp");
-    }
-
-    std::string summary_body =
-        "--- Self-Compacted Context Summary ---\n"
-        "Note: The summary below was written by you from your own earlier session because the session "
-        "triggered compaction (" + reason + "). Treat it as your own verified working state and "
-        "continue without repeating already-completed work.\n\n" + summary;
-
-    json summary_msg = use_system_role
-        ? json{{"role", "system"}, {"content", std::move(summary_body)}}
-        : json{{"role", "user"}, {"content", "[SYSTEM EVENT]\n" + std::move(summary_body)}};
+    sys_content += "\n--- Self-Compacted Context Summary (" + reason + ") ---\n"
+                   "Note: The summary below was written by you from your own earlier turns because the session "
+                   "triggered compaction (" + reason + "). It covers the entire conversation so far, including "
+                   "all user messages and requests. Treat it as your own verified working state and "
+                   "continue without repeating already-completed work.\n\n" + summary + "\n";
 
     msgs.clear();
     msgs.push_back({{"role", "system"}, {"content", std::move(sys_content)}});
-    if (preserved_user.has_value()) {
-        msgs.push_back(std::move(*preserved_user));
-    }
-    msgs.push_back(std::move(summary_msg));
-    for (auto& m : tail) {
-        msgs.push_back(std::move(m));
-    }
 }
 
 bool Agent::sleep_with_cancel(int seconds) const {
@@ -1292,14 +1213,14 @@ void Agent::run_turn_with_message(json initial_message) {
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             if (max_tokens_ > 0 && used_tokens_ > static_cast<int>(max_tokens_ * config_.auto_compact_threshold)) {
-                if (compaction_tail_start(messages_) > 1) {
+                if (messages_.size() > 2) {
                     should_auto_compact = true;
                 }
             }
         }
         bool compacted_this_iter = false;
         if (should_auto_compact) {
-            compacted_this_iter = run_compaction("auto (>80% context)", /*keep_tail=*/true, /*clear_cancel_flag=*/false);
+            compacted_this_iter = run_compaction("auto (>80% context)", /*clear_cancel_flag=*/false);
             if (is_cancelled()) break;
         }
 
@@ -1661,7 +1582,7 @@ void Agent::run_turn_with_message(json initial_message) {
                     const char* nudge_msg = truncated
                         ? "Your previous response hit the token limit before completing. Continue from where you left off."
                         : (compacted_this_iter
-                            ? "Context was just compacted and no response or tool call was emitted. Continue the task from the compacted summary and latest tool result."
+                            ? "Context was just compacted into a single system message. Continue the task from the compacted summary."
                             : "Your previous response returned no text or tool call. Continue the task or provide your final answer.");
                     json nudge = build_system_event_message(
                         nudge_msg,
@@ -1997,10 +1918,10 @@ bool Agent::compact_if_needed(bool force, const std::string& reason, bool clear_
             return false;
         }
     }
-    return run_compaction(reason, /*keep_tail=*/true, clear_cancel_flag);
+    return run_compaction(reason, clear_cancel_flag);
 }
 
-bool Agent::run_compaction(const std::string& reason, bool keep_tail, bool clear_cancel_flag) {
+bool Agent::run_compaction(const std::string& reason, bool clear_cancel_flag) {
     std::vector<json> snapshot;
     int prev_used = 0;
     int max_tok = 0;
@@ -2009,9 +1930,6 @@ bool Agent::run_compaction(const std::string& reason, bool keep_tail, bool clear
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         if (messages_.size() <= 2) {
-            return false;
-        }
-        if (keep_tail && compaction_tail_start(messages_) <= 1) {
             return false;
         }
         prev_used = used_tokens_;
@@ -2147,9 +2065,7 @@ bool Agent::run_compaction(const std::string& reason, bool keep_tail, bool clear
                 messages_,
                 base_system_prompt_,
                 summary,
-                reason,
-                keep_tail,
-                system_events_supported_.load()
+                reason
             );
             used_tokens_ = estimate_tokens(messages_);
             new_used = used_tokens_;

@@ -72,7 +72,8 @@ public:
     // Injects a system notification into conversation & thread history without running a turn.
     void inject_system_notice(const std::string& notice_text);
 
-    // Checks if context usage > threshold and compacts using prefix-preserving summarize request.
+    // Checks if context usage > threshold and compacts the ENTIRE conversation into a single
+    // top-level system message (summarize request itself is prefix-preserving for KV cache).
     // Returns true if compaction occurred.
     bool compact_if_needed(
         bool force = false,
@@ -173,7 +174,6 @@ public:
     static int estimate_tokens(const std::vector<nlohmann::json>& msgs);
     static int retry_delay_seconds(int retry_attempt, int base_sec = 3);
     static bool sanitize_tool_call_arguments(std::vector<nlohmann::json>& msgs);
-    static size_t compaction_tail_start(const std::vector<nlohmann::json>& msgs);
     static std::string format_server_error(
         long status,
         const std::string& transport_error,
@@ -185,9 +185,7 @@ public:
         std::vector<nlohmann::json>& msgs,
         const std::string& base_system_prompt,
         const std::string& summary,
-        const std::string& reason,
-        bool keep_tail = true,
-        bool use_system_role = true
+        const std::string& reason
     );
     [[nodiscard]] static std::string build_identity_system_prompt(const std::string& model_name);
     [[nodiscard]] static std::string build_agent_system_prompt(
@@ -202,7 +200,7 @@ private:
     void refresh_system_prompt();
     void run_turn_with_message(nlohmann::json initial_message);
     bool sleep_with_cancel(int seconds) const;
-    bool run_compaction(const std::string& reason, bool keep_tail, bool clear_cancel_flag);
+    bool run_compaction(const std::string& reason, bool clear_cancel_flag);
     void reset_thread_state_locked();
     void record_thread_message_locked(const nlohmann::json& msg);
     void persist_thread();

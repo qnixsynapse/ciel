@@ -75,7 +75,7 @@ void test_summarize_preserves_prefix() {
     assert(fallback_out.back()["content"].get<std::string>().rfind("[SYSTEM EVENT]\n", 0) == 0);
 }
 
-void test_system_events_fallback_and_compaction_tail() {
+void test_system_events_fallback() {
     auto sys_ev = ciel::Agent::build_system_event_message("timer fired", true, "2026-12-03 20:18:00");
     assert(sys_ev["role"] == "system");
     assert(sys_ev["content"] == "[Event @ 2026-12-03 20:18:00]\ntimer fired");
@@ -90,8 +90,6 @@ void test_system_events_fallback_and_compaction_tail() {
         {{"role", "assistant"}, {"content", "hello"}},
         {{"role", "system"}, {"content", "idle check-in"}}
     };
-    assert(ciel::Agent::compaction_tail_start(msgs) == 3);
-
     // Downgrade preserves msgs[0] and converts only index > 0 system messages
     assert(ciel::Agent::downgrade_non_initial_system_messages(msgs));
     assert(msgs[0]["role"] == "system");
@@ -644,7 +642,7 @@ void test_sanitize_tool_call_arguments() {
     assert(!ciel::Agent::sanitize_tool_call_arguments(msgs));
 }
 
-void test_compaction_keeps_last_tool_and_assistant_call() {
+void test_compaction_summarizes_everything_into_one_system_message() {
     std::vector<nlohmann::json> msgs = {
         {{"role", "system"}, {"content", "base sys"}},
         {{"role", "user"}, {"content", "old task"}},
@@ -666,45 +664,39 @@ void test_compaction_keeps_last_tool_and_assistant_call() {
         {{"role", "tool"}, {"tool_call_id", "c2"}, {"content", "latest result"}}
     };
 
-    assert(ciel::Agent::compaction_tail_start(msgs) == 4);
-    ciel::Agent::apply_compaction_summary(msgs, "base sys", "important facts", "auto (>80% context)", true);
-    assert(msgs.size() == 5);
+    // Everything (user messages, tool calls, tool results) is compacted into a single
+    // top-level system message: base system prompt + compaction summary.
+    ciel::Agent::apply_compaction_summary(msgs, "base sys", "important facts", "auto (>80% context)");
+    assert(msgs.size() == 1);
     assert(msgs[0]["role"] == "system");
-    assert(msgs[0]["content"] == "base sys");
-    assert(msgs[1]["role"] == "user");
-    assert(msgs[1]["content"] == "old task");
-    assert(msgs[2]["role"] == "system");
-    std::string sys = msgs[2]["content"];
+    std::string sys = msgs[0]["content"];
+    assert(sys.rfind("base sys", 0) == 0);
+    assert(sys.find("--- Self-Compacted Context Summary (auto (>80% context)) ---") != std::string::npos);
     assert(sys.find("important facts") != std::string::npos);
-    assert(msgs[3]["role"] == "assistant");
-    assert(msgs[3]["tool_calls"][0]["id"] == "c2");
-    assert(msgs[4]["role"] == "tool");
-    assert(msgs[4]["tool_call_id"] == "c2");
-    assert(msgs[4]["content"] == "latest result");
+    assert(sys.find("including all user messages and requests") != std::string::npos);
+    // No tail, no preserved user turn, no separate summary message
+    assert(sys.find("old task") == std::string::npos);
+    assert(sys.find("latest result") == std::string::npos);
 
-    // Subsequent compaction can still summarize [user, system(summary)] before the tail
-    assert(ciel::Agent::compaction_tail_start(msgs) == 3);
-
-    // Fallback mode uses [SYSTEM EVENT] user message for the compaction summary
-    std::vector<nlohmann::json> fb_msgs = msgs;
-    ciel::Agent::apply_compaction_summary(fb_msgs, "base sys", "more facts", "auto", true, /*use_system_role=*/false);
-    assert(fb_msgs.size() == 5);
-    assert(fb_msgs[2]["role"] == "user");
-    assert(fb_msgs[2]["content"].get<std::string>().rfind("[SYSTEM EVENT]\n", 0) == 0);
-
-    // Idle compaction when ending on assistant prose clears non-system history into [base, summary]
-    std::vector<nlohmann::json> idle_msgs = {
-        {{"role", "system"}, {"content", "base sys"}},
-        {{"role", "user"}, {"content", "hi"}},
-        {{"role", "assistant"}, {"content", "hello"}}
+    // Empty base prompt falls back to the existing msgs[0] content
+    std::vector<nlohmann::json> no_base = {
+        {{"role", "system"}, {"content", "existing sys"}},
+        {{"role", "user"}, {"content", "hi"}}
     };
-    assert(ciel::Agent::compaction_tail_start(idle_msgs) == 3);
-    ciel::Agent::apply_compaction_summary(idle_msgs, "base sys", "summary", "idle", true);
-    assert(idle_msgs.size() == 2);
-    assert(idle_msgs[0]["role"] == "system");
-    assert(idle_msgs[0]["content"] == "base sys");
-    assert(idle_msgs[1]["role"] == "system");
-    assert(idle_msgs[1]["content"].get<std::string>().find("summary") != std::string::npos);
+    ciel::Agent::apply_compaction_summary(no_base, "", "facts", "idle");
+    assert(no_base.size() == 1);
+    assert(no_base[0]["role"] == "system");
+    assert(no_base[0]["content"].get<std::string>().rfind("existing sys", 0) == 0);
+    assert(no_base[0]["content"].get<std::string>().find("facts") != std::string::npos);
+
+    // Re-compaction works on the already-compacted history (summary is part of msgs[0])
+    std::vector<nlohmann::json> again = msgs;
+    again.push_back({{"role", "user"}, {"content", "next step"}});
+    again.push_back({{"role", "assistant"}, {"content", "working on it"}});
+    ciel::Agent::apply_compaction_summary(again, "", "new summary", "auto");
+    assert(again.size() == 1);
+    assert(again[0]["role"] == "system");
+    assert(again[0]["content"].get<std::string>().find("new summary") != std::string::npos);
 }
 
 void test_reasoning_effort_and_compaction_request() {
@@ -2705,13 +2697,13 @@ int main() {
     test_latex_dollar_and_bracket_delimiters();
     test_retry_delay_power_of_3();
     test_sanitize_tool_call_arguments();
-    test_compaction_keeps_last_tool_and_assistant_call();
+    test_compaction_summarizes_everything_into_one_system_message();
     test_reasoning_effort_and_compaction_request();
     test_settings_persistence();
     test_inhouse_memory_store();
     test_dream_scheduler_and_catchup();
     test_streaming_dream_consolidation_and_cancel();
-    test_system_events_fallback_and_compaction_tail();
+    test_system_events_fallback();
     test_dreamer_exclusive_tools_and_housekeeping();
     test_dream_edit_tools();
     test_python_shell_file_diffs_and_tui_collapsed_layout();
