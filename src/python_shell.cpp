@@ -492,19 +492,20 @@ class _Jobs:
         if not rec:
             return []
         path = rec.get("log_path") or ""
-        if not path or not os.path.exists(path):
-            return []
-        try:
-            with open(path, "rb") as f:
-                f.seek(0, 2)
-                size = f.tell()
-                chunk = min(size, 64 * 1024)
-                f.seek(size - chunk)
-                data = f.read()
-            lines = data.decode("utf-8", "replace").splitlines()
-            return lines[-n:] if n > 0 else lines
-        except OSError:
-            return []
+        if path and os.path.exists(path):
+            try:
+                with open(path, "rb") as f:
+                    f.seek(0, 2)
+                    size = f.tell()
+                    chunk = min(size, 64 * 1024)
+                    f.seek(size - chunk)
+                    data = f.read()
+                lines = data.decode("utf-8", "replace").splitlines()
+                return lines[-n:] if n > 0 else lines
+            except OSError:
+                return []
+        lines = rec.get("lines") or []
+        return lines[-n:] if n > 0 else list(lines)
 
 jobs = _Jobs()
 
@@ -834,7 +835,6 @@ const std::vector<std::pair<std::string, std::string>>& get_os_shell_env(const s
     return cached;
 }
 
-constexpr size_t kMaxJobRingLines = 1000;
 constexpr size_t kMaxFinishedJobs = 100;
 
 // Maps a steady_clock time point to unix epoch seconds using anchors captured at construction.
@@ -891,25 +891,36 @@ struct PythonShell::BgJob {
 
     void append_output(const std::string& chunk) {
         if (chunk.empty()) return;
+        bool wrote_to_log = false;
         if (log_fd >= 0) {
             write_all_fd(log_fd, chunk.data(), chunk.size());
+            wrote_to_log = true;
         }
-        for (char ch : chunk) {
+        size_t spill_from = chunk.size();
+        for (size_t i = 0; i < chunk.size(); ++i) {
+            char ch = chunk[i];
             if (ch == '\r') continue;
             if (ch == '\n') {
                 line_ring.push_back(std::move(partial_line));
                 partial_line.clear();
                 ++completed_lines;
+                if (log_fd < 0 && completed_lines > kMaxJobRingLines) {
+                    ensure_log_opened();
+                    spill_from = i + 1;
+                }
                 if (line_ring.size() > kMaxJobRingLines) {
                     line_ring.pop_front();
                 }
             } else {
                 partial_line.push_back(ch);
+                if (log_fd < 0 && (completed_lines + 1) > kMaxJobRingLines) {
+                    ensure_log_opened();
+                    spill_from = i + 1;
+                }
             }
         }
-        size_t total_lines = completed_lines + (partial_line.empty() ? 0 : 1);
-        if (log_fd < 0 && total_lines > kMaxJobRingLines) {
-            ensure_log_opened();
+        if (!wrote_to_log && log_fd >= 0 && spill_from < chunk.size()) {
+            write_all_fd(log_fd, chunk.data() + spill_from, chunk.size() - spill_from);
         }
     }
 
@@ -937,6 +948,45 @@ struct PythonShell::BgJob {
         return snap;
     }
 };
+
+std::string format_bg_job_completion_event(const BgJobSnapshot& job) {
+    int fg_sec = static_cast<int>(job.elapsed_seconds) - static_cast<int>(job.bg_seconds);
+    if (fg_sec < 0) fg_sec = 0;
+    std::string ev = "Background Python job #" + std::to_string(job.id) +
+        " (" + job.task_description + ") finished with status=" + job.status +
+        " in " + std::to_string(static_cast<int>(job.elapsed_seconds)) + "s total (" +
+        std::to_string(fg_sec) + "s foreground, " +
+        std::to_string(static_cast<int>(job.bg_seconds)) + "s backgrounded, " +
+        std::to_string(job.total_lines) + " lines).";
+
+    const size_t effective_lines = std::max(job.total_lines, job.lines.size());
+    const bool inline_full = (effective_lines <= kMaxJobRingLines) && job.log_path.empty();
+    if (inline_full) {
+        if (job.lines.empty()) {
+            ev += "\n(no output)";
+        } else {
+            ev += "\nFull output:\n";
+            for (const auto& line : job.lines) {
+                ev += line + "\n";
+            }
+        }
+        return ev;
+    }
+
+    if (!job.log_path.empty()) {
+        ev += "\nFull output log: " + job.log_path;
+    }
+    if (!job.lines.empty()) {
+        const size_t start = job.lines.size() > 25 ? (job.lines.size() - 25) : 0;
+        ev += "\nOutput tail:\n";
+        for (size_t i = start; i < job.lines.size(); ++i) {
+            ev += job.lines[i] + "\n";
+        }
+    } else {
+        ev += "\n(no output)";
+    }
+    return ev;
+}
 
 PythonShell::PythonShell(std::string venv_dir)
     : venv_dir_(venv_dir.empty() ? default_venv_dir() : std::move(venv_dir)),
@@ -1396,13 +1446,23 @@ void PythonShell::persist_registry_locked() {
         r["pgid"] = job->pid > 0 ? job->pid : 0;
         r["log_path"] = job->log_path;
         r["total_lines"] = job->completed_lines + (job->partial_line.empty() ? 0 : 1);
+        if (job->log_path.empty()) {
+            json lines_arr = json::array();
+            for (const auto& line : job->line_ring) {
+                lines_arr.push_back(line);
+            }
+            if (!job->partial_line.empty()) {
+                lines_arr.push_back(job->partial_line);
+            }
+            r["lines"] = std::move(lines_arr);
+        }
         j["jobs"].push_back(std::move(r));
     }
     std::string tmp = path + ".tmp." + std::to_string(static_cast<long>(getpid()));
     {
         std::ofstream ofs(tmp, std::ios::trunc);
         if (!ofs.is_open()) return;
-        ofs << j.dump(2) << "\n";
+        ofs << j.dump(2, ' ', false, json::error_handler_t::replace) << "\n";
         ofs.flush();
     }
     fs::rename(tmp, path, ec);
@@ -1513,7 +1573,6 @@ int PythonShell::detach_current_worker_as_job(
         job->pid = pid_;
         job->out_fd = out_fd_;
         job->ctrl_fd = ctrl_fd_;
-        job->ensure_log_opened();
         job->append_output(initial_output);
         if (out_pid) *out_pid = job->pid;
         if (out_log_path) *out_log_path = job->log_path;
@@ -1595,6 +1654,7 @@ void PythonShell::watcher_loop() {
 
         std::vector<BgJobSnapshot> newly_done;
         bool any_output = false;
+        bool need_registry_persist = false;
         std::function<void(const BgJobSnapshot&)> done_cb;
         std::function<void()> changed_cb;
         {
@@ -1620,7 +1680,11 @@ void PythonShell::watcher_loop() {
                         while (job->out_fd >= 0) {
                             ssize_t n = read(job->out_fd, buf, sizeof(buf));
                             if (n > 0) {
+                                bool had_log = !job->log_path.empty();
                                 job->append_output(std::string(buf, static_cast<size_t>(n)));
+                                if (!had_log || job->log_path.empty()) {
+                                    need_registry_persist = true;
+                                }
                                 any_output = true;
                             } else {
                                 break;
@@ -1672,6 +1736,12 @@ void PythonShell::watcher_loop() {
                         if (job->pid > 0) {
                             int st = 0;
                             pid_t wp = waitpid(job->pid, &st, WNOHANG);
+                            if (wp == 0 && !ctrl_done) {
+                                for (int retry = 0; retry < 25 && wp == 0; ++retry) {
+                                    usleep(2000);
+                                    wp = waitpid(job->pid, &st, WNOHANG);
+                                }
+                            }
                             if (wp > 0 && WIFSIGNALED(st)) {
                                 int sig = WTERMSIG(st);
                                 if (sig == SIGTERM || sig == SIGKILL) signaled_kill = true;
@@ -1779,6 +1849,9 @@ void PythonShell::watcher_loop() {
                         }
                     }
                 }
+            }
+            if (need_registry_persist && newly_done.empty()) {
+                persist_registry_locked();
             }
         }
 

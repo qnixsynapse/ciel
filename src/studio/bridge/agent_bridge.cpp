@@ -16,6 +16,16 @@ namespace ciel::studio {
 
 AgentBridge::AgentBridge(QObject* parent)
     : QObject(parent) {
+    initBridge(true);
+}
+
+AgentBridge::AgentBridge(ciel::Config initial_config, QObject* parent)
+    : QObject(parent),
+      config_(std::move(initial_config)) {
+    initBridge(false);
+}
+
+void AgentBridge::initBridge(bool load_from_settings) {
     qRegisterMetaType<ThreadSummary>("ciel::studio::ThreadSummary");
     qRegisterMetaType<ToolDiffItem>("ciel::studio::ToolDiffItem");
     qRegisterMetaType<ReActEventItem>("ciel::studio::ReActEventItem");
@@ -28,7 +38,9 @@ AgentBridge::AgentBridge(QObject* parent)
     qRegisterMetaType<QVector<ModelItem>>("QVector<ciel::studio::ModelItem>");
     qRegisterMetaType<QVector<JobSummary>>("QVector<ciel::studio::JobSummary>");
 
-    ciel::load_settings(config_);
+    if (load_from_settings) {
+        ciel::load_settings(config_);
+    }
     last_settings_mtime_ = ciel::settings_mtime(config_);
 
     const QString ws = defaultWorkspaceDir();
@@ -75,6 +87,7 @@ AgentBridge::AgentBridge(QObject* parent)
                             emit noticeMessage(qmsg);
                         }, Qt::QueuedConnection);
                     }
+                    scheduleSystemEventPumpIfPending();
                 });
                 return;
             }
@@ -94,6 +107,7 @@ AgentBridge::AgentBridge(QObject* parent)
             busy_.store(true);
             agent_->compact_if_needed(false, "idle efficiency (>50% context)");
             busy_.store(false);
+            scheduleSystemEventPumpIfPending();
         });
     });
     idle_compact_timer_->start();
@@ -272,27 +286,7 @@ void AgentBridge::createAgent() {
     agent_ = std::make_unique<ciel::Agent>(cfg_copy, std::move(cb));
     agent_->set_bg_callbacks(
         [this](const ciel::BgJobSnapshot& job) {
-            if (busy_.load()) {
-                int fg_sec = static_cast<int>(job.elapsed_seconds) - static_cast<int>(job.bg_seconds);
-                if (fg_sec < 0) fg_sec = 0;
-                std::string ev = "Background Python job #" + std::to_string(job.id) +
-                    " (" + job.task_description + ") finished with status=" + job.status +
-                    " in " + std::to_string(static_cast<int>(job.elapsed_seconds)) + "s total (" +
-                    std::to_string(fg_sec) + "s foreground, " +
-                    std::to_string(static_cast<int>(job.bg_seconds)) + "s backgrounded, " +
-                    std::to_string(job.total_lines) + " lines).";
-                if (!job.log_path.empty()) {
-                    ev += "\nFull output log: " + job.log_path;
-                }
-                if (!job.lines.empty()) {
-                    const size_t start = job.lines.size() > 25 ? (job.lines.size() - 25) : 0;
-                    ev += "\nOutput tail:\n";
-                    for (size_t i = start; i < job.lines.size(); ++i) {
-                        ev += job.lines[i] + "\n";
-                    }
-                }
-                agent_->enqueue_system_event(ev);
-            }
+            dispatchSystemEvent(ciel::format_bg_job_completion_event(job));
             const QString notice = QStringLiteral("Background job #%1 (%2) %3 in %4s.")
                 .arg(job.id)
                 .arg(QString::fromStdString(job.task_description.empty() ? "python" : job.task_description))
@@ -311,9 +305,7 @@ void AgentBridge::createAgent() {
             }, Qt::QueuedConnection);
         },
         [this](const ciel::BgJobSnapshot& job, const std::string& message) {
-            if (busy_.load()) {
-                agent_->enqueue_system_event("Background job #" + std::to_string(job.id) + " notice: " + message);
-            }
+            dispatchSystemEvent("Background job #" + std::to_string(job.id) + " notice: " + message);
             auto notice = QString::fromStdString("Background job #" + std::to_string(job.id) + ": " + message);
             QMetaObject::invokeMethod(this, [this, notice]() {
                 emit noticeMessage(notice);
@@ -594,6 +586,90 @@ void AgentBridge::rewindAndSendUserTurn(size_t user_turn_idx, const QString& tex
     runUserTurnImpl(user_turn_idx, text, image_data_uris, {});
 }
 
+void AgentBridge::dispatchSystemEvent(const std::string& ev) {
+    if (!agent_ || ev.empty()) return;
+    agent_->enqueue_system_event(ev);
+    scheduleSystemEventPumpIfPending();
+}
+
+void AgentBridge::scheduleSystemEventPumpIfPending() {
+    if (!agent_) return;
+    if (!busy_.load() && agent_->has_pending_system_events() &&
+        !system_event_pump_scheduled_.exchange(true)) {
+        enqueueTask([this]() {
+            drainAndRunPendingSystemEvents();
+        });
+    }
+}
+
+void AgentBridge::drainTurnQueues() {
+    while (agent_ && !agent_->is_cancelled() &&
+           (agent_->has_pending_steering() || agent_->has_pending_system_events())) {
+        if (agent_->has_pending_steering()) {
+            std::vector<std::string> leftover_images;
+            std::string leftover = agent_->drain_steering_combined(leftover_images);
+            if (!leftover.empty() || !leftover_images.empty()) {
+                QString qt = QString::fromStdString(leftover);
+                QStringList qimgs;
+                qimgs.reserve(static_cast<qsizetype>(leftover_images.size()));
+                for (const auto& img : leftover_images) {
+                    qimgs.push_back(QString::fromStdString(img));
+                }
+                QMetaObject::invokeMethod(this, [this, qt = std::move(qt), qimgs = std::move(qimgs)]() {
+                    emit steeringApplied(qt, qimgs);
+                }, Qt::QueuedConnection);
+                agent_->run_user_turn(leftover, leftover_images);
+                continue;
+            }
+        }
+        if (agent_->has_pending_system_events()) {
+            std::string sys_ev = agent_->drain_system_events_combined();
+            if (!sys_ev.empty()) {
+                agent_->run_system_event(sys_ev);
+            }
+        }
+    }
+}
+
+void AgentBridge::drainAndRunPendingSystemEvents() {
+    if (!agent_ || busy_.load()) {
+        system_event_pump_scheduled_.store(false);
+        return;
+    }
+    busy_.store(true);
+    system_event_pump_scheduled_.store(false);
+
+    std::string sys_ev = agent_->drain_system_events_combined();
+    if (sys_ev.empty()) {
+        busy_.store(false);
+        scheduleSystemEventPumpIfPending();
+        return;
+    }
+
+    syncSettingsIfChanged();
+    QMetaObject::invokeMethod(this, [this]() { emit turnStarted(); }, Qt::QueuedConnection);
+
+    agent_->run_system_event(sys_ev);
+    drainTurnQueues();
+
+    const bool cancelled = agent_->is_cancelled();
+    auto threads = loadThreadSummaries();
+    const double tps = agent_->context_stats().predicted_tps;
+
+    busy_.store(false);
+    QMetaObject::invokeMethod(this, [this, threads = std::move(threads), tps, cancelled]() {
+        emit threadsRefreshed(threads);
+        emit turnFinished(tps);
+        if (!cancelled) {
+            emit turnNotificationRequested();
+        }
+    }, Qt::QueuedConnection);
+
+    if (!cancelled) {
+        scheduleSystemEventPumpIfPending();
+    }
+}
+
 void AgentBridge::runUserTurnImpl(std::optional<size_t> rewind_user_turn_idx,
                                   const QString& text,
                                   const QStringList& image_data_uris,
@@ -628,22 +704,7 @@ void AgentBridge::runUserTurnImpl(std::optional<size_t> rewind_user_turn_idx,
         }
 
         agent_->run_user_turn(prompt, images);
-        while (!agent_->is_cancelled() && agent_->has_pending_steering()) {
-            std::vector<std::string> leftover_images;
-            std::string leftover = agent_->drain_steering_combined(leftover_images);
-            if (!leftover.empty() || !leftover_images.empty()) {
-                QString qt = QString::fromStdString(leftover);
-                QStringList qimgs;
-                qimgs.reserve(static_cast<qsizetype>(leftover_images.size()));
-                for (const auto& img : leftover_images) {
-                    qimgs.push_back(QString::fromStdString(img));
-                }
-                QMetaObject::invokeMethod(this, [this, qt = std::move(qt), qimgs = std::move(qimgs)]() {
-                    emit steeringApplied(qt, qimgs);
-                }, Qt::QueuedConnection);
-                agent_->run_user_turn(leftover, leftover_images);
-            }
-        }
+        drainTurnQueues();
         const bool cancelled = agent_->is_cancelled();
         auto threads = loadThreadSummaries();
         const double tps = agent_->context_stats().predicted_tps;
@@ -657,6 +718,10 @@ void AgentBridge::runUserTurnImpl(std::optional<size_t> rewind_user_turn_idx,
                 emit turnNotificationRequested();
             }
         }, Qt::QueuedConnection);
+
+        if (!cancelled) {
+            scheduleSystemEventPumpIfPending();
+        }
     });
 }
 
@@ -1257,6 +1322,7 @@ void AgentBridge::triggerDream() {
         QMetaObject::invokeMethod(this, [this, qmsg]() {
             emit noticeMessage(qmsg);
         }, Qt::QueuedConnection);
+        scheduleSystemEventPumpIfPending();
     });
 }
 
@@ -1264,10 +1330,11 @@ void AgentBridge::triggerCompact() {
     if (busy_.load()) return;
     touchActivity();
     enqueueTask([this]() {
-        if (!agent_) return;
+        if (!agent_ || busy_.load()) return;
         busy_.store(true);
         agent_->compact_if_needed(true, "manual compact");
         busy_.store(false);
+        scheduleSystemEventPumpIfPending();
     });
 }
 

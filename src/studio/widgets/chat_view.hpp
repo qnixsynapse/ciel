@@ -112,6 +112,7 @@ public:
     void beginUserAndAssistantTurn(const QString& user_text,
                                    const QStringList& image_data_uris = {},
                                    const QStringList& attached_files = {});
+    void beginSystemEventTurn();
     void queueSteeringMessage(const QString& user_text,
                               const QStringList& image_data_uris = {},
                               const QStringList& attached_files = {});

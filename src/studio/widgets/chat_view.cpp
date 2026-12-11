@@ -1575,6 +1575,20 @@ void ChatView::beginUserAndAssistantTurn(const QString& user_text,
     beginAssistantTurnOnly(uidx, user_text, image_data_uris);
 }
 
+void ChatView::beginSystemEventTurn() {
+    if (is_generating_ && active_turn_.container) {
+        return;
+    }
+    if (is_empty_mode_) {
+        setLayoutEmptyMode(false);
+    }
+    const size_t uidx = next_user_turn_idx_ > 0 ? (next_user_turn_idx_ - 1) : 0;
+    beginAssistantTurnOnly(uidx, QString(), {});
+    if (active_turn_.retry_btn) {
+        active_turn_.retry_btn->hide();
+    }
+}
+
 void ChatView::queueSteeringMessage(const QString& user_text,
                                     const QStringList& /*image_data_uris*/,
                                     const QStringList& attached_files) {

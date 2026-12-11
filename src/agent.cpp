@@ -1730,7 +1730,10 @@ void Agent::run_turn_with_message(json initial_message) {
                         if (!res.bg_log_path.empty()) {
                             bg_note += ", output piped to " + res.bg_log_path;
                         }
-                        bg_note += "; foreground REPL reset. Manage it with the jobs helper: jobs.list(), jobs.get(id), jobs.kill(id), jobs.wait(id), jobs.tail(id) (or os.killpg on the PID). You will also be woken with results when it completes. After compaction, recover running jobs with jobs.list().]";
+                        bg_note += "; foreground REPL reset. Manage it with the jobs helper: jobs.list(), jobs.get(id), jobs.kill(id), jobs.wait(id), jobs.tail(id) (or os.killpg on the PID). "
+                            "You are free to END YOUR TURN now instead of waiting with a blocking tool call or jobs.wait() polling: you will be woken with a system event carrying the result when it completes "
+                            "(full output inline in the event if <=1000 lines, otherwise a log file path plus tail). "
+                            "After compaction, recover running jobs with jobs.list().]";
                         if (!tool_output.empty() && tool_output.back() != '\n') tool_output += '\n';
                         tool_output += bg_note;
                         if (callbacks_.on_tool_output) {

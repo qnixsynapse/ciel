@@ -83,6 +83,7 @@ class AgentBridge final : public QObject {
 
 public:
     explicit AgentBridge(QObject* parent = nullptr);
+    explicit AgentBridge(ciel::Config initial_config, QObject* parent = nullptr);
     ~AgentBridge() override;
 
     [[nodiscard]] ciel::Config config() const;
@@ -166,11 +167,16 @@ signals:
 
 private:
     void enqueueTask(std::function<void()> fn);
+    void dispatchSystemEvent(const std::string& ev);
+    void scheduleSystemEventPumpIfPending();
+    void drainAndRunPendingSystemEvents();
+    void drainTurnQueues();
     void runUserTurnImpl(std::optional<size_t> rewind_user_turn_idx,
                          const QString& text,
                          const QStringList& image_data_uris,
                          const QStringList& attached_files = {});
     void workerLoop();
+    void initBridge(bool load_from_settings);
     void createAgent();
     void syncSettingsIfChanged();
     void mergeSessionDiffs(const QVector<ToolDiffItem>& diffs);
@@ -196,6 +202,7 @@ private:
     bool stopping_ = false;
     std::thread worker_;
     std::atomic<bool> busy_{false};
+    std::atomic<bool> system_event_pump_scheduled_{false};
     bool has_custom_working_dir_ = false;
     QTimer* idle_compact_timer_ = nullptr;
     std::chrono::steady_clock::time_point last_activity_tp_{std::chrono::steady_clock::now()};

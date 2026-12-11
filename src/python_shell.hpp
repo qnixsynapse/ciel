@@ -35,6 +35,8 @@ struct ShellResult {
     std::vector<FileDiff> file_diffs;
 };
 
+inline constexpr size_t kMaxJobRingLines = 1000;
+
 struct BgJobSnapshot {
     int id = 0;
     std::string task_description;
@@ -47,9 +49,11 @@ struct BgJobSnapshot {
     int64_t detached_epoch = 0;
     int64_t ended_epoch = 0;
     size_t total_lines = 0;
-    std::string log_path; // /tmp log file path for backgrounded job
+    std::string log_path; // /tmp log file path for backgrounded job (>1000 lines)
     std::vector<std::string> lines; // live ring buffer (up to 1000 lines)
 };
+
+[[nodiscard]] std::string format_bg_job_completion_event(const BgJobSnapshot& job);
 
 class PythonShell {
 public:

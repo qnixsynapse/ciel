@@ -17,6 +17,7 @@
 #include <iostream>
 #include <netinet/in.h>
 #include <poll.h>
+#include <queue>
 #include <string>
 #include <sys/socket.h>
 #include <thread>
@@ -2642,6 +2643,8 @@ void test_python_shell_jobs_registry_and_helper() {
     }
     auto snap = completed[0];
     assert(snap.status == "done");
+    assert(snap.log_path.empty());
+    assert(!fs::exists("/tmp/ciel-job-" + std::to_string(snap.id) + "-" + std::to_string(getpid()) + ".log"));
     assert(snap.bg_seconds > 0.5);
     assert(snap.elapsed_seconds > snap.bg_seconds + 0.1);
     assert(snap.submitted_epoch > 0);
@@ -2680,6 +2683,452 @@ void test_python_shell_jobs_registry_and_helper() {
     fs::remove_all(tmp);
 }
 
+void test_bg_job_file_spill_and_completion_events() {
+    namespace fs = std::filesystem;
+    fs::path tmp = fs::temp_directory_path() / (
+        "ciel_test_bgspill_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+    );
+    fs::remove_all(tmp);
+
+    ciel::PythonShell shell;
+    shell.set_jobs_registry_dir((tmp / "jobs").string());
+    assert(shell.initialize().empty());
+
+    std::mutex cb_mu;
+    std::condition_variable cb_cv;
+    std::vector<ciel::BgJobSnapshot> completed;
+    shell.set_bg_callbacks([&](const ciel::BgJobSnapshot& job) {
+        std::lock_guard<std::mutex> lk(cb_mu);
+        completed.push_back(job);
+        cb_cv.notify_all();
+    });
+
+    auto wait_for_count = [&](size_t count) {
+        std::unique_lock<std::mutex> lk(cb_mu);
+        bool ok = cb_cv.wait_for(lk, std::chrono::seconds(15), [&]() { return completed.size() >= count; });
+        assert(ok);
+    };
+
+    // 1. Exact 1000-line boundary job (including multi-byte UTF-8): full output inline, NO log file created
+    auto r_1000 = shell.execute(
+        "import time\n"
+        "time.sleep(0.15)\n"
+        "for i in range(999):\n"
+        "    print(f'row_{i}')\n"
+        "print('row_999_utf8_🚀')\n",
+        nullptr, nullptr, 0.0, "Exact 1000 lines");
+    assert(r_1000.ok && r_1000.backgrounded);
+    assert(r_1000.bg_log_path.empty());
+    wait_for_count(1);
+    {
+        auto snap = completed.back();
+        assert(snap.status == "done");
+        assert(snap.total_lines == 1000);
+        assert(snap.log_path.empty());
+        assert(!fs::exists("/tmp/ciel-job-" + std::to_string(snap.id) + "-" + std::to_string(getpid()) + ".log"));
+        std::string ev = ciel::format_bg_job_completion_event(snap);
+        assert(ev.find("Full output:\n") != std::string::npos);
+        assert(ev.find("Full output log:") == std::string::npos);
+        assert(ev.find("Output tail:") == std::string::npos);
+        assert(ev.find("row_0\n") != std::string::npos);
+        assert(ev.find("row_500\n") != std::string::npos);
+        assert(ev.find("row_999_utf8_🚀\n") != std::string::npos);
+    }
+
+    // 2. Error job with <=1000 lines: status=error, full output inline, NO log file
+    auto r_err_small = shell.execute(
+        "import time\n"
+        "time.sleep(0.15)\n"
+        "for i in range(40):\n"
+        "    print(f'err_line_{i}_🚀')\n"
+        "raise RuntimeError('small_boom')\n",
+        nullptr, nullptr, 0.0, "Small error job");
+    assert(r_err_small.ok && r_err_small.backgrounded);
+    assert(r_err_small.bg_log_path.empty());
+    wait_for_count(2);
+    {
+        auto snap = completed.back();
+        assert(snap.status == "error");
+        assert(!snap.ok);
+        assert(snap.total_lines <= 1000);
+        assert(snap.log_path.empty());
+        assert(!fs::exists("/tmp/ciel-job-" + std::to_string(snap.id) + "-" + std::to_string(getpid()) + ".log"));
+        std::string ev = ciel::format_bg_job_completion_event(snap);
+        assert(ev.find("status=error") != std::string::npos);
+        assert(ev.find("Full output:\n") != std::string::npos);
+        assert(ev.find("Full output log:") == std::string::npos);
+        assert(ev.find("err_line_0_🚀\n") != std::string::npos);
+        assert(ev.find("err_line_39_🚀\n") != std::string::npos);
+        assert(ev.find("RuntimeError: small_boom") != std::string::npos);
+    }
+
+    // 3. Killed job with <=1000 lines: status=killed, full output inline, NO log file
+    auto r_kill_small = shell.execute(
+        "import time\n"
+        "for i in range(40):\n"
+        "    print(f'kill_small_{i}', flush=True)\n"
+        "time.sleep(60)\n",
+        nullptr, nullptr, 0.0, "Small killed job");
+    assert(r_kill_small.ok && r_kill_small.backgrounded);
+    auto r_wait_ks = shell.execute(
+        "import time\n"
+        "for _ in range(50):\n"
+        "    rec = jobs.get(" + std::to_string(r_kill_small.bg_job_id) + ")\n"
+        "    if rec and rec.get('total_lines', 0) >= 40:\n"
+        "        break\n"
+        "    time.sleep(0.05)\n"
+        "jobs.kill(" + std::to_string(r_kill_small.bg_job_id) + ")\n",
+        nullptr, nullptr, 15.0);
+    assert(r_wait_ks.ok);
+    wait_for_count(3);
+    {
+        auto snap = completed.back();
+        assert(snap.status == "killed");
+        assert(!snap.ok);
+        assert(snap.total_lines == 40);
+        assert(snap.log_path.empty());
+        assert(!fs::exists("/tmp/ciel-job-" + std::to_string(snap.id) + "-" + std::to_string(getpid()) + ".log"));
+        std::string ev = ciel::format_bg_job_completion_event(snap);
+        assert(ev.find("status=killed") != std::string::npos);
+        assert(ev.find("Full output:\n") != std::string::npos);
+        assert(ev.find("Full output log:") == std::string::npos);
+        assert(ev.find("kill_small_0\n") != std::string::npos);
+        assert(ev.find("kill_small_39\n") != std::string::npos);
+    }
+
+    // 4. Exact 1001-line boundary job: log file created with all 1001 lines, event has path + 25-line tail
+    auto r_1001 = shell.execute(
+        "import time\n"
+        "time.sleep(0.15)\n"
+        "for i in range(1001):\n"
+        "    print(f'ov_{i}')\n",
+        nullptr, nullptr, 0.0, "Exact 1001 lines");
+    assert(r_1001.ok && r_1001.backgrounded);
+    wait_for_count(4);
+    {
+        auto snap = completed.back();
+        assert(snap.status == "done");
+        assert(snap.total_lines == 1001);
+        assert(!snap.log_path.empty());
+        assert(fs::exists(snap.log_path));
+        std::ifstream ifs(snap.log_path);
+        std::string disk((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        assert(disk.find("ov_0\n") != std::string::npos);
+        assert(disk.find("ov_999\n") != std::string::npos);
+        assert(disk.find("ov_1000\n") != std::string::npos);
+        std::string ev = ciel::format_bg_job_completion_event(snap);
+        assert(ev.find("Full output log: " + snap.log_path) != std::string::npos);
+        assert(ev.find("Output tail:\n") != std::string::npos);
+        assert(ev.find("ov_976\n") != std::string::npos);
+        assert(ev.find("ov_1000\n") != std::string::npos);
+        assert(ev.find("ov_975\n") == std::string::npos);
+        assert(ev.find("ov_0\n") == std::string::npos);
+        fs::remove(snap.log_path);
+    }
+
+    // 5. Error job with >1000 lines: log file created, event has status=error + log path + tail
+    auto r_err_big = shell.execute(
+        "import time\n"
+        "time.sleep(0.15)\n"
+        "for i in range(1010):\n"
+        "    print(f'ebig_{i}')\n"
+        "raise ValueError('big_boom')\n",
+        nullptr, nullptr, 0.0, "Big error job");
+    assert(r_err_big.ok && r_err_big.backgrounded);
+    wait_for_count(5);
+    {
+        auto snap = completed.back();
+        assert(snap.status == "error");
+        assert(!snap.ok);
+        assert(snap.total_lines > 1000);
+        assert(!snap.log_path.empty());
+        assert(fs::exists(snap.log_path));
+        std::string ev = ciel::format_bg_job_completion_event(snap);
+        assert(ev.find("status=error") != std::string::npos);
+        assert(ev.find("Full output log: " + snap.log_path) != std::string::npos);
+        assert(ev.find("Output tail:\n") != std::string::npos);
+        assert(ev.find("ValueError: big_boom") != std::string::npos);
+        fs::remove(snap.log_path);
+    }
+
+    // 6. Killed job with >1000 lines: log file created, event has status=killed + log path + tail
+    auto r_kill_big = shell.execute(
+        "import time\n"
+        "for i in range(1020):\n"
+        "    print(f'kbig_{i}', flush=True)\n"
+        "time.sleep(60)\n",
+        nullptr, nullptr, 0.0, "Big killed job");
+    assert(r_kill_big.ok && r_kill_big.backgrounded);
+    auto r_wait_kb = shell.execute(
+        "import time\n"
+        "for _ in range(50):\n"
+        "    rec = jobs.get(" + std::to_string(r_kill_big.bg_job_id) + ")\n"
+        "    if rec and rec.get('total_lines', 0) >= 1020:\n"
+        "        break\n"
+        "    time.sleep(0.05)\n"
+        "jobs.kill(" + std::to_string(r_kill_big.bg_job_id) + ")\n",
+        nullptr, nullptr, 15.0);
+    assert(r_wait_kb.ok);
+    wait_for_count(6);
+    {
+        auto snap = completed.back();
+        assert(snap.status == "killed");
+        assert(!snap.ok);
+        assert(snap.total_lines >= 1020);
+        assert(!snap.log_path.empty());
+        assert(fs::exists(snap.log_path));
+        std::string ev = ciel::format_bg_job_completion_event(snap);
+        assert(ev.find("status=killed") != std::string::npos);
+        assert(ev.find("Full output log: " + snap.log_path) != std::string::npos);
+        assert(ev.find("Output tail:\n") != std::string::npos);
+        assert(ev.find("kbig_1019\n") != std::string::npos);
+        assert(ev.find("kbig_0\n") == std::string::npos);
+        fs::remove(snap.log_path);
+    }
+
+    // 7. Zero-line snapshot formatting
+    {
+        ciel::BgJobSnapshot empty_snap;
+        empty_snap.id = 99;
+        empty_snap.task_description = "empty";
+        empty_snap.status = "done";
+        empty_snap.ok = true;
+        std::string ev = ciel::format_bg_job_completion_event(empty_snap);
+        assert(ev.find("(no output)") != std::string::npos);
+        assert(ev.find("Full output log:") == std::string::npos);
+    }
+
+    shell.shutdown();
+    fs::remove_all(tmp);
+}
+
+void test_bg_detach_note_and_idle_wakeup() {
+    namespace fs = std::filesystem;
+    int srv_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(srv_fd >= 0);
+    int opt = 1;
+    setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    assert(::bind(srv_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    assert(::listen(srv_fd, 8) == 0);
+
+    socklen_t len = sizeof(addr);
+    int gsn_rc = ::getsockname(srv_fd, reinterpret_cast<sockaddr*>(&addr), &len);
+    assert(gsn_rc == 0);
+    (void)gsn_rc;
+    int port = ntohs(addr.sin_port);
+
+    std::atomic<bool> stop_server{false};
+    std::atomic<int> chat_step{0};
+    std::atomic<bool> saw_detach_note{false};
+    std::atomic<bool> saw_wakeup_event{false};
+
+    std::thread srv_thread([&]() {
+        while (!stop_server.load()) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(srv_fd, &rfds);
+            timeval tv{0, 50000};
+            int r = ::select(srv_fd + 1, &rfds, nullptr, nullptr, &tv);
+            if (r <= 0) continue;
+            int cli = ::accept(srv_fd, nullptr, nullptr);
+            if (cli < 0) continue;
+
+            std::string req;
+            char buf[4096];
+            while (true) {
+                ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                req.append(buf, static_cast<size_t>(n));
+                size_t hdr_end = req.find("\r\n\r\n");
+                if (hdr_end != std::string::npos) {
+                    size_t cl_pos = req.find("Content-Length:");
+                    size_t cl = 0;
+                    if (cl_pos != std::string::npos && cl_pos < hdr_end) {
+                        cl = static_cast<size_t>(std::stoul(req.substr(cl_pos + 15)));
+                    }
+                    if (req.size() >= hdr_end + 4 + cl) break;
+                }
+            }
+
+            if (req.find("GET /v1/models ") == 0) {
+                std::string body = R"({"data":[{"id":"mock-bg-model"}]})";
+                std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                   std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                ::send(cli, resp.data(), resp.size(), 0);
+            } else if (req.find("POST /v1/chat/completions ") == 0) {
+                int step = chat_step.fetch_add(1);
+                size_t hdr_end = req.find("\r\n\r\n");
+                nlohmann::json body = nlohmann::json::parse(req.substr(hdr_end + 4));
+                std::string dump_msgs = body["messages"].dump();
+
+                std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                ::send(cli, hdr.data(), hdr.size(), 0);
+
+                if (step == 0) {
+                    nlohmann::json tcs = nlohmann::json::array({{
+                        {"index", 0}, {"id", "bg_call_0"}, {"type", "function"},
+                        {"function", {
+                            {"name", "python_shell"},
+                            {"arguments", nlohmann::json({
+                                {"brief", "Run async task"},
+                                {"code", "import time\ntime.sleep(0.35)\nprint('bg_result_ok')\n"},
+                                {"timeout", 0.0}
+                            }).dump()}
+                        }}
+                    }});
+                    nlohmann::json chunk = {{"choices", nlohmann::json::array({{{"index", 0}, {"delta", {{"tool_calls", tcs}}}}})}};
+                    std::string line = "data: " + chunk.dump() + "\n\ndata: [DONE]\n\n";
+                    ::send(cli, line.data(), line.size(), 0);
+                } else if (step == 1) {
+                    if (dump_msgs.find("END YOUR TURN") != std::string::npos &&
+                        dump_msgs.find("jobs.wait()") != std::string::npos &&
+                        dump_msgs.find("system event") != std::string::npos &&
+                        dump_msgs.find("1000") != std::string::npos &&
+                        dump_msgs.find("output piped to") == std::string::npos) {
+                        saw_detach_note.store(true);
+                    }
+                    nlohmann::json chunk = {{"choices", nlohmann::json::array({{{"index", 0}, {"delta", {{"content", "Job started; ending my turn."}}}}})}};
+                    std::string line = "data: " + chunk.dump() + "\n\ndata: [DONE]\n\n";
+                    ::send(cli, line.data(), line.size(), 0);
+                } else {
+                    if (dump_msgs.find("[Event @ ") != std::string::npos &&
+                        dump_msgs.find("status=done") != std::string::npos &&
+                        dump_msgs.find("Full output:\\nbg_result_ok") != std::string::npos &&
+                        dump_msgs.find("Full output log:") == std::string::npos) {
+                        saw_wakeup_event.store(true);
+                    }
+                    nlohmann::json chunk = {{"choices", nlohmann::json::array({{{"index", 0}, {"delta", {{"content", "Received bg_result_ok."}}}}})}};
+                    std::string line = "data: " + chunk.dump() + "\n\ndata: [DONE]\n\n";
+                    ::send(cli, line.data(), line.size(), 0);
+                }
+            }
+            ::close(cli);
+        }
+    });
+
+    fs::path tmp_dir = fs::temp_directory_path() / (
+        "ciel_test_bg_idle_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+    );
+    fs::remove_all(tmp_dir);
+
+    ciel::Config cfg;
+    cfg.llama_url = "http://127.0.0.1:" + std::to_string(port);
+    cfg.provider = "openai";
+    cfg.memory_dir = tmp_dir.string();
+    cfg.jobs_registry_dir = (tmp_dir / "jobs").string();
+
+    ciel::Agent agent(cfg, ciel::AgentCallbacks{});
+
+    struct PumpTask {
+        bool is_user = true;
+        std::string payload;
+    };
+    std::mutex q_mu;
+    std::condition_variable q_cv;
+    std::queue<PumpTask> q;
+    std::atomic<bool> busy{false};
+    std::atomic<bool> running_user_turn{false};
+    std::atomic<int> finished_turns{0};
+    bool stop_worker = false;
+
+    agent.set_bg_callbacks([&](const ciel::BgJobSnapshot& job) {
+        std::string ev = ciel::format_bg_job_completion_event(job);
+        std::lock_guard<std::mutex> lock(q_mu);
+        if (busy.load() && running_user_turn.load()) {
+            agent.enqueue_system_event(ev);
+            return;
+        }
+        if (!busy.load()) {
+            busy.store(true);
+            running_user_turn.store(true);
+        }
+        q.push(PumpTask{false, std::move(ev)});
+        q_cv.notify_one();
+    });
+
+    std::thread worker([&]() {
+        agent.initialize();
+        while (true) {
+            PumpTask t;
+            {
+                std::unique_lock<std::mutex> lock(q_mu);
+                q_cv.wait(lock, [&]() { return stop_worker || !q.empty(); });
+                if (stop_worker && q.empty()) break;
+                t = std::move(q.front());
+                q.pop();
+            }
+            busy.store(true);
+            running_user_turn.store(true);
+            if (t.is_user) {
+                agent.run_user_turn(t.payload);
+            } else {
+                agent.run_system_event(t.payload);
+            }
+            while (!agent.is_cancelled() && agent.has_pending_system_events()) {
+                std::string sys_ev = agent.drain_system_events_combined();
+                if (!sys_ev.empty()) {
+                    agent.run_system_event(sys_ev);
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(q_mu);
+                running_user_turn.store(false);
+                if (!agent.is_cancelled() && agent.has_pending_system_events()) {
+                    std::string sys_ev = agent.drain_system_events_combined();
+                    if (!sys_ev.empty()) {
+                        q.push(PumpTask{false, std::move(sys_ev)});
+                    }
+                }
+                if (q.empty()) {
+                    busy.store(false);
+                }
+            }
+            finished_turns.fetch_add(1);
+            q_cv.notify_all();
+        }
+    });
+
+    {
+        std::lock_guard<std::mutex> lock(q_mu);
+        busy.store(true);
+        running_user_turn.store(true);
+        q.push(PumpTask{true, "Start the background job"});
+        q_cv.notify_one();
+    }
+
+    {
+        std::unique_lock<std::mutex> lock(q_mu);
+        bool ok = q_cv.wait_for(lock, std::chrono::seconds(15), [&]() {
+            return finished_turns.load() >= 2 && !busy.load();
+        });
+        assert(ok);
+    }
+
+    // Allow time for any spurious duplicate delivery to manifest (none must occur)
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    assert(chat_step.load() == 3);
+    assert(finished_turns.load() == 2);
+    assert(saw_detach_note.load());
+    assert(saw_wakeup_event.load());
+
+    {
+        std::lock_guard<std::mutex> lock(q_mu);
+        stop_worker = true;
+    }
+    q_cv.notify_all();
+    worker.join();
+
+    stop_server.store(true);
+    srv_thread.join();
+    ::close(srv_fd);
+    fs::remove_all(tmp_dir);
+}
+
 int main() {
     test_tool_schema();
     test_summarize_preserves_prefix();
@@ -2691,6 +3140,8 @@ int main() {
     test_tui_bracketed_paste();
     test_python_shell_images_and_multimodal_tool_msg();
     test_python_shell_jobs_registry_and_helper();
+    test_bg_job_file_spill_and_completion_events();
+    test_bg_detach_note_and_idle_wakeup();
     test_http_post_json_cancel();
     test_agent_steering_queue();
     test_separated_identity_system_prompt();
@@ -2826,7 +3277,7 @@ int main() {
         assert(r1.backgrounded);
         assert(r1.bg_job_id == 1);
         assert(r1.bg_pid > 0);
-        assert(!r1.bg_log_path.empty());
+        assert(r1.bg_log_path.empty());
 
         // Job 2: immediate background (timeout = 0) running concurrently with Job 1
         auto r2 = shell.execute(
@@ -2842,7 +3293,7 @@ int main() {
         assert(r2.backgrounded);
         assert(r2.bg_job_id == 2);
         assert(r2.bg_pid > 0);
-        assert(!r2.bg_log_path.empty());
+        assert(r2.bg_log_path.empty());
 
         // Foreground REPL still works immediately while both jobs are running
         auto fg = shell.execute("print(6 * 7)", nullptr, nullptr, 5.0, "Foreground math");
@@ -2873,14 +3324,23 @@ int main() {
                 assert(j.total_lines == 1050);
                 assert(!j.log_path.empty());
                 assert(std::filesystem::exists(j.log_path));
+                std::string ev = ciel::format_bg_job_completion_event(j);
+                assert(ev.find("Full output log: " + j.log_path) != std::string::npos);
+                assert(ev.find("Output tail:\n") != std::string::npos);
+                assert(ev.find("line_1049\n") != std::string::npos);
+                assert(ev.find("line_0\n") == std::string::npos);
                 std::filesystem::remove(j.log_path);
             } else if (j.id == 2) {
                 saw_job2 = true;
+                assert(j.total_lines == 1);
+                assert(j.log_path.empty());
+                assert(!fs::exists("/tmp/ciel-job-" + std::to_string(j.id) + "-" + std::to_string(getpid()) + ".log"));
                 assert(!j.lines.empty());
                 assert(j.lines.back() == "job2_done");
-                if (!j.log_path.empty() && std::filesystem::exists(j.log_path)) {
-                    std::filesystem::remove(j.log_path);
-                }
+                std::string ev = ciel::format_bg_job_completion_event(j);
+                assert(ev.find("Full output:\njob2_done\n") != std::string::npos);
+                assert(ev.find("Full output log:") == std::string::npos);
+                assert(ev.find("Output tail:") == std::string::npos);
             }
         }
         assert(saw_spill && saw_job2);

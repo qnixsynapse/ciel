@@ -632,26 +632,7 @@ int main(int argc, char** argv) {
 
     agent.set_bg_callbacks(
         [&](const ciel::BgJobSnapshot& job) {
-            int fg_sec = static_cast<int>(job.elapsed_seconds) - static_cast<int>(job.bg_seconds);
-            if (fg_sec < 0) fg_sec = 0;
-            std::string ev = "Background Python job #" + std::to_string(job.id) +
-                " (" + job.task_description + ") finished with status=" + job.status +
-                " in " + std::to_string(static_cast<int>(job.elapsed_seconds)) + "s total (" +
-                std::to_string(fg_sec) + "s foreground, " +
-                std::to_string(static_cast<int>(job.bg_seconds)) + "s backgrounded, " +
-                std::to_string(job.total_lines) + " lines).";
-            if (!job.log_path.empty()) {
-                ev += "\nFull output log: " + job.log_path;
-            }
-            if (!job.lines.empty()) {
-                size_t start = job.lines.size() > 25 ? (job.lines.size() - 25) : 0;
-                ev += "\nOutput tail:\n";
-                for (size_t i = start; i < job.lines.size(); ++i) {
-                    ev += job.lines[i] + "\n";
-                }
-            } else {
-                ev += "\n(no output)";
-            }
+            const std::string ev = ciel::format_bg_job_completion_event(job);
             update_bg_hint();
             tui.refresh_jobs_view();
             dispatch_system_event(ev);
@@ -754,7 +735,16 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                running_user_turn.store(false);
+                {
+                    std::lock_guard<std::mutex> lock(q_mutex);
+                    running_user_turn.store(false);
+                    if (!agent.is_cancelled() && agent.has_pending_system_events()) {
+                        std::string sys_ev = agent.drain_system_events_combined();
+                        if (!sys_ev.empty()) {
+                            task_queue.push(Task{Task::SystemEvent, std::move(sys_ev), {}});
+                        }
+                    }
+                }
             } else if (t.type == Task::Compact) {
                 bool is_force = (t.payload == "force");
                 agent.compact_if_needed(
@@ -780,7 +770,12 @@ int main(int argc, char** argv) {
                 }
             }
 
-            busy.store(false);
+            {
+                std::lock_guard<std::mutex> lock(q_mutex);
+                if (task_queue.empty()) {
+                    busy.store(false);
+                }
+            }
             if (t.type == Task::UserPrompt) {
                 agent.touch_activity("cli");
             }

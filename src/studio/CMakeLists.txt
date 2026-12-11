@@ -74,6 +74,27 @@ target_compile_options(ciel-studio PRIVATE
     -Wall -Wextra -Wpedantic
 )
 
+add_executable(ciel_studio_tests
+    ${CMAKE_SOURCE_DIR}/tests/studio_test_main.cpp
+    bridge/agent_bridge.hpp
+    bridge/agent_bridge.cpp
+)
+set_target_properties(ciel_studio_tests PROPERTIES
+    AUTOMOC ON
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+target_include_directories(ciel_studio_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+)
+target_link_libraries(ciel_studio_tests PRIVATE
+    ciel_core
+    Qt6::Core
+)
+target_compile_options(ciel_studio_tests PRIVATE -Wall -Wextra -Wpedantic -UNDEBUG -g)
+add_test(NAME ciel_studio_tests COMMAND ciel_studio_tests)
+
 install(TARGETS ciel-studio RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 install(DIRECTORY ${CMAKE_BINARY_DIR}/katex_res

@@ -329,6 +329,10 @@ void MainWindow::wireSignals() {
     connect(bridge_, &AgentBridge::proseDelta, chat_view_, &ChatView::onProseDelta);
     connect(bridge_, &AgentBridge::proseEnded, chat_view_, &ChatView::onProseEnd);
 
+    connect(bridge_, &AgentBridge::turnStarted, this, [this]() {
+        chat_view_->beginSystemEventTurn();
+        chat_view_->composer()->setGenerating(true);
+    });
     connect(bridge_, &AgentBridge::turnFinished, this, [this](double tps) {
         chat_view_->onTurnFinished(tps);
         chat_view_->composer()->setGenerating(false);
