@@ -69,6 +69,8 @@ def _should_track_path(abs_path: str) -> bool:
         abs_path.startswith("/dev/")
         or abs_path.startswith("/proc/")
         or abs_path.startswith("/sys/")
+        or abs_path == "/tmp"
+        or abs_path.startswith("/tmp/")
     ):
         return False
     excluded = {
