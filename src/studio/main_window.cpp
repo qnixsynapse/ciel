@@ -4,6 +4,7 @@
 #include <QKeyEvent>
 #include <QApplication>
 #include <QFileInfo>
+#include <QFontMetrics>
 #include <QHBoxLayout>
 #include <QKeySequence>
 #include <QMessageBox>
@@ -78,15 +79,13 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
     auto* new_chat_shortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+N")), this);
     connect(new_chat_shortcut, &QShortcut::activated, this, &MainWindow::handleNewChat);
 
-    toast_label_ = new QLabel(this);
-    toast_label_->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-    toast_label_->setWordWrap(true);
-    toast_label_->setAlignment(Qt::AlignCenter);
-    toast_label_->hide();
-
-    toast_timer_ = new QTimer(this);
-    toast_timer_->setSingleShot(true);
-    connect(toast_timer_, &QTimer::timeout, toast_label_, &QWidget::hide);
+    // Notification layer: top-right stack of toast cards
+    toast_layer_ = new QWidget(this);
+    toast_layer_->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    toast_layout_ = new QVBoxLayout(toast_layer_);
+    toast_layout_->setContentsMargins(0, 0, 0, 0);
+    toast_layout_->setSpacing(6);
+    toast_layer_->hide();
 
     wireSignals();
     connect(theme_, &ThemeManager::themeChanged, this, &MainWindow::applyTheme);
@@ -117,6 +116,7 @@ void MainWindow::wireSignals() {
     });
     connect(sidebar_, &SidebarWidget::threadDeleteRequested, bridge_, &AgentBridge::deleteThread);
     connect(bridge_, &AgentBridge::threadDeletedActive, this, &MainWindow::handleNewChat);
+    connect(sidebar_, &SidebarWidget::themeToggleRequested, theme_, &ThemeManager::toggleMode);
 
     // Settings actions
     connect(settings_page_, &SettingsPage::backRequested, this, &MainWindow::handleBackFromSettings);
@@ -157,6 +157,7 @@ void MainWindow::wireSignals() {
     };
     connect(composer, &ComposerBar::backgroundJobsClicked, this, toggleRightPanel);
     connect(composer, &ComposerBar::sessionDiffsClicked, this, toggleRightPanel);
+    connect(sidebar_, &SidebarWidget::jobsPanelRequested, this, toggleRightPanel);
     connect(diff_sidebar_, &SessionDiffSidebarWidget::closeRequested, diff_sidebar_, &QWidget::hide);
     connect(diff_sidebar_, &SessionDiffSidebarWidget::killJobRequested, bridge_, &AgentBridge::killJob);
     connect(diff_sidebar_, &SessionDiffSidebarWidget::refreshJobsRequested, bridge_, &AgentBridge::refreshJobs);
@@ -182,6 +183,8 @@ void MainWindow::wireSignals() {
         chat_view_->composer()->setActiveModel(model);
         chat_view_->composer()->setReasoningEffort(effort);
         chat_view_->composer()->setContextStats(used, max_tok);
+        sidebar_->setModel(model);
+        sidebar_->setContextStats(used, max_tok);
     });
 
     connect(bridge_, &AgentBridge::threadsRefreshed, this, [this](const QVector<ThreadSummary>& threads) {
@@ -202,6 +205,7 @@ void MainWindow::wireSignals() {
 
     connect(bridge_, &AgentBridge::jobsUpdated, this, [this](const QVector<JobSummary>& jobs) {
         chat_view_->composer()->setJobs(jobs);
+        sidebar_->setJobs(jobs);
         if (diff_sidebar_) {
             diff_sidebar_->setJobs(jobs);
             if (diff_sidebar_->diffs().isEmpty() && !diff_sidebar_->hasRunningJobs()) {
@@ -219,6 +223,7 @@ void MainWindow::wireSignals() {
         }
     });
     connect(bridge_, &AgentBridge::modelChanged, chat_view_->composer(), &ComposerBar::setActiveModel);
+    connect(bridge_, &AgentBridge::modelChanged, sidebar_, &SidebarWidget::setModel);
     connect(bridge_, &AgentBridge::effortChanged, chat_view_->composer(), &ComposerBar::setReasoningEffort);
     connect(bridge_, &AgentBridge::workingDirectoryUpdated, chat_view_->composer(), &ComposerBar::setWorkingDirectory);
 
@@ -293,11 +298,13 @@ void MainWindow::wireSignals() {
     });
     connect(bridge_, &AgentBridge::errorMessage, this, [this](const QString& err) {
         chat_view_->onErrorNotice(err);
+        showToast(err, 5000);
     });
 
     connect(bridge_, &AgentBridge::statsUpdated, this,
             [this](int used, int max_tok, int /*cache*/, double /*tps*/) {
         chat_view_->composer()->setContextStats(used, max_tok);
+        sidebar_->setContextStats(used, max_tok);
     });
 }
 
@@ -371,22 +378,95 @@ void MainWindow::resizeEvent(QResizeEvent* event) {
 void MainWindow::showToast(const QString& text, int duration_ms) {
     const QString trimmed = text.trimmed();
     if (trimmed.isEmpty()) return;
-    toast_label_->setText(trimmed);
-    toast_label_->adjustSize();
+
+    auto* card = new QFrame(toast_layer_);
+    card->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    auto* card_h = new QHBoxLayout(card);
+    card_h->setContentsMargins(12, 8, 14, 8);
+    card_h->setSpacing(8);
+
+    auto* dot = new QLabel(card);
+    dot->setObjectName(QStringLiteral("toastDot"));
+    dot->setFixedWidth(8);
+    dot->setText(QStringLiteral("\u25CF"));
+    dot->setAlignment(Qt::AlignCenter);
+
+    auto* lbl = new QLabel(trimmed, card);
+    lbl->setWordWrap(true);
+    lbl->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+
+    card_h->addWidget(dot);
+    card_h->addWidget(lbl, 1);
+
+    const auto& pal = theme_->palette();
+    card->setStyleSheet(QStringLiteral(R"(
+        QFrame {
+            background-color: %1;
+            border: 1px solid %2;
+            border-left: 3px solid %3;
+            border-radius: 9px;
+        }
+        QLabel { background: transparent; border: none; font-size: 12.5px; color: %4; }
+    )").arg(pal.elevatedBg.name(), pal.border.name(), pal.accent.name(), pal.textPrimary.name()));
+    dot->setStyleSheet(QStringLiteral("color: %1; font-size: 8px;").arg(pal.accent.name()));
+
+    const int card_w = std::min(420, std::max(240, width() - 48));
+    card->setFixedWidth(card_w);
+    toast_layout_->insertWidget(0, card); // newest on top
+
+    // Compute wrapped height explicitly (adjustSize ignores word-wrap sizeHint).
+    card->style()->unpolish(card);
+    card->style()->polish(card);
+    const QFontMetrics fm(lbl->fontMetrics());
+    const int text_w = card_w - 12 /*left margin*/ - 14 /*right margin*/ - 8 /*dot*/ - 8 /*spacing*/;
+    const QRect text_rect = fm.boundingRect(0, 0, text_w, 10000, Qt::TextWordWrap, trimmed);
+    card->setFixedHeight(text_rect.height() + 18);
+
+    // Cap the stack at 4 cards; drop the oldest immediately.
+    while (toast_cards_.size() + 1 > 4) {
+        QFrame* oldest = toast_cards_.takeFirst();
+        toast_layout_->removeWidget(oldest);
+        oldest->deleteLater();
+    }
+    toast_cards_.prepend(card);
+
     repositionToast();
-    toast_label_->show();
-    toast_label_->raise();
-    toast_timer_->start(duration_ms);
+    toast_layer_->show();
+    toast_layer_->raise();
+
+    QTimer::singleShot(duration_ms, this, [this, card]() {
+        if (card && toast_cards_.contains(card)) dismissToast(card);
+    });
+}
+
+void MainWindow::dismissToast(QFrame* card) {
+    const int idx = toast_cards_.indexOf(card);
+    if (idx < 0) return;
+    toast_cards_.removeAt(idx);
+    card->deleteLater();
+    if (toast_cards_.isEmpty()) {
+        toast_layer_->hide();
+    } else {
+        repositionToast();
+    }
 }
 
 void MainWindow::repositionToast() {
-    if (!toast_label_) return;
-    const int max_w = std::max(220, std::min(520, width() - 48));
-    toast_label_->setMaximumWidth(max_w);
-    toast_label_->adjustSize();
-    const int top_y = (top_bar_ ? top_bar_->height() : 42) + 8;
-    const int x = (width() - toast_label_->width()) / 2;
-    toast_label_->move(std::max(12, x), top_y);
+    if (!toast_layer_) return;
+    const int card_w = std::min(420, std::max(240, width() - 48));
+    // Size the layer explicitly: the layout's cached sizeHint does not
+    // reliably track fixed-height cards added at runtime.
+    int total_h = 0;
+    for (QFrame* c : toast_cards_) total_h += c->height();
+    total_h += toast_layout_->spacing() * std::max(0, int(toast_cards_.size()) - 1);
+    const auto m = toast_layout_->contentsMargins();
+    total_h += m.top() + m.bottom();
+    toast_layer_->setFixedWidth(card_w);
+    toast_layer_->setFixedHeight(total_h);
+    const int margin = 14;
+    const int x = width() - card_w - margin;
+    const int top_y = (top_bar_ ? top_bar_->height() : 42) + 10;
+    toast_layer_->move(x, top_y);
 }
 
 void MainWindow::applyTheme() {
@@ -410,11 +490,21 @@ void MainWindow::applyTheme() {
         }
     )").arg(pal.textSecondary.name(), pal.hoverBg.name(), pal.textPrimary.name()));
 
-    if (toast_label_) {
-        toast_label_->setStyleSheet(QStringLiteral(
-            "QLabel { background-color: %1; color: %2; border: 1px solid %3; "
-            "border-radius: 10px; padding: 7px 14px; font-size: 12.5px; font-weight: 500; }"
-        ).arg(pal.elevatedBg.name(), pal.textPrimary.name(), pal.border.name()));
+    for (QFrame* card : std::as_const(toast_cards_)) {
+        card->setStyleSheet(QStringLiteral(R"(
+            QFrame {
+                background-color: %1;
+                border: 1px solid %2;
+                border-left: 3px solid %3;
+                border-radius: 9px;
+            }
+            QLabel { background: transparent; border: none; font-size: 12.5px; color: %4; }
+        )").arg(pal.elevatedBg.name(), pal.border.name(), pal.accent.name(), pal.textPrimary.name()));
+        for (auto* lbl : card->findChildren<QLabel*>()) {
+            if (lbl->objectName() == QLatin1String("toastDot")) {
+                lbl->setStyleSheet(QStringLiteral("color: %1; font-size: 8px;").arg(pal.accent.name()));
+            }
+        }
     }
 }
 

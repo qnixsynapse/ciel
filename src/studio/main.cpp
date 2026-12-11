@@ -6,6 +6,7 @@
 #include <QIcon>
 #include <QLoggingCategory>
 #include <QStyleFactory>
+#include <QTimer>
 
 int main(int argc, char* argv[]) {
     QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
@@ -33,6 +34,14 @@ int main(int argc, char* argv[]) {
 
     ciel::studio::MainWindow window(&theme);
     window.show();
+
+    const QString shot_path = QString::fromLocal8Bit(qgetenv("CIEL_SHOT"));
+    if (!shot_path.isEmpty()) {
+        QTimer::singleShot(1500, [&]() {
+            window.grab().save(shot_path);
+            app.quit();
+        });
+    }
 
     return app.exec();
 }

@@ -7,11 +7,14 @@
 #include "widgets/settings_page.hpp"
 #include "widgets/sidebar_widget.hpp"
 
+#include <QFrame>
 #include <QLabel>
 #include <QMainWindow>
 #include <QPushButton>
 #include <QStackedWidget>
 #include <QTimer>
+#include <QVBoxLayout>
+#include <QVector>
 
 namespace ciel::studio {
 
@@ -38,6 +41,7 @@ private:
     void wireSignals();
     void showToast(const QString& text, int duration_ms = 3500);
     void repositionToast();
+    void dismissToast(QFrame* card);
 
     ThemeManager* theme_ = nullptr;
     AgentBridge* bridge_ = nullptr;
@@ -52,8 +56,9 @@ private:
     ChatView* chat_view_ = nullptr;
     SettingsPage* settings_page_ = nullptr;
 
-    QLabel* toast_label_ = nullptr;
-    QTimer* toast_timer_ = nullptr;
+    QWidget* toast_layer_ = nullptr;
+    QVBoxLayout* toast_layout_ = nullptr;
+    QVector<QFrame*> toast_cards_;
 
     bool user_collapsed_sidebar_ = false;
     bool auto_collapsed_ = false;

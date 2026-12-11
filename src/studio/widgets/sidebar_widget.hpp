@@ -5,10 +5,11 @@
 
 #include <QLabel>
 #include <QListWidget>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QVector>
+#include <QVBoxLayout>
 #include <QWidget>
-#include <array>
 
 namespace ciel::studio {
 
@@ -20,26 +21,52 @@ public:
 
     void setThreads(const QVector<ThreadSummary>& threads, const QString& active_id = {});
     void setActiveThreadId(const QString& id);
+    void setModel(const QString& model);
+    void setContextStats(int used_tokens, int max_tokens);
+    void setJobs(const QVector<JobSummary>& jobs);
 
 signals:
     void newChatRequested();
     void threadSelected(const QString& thread_id);
     void threadDeleteRequested(const QString& thread_id);
     void settingsRequested();
+    void jobsPanelRequested();
+    void themeToggleRequested();
 
 private slots:
     void applyTheme();
 
 private:
+    void rebuildJobs();
+    void applyJobsTheme();
+    void addJobRow(const JobSummary& job);
+    void addSectionHeader(const QString& title, QWidget* trailing = nullptr);
+
     ThemeManager* theme_ = nullptr;
     QPushButton* new_chat_btn_ = nullptr;
     QLabel* new_chat_badge_ = nullptr;
     QLabel* new_chat_shortcut_ = nullptr;
+
+    QLabel* model_icon_ = nullptr;
+    QLabel* model_label_ = nullptr;
+    QLabel* ctx_label_ = nullptr;
+    QLabel* ctx_value_ = nullptr;
+    QProgressBar* ctx_bar_ = nullptr;
+
+    QLabel* jobs_hdr_label_ = nullptr;
+    QLabel* jobs_count_badge_ = nullptr;
+    QLabel* jobs_empty_ = nullptr;
+    QWidget* jobs_container_ = nullptr;
+    QVBoxLayout* jobs_layout_ = nullptr;
+
     QListWidget* chats_list_ = nullptr;
     QPushButton* settings_btn_ = nullptr;
     QLabel* settings_icon_ = nullptr;
+    QPushButton* theme_btn_ = nullptr;
 
     QString active_thread_id_;
+    QVector<JobSummary> jobs_;
+    int context_max_ = 0;
 };
 
 } // namespace ciel::studio
