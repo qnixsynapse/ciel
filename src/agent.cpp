@@ -263,32 +263,6 @@ json Agent::build_tool_schema() {
                     {"required", json::array({"content"})}
                 }}
             }}
-        },
-        {
-            {"type", "function"},
-            {"function", {
-                {"name", "memory_update_topic"},
-                {"description", "Create or update a dedicated topic markdown file in topics/<topic>.md in long-term memory."},
-                {"parameters", {
-                    {"type", "object"},
-                    {"properties", {
-                        {"topic", {
-                            {"type", "string"},
-                            {"description", "Topic slug or title (e.g. 'server_config', 'project_architecture')."}
-                        }},
-                        {"content", {
-                            {"type", "string"},
-                            {"description", "Markdown content to append or replace in the topic file."}
-                        }},
-                        {"mode", {
-                            {"type", "string"},
-                            {"enum", json::array({"append", "replace"})},
-                            {"description", "Whether to append to existing notes or replace file (default: 'append')."}
-                        }}
-                    }},
-                    {"required", json::array({"topic", "content"})}
-                }}
-            }}
         }
     });
 }
@@ -1092,6 +1066,10 @@ bool Agent::should_auto_dream() {
     return memory_.should_auto_dream();
 }
 
+bool Agent::is_selected_model_loaded() {
+    return memory_.is_selected_model_loaded();
+}
+
 std::string Agent::trigger_dream(bool force, DreamResult* out_result) {
     if (callbacks_.on_dream_start) {
         callbacks_.on_dream_start();
@@ -1320,10 +1298,6 @@ void Agent::run_turn_with_message(json initial_message) {
                     std::string c = extract_partial_json_string(tool_calls[idx].arguments, "content");
                     p_desc = "Memory: record note";
                     p_cmd = c;
-                } else if (tool_calls[idx].name == "memory_update_topic") {
-                    std::string t = extract_partial_json_string(tool_calls[idx].arguments, "topic");
-                    p_desc = t.empty() ? "Memory: update topic" : ("Memory: update topic '" + t + "'");
-                    p_cmd = extract_partial_json_string(tool_calls[idx].arguments, "content");
                 } else {
                     p_desc = tool_calls[idx].name;
                 }
@@ -1652,8 +1626,7 @@ void Agent::run_turn_with_message(json initial_message) {
             if (is_cancelled()) break;
 
             auto is_memory_tool = [](const std::string& name) {
-                return name == "memory_read" || name == "memory_record" ||
-                       name == "memory_update_topic";
+                return name == "memory_read" || name == "memory_record";
             };
 
             std::string command;
@@ -1691,12 +1664,6 @@ void Agent::run_turn_with_message(json initial_message) {
                         std::string imp = parsed_args.value("importance", "normal");
                         std::string content = parsed_args.value("content", "");
                         task_desc = "Memory: record [" + cat + "/" + imp + "]";
-                        command = content;
-                    } else if (tc.name == "memory_update_topic") {
-                        std::string topic = parsed_args.value("topic", "");
-                        std::string mode = parsed_args.value("mode", "append");
-                        std::string content = parsed_args.value("content", "");
-                        task_desc = "Memory: update topic '" + topic + "' (" + mode + ")";
                         command = content;
                     }
                 } catch (...) {
@@ -1789,8 +1756,8 @@ void Agent::run_turn_with_message(json initial_message) {
                     tool_output = "Error: invalid JSON arguments for " + tc.name;
                     ok = false;
                 } else {
-                    tool_output = memory_.execute_tool(tc.name, parsed_args, &ok, DreamCallbacks{}, current_thread_id());
-                    if (ok && (tc.name == "memory_record" || tc.name == "memory_update_topic")) {
+                    tool_output = memory_.execute_tool(tc.name, parsed_args, &ok, current_thread_id());
+                    if (ok && tc.name == "memory_record") {
                         std::lock_guard<std::mutex> lock(state_mutex_);
                         mem_status_ = memory_.get_status();
                         memory_markdown_ = memory_.read_memory();

@@ -1,8 +1,10 @@
 #include "memory.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <fcntl.h>
 #include <filesystem>
@@ -11,6 +13,7 @@
 #include <optional>
 #include <random>
 #include <sstream>
+#include <string_view>
 #include <sys/file.h>
 #include <thread>
 #include <unistd.h>
@@ -57,7 +60,7 @@ Consolidation workflow:
    - Prefer `dream_edit_memory` and `dream_edit_topic` (`old_string` -> `new_string`) for targeted edits instead of rewriting files from scratch.
    - Use `dream_write_topic` to create new topic pages; use `dream_write_memory` or full rewrites only when a structural change is needed.
 4. Detect and resolve contradictions: newer observations supersede older facts.
-5. Housekeeping: compact memory.md within its budget, move deep details into `topics/<topic>.md`, and delete stale or redundant topic files.
+5. Housekeeping: compact memory.md within its budget, move deep details into `topics/<topic>.md` (creating new topics when appropriate), delete stale or redundant topic files, and archive low-importance or ephemeral conversation threads from the Recent Threads list using `dream_archive_thread`.
 6. When finished, call `dream_finish` with a concise `dream_summary` and `pruned_count`.
 
 The user can't see memory contents, so store anything that helps future sessions. But remember: memory.md is always in context while topics are searched on demand. Anything not needed every session goes to topics, not memory.md.
@@ -74,14 +77,6 @@ std::string rtrim_copy(const std::string& s) {
     size_t end = s.find_last_not_of(" \t\r\n");
     if (end == std::string::npos) return "";
     return s.substr(0, end + 1);
-}
-
-std::string to_lower_copy(const std::string& s) {
-    std::string out = s;
-    for (char& ch : out) {
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    }
-    return out;
 }
 
 std::string utc_iso_now(std::time_t t = 0) {
@@ -686,45 +681,168 @@ std::string resolve_thread_filename(const std::string& thread_id_or_filename) {
 
 } // namespace
 
+namespace {
+
+bool is_stopword(std::string_view tok) {
+    static constexpr std::array<std::string_view, 30> kStopwords = {
+        "about", "and", "are", "but", "can", "for", "from", "had", "has", "have",
+        "how", "into", "not", "our", "that", "the", "their", "them", "they", "this",
+        "was", "were", "what", "when", "where", "which", "who", "why", "will", "with"
+    };
+    return std::binary_search(kStopwords.begin(), kStopwords.end(), tok);
+}
+
+std::vector<std::string> tokenize_unigrams(const std::string& text, bool drop_stopwords = true) {
+    std::vector<std::string> tokens;
+    std::string cur;
+    cur.reserve(24);
+    auto flush = [&]() {
+        if (cur.size() >= 2) {
+            if (!drop_stopwords || !is_stopword(cur)) {
+                tokens.push_back(cur);
+            }
+        }
+        cur.clear();
+    };
+    for (unsigned char ch : text) {
+        if (std::isalnum(ch)) {
+            cur.push_back(static_cast<char>(std::tolower(ch)));
+        } else {
+            flush();
+        }
+    }
+    flush();
+    return tokens;
+}
+
+std::string collapse_whitespace_snippet(const std::string& s, size_t max_bytes = 300) {
+    std::string out;
+    out.reserve(std::min(s.size(), max_bytes + 8));
+    bool prev_space = true;
+    for (unsigned char ch : s) {
+        if (ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ') {
+            if (!prev_space) {
+                out.push_back(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push_back(static_cast<char>(ch));
+            prev_space = false;
+        }
+    }
+    if (!out.empty() && out.back() == ' ') {
+        out.pop_back();
+    }
+    return truncate_utf8_snippet(out, max_bytes);
+}
+
+} // namespace
+
 std::vector<SearchMatch> MemoryStore::search(const std::string& query, const std::string& exclude_thread_id) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     std::vector<SearchMatch> results;
-    std::vector<std::string> terms;
-    std::istringstream iss(query);
-    std::string tok;
-    while (iss >> tok) {
-        if (tok.size() > 1) {
-            terms.push_back(to_lower_copy(tok));
+
+    std::vector<std::string> query_terms = tokenize_unigrams(query, true);
+    if (query_terms.empty()) {
+        query_terms = tokenize_unigrams(query, false);
+    }
+    if (query_terms.empty()) return results;
+
+    // Deduplicate query terms while preserving order
+    std::vector<std::string> unique_q;
+    unique_q.reserve(query_terms.size());
+    for (const auto& t : query_terms) {
+        if (std::find(unique_q.begin(), unique_q.end(), t) == unique_q.end()) {
+            unique_q.push_back(t);
         }
     }
-    if (terms.empty()) return results;
 
-    auto scan_text = [&](const std::string& file_label, const std::string& text) {
-        std::istringstream lines(text);
-        std::string line;
-        int line_no = 0;
-        while (std::getline(lines, line)) {
-            ++line_no;
-            std::string lower_line = to_lower_copy(line);
-            int matches = 0;
-            for (const auto& t : terms) {
-                if (lower_line.find(t) != std::string::npos) {
-                    ++matches;
-                }
-            }
-            if (matches > 0) {
-                results.push_back(SearchMatch{file_label, line_no, matches, trim_copy(line)});
-            }
+    struct SearchChunk {
+        std::string file;
+        int line = 0;
+        std::string snippet;
+        std::vector<std::string> tokens;
+        double weight = 1.0;
+    };
+    std::vector<SearchChunk> chunks;
+
+    auto add_chunk = [&](std::string file, int line, std::string snippet, const std::string& raw_text, double weight) {
+        auto toks = tokenize_unigrams(raw_text, true);
+        if (toks.empty()) {
+            toks = tokenize_unigrams(raw_text, false);
         }
+        if (toks.empty()) return;
+        chunks.push_back(SearchChunk{std::move(file), line, std::move(snippet), std::move(toks), weight});
     };
 
+    // 1. Topics (markdown section/paragraph chunks)
     for (const auto& t : list_topics()) {
         std::string text;
-        if (read_file_text(t.path, text)) {
-            scan_text("topics/" + t.filename, text);
+        if (!read_file_text(t.path, text)) continue;
+        std::istringstream lines(text);
+        std::string line;
+        std::string heading;
+        std::string buf;
+        int chunk_start = 1;
+        int line_no = 0;
+        int buf_lines = 0;
+
+        auto flush_topic = [&]() {
+            std::string trimmed = trim_copy(buf);
+            if (!trimmed.empty()) {
+                std::string prefix = (!heading.empty() && trimmed.rfind(heading, 0) != 0)
+                    ? ("[" + heading + "] ")
+                    : "";
+                std::string snip = prefix + collapse_whitespace_snippet(trimmed, 280);
+                std::string index_text = heading.empty() ? trimmed : (heading + " " + trimmed);
+                add_chunk("topics/" + t.filename, chunk_start, std::move(snip), index_text, 1.25);
+            }
+            buf.clear();
+            buf_lines = 0;
+        };
+
+        while (std::getline(lines, line)) {
+            ++line_no;
+            std::string trimmed = trim_copy(line);
+            if (trimmed.empty()) {
+                flush_topic();
+                continue;
+            }
+            if (!trimmed.empty() && trimmed[0] == '#') {
+                flush_topic();
+                size_t h_pos = trimmed.find_first_not_of('#');
+                heading = (h_pos != std::string::npos) ? trim_copy(trimmed.substr(h_pos)) : "";
+                chunk_start = line_no;
+                buf = trimmed;
+                buf_lines = 1;
+                continue;
+            }
+            if (buf.empty()) {
+                chunk_start = line_no;
+            } else {
+                buf.push_back('\n');
+            }
+            buf += trimmed;
+            ++buf_lines;
+            if (buf_lines >= 12) {
+                flush_topic();
+            }
+        }
+        flush_topic();
+    }
+
+    // 2. Unconsolidated active journal entries
+    {
+        auto active = get_active_journal();
+        for (size_t i = 0; i < active.size(); ++i) {
+            const auto& e = active[i];
+            std::string snip = "[" + e.timestamp + "] [" + e.category + "/" + e.importance + "] " +
+                               collapse_whitespace_snippet(e.content, 260);
+            add_chunk("journal/active.jsonl", static_cast<int>(i + 1), std::move(snip), e.content, 1.15);
         }
     }
 
+    // 3. Saved conversation threads (message-paragraph chunks, excluding raw tool JSON noise)
     auto extract_message_text = [](const json& m) -> std::string {
         std::ostringstream out;
         if (m.contains("content")) {
@@ -737,19 +855,6 @@ std::vector<SearchMatch> MemoryStore::search(const std::string& query, const std
                         if (out.tellp() > 0) out << "\n";
                         out << part["text"].get<std::string>();
                     }
-                }
-            }
-        }
-        if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
-            for (const auto& tc : m["tool_calls"]) {
-                if (!tc.is_object() || !tc.contains("function") || !tc["function"].is_object()) continue;
-                std::string fn_name = tc["function"].value("name", "");
-                std::string fn_args = tc["function"].value("arguments", "");
-                if (!fn_name.empty()) {
-                    if (out.tellp() > 0) out << "\n";
-                    out << "[tool_call: " << fn_name;
-                    if (!fn_args.empty()) out << "(" << fn_args << ")";
-                    out << "]";
                 }
             }
         }
@@ -782,40 +887,96 @@ std::vector<SearchMatch> MemoryStore::search(const std::string& query, const std
                     text.find("# System Instructions") != std::string::npos) {
                     continue;
                 }
+                const double role_weight = (role == "tool") ? 0.55 : 1.0;
+
+                // Split message into paragraph chunks separated by blank lines
                 std::istringstream lines(text);
                 std::string line;
-                while (std::getline(lines, line)) {
-                    std::string trimmed = trim_copy(line);
-                    if (trimmed.empty()) continue;
-                    std::string lower_line = to_lower_copy(trimmed);
-                    int matches = 0;
-                    for (const auto& term : terms) {
-                        if (lower_line.find(term) != std::string::npos) {
-                            ++matches;
-                        }
-                    }
-                    if (matches > 0) {
-                        trimmed = truncate_utf8_snippet(trimmed, 300);
+                std::string para;
+                int para_lines = 0;
+                auto flush_para = [&]() {
+                    std::string trimmed = trim_copy(para);
+                    if (!trimmed.empty()) {
                         std::string snippet;
                         if (!ts.empty()) snippet += "[" + ts + "] ";
                         if (!role.empty()) snippet += role + ": ";
-                        snippet += trimmed;
-                        results.push_back(SearchMatch{
-                            "threads/" + th.filename,
-                            msg_idx,
-                            matches,
-                            std::move(snippet)
-                        });
+                        snippet += collapse_whitespace_snippet(trimmed, 280);
+                        add_chunk("threads/" + th.filename, msg_idx, std::move(snippet), trimmed, role_weight);
+                    }
+                    para.clear();
+                    para_lines = 0;
+                };
+                while (std::getline(lines, line)) {
+                    std::string trimmed = trim_copy(line);
+                    if (trimmed.empty()) {
+                        flush_para();
+                        continue;
+                    }
+                    if (!para.empty()) para.push_back('\n');
+                    para += trimmed;
+                    ++para_lines;
+                    if (para_lines >= 12) {
+                        flush_para();
                     }
                 }
+                flush_para();
             }
         } catch (...) {
             continue;
         }
     }
 
-    std::stable_sort(results.begin(), results.end(), [](const SearchMatch& a, const SearchMatch& b) {
-        return a.score > b.score;
+    if (chunks.empty()) return results;
+
+    // 4. BM25 scoring across all chunks
+    const double N = static_cast<double>(chunks.size());
+    double total_dl = 0.0;
+    for (const auto& c : chunks) {
+        total_dl += static_cast<double>(c.tokens.size());
+    }
+    const double avgdl = std::max(1.0, total_dl / N);
+
+    std::vector<int> df(unique_q.size(), 0);
+    for (const auto& c : chunks) {
+        for (size_t qi = 0; qi < unique_q.size(); ++qi) {
+            if (std::find(c.tokens.begin(), c.tokens.end(), unique_q[qi]) != c.tokens.end()) {
+                ++df[qi];
+            }
+        }
+    }
+
+    constexpr double k1 = 1.5;
+    constexpr double b = 0.75;
+    std::vector<double> idf(unique_q.size(), 0.0);
+    for (size_t qi = 0; qi < unique_q.size(); ++qi) {
+        if (df[qi] > 0) {
+            idf[qi] = std::log((N - static_cast<double>(df[qi]) + 0.5) /
+                               (static_cast<double>(df[qi]) + 0.5) + 1.0);
+        }
+    }
+
+    for (const auto& c : chunks) {
+        double score = 0.0;
+        const double dl = static_cast<double>(c.tokens.size());
+        for (size_t qi = 0; qi < unique_q.size(); ++qi) {
+            if (idf[qi] <= 0.0) continue;
+            int tf = 0;
+            for (const auto& tok : c.tokens) {
+                if (tok == unique_q[qi]) ++tf;
+            }
+            if (tf == 0) continue;
+            const double tf_d = static_cast<double>(tf);
+            const double num = tf_d * (k1 + 1.0);
+            const double den = tf_d + k1 * (1.0 - b + b * (dl / avgdl));
+            score += idf[qi] * (num / den);
+        }
+        if (score > 0.0) {
+            results.push_back(SearchMatch{c.file, c.line, score * c.weight, c.snippet});
+        }
+    }
+
+    std::stable_sort(results.begin(), results.end(), [](const SearchMatch& a, const SearchMatch& b_m) {
+        return a.score > b_m.score;
     });
     if (results.size() > 20) {
         results.resize(20);
@@ -956,6 +1117,45 @@ std::vector<ThreadInfo> MemoryStore::list_threads() {
         });
     } catch (...) {}
     return threads;
+}
+
+bool MemoryStore::archive_thread(const std::string& thread_id_or_path, std::string* out_archived_path) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::string q = trim_copy(thread_id_or_path);
+    if (q.empty()) return false;
+
+    fs::path src;
+    fs::path candidate = fs::path(threads_dir_) / fs::path(q).filename();
+    if (fs::exists(candidate) && fs::is_regular_file(candidate)) {
+        src = candidate;
+    } else {
+        fs::path resolved = fs::path(threads_dir_) / resolve_thread_filename(q);
+        if (fs::exists(resolved) && fs::is_regular_file(resolved)) {
+            src = resolved;
+        } else {
+            for (const auto& t : list_threads()) {
+                if (t.id == q || t.filename == q || t.path == q) {
+                    src = t.path;
+                    break;
+                }
+            }
+        }
+    }
+    if (src.empty() || !fs::exists(src)) return false;
+
+    std::error_code ec;
+    fs::path dest_dir = fs::path(threads_dir_).parent_path() / "archive" / "threads";
+    fs::create_directories(dest_dir, ec);
+    if (ec) return false;
+
+    fs::path dest = dest_dir / src.filename();
+    fs::rename(src, dest, ec);
+    if (ec) return false;
+
+    if (out_archived_path) {
+        *out_archived_path = dest.string();
+    }
+    return true;
 }
 
 std::time_t MemoryStore::load_last_triggered_slot() {
@@ -1239,8 +1439,19 @@ std::string MemoryManager::get_active_model(bool allow_unloaded) {
     if (llama_url_.empty() || !provider_) return "";
     std::string err;
     auto models = provider_->list_models(http_, 5000, &err);
-    if (models.empty() && !err.empty()) {
+    if (models.empty() || !err.empty()) {
         return allow_unloaded ? preferred_model_ : "";
+    }
+    if (!preferred_model_.empty()) {
+        for (const auto& m : models) {
+            if (m.id == preferred_model_ && m.is_loaded) {
+                return m.id;
+            }
+        }
+        if (!allow_unloaded) {
+            return "";
+        }
+        return preferred_model_;
     }
     for (const auto& m : models) {
         if (m.is_loaded && !m.id.empty()) {
@@ -1248,12 +1459,15 @@ std::string MemoryManager::get_active_model(bool allow_unloaded) {
         }
     }
     if (allow_unloaded) {
-        if (!preferred_model_.empty()) return preferred_model_;
         for (const auto& m : models) {
             if (!m.id.empty()) return m.id;
         }
     }
     return "";
+}
+
+bool MemoryManager::is_selected_model_loaded() {
+    return !get_active_model(false).empty();
 }
 
 bool MemoryManager::is_model_busy(const std::string& model_name) {
@@ -1414,6 +1628,10 @@ std::pair<std::string, std::string> describe_dream_tool(const std::string& name,
         std::string q = (has_json && args.contains("query") && args["query"].is_string())
             ? args["query"].get<std::string>() : "";
         desc = q.empty() ? "Dream: search" : ("Dream: search \"" + q + "\"");
+    } else if (name == "dream_archive_thread") {
+        std::string t = (has_json && args.contains("thread") && args["thread"].is_string())
+            ? args["thread"].get<std::string>() : "";
+        desc = t.empty() ? "Dream: archive thread" : ("Dream: archive thread '" + fs::path(t).filename().string() + "'");
     } else if (name == "dream_finish") {
         desc = "Dream: finish consolidation";
         if (has_json && args.contains("dream_summary") && args["dream_summary"].is_string()) {
@@ -1649,6 +1867,23 @@ json build_dream_tools_schema() {
                         }}
                     }},
                     {"required", json::array({"query"})}
+                }}
+            }}
+        },
+        {
+            {"type", "function"},
+            {"function", {
+                {"name", "dream_archive_thread"},
+                {"description", "Move a low-importance or ephemeral conversation thread from threads/ into archive/threads/."},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"thread", {
+                            {"type", "string"},
+                            {"description", "Thread path, filename, or ID to archive."}
+                        }}
+                    }},
+                    {"required", json::array({"thread"})}
                 }}
             }}
         },
@@ -1894,6 +2129,23 @@ std::string execute_dream_tool(
         return oss.str();
     }
 
+    if (name == "dream_archive_thread") {
+        std::string thread = arguments.contains("thread") && arguments["thread"].is_string()
+            ? trim_copy(arguments["thread"].get<std::string>()) : "";
+        if (thread.empty()) {
+            set_ok(false);
+            return "Error: 'thread' parameter is required.";
+        }
+        std::string archived_path;
+        if (!store.archive_thread(thread, &archived_path)) {
+            set_ok(false);
+            return "Thread '" + thread + "' not found or could not be archived.";
+        }
+        state.completed_actions.push_back("archived thread " + fs::path(archived_path).filename().string());
+        set_ok(true);
+        return "Archived thread to '" + archived_path + "'.";
+    }
+
     if (name == "dream_finish") {
         std::string summary = arguments.contains("dream_summary") && arguments["dream_summary"].is_string()
             ? trim_copy(arguments["dream_summary"].get<std::string>()) : "";
@@ -2133,12 +2385,23 @@ DreamResult MemoryManager::trigger_dream(
         });
     }
 
+    auto recent_threads = store_.list_threads();
     std::ostringstream user_prompt;
     user_prompt << "### Current Working Memory (memory.md):\n"
                 << "```markdown\n" << current_memory << "\n```\n\n"
                 << "### Available Topic Pages:\n"
                 << topics_list << "\n\n"
-                << "### Unconsolidated Episodic Journal Entries:\n"
+                << "### Recent Conversation Threads (Top 5 paths):\n";
+    if (recent_threads.empty()) {
+        user_prompt << "None\n\n";
+    } else {
+        const size_t top_n = std::min<size_t>(5, recent_threads.size());
+        for (size_t i = 0; i < top_n; ++i) {
+            user_prompt << "- " << recent_threads[i].path << "\n";
+        }
+        user_prompt << "\n";
+    }
+    user_prompt << "### Unconsolidated Episodic Journal Entries:\n"
                 << "```json\n" << entries_json.dump(2) << "\n```\n\n";
     if (active_entries.empty() && needs_housekeeping) {
         user_prompt << "Note: The active episodic journal is empty, but memory.md needs consolidation/housekeeping "
@@ -2205,6 +2468,20 @@ DreamResult MemoryManager::trigger_dream(
     }
     int last_used_tokens = estimate_dream_messages_tokens(messages);
 
+    std::optional<int> dream_slot_id;
+    const std::string dream_slot_file = "ciel_dream_" + MemoryStore::sanitize_slug(model_name) + ".bin";
+    if (provider_ && provider_->capabilities().supports_slots) {
+        dream_slot_id = provider_->find_idle_slot(http_, model_name);
+        if (dream_slot_id.has_value() && has_prev_checkpoint &&
+            prev_checkpoint.contains("slot_file") && prev_checkpoint["slot_file"].is_string()) {
+            const std::string prev_slot_file = prev_checkpoint["slot_file"].get<std::string>();
+            if (!prev_slot_file.empty() &&
+                provider_->restore_slot(http_, model_name, *dream_slot_id, prev_slot_file)) {
+                emit_status("restored dream KV slot...", true);
+            }
+        }
+    }
+
     auto save_failure_checkpoint = [&](const std::string& status_str, const std::string& err_str) {
         json cp = {
             {"status", status_str},
@@ -2215,6 +2492,12 @@ DreamResult MemoryManager::trigger_dream(
             {"deleted_topics", tool_state.deleted_topics},
             {"completed_actions", tool_state.completed_actions}
         };
+        if (dream_slot_id.has_value() && provider_ && provider_->capabilities().supports_slots) {
+            if (provider_->save_slot(http_, model_name, *dream_slot_id, dream_slot_file)) {
+                cp["slot_file"] = dream_slot_file;
+                cp["slot_id"] = *dream_slot_id;
+            }
+        }
         store_.save_dream_checkpoint(cp);
     };
 
@@ -2274,6 +2557,9 @@ DreamResult MemoryManager::trigger_dream(
             };
             if (provider_ && provider_->capabilities().supports_prefill_progress) {
                 payload["return_progress"] = true;
+            }
+            if (dream_slot_id.has_value() && provider_ && provider_->capabilities().supports_slots) {
+                payload["id_slot"] = *dream_slot_id;
             }
             if (!reasoning_effort_.empty() && provider_ && provider_->capabilities().supports_reasoning_effort) {
                 payload["reasoning_effort"] = reasoning_effort_;
@@ -2642,7 +2928,6 @@ std::string MemoryManager::execute_tool(
     const std::string& name,
     const nlohmann::json& arguments,
     bool* out_ok,
-    const DreamCallbacks& dream_callbacks,
     const std::string& current_thread_id
 ) {
     auto set_ok = [&](bool v) {
@@ -2685,22 +2970,6 @@ std::string MemoryManager::execute_tool(
         set_ok(true);
         return "Recorded episodic memory [" + entry.category + " | " + entry.importance + "]: " +
                entry.content + " (ID: " + entry.id + "). Will be consolidated during the next dream cycle.";
-    }
-
-    if (name == "memory_update_topic") {
-        std::string topic = arguments.contains("topic") && arguments["topic"].is_string()
-            ? trim_copy(arguments["topic"].get<std::string>()) : "";
-        std::string content = arguments.contains("content") && arguments["content"].is_string()
-            ? trim_copy(arguments["content"].get<std::string>()) : "";
-        std::string mode = arguments.contains("mode") && arguments["mode"].is_string()
-            ? arguments["mode"].get<std::string>() : "append";
-        if (topic.empty() || content.empty()) {
-            set_ok(false);
-            return "Error: 'topic' and 'content' parameters are required.";
-        }
-        std::string slug = store_.write_topic(topic, content, mode);
-        set_ok(true);
-        return "Topic 'topics/" + slug + ".md' successfully updated (" + mode + " mode).";
     }
 
     set_ok(false);

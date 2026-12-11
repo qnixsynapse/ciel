@@ -95,6 +95,18 @@ bool Provider::is_model_busy(HttpClient& /*http*/, const std::string& /*model_na
     return false;
 }
 
+std::optional<int> Provider::find_idle_slot(HttpClient& /*http*/, const std::string& /*model_name*/) const {
+    return std::nullopt;
+}
+
+bool Provider::save_slot(HttpClient& /*http*/, const std::string& /*model_name*/, int /*slot_id*/, const std::string& /*filename*/) const {
+    return false;
+}
+
+bool Provider::restore_slot(HttpClient& /*http*/, const std::string& /*model_name*/, int /*slot_id*/, const std::string& /*filename*/) const {
+    return false;
+}
+
 nlohmann::json Provider::build_chat_request(
     const std::vector<nlohmann::json>& messages,
     const nlohmann::json& tools,

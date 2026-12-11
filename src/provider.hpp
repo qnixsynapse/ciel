@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -70,6 +71,9 @@ public:
     ) const;
 
     virtual bool is_model_busy(HttpClient& http, const std::string& model_name) const;
+    virtual std::optional<int> find_idle_slot(HttpClient& http, const std::string& model_name) const;
+    virtual bool save_slot(HttpClient& http, const std::string& model_name, int slot_id, const std::string& filename) const;
+    virtual bool restore_slot(HttpClient& http, const std::string& model_name, int slot_id, const std::string& filename) const;
 
     virtual nlohmann::json build_chat_request(
         const std::vector<nlohmann::json>& messages,

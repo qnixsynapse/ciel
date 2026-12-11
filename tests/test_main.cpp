@@ -28,7 +28,7 @@ namespace fs = std::filesystem;
 void test_tool_schema() {
     auto schema = ciel::Agent::build_tool_schema();
     assert(schema.is_array());
-    assert(schema.size() == 4);
+    assert(schema.size() == 3);
     assert(schema[0]["type"] == "function");
     assert(schema[0]["function"]["name"] == "python_shell");
     auto props = schema[0]["function"]["parameters"]["properties"];
@@ -51,9 +51,9 @@ void test_tool_schema() {
     assert(desc.find("CodeAct") != std::string::npos);
     assert(desc.size() < 160);
 
+    assert(schema.size() == 3);
     assert(schema[1]["function"]["name"] == "memory_read");
     assert(schema[2]["function"]["name"] == "memory_record");
-    assert(schema[3]["function"]["name"] == "memory_update_topic");
 }
 
 void test_summarize_preserves_prefix() {
@@ -942,13 +942,16 @@ void test_dream_scheduler_and_catchup() {
         );
         assert(ok && rec.find("Recorded episodic memory") != std::string::npos);
 
+        // memory_update_topic should no longer be exposed to the main agent
         std::string upd = mgr.execute_tool(
             "memory_update_topic",
             {{"topic", "build_system"}, {"content", "Build with cmake --build build"}, {"mode", "replace"}},
             &ok
         );
-        assert(ok && upd.find("topics/build_system.md") != std::string::npos);
+        assert(!ok);
 
+        // Topic written by dreamer/store is searchable via memory_read
+        mgr.store().write_topic("build_system", "Build with cmake --build build", "replace");
         std::string rd_query = mgr.execute_tool("memory_read", {{"query", "cmake"}}, &ok);
         assert(ok && rd_query.find("topics/build_system.md") != std::string::npos);
 
@@ -1947,13 +1950,13 @@ void test_persistent_threads_storage_and_search() {
         assert(saw_tid2);
 
         // Excluding tid1 via MemoryManager::execute_tool should also omit tid1
-        std::string filtered_tool_res = mgr.execute_tool("memory_read", {{"query", "Redis sentinel"}}, &ok, {}, tid1);
+        std::string filtered_tool_res = mgr.execute_tool("memory_read", {{"query", "Redis sentinel"}}, &ok, tid1);
         assert(ok);
         assert(filtered_tool_res.find("threads/" + threads[0].filename) == std::string::npos);
         assert(filtered_tool_res.find("threads/" + fs::path(path2).filename().string()) != std::string::npos);
 
         // Excluding the only matching thread (tid2 when searching "Secondary") returns no matches
-        std::string empty_filtered = mgr.execute_tool("memory_read", {{"query", "Secondary"}}, &ok, {}, tid2);
+        std::string empty_filtered = mgr.execute_tool("memory_read", {{"query", "Secondary"}}, &ok, tid2);
         assert(ok);
         assert(empty_filtered.find("No memories found") != std::string::npos);
     }
@@ -3263,6 +3266,53 @@ int main() {
     }
 
     test_sse_resilience_and_null_tool_index();
+
+    {
+        namespace fs = std::filesystem;
+        const fs::path tmp_dir = fs::temp_directory_path() / ("ciel_bm25_test_" + std::to_string(::getpid()));
+        fs::remove_all(tmp_dir);
+        ciel::MemoryStore store(tmp_dir.string());
+
+        store.write_topic("qt_compositing", "# Qt6 Notes\nQWebEngineView composites natively above non-native child widgets.\nUse WA_NativeWindow on overlays.", "replace");
+        store.write_topic("general", "# General\nMemory allocation and error handling notes.", "replace");
+        store.record_journal("BM25 unigram search indexes active journal entries too", "insight", "high");
+
+        std::vector<nlohmann::json> msgs1 = {
+            {{"role", "user"}, {"content", "How does QWebEngineView overlay compositing work?"}},
+            {{"role", "assistant"}, {"content", "Use WA_NativeWindow so the overlay subsurface stacks above QWebEngineView."}}
+        };
+        store.save_thread("thread_important", "2026-12-11T10:00:00Z", msgs1);
+
+        std::vector<nlohmann::json> msgs2 = {
+            {{"role", "user"}, {"content", "Quick ping test"}},
+            {{"role", "assistant"}, {"content", "Pong!"}}
+        };
+        std::string ping_path = store.save_thread("thread_ephemeral", "2026-12-11T11:00:00Z", msgs2);
+        assert(!ping_path.empty());
+
+        // Punctuated query tokenizes cleanly and ranks BM25 matches
+        auto hits = store.search("QWebEngineView, WA_NativeWindow?");
+        assert(!hits.empty());
+        assert(hits[0].file == "topics/qt_compositing.md" || hits[0].file == "threads/thread_important.json");
+
+        // Unigram boundary: "or" (or "mem") must not substring-match "memory"
+        auto no_sub = store.search("mem");
+        assert(no_sub.empty());
+
+        // Active journal is searchable before dreaming
+        auto j_hits = store.search("BM25 unigram");
+        assert(!j_hits.empty() && j_hits[0].file == "journal/active.jsonl");
+
+        // Archive thread moves file out of threads/ into archive/threads/
+        std::string archived_dest;
+        assert(store.archive_thread(ping_path, &archived_dest));
+        assert(!fs::exists(ping_path));
+        assert(fs::exists(archived_dest));
+        assert(store.list_threads().size() == 1);
+        assert(store.search("Pong").empty());
+
+        fs::remove_all(tmp_dir);
+    }
 
     std::cout << "All ciel tests passed!\n";
     return 0;

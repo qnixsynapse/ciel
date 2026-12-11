@@ -111,6 +111,7 @@ public:
     MemoryStatus memory_status() const;
     void touch_activity(const std::string& client_id, std::time_t now = 0);
     bool should_auto_dream();
+    bool is_selected_model_loaded();
     std::string trigger_dream(bool force = true, DreamResult* out_result = nullptr);
     const std::string& venv_dir() const { return shell_.venv_dir(); }
     std::vector<BgJobSnapshot> list_jobs() const { return shell_.list_jobs(); }

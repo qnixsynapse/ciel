@@ -139,6 +139,46 @@ bool LlamaProvider::is_model_busy(HttpClient& http, const std::string& model_nam
     return false;
 }
 
+std::optional<int> LlamaProvider::find_idle_slot(HttpClient& http, const std::string& model_name) const {
+    if (base_url_.empty() || model_name.empty()) return std::nullopt;
+    auto resp = http.get(base_url_ + "/slots?model=" + url_encode_query(model_name), 3000);
+    if (!resp.ok()) return std::nullopt;
+    try {
+        auto j = nlohmann::json::parse(resp.body);
+        if (j.is_array()) {
+            for (const auto& slot : j) {
+                if (slot.is_object() && !slot.value("is_processing", false)) {
+                    int id = slot.value("id", -1);
+                    if (id >= 0) return id;
+                }
+            }
+        }
+    } catch (...) {}
+    return std::nullopt;
+}
+
+bool LlamaProvider::save_slot(HttpClient& http, const std::string& model_name, int slot_id, const std::string& filename) const {
+    if (base_url_.empty() || model_name.empty() || slot_id < 0 || filename.empty()) return false;
+    nlohmann::json body = {
+        {"model", model_name},
+        {"filename", filename}
+    };
+    const std::string url = base_url_ + "/slots/" + std::to_string(slot_id) + "?action=save";
+    auto resp = http.post_json(url, body.dump(), 15000);
+    return resp.ok();
+}
+
+bool LlamaProvider::restore_slot(HttpClient& http, const std::string& model_name, int slot_id, const std::string& filename) const {
+    if (base_url_.empty() || model_name.empty() || slot_id < 0 || filename.empty()) return false;
+    nlohmann::json body = {
+        {"model", model_name},
+        {"filename", filename}
+    };
+    const std::string url = base_url_ + "/slots/" + std::to_string(slot_id) + "?action=restore";
+    auto resp = http.post_json(url, body.dump(), 15000);
+    return resp.ok();
+}
+
 nlohmann::json LlamaProvider::build_chat_request(
     const std::vector<nlohmann::json>& messages,
     const nlohmann::json& tools,

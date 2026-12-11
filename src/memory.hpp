@@ -49,7 +49,7 @@ struct ThreadInfo {
 struct SearchMatch {
     std::string file;
     int line = 0;
-    int score = 0;
+    double score = 0.0;
     std::string text;
 };
 
@@ -141,6 +141,7 @@ public:
     );
     bool load_thread(const std::string& thread_id_or_filename, nlohmann::json& out_thread);
     std::vector<ThreadInfo> list_threads();
+    bool archive_thread(const std::string& thread_id_or_path, std::string* out_archived_path = nullptr);
 
     // Dream schedule state persistence (memories/dream_state.json)
     std::time_t load_last_triggered_slot();
@@ -226,6 +227,7 @@ public:
 
     void touch_activity(const std::string& client_id, std::time_t now = 0);
     bool should_auto_dream(std::time_t now = 0);
+    bool is_selected_model_loaded();
     DreamResult trigger_dream(
         bool force = true,
         std::time_t now = 0,
@@ -235,7 +237,6 @@ public:
         const std::string& name,
         const nlohmann::json& arguments,
         bool* out_ok = nullptr,
-        const DreamCallbacks& dream_callbacks = {},
         const std::string& current_thread_id = ""
     );
 

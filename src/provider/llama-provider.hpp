@@ -20,6 +20,9 @@ public:
     ) const override;
 
     bool is_model_busy(HttpClient& http, const std::string& model_name) const override;
+    std::optional<int> find_idle_slot(HttpClient& http, const std::string& model_name) const override;
+    bool save_slot(HttpClient& http, const std::string& model_name, int slot_id, const std::string& filename) const override;
+    bool restore_slot(HttpClient& http, const std::string& model_name, int slot_id, const std::string& filename) const override;
 
     nlohmann::json build_chat_request(
         const std::vector<nlohmann::json>& messages,
