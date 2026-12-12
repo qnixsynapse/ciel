@@ -1,16 +1,115 @@
 #include "widgets/sidebar_widget.hpp"
 
+#include <QEvent>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QMenu>
 #include <QProgressBar>
+#include <QResizeEvent>
+#include <QShowEvent>
 #include <QVBoxLayout>
 
 namespace ciel::studio {
 
 namespace {
 constexpr int kMaxVisibleJobs = 6;
+
+// Single-line label that elides dynamically against its actual laid-out width.
+class ElidedJobLabel final : public QLabel {
+public:
+    explicit ElidedJobLabel(QWidget* parent = nullptr)
+        : QLabel(parent) {
+        setTextFormat(Qt::PlainText);
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    }
+
+    void setFullText(const QString& text) {
+        full_text_ = text;
+        reElide();
+    }
+
+protected:
+    void resizeEvent(QResizeEvent* event) override {
+        QLabel::resizeEvent(event);
+        reElide();
+    }
+
+    void showEvent(QShowEvent* event) override {
+        QLabel::showEvent(event);
+        reElide();
+    }
+
+    void changeEvent(QEvent* event) override {
+        QLabel::changeEvent(event);
+        if (event->type() == QEvent::FontChange ||
+            event->type() == QEvent::StyleChange ||
+            event->type() == QEvent::ContentsRectChange) {
+            reElide();
+        }
+    }
+
+private:
+    void reElide() {
+        if (full_text_.isEmpty()) {
+            QLabel::setText(QString());
+            return;
+        }
+        const int avail = contentsRect().width();
+        if (avail <= 0) {
+            QLabel::setText(full_text_);
+            return;
+        }
+        QLabel::setText(fontMetrics().elidedText(full_text_, Qt::ElideRight, avail));
+    }
+
+    QString full_text_;
+};
+
+[[nodiscard]] bool isRunningStatus(const QString& st) {
+    return st == QLatin1String("running");
 }
+
+[[nodiscard]] bool isSuccessStatus(const QString& st) {
+    return st == QLatin1String("done") || st == QLatin1String("success");
+}
+
+[[nodiscard]] bool isFailedStatus(const QString& st) {
+    return st == QLatin1String("failed") || st == QLatin1String("error");
+}
+
+[[nodiscard]] bool isKilledStatus(const QString& st) {
+    return st == QLatin1String("killed");
+}
+
+struct JobVisualStyle {
+    QString glyph;
+    QColor statusColor;
+    QColor textColor;
+    bool hasStatusPill = false;
+};
+
+[[nodiscard]] JobVisualStyle resolveJobVisualStyle(const QString& st, const ThemePalette& pal) {
+    const bool is_dark = (pal.mode == ThemeMode::Dark);
+    if (isRunningStatus(st)) {
+        return {QStringLiteral("\u25CF"), pal.accentFg, pal.textPrimary, false}; // ●
+    }
+    if (isSuccessStatus(st)) {
+        const QColor done_fg = is_dark ? QColor(52, 211, 153) : QColor(5, 150, 105);
+        return {QStringLiteral("\u2713"), done_fg, pal.textMuted, false}; // ✓
+    }
+    if (isFailedStatus(st)) {
+        const QColor fail_fg = is_dark ? QColor(248, 113, 113) : QColor(220, 38, 38);
+        return {QStringLiteral("\u2715"), fail_fg, pal.textMuted, false}; // ✕
+    }
+    if (isKilledStatus(st)) {
+        // Warm amber stop indicator so KILLED reads clearly distinct from live (running),
+        // failed (red), done (emerald), and unknown (neutral textMuted).
+        const QColor killed_fg = is_dark ? QColor(245, 158, 11) : QColor(180, 83, 9);
+        return {QStringLiteral("\u25A0"), killed_fg, pal.textMuted, true}; // ■
+    }
+    return {QStringLiteral("\u25CB"), pal.textMuted, pal.textMuted, false}; // ○
+}
+} // namespace
 
 SidebarWidget::SidebarWidget(ThemeManager* theme, QWidget* parent)
     : QWidget(parent)
@@ -87,16 +186,24 @@ SidebarWidget::SidebarWidget(ThemeManager* theme, QWidget* parent)
     // Activity: background jobs
     auto* jobs_hdr_row = new QHBoxLayout();
     jobs_hdr_row->setContentsMargins(6, 2, 6, 0);
+    jobs_hdr_row->setSpacing(6);
     jobs_hdr_btn_ = new QPushButton(QStringLiteral("ACTIVITY"), this);
     jobs_hdr_btn_->setFlat(true);
     jobs_hdr_btn_->setCursor(Qt::PointingHandCursor);
     jobs_hdr_btn_->setToolTip(QStringLiteral("Toggle activity & diffs panel"));
     connect(jobs_hdr_btn_, &QPushButton::clicked, this, &SidebarWidget::jobsPanelRequested);
+    jobs_clear_btn_ = new QPushButton(QStringLiteral("Clear"), this);
+    jobs_clear_btn_->setFlat(true);
+    jobs_clear_btn_->setCursor(Qt::PointingHandCursor);
+    jobs_clear_btn_->setToolTip(QStringLiteral("Clear finished jobs from Activity"));
+    jobs_clear_btn_->hide();
+    connect(jobs_clear_btn_, &QPushButton::clicked, this, &SidebarWidget::clearFinishedJobs);
     jobs_count_badge_ = new QLabel(QString(), this);
     jobs_count_badge_->setAlignment(Qt::AlignCenter);
     jobs_count_badge_->hide();
     jobs_hdr_row->addWidget(jobs_hdr_btn_);
     jobs_hdr_row->addStretch(1);
+    jobs_hdr_row->addWidget(jobs_clear_btn_);
     jobs_hdr_row->addWidget(jobs_count_badge_);
     root->addLayout(jobs_hdr_row);
 
@@ -190,7 +297,30 @@ void SidebarWidget::setContextStats(int used_tokens, int max_tokens) {
 }
 
 void SidebarWidget::setJobs(const QVector<JobSummary>& jobs) {
+    const bool same = (jobs_.size() == jobs.size()) && [&]() {
+        for (int i = 0; i < jobs_.size(); ++i) {
+            if (jobs_[i].id != jobs[i].id ||
+                jobs_[i].status != jobs[i].status ||
+                jobs_[i].description != jobs[i].description ||
+                jobs_[i].command != jobs[i].command) {
+                return false;
+            }
+        }
+        return true;
+    }();
     jobs_ = jobs;
+    if (!same) {
+        rebuildJobs();
+    }
+}
+
+void SidebarWidget::clearFinishedJobs() {
+    for (const auto& j : jobs_) {
+        if (!isRunningStatus(j.status)) {
+            dismissed_terminal_jobs_.insert(j.id, qMakePair(j.status, j.description));
+        }
+    }
+    finished_jobs_expanded_ = false;
     rebuildJobs();
 }
 
@@ -201,74 +331,173 @@ void SidebarWidget::rebuildJobs() {
         delete item;
     }
 
-    int running = 0;
+    QVector<JobSummary> running_jobs;
+    QVector<JobSummary> terminal_jobs;
+    int killed_cnt = 0;
+    int failed_cnt = 0;
+    int done_cnt = 0;
+
     for (const auto& j : jobs_) {
-        if (j.status == QStringLiteral("running")) ++running;
+        if (isRunningStatus(j.status)) {
+            dismissed_terminal_jobs_.remove(j.id);
+            running_jobs.push_back(j);
+            continue;
+        }
+        const auto it = dismissed_terminal_jobs_.constFind(j.id);
+        if (it != dismissed_terminal_jobs_.constEnd() &&
+            it.value().first == j.status &&
+            it.value().second == j.description) {
+            continue;
+        }
+        if (it != dismissed_terminal_jobs_.constEnd()) {
+            dismissed_terminal_jobs_.remove(j.id);
+        }
+        terminal_jobs.push_back(j);
+        if (isKilledStatus(j.status)) {
+            ++killed_cnt;
+        } else if (isFailedStatus(j.status)) {
+            ++failed_cnt;
+        } else if (isSuccessStatus(j.status)) {
+            ++done_cnt;
+        }
     }
 
-    if (jobs_.isEmpty()) {
+    if (!running_jobs.isEmpty()) {
+        jobs_count_badge_->setText(QString::number(running_jobs.size()));
+        jobs_count_badge_->show();
+    } else {
+        jobs_count_badge_->hide();
+    }
+
+    jobs_clear_btn_->setVisible(!terminal_jobs.isEmpty());
+
+    if (running_jobs.isEmpty() && terminal_jobs.isEmpty()) {
         jobs_container_->hide();
         jobs_empty_->show();
-        jobs_count_badge_->hide();
         return;
     }
 
     jobs_empty_->hide();
     jobs_container_->show();
 
-    if (running > 0) {
-        jobs_count_badge_->setText(QString::number(running));
-        jobs_count_badge_->show();
-    } else {
-        jobs_count_badge_->hide();
+    // Show newest running jobs first so live work is never pushed out by older finished jobs.
+    const int running_n = qMin<int>(running_jobs.size(), kMaxVisibleJobs);
+    for (int i = 0; i < running_n; ++i) {
+        addJobRow(running_jobs[running_jobs.size() - 1 - i]);
     }
-
-    const int show_n = qMin<int>(jobs_.size(), kMaxVisibleJobs);
-    for (int i = 0; i < show_n; ++i) {
-        addJobRow(jobs_[i]);
-    }
-    if (jobs_.size() > show_n) {
-        auto* more = new QLabel(QStringLiteral("+%1 more").arg(jobs_.size() - show_n), jobs_container_);
+    if (running_jobs.size() > running_n) {
+        auto* more = new QLabel(
+            QStringLiteral("+%1 more running").arg(running_jobs.size() - running_n),
+            jobs_container_
+        );
         more->setContentsMargins(8, 1, 8, 1);
         more->setStyleSheet(QStringLiteral("background: transparent;"));
         jobs_layout_->addWidget(more);
     }
+
+    if (!terminal_jobs.isEmpty()) {
+        addFinishedToggleRow(static_cast<int>(terminal_jobs.size()), killed_cnt, failed_cnt, done_cnt);
+        if (finished_jobs_expanded_) {
+            const int term_n = qMin<int>(terminal_jobs.size(), kMaxVisibleJobs);
+            for (int i = 0; i < term_n; ++i) {
+                addJobRow(terminal_jobs[terminal_jobs.size() - 1 - i]);
+            }
+            if (terminal_jobs.size() > term_n) {
+                auto* more = new QLabel(
+                    QStringLiteral("+%1 more finished").arg(terminal_jobs.size() - term_n),
+                    jobs_container_
+                );
+                more->setContentsMargins(8, 1, 8, 1);
+                more->setStyleSheet(QStringLiteral("background: transparent;"));
+                jobs_layout_->addWidget(more);
+            }
+        }
+    }
     applyJobsTheme();
+}
+
+void SidebarWidget::addFinishedToggleRow(int total, int killed, int failed, int done) {
+    QStringList parts;
+    if (killed > 0) parts.push_back(QStringLiteral("%1 killed").arg(killed));
+    if (failed > 0) parts.push_back(QStringLiteral("%1 failed").arg(failed));
+    if (done > 0) parts.push_back(QStringLiteral("%1 done").arg(done));
+    const int other = total - (killed + failed + done);
+    if (other > 0) parts.push_back(QStringLiteral("%1 other").arg(other));
+
+    const QString summary = parts.isEmpty()
+        ? QStringLiteral("%1 finished").arg(total)
+        : QStringLiteral("%1 finished (%2)").arg(total).arg(parts.join(QStringLiteral(", ")));
+
+    auto* row = new QPushButton(jobs_container_);
+    row->setCursor(Qt::PointingHandCursor);
+    row->setProperty("finishedToggle", true);
+    row->setProperty("hasFailed", failed > 0);
+    row->setProperty("hasKilled", killed > 0);
+    row->setToolTip(summary + QStringLiteral("\nClick to expand or collapse finished jobs"));
+
+    auto* h = new QHBoxLayout(row);
+    h->setContentsMargins(8, 3, 8, 3);
+    h->setSpacing(6);
+
+    auto* arrow = new QLabel(
+        finished_jobs_expanded_ ? QStringLiteral("\u25BE") : QStringLiteral("\u25B8"), // ▾ / ▸
+        row
+    );
+    arrow->setObjectName(QStringLiteral("finishedArrow"));
+    arrow->setFixedWidth(12);
+    arrow->setAlignment(Qt::AlignCenter);
+
+    auto* text = new ElidedJobLabel(row);
+    text->setObjectName(QStringLiteral("finishedText"));
+    text->setFullText(summary);
+
+    connect(row, &QPushButton::clicked, this, [this]() {
+        finished_jobs_expanded_ = !finished_jobs_expanded_;
+        rebuildJobs();
+    });
+
+    h->addWidget(arrow);
+    h->addWidget(text, 1);
+    jobs_layout_->addWidget(row);
 }
 
 void SidebarWidget::addJobRow(const JobSummary& job) {
     auto* row = new QPushButton(jobs_container_);
     row->setCursor(Qt::PointingHandCursor);
-    row->setToolTip(job.command.isEmpty() ? job.description : job.description + QStringLiteral("\n") + job.command);
+    row->setProperty("jobRow", true);
+    row->setProperty("jobStatus", job.status);
+
+    QString tooltip;
+    if (!job.description.isEmpty() && !job.command.isEmpty() && job.description != job.command) {
+        tooltip = job.description + QStringLiteral("\n") + job.command;
+    } else {
+        tooltip = job.description.isEmpty() ? job.command : job.description;
+    }
+    row->setToolTip(tooltip);
+
     auto* h = new QHBoxLayout(row);
     h->setContentsMargins(8, 4, 8, 4);
-    h->setSpacing(8);
+    h->setSpacing(6);
 
-    auto* dot = new QLabel(QStringLiteral("\u25CF"), row); // ●
+    const auto style = resolveJobVisualStyle(job.status, theme_->palette());
+
+    auto* dot = new QLabel(style.glyph, row);
     dot->setObjectName(QStringLiteral("jobDot"));
     dot->setFixedWidth(12);
     dot->setAlignment(Qt::AlignCenter);
+    dot->setProperty("jobStatus", job.status);
 
-    auto* text = new QLabel(row);
-    const QFontMetrics fm(text->font());
-    text->setText(fm.elidedText(job.description.isEmpty() ? job.command : job.description,
-                                Qt::ElideRight, 170));
-    text->setStyleSheet(QStringLiteral("background: transparent; font-size: 12px;"));
-    text->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    auto* text = new ElidedJobLabel(row);
+    text->setObjectName(QStringLiteral("jobText"));
+    const QString raw_desc = (job.description.isEmpty() ? job.command : job.description).simplified();
+    text->setFullText(raw_desc);
+    text->setProperty("jobStatus", job.status);
 
-    auto* status = new QLabel(row);
+    auto* status = new QLabel(job.status.toUpper(), row);
     status->setObjectName(QStringLiteral("jobStatus"));
     status->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    status->setStyleSheet(QStringLiteral("background: transparent; font-size: 10px; font-weight: 600;"));
-    const QString st = job.status;
-    QColor st_color;
-    if (st == QStringLiteral("running")) st_color = theme_->palette().accent;
-    else if (st == QStringLiteral("success")) st_color = theme_->palette().toolColor;
-    else if (st == QStringLiteral("failed") || st == QStringLiteral("error")) st_color = QColor(239, 68, 68);
-    else st_color = theme_->palette().textMuted;
-    status->setText(st.toUpper());
-    status->setProperty("jobColor", st_color.name());
-    dot->setProperty("jobColor", st_color.name());
+    status->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
+    status->setProperty("jobStatus", job.status);
 
     connect(row, &QPushButton::clicked, this, &SidebarWidget::jobsPanelRequested);
 
@@ -465,6 +694,21 @@ void SidebarWidget::applyTheme() {
             color: %2;
         }
     )").arg(pal.textMuted.name(), pal.textPrimary.name()));
+    jobs_clear_btn_->setStyleSheet(QStringLiteral(R"(
+        QPushButton {
+            background: transparent;
+            border: none;
+            border-radius: 4px;
+            padding: 1px 5px;
+            font-size: 10px;
+            font-weight: 600;
+            color: %1;
+        }
+        QPushButton:hover {
+            background-color: %2;
+            color: %3;
+        }
+    )").arg(pal.textMuted.name(), pal.hoverBg.name(), pal.textPrimary.name()));
     jobs_empty_->setStyleSheet(QStringLiteral("background: transparent; font-size: 11.5px; color: %1;").arg(pal.textMuted.name()));
 
     ctx_value_->setStyleSheet(QStringLiteral("background: transparent; font-size: 10px; font-family: monospace; color: %1;").arg(pal.textSecondary.name()));
@@ -510,19 +754,61 @@ void SidebarWidget::applyJobsTheme() {
     for (int i = 0; i < jobs_layout_->count(); ++i) {
         auto* w = jobs_layout_->itemAt(i)->widget();
         if (!w) continue;
-        w->setStyleSheet(row_css);
-        const auto labels = w->findChildren<QLabel*>();
-        for (auto* lbl : labels) {
-            if (lbl->objectName() == QLatin1String("jobDot")) {
-                lbl->setStyleSheet(QStringLiteral("background: transparent; color: %1; font-size: 9px;")
-                                        .arg(lbl->property("jobColor").toString()));
-            } else if (lbl->objectName() == QLatin1String("jobStatus")) {
-                lbl->setStyleSheet(QStringLiteral("background: transparent; font-size: 10px; font-weight: 600; color: %1;")
-                                        .arg(lbl->property("jobColor").toString()));
-            } else if (lbl->objectName().isEmpty()) {
-                lbl->setStyleSheet(QStringLiteral("background: transparent; font-size: 12px; color: %1;")
-                                        .arg(pal.textPrimary.name()));
+
+        if (w->property("finishedToggle").toBool()) {
+            w->setStyleSheet(row_css);
+            const bool has_failed = w->property("hasFailed").toBool();
+            const bool has_killed = w->property("hasKilled").toBool();
+            QColor arrow_col = pal.textMuted;
+            if (has_failed) {
+                arrow_col = resolveJobVisualStyle(QStringLiteral("failed"), pal).statusColor;
+            } else if (has_killed) {
+                arrow_col = resolveJobVisualStyle(QStringLiteral("killed"), pal).statusColor;
             }
+            for (auto* lbl : w->findChildren<QLabel*>()) {
+                if (lbl->objectName() == QLatin1String("finishedArrow")) {
+                    lbl->setStyleSheet(QStringLiteral("background: transparent; font-size: 10px; color: %1;")
+                                           .arg(arrow_col.name()));
+                } else if (lbl->objectName() == QLatin1String("finishedText")) {
+                    lbl->setStyleSheet(QStringLiteral("background: transparent; font-size: 11px; color: %1;")
+                                           .arg(pal.textMuted.name()));
+                }
+            }
+            continue;
+        }
+
+        if (w->property("jobRow").toBool()) {
+            w->setStyleSheet(row_css);
+            const auto labels = w->findChildren<QLabel*>();
+            for (auto* lbl : labels) {
+                const auto style = resolveJobVisualStyle(lbl->property("jobStatus").toString(), pal);
+                if (lbl->objectName() == QLatin1String("jobDot")) {
+                    lbl->setText(style.glyph);
+                    lbl->setStyleSheet(QStringLiteral("background: transparent; color: %1; font-size: 9px;")
+                                           .arg(style.statusColor.name()));
+                } else if (lbl->objectName() == QLatin1String("jobStatus")) {
+                    if (style.hasStatusPill) {
+                        const QColor pill_bg = ThemeManager::withAlpha(style.statusColor, 0.14);
+                        lbl->setStyleSheet(QStringLiteral(
+                            "background-color: %1; border-radius: 4px; padding: 1px 4px; "
+                            "font-size: 9.5px; font-weight: 700; color: %2;"
+                        ).arg(pill_bg.name(QColor::HexArgb), style.statusColor.name()));
+                    } else {
+                        lbl->setStyleSheet(QStringLiteral(
+                            "background: transparent; font-size: 10px; font-weight: 600; color: %1;"
+                        ).arg(style.statusColor.name()));
+                    }
+                } else if (lbl->objectName() == QLatin1String("jobText")) {
+                    lbl->setStyleSheet(QStringLiteral("background: transparent; font-size: 12px; color: %1;")
+                                           .arg(style.textColor.name()));
+                }
+            }
+            continue;
+        }
+
+        if (auto* more = qobject_cast<QLabel*>(w)) {
+            more->setStyleSheet(QStringLiteral("background: transparent; font-size: 11px; color: %1;")
+                                    .arg(pal.textMuted.name()));
         }
     }
 }

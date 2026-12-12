@@ -3,8 +3,10 @@
 #include "bridge/agent_bridge.hpp"
 #include "ui/theme_manager.hpp"
 
+#include <QHash>
 #include <QLabel>
 #include <QListWidget>
+#include <QPair>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QVector>
@@ -35,11 +37,13 @@ signals:
 
 private slots:
     void applyTheme();
+    void clearFinishedJobs();
 
 private:
     void rebuildJobs();
     void applyJobsTheme();
     void addJobRow(const JobSummary& job);
+    void addFinishedToggleRow(int total, int killed, int failed, int done);
 
     ThemeManager* theme_ = nullptr;
     QPushButton* new_chat_btn_ = nullptr;
@@ -53,6 +57,7 @@ private:
     QProgressBar* ctx_bar_ = nullptr;
 
     QPushButton* jobs_hdr_btn_ = nullptr;
+    QPushButton* jobs_clear_btn_ = nullptr;
     QLabel* jobs_count_badge_ = nullptr;
     QLabel* jobs_empty_ = nullptr;
     QWidget* jobs_container_ = nullptr;
@@ -65,6 +70,8 @@ private:
 
     QString active_thread_id_;
     QVector<JobSummary> jobs_;
+    QHash<int, QPair<QString, QString>> dismissed_terminal_jobs_;
+    bool finished_jobs_expanded_ = false;
     int context_max_ = 0;
 };
 
