@@ -46,6 +46,8 @@ public:
     CodeBlockWidget(const QString& language, const QString& code, ThemeManager* theme, QWidget* parent = nullptr);
 
 protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
+    void showEvent(QShowEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
 
 private slots:
@@ -54,6 +56,8 @@ private slots:
     void syncHeight();
 
 private:
+    void scheduleSyncHeight();
+
     ThemeManager* theme_ = nullptr;
     QString language_;
     QString code_;
@@ -63,6 +67,8 @@ private:
     QPushButton* copy_btn_ = nullptr;
     QPlainTextEdit* editor_ = nullptr;
     CodeSyntaxHighlighter* highlighter_ = nullptr;
+    bool syncing_height_ = false;
+    bool height_sync_queued_ = false;
 };
 
 } // namespace ciel::studio

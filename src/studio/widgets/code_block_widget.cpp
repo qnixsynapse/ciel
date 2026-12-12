@@ -3,7 +3,12 @@
 #include <QAbstractTextDocumentLayout>
 #include <QApplication>
 #include <QClipboard>
+#include <QEvent>
+#include <QFontMetricsF>
 #include <QHBoxLayout>
+#include <QShowEvent>
+#include <QTextBlock>
+#include <QTextOption>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <algorithm>
@@ -208,9 +213,18 @@ CodeBlockWidget::CodeBlockWidget(const QString& language, const QString& code, T
     editor_->setReadOnly(true);
     editor_->setFrameShape(QFrame::NoFrame);
     editor_->setPlainText(code_);
-    editor_->setLineWrapMode(QPlainTextEdit::NoWrap);
-    editor_->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    // Wrap long lines inside the chat card width so logs/commit messages/long tokens
+    // never clip mid-word at the right edge or require a tiny horizontal scrollbar.
+    editor_->setLineWrapMode(QPlainTextEdit::WidgetWidth);
+    editor_->setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+    editor_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     editor_->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    editor_->installEventFilter(this);
+
+    if (auto* doc_layout = editor_->document()->documentLayout()) {
+        connect(doc_layout, &QAbstractTextDocumentLayout::documentSizeChanged,
+                this, [this](const QSizeF&) { syncHeight(); });
+    }
 
     highlighter_ = new CodeSyntaxHighlighter(language_, theme_, editor_->document());
 
@@ -231,11 +245,81 @@ void CodeBlockWidget::copyCode() {
     });
 }
 
+void CodeBlockWidget::scheduleSyncHeight() {
+    if (height_sync_queued_) {
+        return;
+    }
+    height_sync_queued_ = true;
+    QTimer::singleShot(0, this, [this]() {
+        height_sync_queued_ = false;
+        syncHeight();
+    });
+}
+
 void CodeBlockWidget::syncHeight() {
-    const qreal visual_lines = std::max<qreal>(1.0, editor_->document()->documentLayout()->documentSize().height());
-    const int line_h = std::max(17, editor_->fontMetrics().lineSpacing());
-    const int h = std::clamp(static_cast<int>(std::ceil(visual_lines * line_h)) + 18, 40, 420);
-    editor_->setFixedHeight(h);
+    if (syncing_height_ || !editor_ || !editor_->document()) {
+        return;
+    }
+    auto* doc_layout = editor_->document()->documentLayout();
+    if (!doc_layout) {
+        return;
+    }
+
+    syncing_height_ = true;
+
+    constexpr int kMinEditorHeight = 40;
+    constexpr int kMaxEditorHeight = 420;
+
+    // Derive height directly from laid-out document block pixel rects (post-wrap),
+    // stopping once past kMaxEditorHeight so large blocks stay O(visible lines).
+    qreal blocks_px = 0.0;
+    for (QTextBlock block = editor_->document()->firstBlock(); block.isValid(); block = block.next()) {
+        blocks_px += doc_layout->blockBoundingRect(block).height();
+        if (blocks_px >= kMaxEditorHeight) {
+            break;
+        }
+    }
+    if (blocks_px <= 0.0) {
+        blocks_px = std::ceil(QFontMetricsF(editor_->font()).lineSpacing());
+    }
+
+    const QMargins margins = editor_->contentsMargins();
+    const int top_doc_margin = static_cast<int>(std::ceil(editor_->document()->documentMargin()));
+    const int content_px = static_cast<int>(std::ceil(blocks_px))
+        + top_doc_margin + margins.top() + margins.bottom() + 2;
+    const int target_h = std::clamp(content_px, kMinEditorHeight, kMaxEditorHeight);
+
+    if (editor_->height() != target_h ||
+        editor_->minimumHeight() != target_h ||
+        editor_->maximumHeight() != target_h) {
+        editor_->setFixedHeight(target_h);
+        updateGeometry();
+    }
+
+    syncing_height_ = false;
+}
+
+bool CodeBlockWidget::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == editor_) {
+        switch (event->type()) {
+        case QEvent::Polish:
+        case QEvent::StyleChange:
+        case QEvent::FontChange:
+            scheduleSyncHeight();
+            break;
+        case QEvent::Resize:
+            syncHeight();
+            break;
+        default:
+            break;
+        }
+    }
+    return QFrame::eventFilter(watched, event);
+}
+
+void CodeBlockWidget::showEvent(QShowEvent* event) {
+    QFrame::showEvent(event);
+    scheduleSyncHeight();
 }
 
 void CodeBlockWidget::resizeEvent(QResizeEvent* event) {
@@ -294,6 +378,7 @@ void CodeBlockWidget::applyTheme() {
         highlighter_->rebuildRules();
         highlighter_->rehighlight();
     }
+    scheduleSyncHeight();
 }
 
 } // namespace ciel::studio
