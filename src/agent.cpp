@@ -791,9 +791,21 @@ void Agent::apply_compaction_summary(
     // Compact EVERYTHING (including user messages) into a single top-level system message:
     // base system prompt + the compaction summary. Keeps the post-compaction history clean
     // so the agent is not confused by leftover tails, preserved prompts, or mid-history markers.
-    std::string sys_content = base_system_prompt.empty() && !msgs.empty()
+    std::string base = base_system_prompt.empty() && !msgs.empty()
         ? msgs[0].value("content", "")
         : base_system_prompt;
+    std::string sys_content = build_compacted_system_content(base, summary, reason);
+
+    msgs.clear();
+    msgs.push_back({{"role", "system"}, {"content", std::move(sys_content)}});
+}
+
+std::string Agent::build_compacted_system_content(
+    const std::string& base_system_prompt,
+    const std::string& summary,
+    const std::string& reason
+) {
+    std::string sys_content = base_system_prompt;
     if (!sys_content.empty() && sys_content.back() != '\n') {
         sys_content += '\n';
     }
@@ -802,9 +814,7 @@ void Agent::apply_compaction_summary(
                    "triggered compaction (" + reason + "). It covers the entire conversation so far, including "
                    "all user messages and requests. Treat it as your own verified working state and "
                    "continue without repeating already-completed work.\n\n" + summary + "\n";
-
-    msgs.clear();
-    msgs.push_back({{"role", "system"}, {"content", std::move(sys_content)}});
+    return sys_content;
 }
 
 bool Agent::sleep_with_cancel(int seconds) const {
@@ -907,7 +917,35 @@ bool Agent::resume_thread(const std::string& thread_id_or_filename, std::string*
         } else if (messages_.empty()) {
             messages_.push_back({{"role", "system"}, {"content", base_system_prompt_}});
         }
+        // Apply a saved compaction checkpoint when present: the live context
+        // resumes from [system + summary wrapper, post-compaction tail] while
+        // the raw thread log stays complete for search and rewind.
+        thread_compaction_ = nlohmann::json();
+        int covered_count = 0;
+        if (doc.contains("compaction") && doc["compaction"].is_object()) {
+            const auto& cp = doc["compaction"];
+            if (cp.contains("summary")
+                && cp["summary"].is_string()
+                && !cp["summary"].get<std::string>().empty()) {
+                thread_compaction_ = cp;
+                covered_count = std::max(0, std::min(cp.value("covered_count", 0),
+                                                     static_cast<int>(doc["messages"].size())));
+                if (!messages_.empty() && messages_[0].value("role", "") == "system") {
+                    // Base off the clean system prompt when available so a
+                    // previous compaction wrapper is not stacked again.
+                    std::string base = !base_system_prompt_.empty()
+                        ? base_system_prompt_
+                        : messages_[0].value("content", "");
+                    messages_[0]["content"] = build_compacted_system_content(
+                        base,
+                        cp["summary"].get<std::string>(),
+                        cp.value("reason", std::string("manual"))
+                    );
+                }
+            }
+        }
         thread_messages_.clear();
+        int kept = 0;
         for (const auto& m : doc["messages"]) {
             if (!m.is_object()) continue;
             std::string role = m.value("role", "");
@@ -916,11 +954,14 @@ bool Agent::resume_thread(const std::string& thread_id_or_filename, std::string*
                 continue;
             }
             thread_messages_.push_back(m);
-            json live = m;
-            live.erase("timestamp");
-            live.erase("tps");
-            live.erase("file_diffs");
-            messages_.push_back(std::move(live));
+            if (kept >= covered_count) {
+                json live = m;
+                live.erase("timestamp");
+                live.erase("tps");
+                live.erase("file_diffs");
+                messages_.push_back(std::move(live));
+            }
+            ++kept;
         }
         thread_id_ = tid;
         thread_created_at_ = created_at;
@@ -959,6 +1000,20 @@ bool Agent::rewind_to_user_turn(size_t user_turn_idx) {
         if (cut_idx == thread_messages_.size()) {
             return false;
         }
+        // A rewind into already-summarized territory invalidates the
+        // checkpoint; a rewind inside the surviving tail keeps it.
+        int covered_count = 0;
+        bool have_checkpoint = thread_compaction_.is_object()
+            && thread_compaction_.contains("summary")
+            && thread_compaction_["summary"].is_string();
+        if (have_checkpoint) {
+            covered_count = thread_compaction_.value("covered_count", 0);
+            if (static_cast<size_t>(covered_count) > cut_idx) {
+                thread_compaction_ = nlohmann::json();
+                have_checkpoint = false;
+                covered_count = 0;
+            }
+        }
         thread_messages_.erase(thread_messages_.begin() + static_cast<std::ptrdiff_t>(cut_idx),
                                thread_messages_.end());
         if (messages_.size() > 1) {
@@ -966,8 +1021,21 @@ bool Agent::rewind_to_user_turn(size_t user_turn_idx) {
         } else if (messages_.empty() && !base_system_prompt_.empty()) {
             messages_.push_back({{"role", "system"}, {"content", base_system_prompt_}});
         }
-        for (const auto& m : thread_messages_) {
-            json live = m;
+        if (!messages_.empty()
+            && messages_[0].value("role", "") == "system"
+            && !base_system_prompt_.empty()) {
+            messages_[0]["content"] = have_checkpoint
+                ? build_compacted_system_content(
+                    base_system_prompt_,
+                    thread_compaction_["summary"].get<std::string>(),
+                    thread_compaction_.value("reason", std::string("manual")))
+                : base_system_prompt_;
+        }
+        size_t tail_start = have_checkpoint
+            ? static_cast<size_t>(std::max(0, covered_count))
+            : 0;
+        for (size_t i = tail_start; i < thread_messages_.size(); ++i) {
+            json live = thread_messages_[i];
             live.erase("timestamp");
             live.erase("tps");
             live.erase("file_diffs");
@@ -998,6 +1066,7 @@ void Agent::reset_thread_state_locked() {
     current_thread_path_.clear();
     workspace_dir_.clear();
     thread_messages_.clear();
+    thread_compaction_ = nlohmann::json();
 }
 
 void Agent::record_thread_message_locked(const json& msg) {
@@ -1015,6 +1084,7 @@ void Agent::persist_thread() {
     std::string model;
     std::string ws_dir;
     std::vector<json> msgs;
+    nlohmann::json compaction;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         if (thread_messages_.empty()) return;
@@ -1023,8 +1093,9 @@ void Agent::persist_thread() {
         model = active_model_;
         ws_dir = workspace_dir_;
         msgs = thread_messages_;
+        compaction = thread_compaction_;
     }
-    std::string saved_path = memory_.store().save_thread(tid, created_at, msgs, model, ws_dir);
+    std::string saved_path = memory_.store().save_thread(tid, created_at, msgs, model, ws_dir, compaction);
     if (!saved_path.empty()) {
         std::lock_guard<std::mutex> lock(state_mutex_);
         if (thread_id_ == tid) {
@@ -2197,6 +2268,7 @@ bool Agent::run_compaction(const std::string& reason, bool clear_cancel_flag) {
     memory_.record_journal(summary, "session_compaction", "normal");
 
     int new_used = 0;
+    bool checkpointed = false;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         // Only compact if no new messages were added while summarizing
@@ -2209,10 +2281,26 @@ bool Agent::run_compaction(const std::string& reason, bool clear_cancel_flag) {
             );
             used_tokens_ = estimate_tokens(messages_);
             new_used = used_tokens_;
+
+            // Checkpoint the compaction into the thread log so a resumed
+            // session rebuilds its live context from the summary instead of
+            // re-prefilling (and re-compacting) the full raw history.
+            if (!thread_messages_.empty()) {
+                nlohmann::json cp;
+                cp["summary"] = summary;
+                cp["reason"] = reason.empty() ? std::string("manual") : reason;
+                cp["covered_count"] = static_cast<int>(thread_messages_.size());
+                cp["compacted_at"] = MemoryStore::utc_iso_now();
+                thread_compaction_ = std::move(cp);
+                checkpointed = true;
+            }
         } else {
             if (callbacks_.on_compact_end) callbacks_.on_compact_end();
             return false;
         }
+    }
+    if (checkpointed) {
+        persist_thread();
     }
 
     if (callbacks_.on_compact_end) {

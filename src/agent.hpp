@@ -191,6 +191,11 @@ public:
         const std::string& summary,
         const std::string& reason
     );
+    [[nodiscard]] static std::string build_compacted_system_content(
+        const std::string& base_system_prompt,
+        const std::string& summary,
+        const std::string& reason
+    );
     [[nodiscard]] static std::string build_identity_system_prompt(const std::string& model_name);
     [[nodiscard]] static std::string build_agent_system_prompt(
         const std::string& env_info,
@@ -242,6 +247,7 @@ private:
     std::string current_thread_path_;
     std::string workspace_dir_;
     std::vector<nlohmann::json> thread_messages_;
+    nlohmann::json thread_compaction_;
     std::atomic<bool> cancel_requested_{false};
     std::atomic<bool> is_busy_{false};
     std::atomic<bool> system_events_supported_{true};

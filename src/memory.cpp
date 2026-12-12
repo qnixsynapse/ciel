@@ -991,7 +991,8 @@ std::string MemoryStore::save_thread(
     const std::string& created_at,
     const std::vector<nlohmann::json>& messages,
     const std::string& model,
-    const std::string& workspace_dir
+    const std::string& workspace_dir,
+    const nlohmann::json& compaction
 ) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (messages.empty()) return "";
@@ -1019,6 +1020,10 @@ std::string MemoryStore::save_thread(
     };
     if (!workspace_dir.empty()) {
         doc["workspace_dir"] = workspace_dir;
+    }
+    if (compaction.is_object() && compaction.contains("summary") &&
+        compaction["summary"].is_string() && !compaction["summary"].get<std::string>().empty()) {
+        doc["compaction"] = compaction;
     }
 
     try {
