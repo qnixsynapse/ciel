@@ -24,6 +24,31 @@ std::string to_lower_copy(std::string s) {
 
 } // namespace
 
+const char* Provider::modality_label(AttachmentModality modality) {
+    switch (modality) {
+        case AttachmentModality::Image: return "image";
+        case AttachmentModality::Audio: return "audio";
+        case AttachmentModality::Video: return "video";
+    }
+    return "media";
+}
+
+std::string ModelInputModalities::rejection_reason(AttachmentModality modality, const std::string& model_name) const {
+    if (!known) {
+        return unavailable_reason.empty()
+            ? "Model capabilities are unknown (no model loaded)."
+            : unavailable_reason;
+    }
+    if (supports(modality)) {
+        return "";
+    }
+    const std::string label = Provider::modality_label(modality);
+    if (!model_name.empty()) {
+        return "Active model '" + model_name + "' does not support " + label + " input.";
+    }
+    return "Active model does not support " + label + " input.";
+}
+
 Provider::Provider(std::string base_url)
     : base_url_(normalize_base_url(std::move(base_url))) {}
 
@@ -37,6 +62,27 @@ ProviderCapabilities Provider::capabilities() const {
 
 std::string Provider::format_prefill_status(int /*processed*/, int /*total*/, int /*cache*/) const {
     return "";
+}
+
+bool Provider::parse_input_modalities_array(const nlohmann::json& arr, ModelInputModalities& out) {
+    if (!arr.is_array()) return false;
+    ModelInputModalities parsed;
+    parsed.known = true;
+    for (const auto& item : arr) {
+        if (!item.is_string()) continue;
+        std::string mod = to_lower_copy(item.get<std::string>());
+        if (mod == "text") {
+            parsed.text = true;
+        } else if (mod == "image" || mod == "vision") {
+            parsed.image = true;
+        } else if (mod == "audio") {
+            parsed.audio = true;
+        } else if (mod == "video") {
+            parsed.video = true;
+        }
+    }
+    out = std::move(parsed);
+    return true;
 }
 
 bool Provider::is_embedding_model_json(const nlohmann::json& m) {
@@ -87,9 +133,42 @@ std::vector<ProviderModelInfo> Provider::list_models(
                 info.status = m["status"].value("value", "");
                 info.is_loaded = (info.status == "loaded");
             }
+            if (info.has_status && !info.is_loaded) {
+                info.input_modalities.known = false;
+                info.input_modalities.unavailable_reason =
+                    "Model '" + info.id + "' is not loaded (" +
+                    (info.status.empty() ? "unloaded" : info.status) + ").";
+            } else if (m.contains("architecture") && m["architecture"].is_object() &&
+                       m["architecture"].contains("input_modalities")) {
+                parse_input_modalities_array(m["architecture"]["input_modalities"], info.input_modalities);
+            }
             out.push_back(std::move(info));
         }
     } catch (...) {}
+    return out;
+}
+
+ModelInputModalities Provider::query_model_input_modalities(
+    HttpClient& /*http*/,
+    const ProviderModelInfo& model,
+    int /*timeout_ms*/
+) const {
+    if (model.id.empty()) {
+        ModelInputModalities out;
+        out.unavailable_reason = "No model selected.";
+        return out;
+    }
+    if (model.has_status && !model.is_loaded) {
+        ModelInputModalities out;
+        out.unavailable_reason = "Model '" + model.id + "' is not loaded (" +
+                                 (model.status.empty() ? "unloaded" : model.status) + ").";
+        return out;
+    }
+    if (model.input_modalities.known) {
+        return model.input_modalities;
+    }
+    ModelInputModalities out;
+    out.unavailable_reason = "Provider '" + name() + "' did not report input modalities for '" + model.id + "'.";
     return out;
 }
 
@@ -391,6 +470,15 @@ bool Provider::is_context_exceeded_error(const HttpResponse& resp, int* out_serv
 bool Provider::is_vision_unsupported_error(const HttpResponse& resp) const {
     return resp.body.find("image input is not supported") != std::string::npos ||
            resp.body.find("does not support image") != std::string::npos;
+}
+
+bool Provider::is_media_unsupported_error(const HttpResponse& resp) const {
+    return is_vision_unsupported_error(resp) ||
+           resp.body.find("audio input is not supported") != std::string::npos ||
+           resp.body.find("does not support audio") != std::string::npos ||
+           resp.body.find("video input is not supported") != std::string::npos ||
+           resp.body.find("does not support video") != std::string::npos ||
+           resp.body.find("does not support multimodal") != std::string::npos;
 }
 
 bool Provider::is_invalid_tool_json_error(const HttpResponse& resp) const {

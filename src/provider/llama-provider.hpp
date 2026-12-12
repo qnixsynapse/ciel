@@ -19,6 +19,12 @@ public:
         std::string* out_error = nullptr
     ) const override;
 
+    ModelInputModalities query_model_input_modalities(
+        HttpClient& http,
+        const ProviderModelInfo& model,
+        int timeout_ms = 3000
+    ) const override;
+
     bool is_model_busy(HttpClient& http, const std::string& model_name) const override;
     std::optional<int> find_idle_slot(HttpClient& http, const std::string& model_name) const override;
     bool save_slot(HttpClient& http, const std::string& model_name, int slot_id, const std::string& filename) const override;
@@ -44,6 +50,7 @@ public:
     bool is_vision_unsupported_error(const HttpResponse& resp) const override;
 
     static int parse_ctx_from_args(const nlohmann::json& args);
+    static bool parse_props_modalities(const nlohmann::json& props_json, ModelInputModalities& out);
 
 protected:
     void parse_provider_chunk(

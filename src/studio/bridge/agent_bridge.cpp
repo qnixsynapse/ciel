@@ -32,6 +32,7 @@ void AgentBridge::initBridge(bool load_from_settings) {
     qRegisterMetaType<ChatMessageItem>("ciel::studio::ChatMessageItem");
     qRegisterMetaType<ModelItem>("ciel::studio::ModelItem");
     qRegisterMetaType<JobSummary>("ciel::studio::JobSummary");
+    qRegisterMetaType<ciel::ModelInputModalities>("ciel::ModelInputModalities");
     qRegisterMetaType<QVector<ThreadSummary>>("QVector<ciel::studio::ThreadSummary>");
     qRegisterMetaType<QVector<ToolDiffItem>>("QVector<ciel::studio::ToolDiffItem>");
     qRegisterMetaType<QVector<ChatMessageItem>>("QVector<ciel::studio::ChatMessageItem>");
@@ -329,13 +330,15 @@ void AgentBridge::start() {
         agent_->initialize();
         agent_->touch_activity("studio");
         const QString model = QString::fromStdString(agent_->active_model());
+        const auto mods = agent_->active_model_modalities();
         const QString effort = QString::fromStdString(agent_->reasoning_effort());
         const auto st = agent_->context_stats();
         auto threads = loadThreadSummaries();
         auto jobs = snapshotJobs();
 
-        QMetaObject::invokeMethod(this, [this, model, effort, st, threads = std::move(threads), jobs = std::move(jobs)]() {
+        QMetaObject::invokeMethod(this, [this, model, mods, effort, st, threads = std::move(threads), jobs = std::move(jobs)]() {
             emit initialized(model, effort, st.used_tokens, st.max_tokens, st.predicted_tps);
+            emit activeModalitiesChanged(mods, model);
             emit threadsRefreshed(threads);
             emit jobsUpdated(jobs);
         }, Qt::QueuedConnection);
@@ -380,6 +383,10 @@ bool AgentBridge::isBusy() const {
 
 QString AgentBridge::activeModel() const {
     return agent_ ? QString::fromStdString(agent_->active_model()) : QString();
+}
+
+ciel::ModelInputModalities AgentBridge::activeModelModalities() const {
+    return agent_ ? agent_->active_model_modalities() : ciel::ModelInputModalities{};
 }
 
 QString AgentBridge::reasoningEffort() const {
@@ -450,6 +457,7 @@ void AgentBridge::saveTurnImages(const std::string& thread_id, size_t user_turn_
 
     QStringList saved_paths;
     for (const QString& uri : image_data_uris) {
+        if (!uri.startsWith(QLatin1String("data:image/"))) continue;
         const qsizetype comma = uri.indexOf(QLatin1String("base64,"));
         if (comma < 0) continue;
         const QByteArray raw = QByteArray::fromBase64(uri.mid(comma + 7).toLatin1());
@@ -1074,7 +1082,12 @@ static QVector<ModelItem> fetchModelItems(Agent* agent, QString* out_err) {
             m.has_status,
             m.has_status && can_manage,
             QString::fromStdString(m.status),
-            m.is_embedding
+            m.is_embedding,
+            m.input_modalities.known,
+            m.input_modalities.image,
+            m.input_modalities.audio,
+            m.input_modalities.video,
+            QString::fromStdString(m.input_modalities.unavailable_reason)
         });
     }
     if (out_err) *out_err = QString::fromStdString(err);
@@ -1085,8 +1098,11 @@ void AgentBridge::refreshModels() {
     enqueueTask([this]() {
         QString qerr;
         QVector<ModelItem> models = fetchModelItems(agent_.get(), &qerr);
-        QMetaObject::invokeMethod(this, [this, models = std::move(models), qerr]() {
+        const QString active = QString::fromStdString(agent_->active_model());
+        const auto mods = agent_->active_model_modalities();
+        QMetaObject::invokeMethod(this, [this, models = std::move(models), qerr, active, mods]() {
             emit modelsRefreshed(models, qerr);
+            emit activeModalitiesChanged(mods, active);
         }, Qt::QueuedConnection);
     });
 }
@@ -1098,6 +1114,8 @@ void AgentBridge::loadModel(const QString& model) {
         const bool ok = agent_->load_model(m, &err);
         QString list_err;
         QVector<ModelItem> models = fetchModelItems(agent_.get(), &list_err);
+        const QString active = QString::fromStdString(agent_->active_model());
+        const auto mods = agent_->active_model_modalities();
         bool needs_poll = false;
         if (ok) {
             for (const auto& item : models) {
@@ -1108,8 +1126,9 @@ void AgentBridge::loadModel(const QString& model) {
             }
         }
         const QString qerr = QString::fromStdString(err);
-        QMetaObject::invokeMethod(this, [this, model, ok, qerr, models = std::move(models), list_err, needs_poll]() {
+        QMetaObject::invokeMethod(this, [this, model, ok, qerr, models = std::move(models), list_err, needs_poll, active, mods]() {
             emit modelsRefreshed(models, list_err);
+            emit activeModalitiesChanged(mods, active);
             if (needs_poll) {
                 QTimer::singleShot(1000, this, [this, model]() {
                     pollModelTransition(model, true, 30);
@@ -1131,6 +1150,8 @@ void AgentBridge::unloadModel(const QString& model) {
         const bool ok = agent_->unload_model(m, &err);
         QString list_err;
         QVector<ModelItem> models = fetchModelItems(agent_.get(), &list_err);
+        const QString active = QString::fromStdString(agent_->active_model());
+        const auto mods = agent_->active_model_modalities();
         bool needs_poll = false;
         if (ok) {
             for (const auto& item : models) {
@@ -1141,8 +1162,9 @@ void AgentBridge::unloadModel(const QString& model) {
             }
         }
         const QString qerr = QString::fromStdString(err);
-        QMetaObject::invokeMethod(this, [this, model, ok, qerr, models = std::move(models), list_err, needs_poll]() {
+        QMetaObject::invokeMethod(this, [this, model, ok, qerr, models = std::move(models), list_err, needs_poll, active, mods]() {
             emit modelsRefreshed(models, list_err);
+            emit activeModalitiesChanged(mods, active);
             if (needs_poll) {
                 QTimer::singleShot(350, this, [this, model]() {
                     pollModelTransition(model, false, 15);
@@ -1161,6 +1183,8 @@ void AgentBridge::pollModelTransition(const QString& model, bool expect_loaded, 
     enqueueTask([this, model, expect_loaded, attempts_left]() {
         QString list_err;
         QVector<ModelItem> models = fetchModelItems(agent_.get(), &list_err);
+        const QString active = QString::fromStdString(agent_->active_model());
+        const auto mods = agent_->active_model_modalities();
         bool done = true;
         for (const auto& item : models) {
             if (item.id == model) {
@@ -1169,9 +1193,10 @@ void AgentBridge::pollModelTransition(const QString& model, bool expect_loaded, 
                 break;
             }
         }
-        QMetaObject::invokeMethod(this, [this, model, expect_loaded, attempts_left, done, models = std::move(models), list_err]() {
+        QMetaObject::invokeMethod(this, [this, model, expect_loaded, attempts_left, done, models = std::move(models), list_err, active, mods]() {
             if (done || attempts_left <= 1) {
                 emit modelsRefreshed(models, list_err);
+                emit activeModalitiesChanged(mods, active);
                 emit modelActionFinished(model, expect_loaded, true, QString());
             } else {
                 const int delay_ms = expect_loaded ? 1000 : 350;
@@ -1194,8 +1219,10 @@ void AgentBridge::setModel(const QString& model) {
             last_settings_mtime_ = ciel::settings_mtime(config_);
         }
         const QString active = QString::fromStdString(agent_->active_model());
-        QMetaObject::invokeMethod(this, [this, active]() {
+        const auto mods = agent_->active_model_modalities();
+        QMetaObject::invokeMethod(this, [this, active, mods]() {
             emit modelChanged(active);
+            emit activeModalitiesChanged(mods, active);
         }, Qt::QueuedConnection);
     });
 }
@@ -1239,9 +1266,11 @@ void AgentBridge::applyConfig(const ciel::Config& cfg) {
         }
         agent_->set_reasoning_effort(saved_cfg.reasoning_effort);
         const QString active = QString::fromStdString(agent_->active_model());
+        const auto mods = agent_->active_model_modalities();
         const QString eff = QString::fromStdString(agent_->reasoning_effort());
-        QMetaObject::invokeMethod(this, [this, active, eff]() {
+        QMetaObject::invokeMethod(this, [this, active, mods, eff]() {
             emit modelChanged(active);
+            emit activeModalitiesChanged(mods, active);
             emit effortChanged(eff);
             emit noticeMessage(QStringLiteral("Settings saved."));
         }, Qt::QueuedConnection);
@@ -1296,8 +1325,16 @@ void AgentBridge::syncSettingsIfChanged() {
     if (model_changed) {
         agent_->set_model(disk_cfg.model);
         const QString active = QString::fromStdString(agent_->active_model());
-        QMetaObject::invokeMethod(this, [this, active]() {
+        const auto mods = agent_->active_model_modalities();
+        QMetaObject::invokeMethod(this, [this, active, mods]() {
             emit modelChanged(active);
+            emit activeModalitiesChanged(mods, active);
+        }, Qt::QueuedConnection);
+    } else if (provider_changed) {
+        const QString active = QString::fromStdString(agent_->active_model());
+        const auto mods = agent_->active_model_modalities();
+        QMetaObject::invokeMethod(this, [this, active, mods]() {
+            emit activeModalitiesChanged(mods, active);
         }, Qt::QueuedConnection);
     }
     if (effort_changed && agent_->set_reasoning_effort(norm_effort)) {
@@ -1425,11 +1462,17 @@ QStringList AgentBridge::extractMessageImages(const nlohmann::json& msg) {
     QStringList out;
     if (!msg.contains("content") || !msg["content"].is_array()) return out;
     for (const auto& part : msg["content"]) {
-        if (!part.is_object() || part.value("type", "") != "image_url") continue;
-        if (!part.contains("image_url") || !part["image_url"].is_object()) continue;
-        const std::string url = part["image_url"].value("url", "");
-        if (!url.empty()) {
-            out.push_back(QString::fromStdString(url));
+        if (!part.is_object()) continue;
+        const std::string ptype = part.value("type", "");
+        if (ptype == "image_url" && part.contains("image_url") && part["image_url"].is_object()) {
+            const std::string url = part["image_url"].value("url", "");
+            if (!url.empty()) {
+                out.push_back(QString::fromStdString(url));
+            }
+        } else if (ptype == "input_audio") {
+            out.push_back(QStringLiteral("placeholder:audio"));
+        } else if (ptype == "input_video" || ptype == "video_url") {
+            out.push_back(QStringLiteral("placeholder:video"));
         }
     }
     return out;

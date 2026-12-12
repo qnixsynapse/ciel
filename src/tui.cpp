@@ -130,6 +130,7 @@ void write_all(int fd, const std::string& data) {
 }
 
 constexpr size_t kMaxImageBytes = 10 * 1024 * 1024;
+constexpr size_t kMaxMediaBytes = 25 * 1024 * 1024;
 constexpr size_t kMaxImagesPerPrompt = 8;
 
 std::string to_lower_ascii(std::string s) {
@@ -149,11 +150,6 @@ std::string trim_ascii(const std::string& s) {
         --end;
     }
     return s.substr(start, end - start);
-}
-
-bool has_image_extension(const std::string& path) {
-    std::string ext = to_lower_ascii(std::filesystem::path(path).extension().string());
-    return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".gif";
 }
 
 bool run_clipboard_cmd(const std::vector<std::string>& args, std::string& out, size_t max_bytes) {
@@ -1870,6 +1866,22 @@ std::string Tui::base64_encode(const std::string& raw) {
     return out;
 }
 
+std::optional<AttachmentModality> Tui::classify_media_extension(const std::string& path) {
+    std::string ext = to_lower_ascii(std::filesystem::path(path).extension().string());
+    if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".gif") {
+        return AttachmentModality::Image;
+    }
+    if (ext == ".wav" || ext == ".mp3" || ext == ".flac" || ext == ".ogg" ||
+        ext == ".m4a" || ext == ".aac" || ext == ".opus") {
+        return AttachmentModality::Audio;
+    }
+    if (ext == ".mp4" || ext == ".webm" || ext == ".mkv" || ext == ".mov" ||
+        ext == ".avi" || ext == ".m4v") {
+        return AttachmentModality::Video;
+    }
+    return std::nullopt;
+}
+
 std::string Tui::infer_image_mime(const std::string& raw, const std::string& path_hint) {
     if (raw.size() >= 8 && raw.compare(0, 8, "\x89PNG\r\n\x1a\n") == 0) {
         return "image/png";
@@ -1895,7 +1907,30 @@ std::string Tui::infer_image_mime(const std::string& raw, const std::string& pat
     return {};
 }
 
-std::string Tui::extract_image_path_from_paste(const std::string& raw) {
+std::string Tui::infer_media_mime(const std::string& raw, const std::string& path_hint, AttachmentModality* out_modality) {
+    std::string img = infer_image_mime(raw, path_hint);
+    if (!img.empty()) {
+        if (out_modality) *out_modality = AttachmentModality::Image;
+        return img;
+    }
+    std::string ext = to_lower_ascii(std::filesystem::path(path_hint).extension().string());
+    if (ext == ".wav")  { if (out_modality) *out_modality = AttachmentModality::Audio; return "audio/wav"; }
+    if (ext == ".mp3")  { if (out_modality) *out_modality = AttachmentModality::Audio; return "audio/mpeg"; }
+    if (ext == ".flac") { if (out_modality) *out_modality = AttachmentModality::Audio; return "audio/flac"; }
+    if (ext == ".ogg")  { if (out_modality) *out_modality = AttachmentModality::Audio; return "audio/ogg"; }
+    if (ext == ".m4a")  { if (out_modality) *out_modality = AttachmentModality::Audio; return "audio/mp4"; }
+    if (ext == ".aac")  { if (out_modality) *out_modality = AttachmentModality::Audio; return "audio/aac"; }
+    if (ext == ".opus") { if (out_modality) *out_modality = AttachmentModality::Audio; return "audio/opus"; }
+    if (ext == ".mp4")  { if (out_modality) *out_modality = AttachmentModality::Video; return "video/mp4"; }
+    if (ext == ".webm") { if (out_modality) *out_modality = AttachmentModality::Video; return "video/webm"; }
+    if (ext == ".mkv")  { if (out_modality) *out_modality = AttachmentModality::Video; return "video/x-matroska"; }
+    if (ext == ".mov")  { if (out_modality) *out_modality = AttachmentModality::Video; return "video/quicktime"; }
+    if (ext == ".avi")  { if (out_modality) *out_modality = AttachmentModality::Video; return "video/x-msvideo"; }
+    if (ext == ".m4v")  { if (out_modality) *out_modality = AttachmentModality::Video; return "video/x-m4v"; }
+    return {};
+}
+
+std::string Tui::extract_media_path_from_paste(const std::string& raw, AttachmentModality* out_modality) {
     std::string s = trim_ascii(raw);
     if (s.empty() || s.find('\n') != std::string::npos) {
         return {};
@@ -1937,17 +1972,51 @@ std::string Tui::extract_image_path_from_paste(const std::string& raw) {
         }
         s = std::move(unescaped);
     }
-    if (s.empty() || !has_image_extension(s)) {
+    auto mod = classify_media_extension(s);
+    if (s.empty() || !mod.has_value()) {
         return {};
     }
     std::error_code ec;
     if (!std::filesystem::is_regular_file(s, ec)) {
         return {};
     }
+    if (out_modality) *out_modality = *mod;
     return s;
 }
 
-bool Tui::insert_image_locked(const std::string& data_uri, const std::string& label_hint) {
+std::string Tui::extract_image_path_from_paste(const std::string& raw) {
+    AttachmentModality mod = AttachmentModality::Image;
+    std::string p = extract_media_path_from_paste(raw, &mod);
+    return (!p.empty() && mod == AttachmentModality::Image) ? p : std::string();
+}
+
+void Tui::set_input_modalities(const ModelInputModalities& modalities, const std::string& model_name) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    enforce_modalities_ = true;
+    input_modalities_ = modalities;
+    modality_model_name_ = model_name;
+}
+
+ModelInputModalities Tui::input_modalities() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return input_modalities_;
+}
+
+bool Tui::check_modality_allowed(AttachmentModality modality, std::string* out_reason) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!enforce_modalities_) {
+        return true;
+    }
+    if (input_modalities_.supports(modality)) {
+        return true;
+    }
+    if (out_reason) {
+        *out_reason = input_modalities_.rejection_reason(modality, modality_model_name_);
+    }
+    return false;
+}
+
+bool Tui::insert_media_locked(const std::string& data_uri, AttachmentModality modality, const std::string& label_hint) {
     size_t img_count = 0;
     for (const auto& span : paste_spans_) {
         if (span.is_image) ++img_count;
@@ -1956,7 +2025,8 @@ bool Tui::insert_image_locked(const std::string& data_uri, const std::string& la
         return false;
     }
 
-    std::string label = "[image #" + std::to_string(next_image_id_++);
+    std::string label = std::string("[") + Provider::modality_label(modality) +
+                        " #" + std::to_string(next_image_id_++);
     if (!label_hint.empty() && label_hint != "clipboard") {
         std::string short_name = label_hint;
         if (short_name.size() > 24) {
@@ -1983,62 +2053,104 @@ bool Tui::insert_image_locked(const std::string& data_uri, const std::string& la
     return true;
 }
 
-bool Tui::attach_image_bytes(const std::string& raw_bytes, const std::string& mime, const std::string& label_hint) {
+bool Tui::insert_image_locked(const std::string& data_uri, const std::string& label_hint) {
+    return insert_media_locked(data_uri, AttachmentModality::Image, label_hint);
+}
+
+bool Tui::attach_media_bytes(const std::string& raw_bytes, const std::string& mime, AttachmentModality modality, const std::string& label_hint) {
+    std::string reason;
+    if (!check_modality_allowed(modality, &reason)) {
+        add_notice(std::string("Cannot attach ") + Provider::modality_label(modality) + ": " + reason);
+        return false;
+    }
+    const char* kind_name = Provider::modality_label(modality);
     if (raw_bytes.empty()) {
-        add_notice("Image is empty; not attached.");
+        add_notice(std::string("Attachment (") + kind_name + ") is empty; not attached.");
         return false;
     }
-    if (raw_bytes.size() > kMaxImageBytes) {
-        add_notice("Image exceeds 10 MB limit; not attached.");
+    const size_t max_bytes = (modality == AttachmentModality::Image) ? kMaxImageBytes : kMaxMediaBytes;
+    if (raw_bytes.size() > max_bytes) {
+        add_notice(std::string("Attachment (") + kind_name + ") exceeds " +
+                   std::to_string(max_bytes / (1024 * 1024)) + " MB limit; not attached.");
         return false;
     }
-    std::string resolved_mime = mime.empty() ? infer_image_mime(raw_bytes, label_hint) : mime;
+    AttachmentModality inferred_mod = modality;
+    std::string resolved_mime = mime.empty() ? infer_media_mime(raw_bytes, label_hint, &inferred_mod) : mime;
     if (resolved_mime.empty()) {
-        add_notice("Unsupported image format (supported: PNG, JPEG, WebP, GIF).");
+        add_notice(modality == AttachmentModality::Image
+            ? "Unsupported image format (supported: PNG, JPEG, WebP, GIF)."
+            : (std::string("Unsupported ") + kind_name + " format."));
         return false;
     }
     std::string data_uri = "data:" + resolved_mime + ";base64," + base64_encode(raw_bytes);
     bool ok = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        ok = insert_image_locked(data_uri, label_hint);
+        ok = insert_media_locked(data_uri, modality, label_hint);
     }
     if (!ok) {
-        add_notice("Maximum of 8 images per message reached.");
+        add_notice("Maximum of 8 media attachments per message reached.");
         return false;
     }
     notify_redraw();
     return true;
 }
 
-bool Tui::attach_image_file(const std::string& path) {
+bool Tui::attach_image_bytes(const std::string& raw_bytes, const std::string& mime, const std::string& label_hint) {
+    return attach_media_bytes(raw_bytes, mime, AttachmentModality::Image, label_hint);
+}
+
+bool Tui::attach_media_file(const std::string& path, std::optional<AttachmentModality> expected_modality) {
     std::string resolved = path;
     if (resolved.empty()) return false;
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(resolved, ec)) {
-        add_notice("Image file not found: " + resolved);
+
+    std::optional<AttachmentModality> ext_mod = classify_media_extension(resolved);
+    AttachmentModality modality = expected_modality.value_or(ext_mod.value_or(AttachmentModality::Image));
+    if (expected_modality.has_value() && ext_mod.has_value() && *ext_mod != *expected_modality) {
+        add_notice(std::string("Expected a ") + Provider::modality_label(*expected_modality) +
+                   " file, got " + Provider::modality_label(*ext_mod) + ": " + resolved);
         return false;
     }
+
+    std::string reason;
+    if (!check_modality_allowed(modality, &reason)) {
+        add_notice(std::string("Cannot attach ") + Provider::modality_label(modality) + ": " + reason);
+        return false;
+    }
+
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(resolved, ec)) {
+        add_notice(std::string("Media file not found: ") + resolved);
+        return false;
+    }
+    const size_t max_bytes = (modality == AttachmentModality::Image) ? kMaxImageBytes : kMaxMediaBytes;
     auto file_size = std::filesystem::file_size(resolved, ec);
-    if (!ec && file_size > kMaxImageBytes) {
-        add_notice("Image exceeds 10 MB limit: " + resolved);
+    if (!ec && file_size > max_bytes) {
+        add_notice(std::string("File exceeds ") + std::to_string(max_bytes / (1024 * 1024)) +
+                   " MB limit: " + resolved);
         return false;
     }
     std::ifstream ifs(resolved, std::ios::binary);
     if (!ifs) {
-        add_notice("Cannot read image file: " + resolved);
+        add_notice("Cannot read media file: " + resolved);
         return false;
     }
     std::ostringstream ss;
     ss << ifs.rdbuf();
     std::string raw = ss.str();
-    std::string mime = infer_image_mime(raw, resolved);
-    if (mime.empty()) {
-        add_notice("Unsupported image format: " + resolved);
+
+    AttachmentModality detected_mod = modality;
+    std::string mime = infer_media_mime(raw, resolved, &detected_mod);
+    if (mime.empty() || (expected_modality.has_value() && detected_mod != *expected_modality)) {
+        add_notice(std::string("Unsupported ") + Provider::modality_label(modality) + " format: " + resolved);
         return false;
     }
     std::string fname = std::filesystem::path(resolved).filename().string();
-    return attach_image_bytes(raw, mime, fname);
+    return attach_media_bytes(raw, mime, detected_mod, fname);
+}
+
+bool Tui::attach_image_file(const std::string& path) {
+    return attach_media_file(path, AttachmentModality::Image);
 }
 
 void Tui::insert_paste_locked(const std::string& content) {
@@ -2112,23 +2224,24 @@ void Tui::commit_pasted_text(const std::string& raw_paste) {
     }
     if (normalized.empty()) return;
 
-    // Check if the pasted text is one or more image file paths (e.g. terminal drag-and-drop)
-    std::vector<std::string> image_paths;
+    // Check if the pasted text is one or more media file paths (e.g. terminal drag-and-drop)
+    std::vector<std::pair<std::string, AttachmentModality>> media_paths;
     std::istringstream iss(normalized);
     std::string line;
-    bool all_lines_are_images = true;
+    bool all_lines_are_media = true;
     while (std::getline(iss, line)) {
         if (trim_ascii(line).empty()) continue;
-        std::string resolved = extract_image_path_from_paste(line);
+        AttachmentModality mod = AttachmentModality::Image;
+        std::string resolved = extract_media_path_from_paste(line, &mod);
         if (resolved.empty()) {
-            all_lines_are_images = false;
+            all_lines_are_media = false;
             break;
         }
-        image_paths.push_back(std::move(resolved));
+        media_paths.emplace_back(std::move(resolved), mod);
     }
-    if (all_lines_are_images && !image_paths.empty()) {
-        for (const auto& p : image_paths) {
-            attach_image_file(p);
+    if (all_lines_are_media && !media_paths.empty()) {
+        for (const auto& [p, mod] : media_paths) {
+            attach_media_file(p, mod);
         }
         return;
     }

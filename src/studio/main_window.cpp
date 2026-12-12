@@ -188,6 +188,9 @@ void MainWindow::wireSignals() {
     connect(composer, &ComposerBar::refreshModelsRequested, bridge_, &AgentBridge::refreshModels);
     connect(composer, &ComposerBar::loadModelRequested, bridge_, &AgentBridge::loadModel);
     connect(composer, &ComposerBar::unloadModelRequested, bridge_, &AgentBridge::unloadModel);
+    connect(composer, &ComposerBar::attachmentRejected, this, [this](const QString& reason) {
+        showToast(reason, 4200);
+    });
     connect(bridge_, &AgentBridge::modelActionFinished, composer, &ComposerBar::onModelActionFinished);
     connect(composer, &ComposerBar::effortSelected, bridge_, &AgentBridge::setReasoningEffort);
     connect(composer, &ComposerBar::dreamRequested, bridge_, &AgentBridge::triggerDream);
@@ -263,6 +266,8 @@ void MainWindow::wireSignals() {
     });
     connect(bridge_, &AgentBridge::modelChanged, chat_view_->composer(), &ComposerBar::setActiveModel);
     connect(bridge_, &AgentBridge::modelChanged, sidebar_, &SidebarWidget::setModel);
+    connect(bridge_, &AgentBridge::activeModalitiesChanged,
+            chat_view_->composer(), &ComposerBar::setInputModalities);
     connect(bridge_, &AgentBridge::effortChanged, chat_view_->composer(), &ComposerBar::setReasoningEffort);
     connect(bridge_, &AgentBridge::workingDirectoryUpdated, chat_view_->composer(), &ComposerBar::setWorkingDirectory);
 

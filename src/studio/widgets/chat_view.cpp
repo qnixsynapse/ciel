@@ -1130,8 +1130,18 @@ void ChatView::appendUserBubble(const QString& text,
         imgs_row->setContentsMargins(0, 0, 0, 0);
         imgs_row->setSpacing(8);
         for (const QString& uri : image_data_uris) {
-            if (uri == QStringLiteral("placeholder:image")) {
-                auto* badge = new QLabel(QStringLiteral("🖼 Image"), bubble);
+            if (uri == QStringLiteral("placeholder:image") ||
+                uri == QStringLiteral("placeholder:audio") ||
+                uri.startsWith(QLatin1String("data:audio/")) ||
+                uri == QStringLiteral("placeholder:video") ||
+                uri.startsWith(QLatin1String("data:video/"))) {
+                QString badge_text = QStringLiteral("🖼 Image");
+                if (uri == QStringLiteral("placeholder:audio") || uri.startsWith(QLatin1String("data:audio/"))) {
+                    badge_text = QStringLiteral("🎵 Audio");
+                } else if (uri == QStringLiteral("placeholder:video") || uri.startsWith(QLatin1String("data:video/"))) {
+                    badge_text = QStringLiteral("🎬 Video");
+                }
+                auto* badge = new QLabel(badge_text, bubble);
                 badge->setStyleSheet(QStringLiteral(
                     "background-color: rgba(255, 255, 255, 0.18); color: %1; border-radius: 7px; "
                     "padding: 3px 8px; font-size: 11.5px; font-weight: 500;"

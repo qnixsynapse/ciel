@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bridge/agent_bridge.hpp"
+#include "provider.hpp"
 #include "ui/theme_manager.hpp"
 
 #include <QFrame>
@@ -21,15 +22,21 @@ class ComposerTextEdit final : public QPlainTextEdit {
 
 public:
     explicit ComposerTextEdit(QWidget* parent = nullptr);
+    void setInputModalities(const ciel::ModelInputModalities& modalities, const QString& model_name);
 
 signals:
     void submitRequested();
-    void imagePasted(const QString& name, const QString& data_uri);
+    void mediaPasted(const QString& name, const QString& data_uri, ciel::AttachmentModality modality);
+    void attachmentRejected(const QString& reason);
 
 protected:
     void keyPressEvent(QKeyEvent* event) override;
     [[nodiscard]] bool canInsertFromMimeData(const QMimeData* source) const override;
     void insertFromMimeData(const QMimeData* source) override;
+
+private:
+    ciel::ModelInputModalities input_modalities_;
+    QString active_model_;
 };
 
 class ComposerBar final : public QWidget {
@@ -40,6 +47,7 @@ public:
 
     void setModels(const QVector<ModelItem>& models);
     void setActiveModel(const QString& model);
+    void setInputModalities(const ciel::ModelInputModalities& modalities, const QString& model = QString());
     void onModelActionFinished(const QString& model, bool is_load, bool ok, const QString& error);
     void setReasoningEffort(const QString& effort);
     void setSessionDiffs(const QVector<ToolDiffItem>& diffs);
@@ -62,6 +70,7 @@ signals:
     void dreamRequested();
     void compactRequested();
     void sessionDiffsClicked();
+    void attachmentRejected(const QString& reason);
 
 private slots:
     void adjustInputHeight();
@@ -74,8 +83,9 @@ private:
     void handleSubmitKey();
     void dispatchComposerPayload(bool as_steering);
     void updateSendButtonState();
+    void updateAttachButtonState();
     [[nodiscard]] bool hasPendingPayload() const;
-    void attachImages();
+    void attachMedia(ciel::AttachmentModality modality);
     void attachFiles();
     void attachDirectory();
     void rebuildAttachmentChips();
@@ -98,13 +108,15 @@ private:
 
     QFrame* model_popover_ = nullptr;
 
-    struct AttachedImage {
+    struct AttachedMedia {
         QString name;
         QString data_uri;
+        ciel::AttachmentModality modality = ciel::AttachmentModality::Image;
     };
-    QVector<AttachedImage> attached_images_;
+    QVector<AttachedMedia> attached_media_;
     QStringList attached_files_;
     QString attached_dir_;
+    ciel::ModelInputModalities input_modalities_;
 
     QVector<ModelItem> models_;
     QHash<QString, QString> pending_model_actions_; // model_id -> "load" | "unload"

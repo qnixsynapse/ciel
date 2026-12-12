@@ -101,6 +101,7 @@ public:
     bool system_events_supported() const { return system_events_supported_.load(); }
 
     std::string active_model() const;
+    ModelInputModalities active_model_modalities() const;
     void set_model(const std::string& model);
     void set_provider(const std::string& provider_name);
     std::string reasoning_effort() const;
@@ -200,6 +201,7 @@ public:
 
 private:
     void detect_model_and_context(std::string* out_error = nullptr);
+    void update_modalities_from_models(const std::vector<ProviderModelInfo>& models, const std::string& list_error);
     void refresh_system_prompt();
     void run_turn_with_message(nlohmann::json initial_message);
     bool sleep_with_cancel(int seconds) const;
@@ -218,6 +220,13 @@ private:
     mutable std::mutex state_mutex_;
     std::vector<nlohmann::json> messages_;
     std::string active_model_;
+    ModelInputModalities active_model_modalities_;
+    std::string cached_mod_provider_;
+    std::string cached_mod_base_url_;
+    std::string cached_mod_model_;
+    bool cached_mod_has_status_ = false;
+    bool cached_mod_is_loaded_ = false;
+    std::string cached_mod_status_;
     std::string reasoning_effort_;
     int max_tokens_ = 32768;
     int used_tokens_ = 0;

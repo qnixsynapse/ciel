@@ -604,6 +604,7 @@ int main(int argc, char** argv) {
                 agent.set_model(cfg.model);
             }
         }
+        tui.set_input_modalities(agent.active_model_modalities(), agent.active_model());
         cfg.auto_dream_enabled = disk_cfg.auto_dream_enabled;
         cfg.dream_times = disk_cfg.dream_times;
         cfg.hide_sidebar_by_default = disk_cfg.hide_sidebar_by_default;
@@ -710,6 +711,7 @@ int main(int argc, char** argv) {
 
     std::thread worker([&]() {
         agent.initialize();
+        tui.set_input_modalities(agent.active_model_modalities(), agent.active_model());
         if (!resume_id.empty()) {
             std::string err;
             if (agent.resume_thread(resume_id, &err)) {
@@ -861,7 +863,7 @@ int main(int argc, char** argv) {
                     return;
                 }
                 if (input.text == "/help") {
-                    tui.add_notice("Commands: /help, /jobs [kill <id>], /new, /expand (or Ctrl+O), /image <path> (or Ctrl+V / drag-and-drop), /models [id|number|auto], /efforts [level], /compact, /dream, /clear, /quit");
+                    tui.add_notice("Commands: /help, /jobs [kill <id>], /new, /expand (or Ctrl+O), /image|/audio|/video <path> (or Ctrl+V / drag-and-drop), /models [id|number|auto], /efforts [level], /compact, /dream, /clear, /quit");
                     return;
                 }
                 if (input.text == "/jobs") {
@@ -890,13 +892,24 @@ int main(int argc, char** argv) {
                     tui.toggle_expand_tools();
                     return;
                 }
-                if (input.text.rfind("/image ", 0) == 0 || input.text.rfind("/img ", 0) == 0) {
-                    std::string raw_path = input.text.rfind("/image ", 0) == 0
-                        ? input.text.substr(7)
-                        : input.text.substr(5);
-                    std::string resolved = ciel::Tui::extract_image_path_from_paste(raw_path);
+                if (input.text.rfind("/image ", 0) == 0 || input.text.rfind("/img ", 0) == 0 ||
+                    input.text.rfind("/audio ", 0) == 0 || input.text.rfind("/video ", 0) == 0) {
+                    std::optional<ciel::AttachmentModality> expected_mod = ciel::AttachmentModality::Image;
+                    std::string raw_path;
+                    if (input.text.rfind("/image ", 0) == 0) {
+                        raw_path = input.text.substr(7);
+                    } else if (input.text.rfind("/img ", 0) == 0) {
+                        raw_path = input.text.substr(5);
+                    } else if (input.text.rfind("/audio ", 0) == 0) {
+                        expected_mod = ciel::AttachmentModality::Audio;
+                        raw_path = input.text.substr(7);
+                    } else {
+                        expected_mod = ciel::AttachmentModality::Video;
+                        raw_path = input.text.substr(7);
+                    }
+                    std::string resolved = ciel::Tui::extract_media_path_from_paste(raw_path);
                     if (resolved.empty()) {
-                        // Trim quotes/spaces even if extension check didn't match so attach_image_file gives a clear error
+                        // Trim quotes/spaces even if extension check didn't match so attach_media_file gives a clear error
                         size_t s = raw_path.find_first_not_of(" \t\r\n");
                         size_t e = raw_path.find_last_not_of(" \t\r\n");
                         resolved = (s == std::string::npos) ? "" : raw_path.substr(s, e - s + 1);
@@ -905,7 +918,7 @@ int main(int argc, char** argv) {
                             resolved = resolved.substr(1, resolved.size() - 2);
                         }
                     }
-                    tui.attach_image_file(resolved);
+                    tui.attach_media_file(resolved, expected_mod);
                     return;
                 }
                 if (input.text == "/models" || input.text.rfind("/models ", 0) == 0) {
@@ -919,6 +932,7 @@ int main(int argc, char** argv) {
                     if (arg.empty()) {
                         std::string models_err;
                         auto infos = agent.available_model_infos(&models_err);
+                        tui.set_input_modalities(agent.active_model_modalities(), agent.active_model());
                         std::string active_prov = agent.provider().name();
                         std::string active_mod = agent.active_model();
 
@@ -933,6 +947,16 @@ int main(int argc, char** argv) {
                         for (const auto& m : infos) {
                             std::string detail;
                             if (m.is_loaded) detail += "loaded";
+                            if (m.input_modalities.known) {
+                                std::string mods;
+                                if (m.input_modalities.image) mods += "image";
+                                if (m.input_modalities.audio) { if (!mods.empty()) mods += "/"; mods += "audio"; }
+                                if (m.input_modalities.video) { if (!mods.empty()) mods += "/"; mods += "video"; }
+                                if (!mods.empty()) {
+                                    if (!detail.empty()) detail += " · ";
+                                    detail += mods;
+                                }
+                            }
                             if (m.context_length > 0) {
                                 if (!detail.empty()) detail += " · ";
                                 if (m.context_length >= 1024 && (m.context_length % 1024) == 0) {
@@ -971,6 +995,7 @@ int main(int argc, char** argv) {
                             }
                             cfg.model = chosen.model_id;
                             agent.set_model(chosen.model_id);
+                            tui.set_input_modalities(agent.active_model_modalities(), agent.active_model());
                             bool saved = ciel::save_settings(cfg);
                             if (saved) last_settings_mtime = ciel::settings_mtime(cfg);
                             std::string now_active = agent.active_model();
@@ -990,6 +1015,7 @@ int main(int argc, char** argv) {
                         bool saved = ciel::save_settings(cfg);
                         if (saved) last_settings_mtime = ciel::settings_mtime(cfg);
                         agent.set_model("");
+                        tui.set_input_modalities(agent.active_model_modalities(), agent.active_model());
                         std::string active = agent.active_model();
                         std::string msg = "Default model cleared (auto-detected: " +
                                           (active.empty() ? "none" : active) + ").";
@@ -1019,6 +1045,7 @@ int main(int argc, char** argv) {
                         }
                     }
                     agent.set_model(selected);
+                    tui.set_input_modalities(agent.active_model_modalities(), agent.active_model());
                     cfg.model = selected;
                     bool saved = ciel::save_settings(cfg);
                     if (saved) last_settings_mtime = ciel::settings_mtime(cfg);

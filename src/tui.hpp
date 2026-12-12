@@ -1,5 +1,6 @@
 #pragma once
 
+#include "provider.hpp"
 #include "python_shell.hpp"
 
 #include <atomic>
@@ -8,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -181,9 +183,13 @@ public:
     void notify_redraw();
     void ring_bell();
 
-    // Image attachment helpers (thread-safe)
+    // Modality gating & media attachment helpers (thread-safe)
+    void set_input_modalities(const ModelInputModalities& modalities, const std::string& model_name = "");
+    [[nodiscard]] ModelInputModalities input_modalities() const;
     bool attach_image_file(const std::string& path);
     bool attach_image_bytes(const std::string& raw_bytes, const std::string& mime, const std::string& label_hint = "");
+    bool attach_media_file(const std::string& path, std::optional<AttachmentModality> expected_modality = std::nullopt);
+    bool attach_media_bytes(const std::string& raw_bytes, const std::string& mime, AttachmentModality modality, const std::string& label_hint = "");
 
     using ClipboardReader = std::function<ClipboardData()>;
     void set_clipboard_reader(ClipboardReader reader);
@@ -196,8 +202,11 @@ public:
     [[nodiscard]] static std::string format_jobs_overlay_row(const BgJobSnapshot& jb, bool selected);
     static std::string truncate_command(const std::string& cmd, int max_chars);
     static std::string base64_encode(const std::string& raw);
+    static std::optional<AttachmentModality> classify_media_extension(const std::string& path);
     static std::string infer_image_mime(const std::string& raw, const std::string& path_hint = "");
+    static std::string infer_media_mime(const std::string& raw, const std::string& path_hint = "", AttachmentModality* out_modality = nullptr);
     static std::string extract_image_path_from_paste(const std::string& raw);
+    static std::string extract_media_path_from_paste(const std::string& raw, AttachmentModality* out_modality = nullptr);
 
     // Exposed for unit testing bracketed paste & input editing
     void feed_input_bytes(const std::string& bytes,
@@ -228,6 +237,8 @@ private:
     void insert_text_locked(const std::string& text);
     void insert_paste_locked(const std::string& content);
     bool insert_image_locked(const std::string& data_uri, const std::string& label_hint);
+    bool insert_media_locked(const std::string& data_uri, AttachmentModality modality, const std::string& label_hint);
+    bool check_modality_allowed(AttachmentModality modality, std::string* out_reason = nullptr) const;
     UserInput build_submit_locked() const;
 
     bool handle_picker_key_locked(
@@ -252,6 +263,9 @@ private:
     size_t input_cursor_ = 0; // byte offset in input_buf_
     std::vector<PasteSpan> paste_spans_;
     size_t next_image_id_ = 1;
+    bool enforce_modalities_ = false;
+    ModelInputModalities input_modalities_;
+    std::string modality_model_name_;
     ClipboardReader clipboard_reader_;
     std::vector<HistoryEntry> history_;
     int history_idx_ = -1;

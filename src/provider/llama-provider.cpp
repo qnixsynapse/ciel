@@ -119,9 +119,78 @@ std::vector<ProviderModelInfo> LlamaProvider::list_models(
             } else if (m.contains("context_length") && m["context_length"].is_number_integer()) {
                 info.context_length = m["context_length"].get<int>();
             }
+            if (info.has_status && !info.is_loaded) {
+                info.input_modalities.known = false;
+                info.input_modalities.unavailable_reason =
+                    "Model '" + info.id + "' is not loaded (" +
+                    (info.status.empty() ? "unloaded" : info.status) + ").";
+            } else if (m.contains("architecture") && m["architecture"].is_object() &&
+                       m["architecture"].contains("input_modalities")) {
+                parse_input_modalities_array(m["architecture"]["input_modalities"], info.input_modalities);
+            }
             out.push_back(std::move(info));
         }
     } catch (...) {}
+    return out;
+}
+
+bool LlamaProvider::parse_props_modalities(const nlohmann::json& props_json, ModelInputModalities& out) {
+    if (!props_json.is_object() || !props_json.contains("modalities") || !props_json["modalities"].is_object()) {
+        return false;
+    }
+    const auto& mod = props_json["modalities"];
+    ModelInputModalities parsed;
+    parsed.known = true;
+    parsed.text = true;
+    parsed.image = mod.value("vision", false);
+    parsed.audio = mod.value("audio", false);
+    parsed.video = mod.value("video", false);
+    out = std::move(parsed);
+    return true;
+}
+
+ModelInputModalities LlamaProvider::query_model_input_modalities(
+    HttpClient& http,
+    const ProviderModelInfo& model,
+    int timeout_ms
+) const {
+    if (base_url_.empty() || model.id.empty()) {
+        ModelInputModalities out;
+        out.unavailable_reason = base_url_.empty() ? "Server URL is not configured." : "No model selected.";
+        return out;
+    }
+    if (model.has_status && !model.is_loaded) {
+        ModelInputModalities out;
+        out.unavailable_reason = "Model '" + model.id + "' is not loaded (" +
+                                 (model.status.empty() ? "unloaded" : model.status) + ").";
+        return out;
+    }
+    if (model.input_modalities.known) {
+        return model.input_modalities;
+    }
+
+    // Fallback for llama-server builds that omit architecture.input_modalities in /v1/models:
+    // only query /props once the model is confirmed loaded (passing ?model= in router mode).
+    const std::string url = model.has_status
+        ? (base_url_ + "/props?model=" + url_encode_query(model.id))
+        : (base_url_ + "/props");
+    auto resp = http.get(url, timeout_ms);
+    if (!resp.ok()) {
+        ModelInputModalities out;
+        out.unavailable_reason = "Failed to query model capabilities (" +
+                                 format_server_error(resp.status, resp.error, resp.body) + ").";
+        return out;
+    }
+    try {
+        auto j = nlohmann::json::parse(resp.body);
+        ModelInputModalities parsed;
+        if (parse_props_modalities(j, parsed)) {
+            return parsed;
+        }
+    } catch (...) {}
+
+    ModelInputModalities out;
+    out.unavailable_reason = "Server /props did not report modalities for '" + model.id + "'.";
     return out;
 }
 

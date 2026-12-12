@@ -278,11 +278,30 @@ json Agent::build_user_message(
     if (!text.empty()) {
         parts.push_back({{"type", "text"}, {"text", text}});
     }
-    for (const auto& img_url : images) {
-        parts.push_back({
-            {"type", "image_url"},
-            {"image_url", {{"url", img_url}}}
-        });
+    for (const auto& media_url : images) {
+        if (media_url.rfind("data:audio/", 0) == 0) {
+            std::string fmt = "wav";
+            const size_t slash = 11; // strlen("data:audio/")
+            size_t semi = media_url.find(';', slash);
+            if (semi != std::string::npos && semi > slash) {
+                fmt = media_url.substr(slash, semi - slash);
+                if (fmt == "mpeg") fmt = "mp3";
+            }
+            parts.push_back({
+                {"type", "input_audio"},
+                {"input_audio", {{"data", media_url}, {"format", fmt}}}
+            });
+        } else if (media_url.rfind("data:video/", 0) == 0) {
+            parts.push_back({
+                {"type", "input_video"},
+                {"input_video", {{"url", media_url}}}
+            });
+        } else {
+            parts.push_back({
+                {"type", "image_url"},
+                {"image_url", {{"url", media_url}}}
+            });
+        }
     }
     return {{"role", "user"}, {"content", std::move(parts)}};
 }
@@ -424,18 +443,121 @@ void Agent::initialize() {
     }
 }
 
-void Agent::detect_model_and_context(std::string* out_error) {
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    if (!config_.model.empty()) {
-        active_model_ = config_.model;
+void Agent::update_modalities_from_models(
+    const std::vector<ProviderModelInfo>& models,
+    const std::string& list_error
+) {
+    std::string target_model;
+    std::string prov_name;
+    std::string prov_url;
+    bool cache_hit = false;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        target_model = active_model_;
+        if (provider_) {
+            prov_name = provider_->name();
+            prov_url = provider_->base_url();
+        }
+
+        if (models.empty()) {
+            active_model_modalities_ = ModelInputModalities{};
+            active_model_modalities_.unavailable_reason = list_error.empty()
+                ? "Server unreachable or no models available."
+                : ("Server unreachable: " + list_error);
+            cached_mod_model_.clear();
+            return;
+        }
+        if (target_model.empty()) {
+            active_model_modalities_ = ModelInputModalities{};
+            active_model_modalities_.unavailable_reason = "No model selected.";
+            cached_mod_model_.clear();
+            return;
+        }
     }
-    if (config_.context_length > 0) {
-        max_tokens_ = config_.context_length;
+
+    const ProviderModelInfo* selected_ptr = nullptr;
+    for (const auto& m : models) {
+        if (m.id == target_model) {
+            selected_ptr = &m;
+            break;
+        }
+    }
+
+    if (!selected_ptr) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (active_model_ == target_model) {
+            active_model_modalities_ = ModelInputModalities{};
+            active_model_modalities_.unavailable_reason =
+                "Model '" + target_model + "' not found on server.";
+            cached_mod_model_.clear();
+        }
+        return;
+    }
+
+    if (selected_ptr->has_status && !selected_ptr->is_loaded) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (active_model_ == target_model) {
+            active_model_modalities_ = ModelInputModalities{};
+            active_model_modalities_.unavailable_reason =
+                "Model '" + selected_ptr->id + "' is not loaded (" +
+                (selected_ptr->status.empty() ? "unloaded" : selected_ptr->status) + ").";
+            cached_mod_provider_ = prov_name;
+            cached_mod_base_url_ = prov_url;
+            cached_mod_model_ = selected_ptr->id;
+            cached_mod_has_status_ = true;
+            cached_mod_is_loaded_ = false;
+            cached_mod_status_ = selected_ptr->status;
+        }
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        cache_hit = active_model_modalities_.known &&
+                    cached_mod_provider_ == prov_name &&
+                    cached_mod_base_url_ == prov_url &&
+                    cached_mod_model_ == selected_ptr->id &&
+                    cached_mod_has_status_ == selected_ptr->has_status &&
+                    cached_mod_is_loaded_ == selected_ptr->is_loaded &&
+                    cached_mod_status_ == selected_ptr->status &&
+                    (!selected_ptr->input_modalities.known ||
+                     active_model_modalities_ == selected_ptr->input_modalities);
+    }
+    if (cache_hit) {
+        return;
+    }
+
+    // Only queries /props if the model is loaded and /v1/models lacked architecture.input_modalities.
+    ModelInputModalities resolved = provider_->query_model_input_modalities(http_, *selected_ptr, 3000);
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (active_model_ == target_model) {
+            active_model_modalities_ = std::move(resolved);
+            cached_mod_provider_ = prov_name;
+            cached_mod_base_url_ = prov_url;
+            cached_mod_model_ = selected_ptr->id;
+            cached_mod_has_status_ = selected_ptr->has_status;
+            cached_mod_is_loaded_ = selected_ptr->is_loaded;
+            cached_mod_status_ = selected_ptr->status;
+        }
+    }
+}
+
+void Agent::detect_model_and_context(std::string* out_error) {
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (!config_.model.empty()) {
+            active_model_ = config_.model;
+        }
+        if (config_.context_length > 0) {
+            max_tokens_ = config_.context_length;
+        }
     }
 
     std::string err;
     auto models = provider_->list_models(http_, 3000, &err);
     if (models.empty() && !err.empty()) {
+        update_modalities_from_models(models, err);
         if (out_error) {
             *out_error = err;
         }
@@ -447,10 +569,18 @@ void Agent::detect_model_and_context(std::string* out_error) {
     ProviderModelInfo selected;
     bool has_selected = false;
 
+    std::string cur_active;
+    int cfg_ctx = 0;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        cur_active = active_model_;
+        cfg_ctx = config_.context_length;
+    }
+
     for (const auto& m : models) {
         if (m.is_embedding || m.id.empty()) continue;
 
-        if (!active_model_.empty() && m.id == active_model_) {
+        if (!cur_active.empty() && m.id == cur_active) {
             selected = m;
             has_selected = true;
             break;
@@ -466,16 +596,21 @@ void Agent::detect_model_and_context(std::string* out_error) {
             loaded_model = m.id;
             selected = m;
             has_selected = true;
-            if (active_model_.empty()) break;
+            if (cur_active.empty()) break;
         }
     }
 
-    if (active_model_.empty()) {
-        active_model_ = !loaded_model.empty() ? loaded_model : first_text_model;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (active_model_.empty()) {
+            active_model_ = !loaded_model.empty() ? loaded_model : first_text_model;
+        }
+        if (cfg_ctx <= 0 && has_selected && selected.context_length > 0) {
+            max_tokens_ = selected.context_length;
+        }
     }
-    if (config_.context_length <= 0 && has_selected && selected.context_length > 0) {
-        max_tokens_ = selected.context_length;
-    }
+
+    update_modalities_from_models(models, err);
 }
 
 std::string Agent::build_identity_system_prompt(const std::string& model_name) {
@@ -560,11 +695,14 @@ int Agent::estimate_tokens(const std::vector<json>& msgs) {
     for (const auto& m : msgs) {
         if (m.contains("content") && m["content"].is_array()) {
             for (const auto& part : m["content"]) {
-                if (part.is_object() && part.value("type", "") == "image_url") {
-                    image_tokens += 1024;
-                } else {
-                    chars += part.dump(-1, ' ', false, json::error_handler_t::replace).size();
+                if (part.is_object()) {
+                    const std::string ptype = part.value("type", "");
+                    if (ptype == "image_url" || ptype == "input_audio" || ptype == "input_video") {
+                        image_tokens += 1024;
+                        continue;
+                    }
                 }
+                chars += part.dump(-1, ' ', false, json::error_handler_t::replace).size();
             }
             chars += 48; // role + metadata overhead
         } else {
@@ -977,6 +1115,11 @@ std::string Agent::active_model() const {
     return active_model_;
 }
 
+ModelInputModalities Agent::active_model_modalities() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return active_model_modalities_;
+}
+
 void Agent::set_model(const std::string& model) {
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
@@ -1027,6 +1170,7 @@ std::vector<ProviderModelInfo> Agent::available_model_infos(std::string* out_err
     std::vector<ProviderModelInfo> out;
     std::string err;
     auto infos = provider_->list_models(http_, 3000, &err);
+    update_modalities_from_models(infos, err);
     if (infos.empty() && !err.empty() && out_error) {
         *out_error = err;
         return out;
@@ -1049,11 +1193,28 @@ std::vector<std::string> Agent::available_models(std::string* out_error) {
 }
 
 bool Agent::load_model(const std::string& model_name, std::string* out_error) {
-    return provider_ && provider_->load_model(http_, model_name, out_error);
+    const bool ok = provider_ && provider_->load_model(http_, model_name, out_error);
+    if (ok && model_name == active_model()) {
+        available_model_infos();
+    }
+    return ok;
 }
 
 bool Agent::unload_model(const std::string& model_name, std::string* out_error) {
-    return provider_ && provider_->unload_model(http_, model_name, out_error);
+    const bool ok = provider_ && provider_->unload_model(http_, model_name, out_error);
+    if (ok) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (model_name == active_model_ || active_model_.empty()) {
+            active_model_modalities_ = ModelInputModalities{};
+            active_model_modalities_.unavailable_reason =
+                "Model '" + model_name + "' is not loaded (unloaded).";
+            cached_mod_model_ = model_name;
+            cached_mod_has_status_ = true;
+            cached_mod_is_loaded_ = false;
+            cached_mod_status_ = "unloaded";
+        }
+    }
+    return ok;
 }
 
 ContextStats Agent::context_stats() const {
@@ -1398,7 +1559,7 @@ void Agent::run_turn_with_message(json initial_message) {
                 if (callbacks_.on_stats_updated) callbacks_.on_stats_updated();
                 continue;
             }
-            if (provider_->is_vision_unsupported_error(resp)) {
+            if (provider_->is_media_unsupported_error(resp)) {
                 bool stripped_any = false;
                 {
                     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -1412,14 +1573,15 @@ void Agent::run_turn_with_message(json initial_message) {
                                 if (ptype == "text") {
                                     if (!combined.empty()) combined += '\n';
                                     combined += part.value("text", "");
-                                } else if (ptype == "image_url") {
+                                } else if (ptype == "image_url" || ptype == "input_audio" ||
+                                           ptype == "input_video" || ptype == "video_url") {
                                     ++omitted;
                                 }
                             }
                             if (omitted > 0) {
                                 if (!combined.empty() && combined.back() != '\n') combined += '\n';
                                 combined += "[" + std::to_string(omitted) +
-                                            " image(s) omitted: active model does not support vision]";
+                                            " media attachment(s) omitted: active model does not support this modality]";
                                 messages_[i]["content"] = std::move(combined);
                                 stripped_any = true;
                             }
@@ -1431,7 +1593,7 @@ void Agent::run_turn_with_message(json initial_message) {
                 }
                 if (stripped_any) {
                     if (callbacks_.on_notice) {
-                        callbacks_.on_notice("Active model has no vision (mmproj); retrying without images.");
+                        callbacks_.on_notice("Active model rejected media attachment (no mmproj/modality support); retrying without attachments.");
                     }
                     continue;
                 }

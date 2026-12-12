@@ -20,6 +20,35 @@ struct ProviderCapabilities {
     bool supports_mid_system_role = true;
 };
 
+enum class AttachmentModality {
+    Image,
+    Audio,
+    Video,
+};
+
+struct ModelInputModalities {
+    bool known = false;
+    bool text = false;
+    bool image = false;
+    bool audio = false;
+    bool video = false;
+    std::string unavailable_reason;
+
+    [[nodiscard]] bool supports(AttachmentModality modality) const {
+        if (!known) return false;
+        switch (modality) {
+            case AttachmentModality::Image: return image;
+            case AttachmentModality::Audio: return audio;
+            case AttachmentModality::Video: return video;
+        }
+        return false;
+    }
+
+    [[nodiscard]] std::string rejection_reason(AttachmentModality modality, const std::string& model_name = "") const;
+
+    bool operator==(const ModelInputModalities& other) const = default;
+};
+
 struct ProviderModelInfo {
     std::string id;
     int context_length = 0;
@@ -27,6 +56,7 @@ struct ProviderModelInfo {
     bool has_status = false;
     std::string status;
     bool is_embedding = false;
+    ModelInputModalities input_modalities;
 };
 
 struct ProviderStreamCallbacks {
@@ -73,6 +103,12 @@ public:
         std::string* out_error = nullptr
     ) const;
 
+    virtual ModelInputModalities query_model_input_modalities(
+        HttpClient& http,
+        const ProviderModelInfo& model,
+        int timeout_ms = 3000
+    ) const;
+
     virtual bool is_model_busy(HttpClient& http, const std::string& model_name) const;
     virtual std::optional<int> find_idle_slot(HttpClient& http, const std::string& model_name) const;
     virtual bool save_slot(HttpClient& http, const std::string& model_name, int slot_id, const std::string& filename) const;
@@ -103,6 +139,7 @@ public:
 
     virtual bool is_context_exceeded_error(const HttpResponse& resp, int* out_server_ctx = nullptr) const;
     virtual bool is_vision_unsupported_error(const HttpResponse& resp) const;
+    virtual bool is_media_unsupported_error(const HttpResponse& resp) const;
     virtual bool is_invalid_tool_json_error(const HttpResponse& resp) const;
     virtual bool is_mid_system_role_error(const HttpResponse& resp) const;
 
@@ -113,6 +150,8 @@ public:
         const std::string& body
     );
     static bool is_embedding_model_json(const nlohmann::json& model_obj);
+    static bool parse_input_modalities_array(const nlohmann::json& arr, ModelInputModalities& out);
+    static const char* modality_label(AttachmentModality modality);
 
     static std::unique_ptr<Provider> create(
         const std::string& base_url,

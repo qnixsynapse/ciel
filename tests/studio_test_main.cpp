@@ -438,6 +438,91 @@ void test_studio_notification_body(const fs::path& base_tmp) {
     assert(!notif_bodies[2].contains(QLatin1Char('\t')));
 }
 
+void test_studio_capability_gating(const fs::path& base_tmp) {
+    std::atomic<int> load_state{0}; // 0=unloaded, 1=loading, 2=loaded
+    std::atomic<int> props_hits{0};
+
+    MockServer srv;
+    srv.start([&](int cli, const std::string& req) {
+        auto send_json = [&](const std::string& body) {
+            std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                               std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            ::send(cli, resp.data(), resp.size(), 0);
+        };
+
+        if (req.find("GET /v1/models ") == 0) {
+            int st = load_state.load();
+            if (st == 0) {
+                send_json(R"({"object":"list","data":[{"id":"Gemma-4-12B","status":{"value":"unloaded"},"architecture":{"input_modalities":["text","image","audio"],"output_modalities":["text"]}}]})");
+            } else if (st == 1) {
+                load_state.store(2);
+                send_json(R"({"object":"list","data":[{"id":"Gemma-4-12B","status":{"value":"loading"},"architecture":{"input_modalities":["text","image","audio"],"output_modalities":["text"]}}]})");
+            } else {
+                send_json(R"({"object":"list","data":[{"id":"Gemma-4-12B","status":{"value":"loaded"},"architecture":{"input_modalities":["text","image","audio","video"],"output_modalities":["text"]}}]})");
+            }
+        } else if (req.find("GET /props") == 0) {
+            props_hits.fetch_add(1);
+            send_json(R"({"role":"router"})");
+        } else if (req.find("POST /models/load ") == 0) {
+            load_state.store(1);
+            send_json(R"({"success":true})");
+        } else if (req.find("POST /models/unload ") == 0) {
+            load_state.store(0);
+            send_json(R"({"success":true})");
+        }
+    });
+
+    ciel::Config cfg;
+    cfg.provider = "llama";
+    cfg.model = "Gemma-4-12B";
+    cfg.llama_url = "http://127.0.0.1:" + std::to_string(srv.port);
+    cfg.memory_dir = (base_tmp / "mem_cap").string();
+    cfg.jobs_registry_dir = (base_tmp / "jobs_cap").string();
+    cfg.settings_path = (base_tmp / "settings_cap.json").string();
+
+    ciel::studio::AgentBridge bridge(cfg);
+    bool initialized_done = false;
+    QVector<ciel::ModelInputModalities> mod_events;
+    bool action_finished = false;
+    bool action_ok = false;
+
+    QObject::connect(&bridge, &ciel::studio::AgentBridge::initialized, &bridge, [&]() {
+        initialized_done = true;
+    });
+    QObject::connect(&bridge, &ciel::studio::AgentBridge::activeModalitiesChanged, &bridge,
+                     [&](const ciel::ModelInputModalities& mods, const QString&) {
+        mod_events.push_back(mods);
+    });
+    QObject::connect(&bridge, &ciel::studio::AgentBridge::modelActionFinished, &bridge,
+                     [&](const QString&, bool, bool ok, const QString&) {
+        action_finished = true;
+        action_ok = ok;
+    });
+
+    bridge.start();
+    assert(pumpUntil([&]() { return initialized_done && !mod_events.isEmpty(); }, 10000));
+    assert(!mod_events.back().known);
+    assert(props_hits.load() == 0);
+
+    // Load model -> polls until loaded -> activeModalitiesChanged reports image/audio/video
+    action_finished = false;
+    bridge.loadModel(QStringLiteral("Gemma-4-12B"));
+    assert(pumpUntil([&]() { return action_finished; }, 10000));
+    assert(action_ok);
+    assert(mod_events.back().known);
+    assert(mod_events.back().image);
+    assert(mod_events.back().audio);
+    assert(mod_events.back().video);
+    assert(props_hits.load() == 0);
+
+    // Unload model -> activeModalitiesChanged reports unknown/unloaded
+    action_finished = false;
+    bridge.unloadModel(QStringLiteral("Gemma-4-12B"));
+    assert(pumpUntil([&]() { return action_finished; }, 10000));
+    assert(action_ok);
+    assert(!mod_events.back().known);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -457,6 +542,7 @@ int main(int argc, char** argv) {
     test_studio_idle_wakeup(base_tmp);
     test_studio_inflight_no_duplicate(base_tmp);
     test_studio_notification_body(base_tmp);
+    test_studio_capability_gating(base_tmp);
 
     fs::current_path(prev_cwd);
     fs::remove_all(base_tmp);

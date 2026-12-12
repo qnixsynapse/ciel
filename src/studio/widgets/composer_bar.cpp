@@ -1,4 +1,5 @@
 #include "widgets/composer_bar.hpp"
+#include "tui.hpp"
 
 #include <QAbstractTextDocumentLayout>
 #include <QBuffer>
@@ -49,6 +50,7 @@ QIcon makeStatusDotIcon(const QColor& fill, const QColor& stroke = QColor()) {
 
 ComposerTextEdit::ComposerTextEdit(QWidget* parent)
     : QPlainTextEdit(parent) {
+    input_modalities_.unavailable_reason = "No model loaded.";
     setPlaceholderText(QStringLiteral("Write a message..."));
     setFrameShape(QFrame::NoFrame);
     setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -56,6 +58,11 @@ ComposerTextEdit::ComposerTextEdit(QWidget* parent)
     setTabChangesFocus(true);
     setLineWrapMode(QPlainTextEdit::WidgetWidth);
     document()->setDocumentMargin(2.0);
+}
+
+void ComposerTextEdit::setInputModalities(const ciel::ModelInputModalities& modalities, const QString& model_name) {
+    input_modalities_ = modalities;
+    active_model_ = model_name;
 }
 
 void ComposerTextEdit::keyPressEvent(QKeyEvent* event) {
@@ -79,6 +86,11 @@ void ComposerTextEdit::insertFromMimeData(const QMimeData* source) {
     if (!source) return;
 
     if (source->hasImage()) {
+        if (!input_modalities_.supports(ciel::AttachmentModality::Image)) {
+            emit attachmentRejected(QString::fromStdString(
+                input_modalities_.rejection_reason(ciel::AttachmentModality::Image, active_model_.toStdString())));
+            return;
+        }
         const QImage img = qvariant_cast<QImage>(source->imageData());
         if (!img.isNull()) {
             QByteArray bytes;
@@ -87,32 +99,51 @@ void ComposerTextEdit::insertFromMimeData(const QMimeData* source) {
             if (img.save(&buf, "PNG")) {
                 const QString uri = QStringLiteral("data:image/png;base64,%1")
                     .arg(QString::fromLatin1(bytes.toBase64()));
-                emit imagePasted(QStringLiteral("pasted.png"), uri);
+                emit mediaPasted(QStringLiteral("pasted.png"), uri, ciel::AttachmentModality::Image);
                 return;
             }
         }
     }
 
     if (source->hasUrls()) {
-        bool handled_image = false;
+        bool handled_media = false;
         for (const QUrl& url : source->urls()) {
             if (!url.isLocalFile()) continue;
             const QString path = url.toLocalFile();
-            QString ext = QFileInfo(path).suffix().toLower();
-            if (ext == QStringLiteral("png") || ext == QStringLiteral("jpg") ||
-                ext == QStringLiteral("jpeg") || ext == QStringLiteral("webp") ||
-                ext == QStringLiteral("gif")) {
-                QFile f(path);
-                if (f.open(QIODevice::ReadOnly)) {
-                    if (ext == QStringLiteral("jpg")) ext = QStringLiteral("jpeg");
-                    const QString uri = QStringLiteral("data:image/%1;base64,%2")
-                        .arg(ext, QString::fromLatin1(f.readAll().toBase64()));
-                    emit imagePasted(QFileInfo(path).fileName(), uri);
-                    handled_image = true;
-                }
+            const std::string std_path = path.toStdString();
+            const auto mod = ciel::Tui::classify_media_extension(std_path);
+            if (!mod.has_value()) continue;
+
+            handled_media = true;
+            if (!input_modalities_.supports(*mod)) {
+                emit attachmentRejected(QString::fromStdString(
+                    input_modalities_.rejection_reason(*mod, active_model_.toStdString())));
+                continue;
             }
+            QFile f(path);
+            if (!f.open(QIODevice::ReadOnly)) continue;
+            const qint64 max_bytes = (*mod == ciel::AttachmentModality::Image)
+                ? (10LL * 1024 * 1024)
+                : (25LL * 1024 * 1024);
+            if (f.size() > max_bytes) {
+                emit attachmentRejected(QStringLiteral("%1 exceeds %2 MB attachment limit.")
+                    .arg(QFileInfo(path).fileName())
+                    .arg(max_bytes / (1024 * 1024)));
+                continue;
+            }
+            const QByteArray raw = f.readAll();
+            ciel::AttachmentModality detected_mod = *mod;
+            const std::string mime = ciel::Tui::infer_media_mime(
+                std::string(raw.constData(), static_cast<size_t>(raw.size())),
+                std_path,
+                &detected_mod
+            );
+            if (mime.empty()) continue;
+            const QString uri = QStringLiteral("data:%1;base64,%2")
+                .arg(QString::fromStdString(mime), QString::fromLatin1(raw.toBase64()));
+            emit mediaPasted(QFileInfo(path).fileName(), uri, detected_mod);
         }
-        if (handled_image && !source->hasText()) {
+        if (handled_media && !source->hasText()) {
             return;
         }
     }
@@ -123,6 +154,7 @@ void ComposerTextEdit::insertFromMimeData(const QMimeData* source) {
 ComposerBar::ComposerBar(ThemeManager* theme, QWidget* parent)
     : QWidget(parent)
     , theme_(theme) {
+    input_modalities_.unavailable_reason = "No model loaded.";
     auto* outer = new QVBoxLayout(this);
     outer->setContentsMargins(0, 0, 0, 0);
     outer->setSpacing(0);
@@ -158,10 +190,12 @@ ComposerBar::ComposerBar(ThemeManager* theme, QWidget* parent)
     connect(input_->document()->documentLayout(), &QAbstractTextDocumentLayout::documentSizeChanged,
             this, &ComposerBar::adjustInputHeight);
     connect(input_, &ComposerTextEdit::submitRequested, this, &ComposerBar::handleSubmitKey);
-    connect(input_, &ComposerTextEdit::imagePasted, this, [this](const QString& name, const QString& uri) {
-        attached_images_.push_back({name, uri});
+    connect(input_, &ComposerTextEdit::mediaPasted, this,
+            [this](const QString& name, const QString& uri, ciel::AttachmentModality mod) {
+        attached_media_.push_back({name, uri, mod});
         rebuildAttachmentChips();
     });
+    connect(input_, &ComposerTextEdit::attachmentRejected, this, &ComposerBar::attachmentRejected);
 
     model_btn_ = new QPushButton(QStringLiteral("Model  Auto ▾"), shell_);
     model_btn_->setCursor(Qt::PointingHandCursor);
@@ -208,6 +242,7 @@ ComposerBar::ComposerBar(ThemeManager* theme, QWidget* parent)
     model_popover_->setMinimumWidth(270);
 
     connect(theme_, &ThemeManager::themeChanged, this, &ComposerBar::applyTheme);
+    updateAttachButtonState();
     applyTheme();
 }
 
@@ -238,15 +273,38 @@ void ComposerBar::adjustInputHeight() {
 void ComposerBar::showAttachMenu() {
     const auto& pal = theme_->palette();
     QMenu menu(this);
+    menu.setToolTipsVisible(true);
     menu.setStyleSheet(QStringLiteral(
         "QMenu { background-color: %1; color: %2; border: 1px solid %3; border-radius: 10px; padding: 4px; }"
         "QMenu::item { padding: 6px 14px; border-radius: 6px; font-size: 12.5px; }"
         "QMenu::item:selected { background-color: %4; }"
-    ).arg(pal.elevatedBg.name(), pal.textPrimary.name(), pal.border.name(), pal.hoverBg.name()));
+        "QMenu::item:disabled { color: %5; }"
+    ).arg(pal.elevatedBg.name(), pal.textPrimary.name(), pal.border.name(), pal.hoverBg.name(), pal.textMuted.name()));
 
-    QAction* img_act = menu.addAction(QStringLiteral("Attach Image..."));
-    QAction* file_act = menu.addAction(QStringLiteral("Attach File..."));
+    auto addMediaAction = [&](const QString& base_label, ciel::AttachmentModality mod) -> QAction* {
+        const bool allowed = input_modalities_.supports(mod);
+        QString label = base_label;
+        QString tip;
+        if (!allowed) {
+            tip = QString::fromStdString(input_modalities_.rejection_reason(mod, active_model_.toStdString()));
+            const QString tag = input_modalities_.known
+                ? QStringLiteral("not supported")
+                : QStringLiteral("unavailable — no model loaded");
+            label = QStringLiteral("%1 (%2)").arg(base_label, tag);
+        }
+        QAction* act = menu.addAction(label);
+        act->setEnabled(allowed);
+        if (!tip.isEmpty()) {
+            act->setToolTip(tip);
+        }
+        return act;
+    };
+
+    QAction* img_act = addMediaAction(QStringLiteral("Attach Image..."), ciel::AttachmentModality::Image);
+    QAction* audio_act = addMediaAction(QStringLiteral("Attach Audio..."), ciel::AttachmentModality::Audio);
+    QAction* video_act = addMediaAction(QStringLiteral("Attach Video..."), ciel::AttachmentModality::Video);
     menu.addSeparator();
+    QAction* file_act = menu.addAction(QStringLiteral("Attach File..."));
     QAction* dir_act = menu.addAction(QStringLiteral("Attach Working Directory..."));
     QAction* reset_dir_act = nullptr;
     if (!attached_dir_.isEmpty()) {
@@ -262,7 +320,11 @@ void ComposerBar::showAttachMenu() {
     QAction* chosen = menu.exec(pos);
     if (!chosen) return;
     if (chosen == img_act) {
-        attachImages();
+        attachMedia(ciel::AttachmentModality::Image);
+    } else if (chosen == audio_act) {
+        attachMedia(ciel::AttachmentModality::Audio);
+    } else if (chosen == video_act) {
+        attachMedia(ciel::AttachmentModality::Video);
     } else if (chosen == file_act) {
         attachFiles();
     } else if (chosen == dir_act) {
@@ -276,23 +338,59 @@ void ComposerBar::showAttachMenu() {
     }
 }
 
-void ComposerBar::attachImages() {
-    const QStringList paths = QFileDialog::getOpenFileNames(
-        this,
-        QStringLiteral("Attach Images"),
-        attached_dir_,
-        QStringLiteral("Images (*.png *.jpg *.jpeg *.webp *.gif)")
-    );
+void ComposerBar::attachMedia(ciel::AttachmentModality modality) {
+    if (!input_modalities_.supports(modality)) {
+        emit attachmentRejected(QString::fromStdString(
+            input_modalities_.rejection_reason(modality, active_model_.toStdString())));
+        return;
+    }
+
+    QString title;
+    QString filter;
+    switch (modality) {
+        case ciel::AttachmentModality::Image:
+            title = QStringLiteral("Attach Images");
+            filter = QStringLiteral("Images (*.png *.jpg *.jpeg *.webp *.gif)");
+            break;
+        case ciel::AttachmentModality::Audio:
+            title = QStringLiteral("Attach Audio");
+            filter = QStringLiteral("Audio (*.wav *.mp3 *.flac *.ogg *.m4a *.aac *.opus)");
+            break;
+        case ciel::AttachmentModality::Video:
+            title = QStringLiteral("Attach Video");
+            filter = QStringLiteral("Video (*.mp4 *.webm *.mkv *.mov *.avi *.m4v)");
+            break;
+    }
+
+    const QStringList paths = QFileDialog::getOpenFileNames(this, title, attached_dir_, filter);
+    const qint64 max_bytes = (modality == ciel::AttachmentModality::Image)
+        ? (10LL * 1024 * 1024)
+        : (25LL * 1024 * 1024);
+
     for (const QString& path : paths) {
         QFile f(path);
         if (!f.open(QIODevice::ReadOnly)) continue;
+        if (f.size() > max_bytes) {
+            emit attachmentRejected(QStringLiteral("%1 exceeds %2 MB attachment limit.")
+                .arg(QFileInfo(path).fileName())
+                .arg(max_bytes / (1024 * 1024)));
+            continue;
+        }
         const QByteArray raw = f.readAll();
-        QString ext = QFileInfo(path).suffix().toLower();
-        if (ext == QStringLiteral("jpg")) ext = QStringLiteral("jpeg");
-        if (ext.isEmpty()) ext = QStringLiteral("png");
-        const QString uri = QStringLiteral("data:image/%1;base64,%2")
-            .arg(ext, QString::fromLatin1(raw.toBase64()));
-        attached_images_.push_back({QFileInfo(path).fileName(), uri});
+        ciel::AttachmentModality detected = modality;
+        const std::string mime = ciel::Tui::infer_media_mime(
+            std::string(raw.constData(), static_cast<size_t>(raw.size())),
+            path.toStdString(),
+            &detected
+        );
+        if (mime.empty() || detected != modality) {
+            emit attachmentRejected(QStringLiteral("Unsupported %1 format: %2")
+                .arg(QString::fromLatin1(ciel::Provider::modality_label(modality)), QFileInfo(path).fileName()));
+            continue;
+        }
+        const QString uri = QStringLiteral("data:%1;base64,%2")
+            .arg(QString::fromStdString(mime), QString::fromLatin1(raw.toBase64()));
+        attached_media_.push_back({QFileInfo(path).fileName(), uri, modality});
     }
     rebuildAttachmentChips();
 }
@@ -386,9 +484,16 @@ void ComposerBar::rebuildAttachmentChips() {
         dir_chip_slot_->hide();
     }
 
-    for (qsizetype i = 0; i < attached_images_.size(); ++i) {
-        auto* chip = makeChip(QStringLiteral("🖼 %1").arg(attached_images_[i].name), attached_images_[i].name, chips_bar_, [this, i]() {
-            if (i < attached_images_.size()) attached_images_.removeAt(i);
+    for (qsizetype i = 0; i < attached_media_.size(); ++i) {
+        QString icon = QStringLiteral("🖼");
+        if (attached_media_[i].modality == ciel::AttachmentModality::Audio) {
+            icon = QStringLiteral("🎵");
+        } else if (attached_media_[i].modality == ciel::AttachmentModality::Video) {
+            icon = QStringLiteral("🎬");
+        }
+        auto* chip = makeChip(QStringLiteral("%1 %2").arg(icon, attached_media_[i].name),
+                              attached_media_[i].name, chips_bar_, [this, i]() {
+            if (i < attached_media_.size()) attached_media_.removeAt(i);
             rebuildAttachmentChips();
         });
         chips_layout_->insertWidget(chips_layout_->count() - 1, chip);
@@ -408,7 +513,7 @@ void ComposerBar::rebuildAttachmentChips() {
 
 bool ComposerBar::hasPendingPayload() const {
     return !input_->toPlainText().trimmed().isEmpty()
-        || !attached_images_.isEmpty()
+        || !attached_media_.isEmpty()
         || !attached_files_.isEmpty();
 }
 
@@ -440,26 +545,26 @@ void ComposerBar::handleSendOrCancel() {
 
 void ComposerBar::dispatchComposerPayload(bool as_steering) {
     QString text = input_->toPlainText().trimmed();
-    if (text.isEmpty() && attached_images_.isEmpty() && attached_files_.isEmpty()) return;
+    if (text.isEmpty() && attached_media_.isEmpty() && attached_files_.isEmpty()) return;
 
     const QStringList file_paths = attached_files_;
 
-    QStringList image_uris;
-    image_uris.reserve(attached_images_.size());
-    for (const auto& img : attached_images_) {
-        image_uris.push_back(img.data_uri);
+    QStringList media_uris;
+    media_uris.reserve(attached_media_.size());
+    for (const auto& item : attached_media_) {
+        media_uris.push_back(item.data_uri);
     }
 
     input_->clear();
     input_->setFixedHeight(26);
-    attached_images_.clear();
+    attached_media_.clear();
     attached_files_.clear();
     rebuildAttachmentChips();
 
     if (as_steering) {
-        emit steerMessage(text, image_uris, file_paths);
+        emit steerMessage(text, media_uris, file_paths);
     } else {
-        emit submitMessage(text, image_uris, file_paths);
+        emit submitMessage(text, media_uris, file_paths);
     }
 }
 
@@ -501,6 +606,58 @@ void ComposerBar::setActiveModel(const QString& model) {
         model_btn_->setIconSize(QSize(8, 8));
     } else {
         model_btn_->setIcon(QIcon());
+    }
+}
+
+void ComposerBar::updateAttachButtonState() {
+    if (!attach_btn_) return;
+    if (!input_modalities_.known) {
+        const QString reason = QString::fromStdString(
+            input_modalities_.unavailable_reason.empty()
+                ? std::string("No model loaded.")
+                : input_modalities_.unavailable_reason);
+        attach_btn_->setToolTip(QStringLiteral("Attach file or workspace directory (Media disabled: %1)").arg(reason));
+        return;
+    }
+    QStringList supported;
+    if (input_modalities_.image) supported << QStringLiteral("image");
+    if (input_modalities_.audio) supported << QStringLiteral("audio");
+    if (input_modalities_.video) supported << QStringLiteral("video");
+    if (supported.isEmpty()) {
+        attach_btn_->setToolTip(QStringLiteral("Attach file or working directory (Active model is text-only)"));
+    } else {
+        attach_btn_->setToolTip(QStringLiteral("Attach %1, file, or working directory")
+            .arg(supported.join(QStringLiteral("/"))));
+    }
+}
+
+void ComposerBar::setInputModalities(const ciel::ModelInputModalities& modalities, const QString& model) {
+    if (!model.isEmpty()) {
+        active_model_ = model;
+    }
+    input_modalities_ = modalities;
+    if (input_) {
+        input_->setInputModalities(modalities, active_model_);
+    }
+    updateAttachButtonState();
+
+    // Remove any pending media chips that are no longer supported after a model/load-state change.
+    QString removed_reason;
+    bool removed_any = false;
+    for (qsizetype i = attached_media_.size(); i > 0; --i) {
+        const auto mod = attached_media_[i - 1].modality;
+        if (!input_modalities_.supports(mod)) {
+            if (removed_reason.isEmpty()) {
+                removed_reason = QString::fromStdString(
+                    input_modalities_.rejection_reason(mod, active_model_.toStdString()));
+            }
+            attached_media_.removeAt(i - 1);
+            removed_any = true;
+        }
+    }
+    if (removed_any) {
+        rebuildAttachmentChips();
+        emit attachmentRejected(removed_reason);
     }
 }
 

@@ -64,6 +64,11 @@ struct ModelItem {
     bool canManage = false;
     QString status;
     bool isEmbedding = false;
+    bool modalitiesKnown = false;
+    bool supportsImage = false;
+    bool supportsAudio = false;
+    bool supportsVideo = false;
+    QString modalitiesUnavailableReason;
 };
 
 struct JobSummary {
@@ -92,6 +97,7 @@ public:
     [[nodiscard]] bool isDreamConditionFulfilled() const;
     [[nodiscard]] bool autoDreamRanThisIdle() const noexcept;
     [[nodiscard]] QString activeModel() const;
+    [[nodiscard]] ciel::ModelInputModalities activeModelModalities() const;
     [[nodiscard]] QString reasoningEffort() const;
     [[nodiscard]] QString currentThreadId() const;
 
@@ -162,6 +168,7 @@ signals:
     void modelActionFinished(const QString& model, bool is_load, bool ok, const QString& error);
     void jobsUpdated(const QVector<ciel::studio::JobSummary>& jobs);
     void modelChanged(const QString& model);
+    void activeModalitiesChanged(const ciel::ModelInputModalities& modalities, const QString& model);
     void effortChanged(const QString& effort);
     void workingDirectoryUpdated(const QString& dir);
 
@@ -225,6 +232,7 @@ Q_DECLARE_METATYPE(ciel::studio::ReActEventItem)
 Q_DECLARE_METATYPE(ciel::studio::ChatMessageItem)
 Q_DECLARE_METATYPE(ciel::studio::ModelItem)
 Q_DECLARE_METATYPE(ciel::studio::JobSummary)
+Q_DECLARE_METATYPE(ciel::ModelInputModalities)
 Q_DECLARE_METATYPE(QVector<ciel::studio::ThreadSummary>)
 Q_DECLARE_METATYPE(QVector<ciel::studio::ChatMessageItem>)
 Q_DECLARE_METATYPE(QVector<ciel::studio::ModelItem>)

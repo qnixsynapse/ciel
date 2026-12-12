@@ -2016,7 +2016,7 @@ void test_agent_persistent_thread_lifecycle() {
             std::string ctype = "application/json";
             if (req.find("GET /v1/models") != std::string::npos) {
                 body = R"({"data":[{"id":"mock-model","status":{"value":"loaded"}}]})";
-            } else {
+            } else if (req.find("POST /v1/chat/completions") != std::string::npos) {
                 ctype = "text/event-stream";
                 int tc = turn_count.fetch_add(1);
                 std::string reply = (tc == 0)
@@ -2025,6 +2025,8 @@ void test_agent_persistent_thread_lifecycle() {
                 body = "data: {\"choices\":[{\"delta\":{\"content\":\"" + reply + "\"}}]}\n\n"
                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
                        "data: [DONE]\n\n";
+            } else {
+                body = R"({"error":"not found"})";
             }
             std::string resp =
                 "HTTP/1.1 200 OK\r\nContent-Type: " + ctype +
@@ -2153,7 +2155,7 @@ void test_agent_resume_and_continue_session() {
             std::string ctype = "application/json";
             if (req.find("GET /v1/models") != std::string::npos) {
                 body = R"({"data":[{"id":"mock-model","status":{"value":"loaded"}}]})";
-            } else {
+            } else if (req.find("POST /v1/chat/completions") != std::string::npos) {
                 {
                     std::lock_guard<std::mutex> lock(req_mutex);
                     last_seen_user_history = req;
@@ -2162,6 +2164,8 @@ void test_agent_resume_and_continue_session() {
                 body = "data: {\"choices\":[{\"delta\":{\"content\":\"Resumed reply ok.\"}}]}\n\n"
                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
                        "data: [DONE]\n\n";
+            } else {
+                body = R"({"error":"not found"})";
             }
             std::string resp =
                 "HTTP/1.1 200 OK\r\nContent-Type: " + ctype +
@@ -2305,7 +2309,7 @@ void test_agent_memory_read_excludes_current_thread() {
             std::string ctype = "application/json";
             if (req.find("GET /v1/models") != std::string::npos) {
                 body = R"({"data":[{"id":"mock-model","status":{"value":"loaded"}}]})";
-            } else {
+            } else if (req.find("POST /v1/chat/completions") != std::string::npos) {
                 ctype = "text/event-stream";
                 int rc = req_count.fetch_add(1);
                 if (rc == 0) {
@@ -2319,6 +2323,8 @@ void test_agent_memory_read_excludes_current_thread() {
                         "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
                         "data: [DONE]\n\n";
                 }
+            } else {
+                body = R"({"error":"not found"})";
             }
             std::string resp =
                 "HTTP/1.1 200 OK\r\nContent-Type: " + ctype +
@@ -3129,6 +3135,349 @@ void test_bg_detach_note_and_idle_wakeup() {
     fs::remove_all(tmp_dir);
 }
 
+void test_capability_gated_attachments() {
+    // 1. Direct JSON parsing helpers for /v1/models architecture & /props modalities
+    {
+        ciel::ModelInputModalities mods;
+        assert(ciel::Provider::parse_input_modalities_array(
+            nlohmann::json::array({"text", "image", "video"}), mods));
+        assert(mods.known);
+        assert(mods.text);
+        assert(mods.image);
+        assert(!mods.audio);
+        assert(mods.video);
+        assert(mods.supports(ciel::AttachmentModality::Image));
+        assert(!mods.supports(ciel::AttachmentModality::Audio));
+        assert(mods.supports(ciel::AttachmentModality::Video));
+        assert(mods.rejection_reason(ciel::AttachmentModality::Image, "m").empty());
+        assert(mods.rejection_reason(ciel::AttachmentModality::Audio, "m").find("audio") != std::string::npos);
+
+        ciel::ModelInputModalities props_mods;
+        assert(ciel::LlamaProvider::parse_props_modalities(
+            nlohmann::json{{"modalities", {{"vision", true}, {"audio", true}, {"video", false}}}},
+            props_mods));
+        assert(props_mods.known);
+        assert(props_mods.image);
+        assert(props_mods.audio);
+        assert(!props_mods.video);
+
+        ciel::ModelInputModalities empty_props;
+        assert(!ciel::LlamaProvider::parse_props_modalities(
+            nlohmann::json{{"role", "router"}}, empty_props));
+        assert(!empty_props.known);
+    }
+
+    // 2. Unreachable server: known == false, clear reason, zero /props queries
+    {
+        int tmp_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(tmp_fd >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        assert(::bind(tmp_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        socklen_t len = sizeof(addr);
+        assert(::getsockname(tmp_fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+        int closed_port = ntohs(addr.sin_port);
+        ::close(tmp_fd);
+
+        fs::path tmp_dir = fs::temp_directory_path() / (
+            "ciel_test_cap_unreach_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::remove_all(tmp_dir);
+
+        ciel::Config cfg;
+        cfg.llama_url = "http://127.0.0.1:" + std::to_string(closed_port);
+        cfg.provider = "llama";
+        cfg.memory_dir = tmp_dir.string();
+        cfg.jobs_registry_dir = (tmp_dir / "jobs").string();
+        cfg.venv_dir = (tmp_dir / "venv").string();
+
+        ciel::Agent agent(cfg, ciel::AgentCallbacks{});
+        agent.initialize();
+        auto mods = agent.active_model_modalities();
+        assert(!mods.known);
+        assert(!mods.supports(ciel::AttachmentModality::Image));
+        assert(!mods.supports(ciel::AttachmentModality::Audio));
+        assert(!mods.supports(ciel::AttachmentModality::Video));
+        assert(!mods.unavailable_reason.empty());
+        fs::remove_all(tmp_dir);
+    }
+
+    // 3. Mocked HTTP server: unloaded -> loaded (/v1/models arch), caching (no per-turn polling),
+    //    /props?model= fallback when arch omitted, unload invalidation, and direct /props mode.
+    {
+        int srv_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(srv_fd >= 0);
+        int opt = 1;
+        setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        assert(::bind(srv_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        assert(::listen(srv_fd, 8) == 0);
+        socklen_t len = sizeof(addr);
+        assert(::getsockname(srv_fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+        int port = ntohs(addr.sin_port);
+
+        std::atomic<bool> stop_server{false};
+        std::atomic<int> mode{0};
+        // mode 0: router, Gemma-4-12B unloaded (even with offline architecture), Legacy-Props unloaded
+        // mode 1: router, Gemma-4-12B loaded with ["text","image","video"]
+        // mode 2: router, Legacy-Props loaded WITHOUT architecture (tests /props?model= fallback)
+        // mode 3: direct single-model server (no status, no architecture -> /props fallback)
+        std::atomic<int> models_hits{0};
+        std::atomic<int> props_hits{0};
+        std::atomic<int> props_with_model_hits{0};
+        std::atomic<int> chat_hits{0};
+
+        std::thread srv_thread([&]() {
+            while (!stop_server.load()) {
+                fd_set rfds;
+                FD_ZERO(&rfds);
+                FD_SET(srv_fd, &rfds);
+                timeval tv{0, 50000};
+                int r = ::select(srv_fd + 1, &rfds, nullptr, nullptr, &tv);
+                if (r <= 0) continue;
+                int cli = ::accept(srv_fd, nullptr, nullptr);
+                if (cli < 0) continue;
+
+                std::string req;
+                char buf[4096];
+                while (true) {
+                    ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
+                    if (n <= 0) break;
+                    req.append(buf, static_cast<size_t>(n));
+                    size_t hdr_end = req.find("\r\n\r\n");
+                    if (hdr_end != std::string::npos) {
+                        size_t cl_pos = req.find("Content-Length:");
+                        size_t cl = 0;
+                        if (cl_pos != std::string::npos && cl_pos < hdr_end) {
+                            cl = static_cast<size_t>(std::stoul(req.substr(cl_pos + 15)));
+                        }
+                        if (req.size() >= hdr_end + 4 + cl) break;
+                    }
+                }
+
+                auto send_json = [&](const std::string& body) {
+                    std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                       std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                    ::send(cli, resp.data(), resp.size(), 0);
+                };
+
+                if (req.find("GET /v1/models ") == 0) {
+                    models_hits.fetch_add(1);
+                    int m = mode.load();
+                    if (m == 0) {
+                        send_json(R"({"object":"list","data":[)"
+                                  R"({"id":"Gemma-4-12B","status":{"value":"unloaded"},"architecture":{"input_modalities":["text","image","audio"],"output_modalities":["text"]}},)"
+                                  R"({"id":"Legacy-Props","status":{"value":"unloaded"}})"
+                                  R"(]})");
+                    } else if (m == 1) {
+                        send_json(R"({"object":"list","data":[)"
+                                  R"({"id":"Gemma-4-12B","status":{"value":"loaded"},"architecture":{"input_modalities":["text","image","video"],"output_modalities":["text"]}},)"
+                                  R"({"id":"Legacy-Props","status":{"value":"unloaded"}})"
+                                  R"(]})");
+                    } else if (m == 2) {
+                        send_json(R"({"object":"list","data":[)"
+                                  R"({"id":"Gemma-4-12B","status":{"value":"unloaded"}},)"
+                                  R"({"id":"Legacy-Props","status":{"value":"loaded"}})"
+                                  R"(]})");
+                    } else {
+                        send_json(R"({"object":"list","data":[{"id":"Direct-Single"}]})");
+                    }
+                } else if (req.find("GET /props?model=Legacy-Props ") == 0) {
+                    props_hits.fetch_add(1);
+                    props_with_model_hits.fetch_add(1);
+                    send_json(R"({"modalities":{"vision":true,"audio":true,"video":false}})");
+                } else if (req.find("GET /props ") == 0) {
+                    props_hits.fetch_add(1);
+                    if (mode.load() == 3) {
+                        send_json(R"({"modalities":{"vision":false,"audio":false,"video":true}})");
+                    } else {
+                        send_json(R"({"role":"router"})");
+                    }
+                } else if (req.find("POST /models/unload ") == 0) {
+                    send_json(R"({"success":true})");
+                } else if (req.find("POST /v1/chat/completions ") == 0) {
+                    chat_hits.fetch_add(1);
+                    std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                    ::send(cli, hdr.data(), hdr.size(), 0);
+                    nlohmann::json chunk = {{"choices", nlohmann::json::array({{{"index", 0}, {"delta", {{"content", "ok"}}}}})}};
+                    std::string body = "data: " + chunk.dump() + "\n\ndata: [DONE]\n\n";
+                    ::send(cli, body.data(), body.size(), 0);
+                }
+                ::close(cli);
+            }
+        });
+
+        fs::path tmp_dir = fs::temp_directory_path() / (
+            "ciel_test_cap_srv_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::remove_all(tmp_dir);
+
+        ciel::Config cfg;
+        cfg.llama_url = "http://127.0.0.1:" + std::to_string(port);
+        cfg.provider = "llama";
+        cfg.model = "Gemma-4-12B";
+        cfg.memory_dir = tmp_dir.string();
+        cfg.jobs_registry_dir = (tmp_dir / "jobs").string();
+        cfg.venv_dir = (tmp_dir / "venv").string();
+
+        ciel::Agent agent(cfg, ciel::AgentCallbacks{});
+        agent.initialize();
+
+        // Mode 0: unloaded model must have known=false and must NOT query /props
+        auto m0 = agent.active_model_modalities();
+        assert(!m0.known);
+        assert(m0.unavailable_reason.find("not loaded") != std::string::npos);
+        assert(props_hits.load() == 0);
+
+        // Mode 1: transition to loaded; available_model_infos updates cache from /v1/models architecture (0 /props hits)
+        mode.store(1);
+        auto infos = agent.available_model_infos();
+        assert(infos.size() == 2);
+        auto m1 = agent.active_model_modalities();
+        assert(m1.known);
+        assert(m1.image);
+        assert(!m1.audio);
+        assert(m1.video);
+        assert(props_hits.load() == 0);
+
+        // Running chat turns must NOT poll /v1/models or /props
+        int models_before_turns = models_hits.load();
+        agent.run_user_turn("hello");
+        agent.run_user_turn("again");
+        assert(chat_hits.load() == 2);
+        assert(models_hits.load() == models_before_turns);
+        assert(props_hits.load() == 0);
+
+        // Mode 2: loaded model without architecture -> queries /props?model= once, then caches
+        mode.store(2);
+        agent.set_model("Legacy-Props");
+        auto m2 = agent.active_model_modalities();
+        assert(m2.known);
+        assert(m2.image);
+        assert(m2.audio);
+        assert(!m2.video);
+        assert(props_with_model_hits.load() == 1);
+
+        // Re-fetching model list while still loaded must reuse cached /props result
+        agent.available_model_infos();
+        assert(props_with_model_hits.load() == 1);
+
+        // Unloading invalidates cached capabilities immediately
+        assert(agent.unload_model("Legacy-Props"));
+        auto m2_unloaded = agent.active_model_modalities();
+        assert(!m2_unloaded.known);
+        assert(m2_unloaded.unavailable_reason.find("not loaded") != std::string::npos);
+
+        // Mode 3: direct single-model server (no status field) falls back to GET /props
+        mode.store(3);
+        agent.set_model("Direct-Single");
+        auto m3 = agent.active_model_modalities();
+        assert(m3.known);
+        assert(!m3.image);
+        assert(!m3.audio);
+        assert(m3.video);
+        assert(props_hits.load() == 2);
+
+        stop_server.store(true);
+        srv_thread.join();
+        ::close(srv_fd);
+        fs::remove_all(tmp_dir);
+    }
+
+    // 4. TUI attachment gating & user message formatting for image/audio/video
+    {
+        fs::path tmp_dir = fs::temp_directory_path() / (
+            "ciel_test_tui_gate_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::remove_all(tmp_dir);
+        fs::create_directories(tmp_dir);
+
+        fs::path png_path = tmp_dir / "shot.png";
+        fs::path wav_path = tmp_dir / "clip.wav";
+        fs::path mp4_path = tmp_dir / "vid.mp4";
+        const std::string fake_png = std::string("\x89PNG\r\n\x1a\n", 8) + "PNG";
+        {
+            std::ofstream ofs(png_path, std::ios::binary);
+            ofs.write(fake_png.data(), static_cast<std::streamsize>(fake_png.size()));
+        }
+        {
+            std::ofstream ofs(wav_path, std::ios::binary);
+            ofs << "RIFF1234WAVEfmt ";
+        }
+        {
+            std::ofstream ofs(mp4_path, std::ios::binary);
+            ofs << "MP4DATA";
+        }
+
+        ciel::Tui tui;
+        std::vector<ciel::UserInput> submitted;
+        auto on_submit = [&](const ciel::UserInput& s) { submitted.push_back(s); };
+        auto on_cancel = [&]() {};
+
+        const std::string fake_jpeg = std::string("\xff\xd8\xff\xe0", 4) + "JPG";
+        tui.set_clipboard_reader([&]() {
+            return ciel::ClipboardData{ciel::ClipboardData::Kind::Image, fake_jpeg, "image/jpeg"};
+        });
+
+        // Unknown / unloaded state blocks all media attachments
+        ciel::ModelInputModalities unknown_mods;
+        unknown_mods.unavailable_reason = "Model 'X' is not loaded (unloaded).";
+        tui.set_input_modalities(unknown_mods, "X");
+        assert(!tui.attach_image_file(png_path.string()));
+        assert(!tui.attach_image_bytes(fake_png, "image/png", "test"));
+        assert(!tui.attach_media_file(wav_path.string(), ciel::AttachmentModality::Audio));
+        assert(!tui.attach_media_file(mp4_path.string(), ciel::AttachmentModality::Video));
+        tui.feed_input_bytes("\x16", on_submit, on_cancel); // Ctrl+V blocked
+        tui.feed_input_bytes("\x1b[200~" + png_path.string() + "\x1b[201~", on_submit, on_cancel);
+        assert(tui.current_input_display().empty());
+
+        // Image + Video allowed, Audio rejected
+        ciel::ModelInputModalities iv_mods;
+        iv_mods.known = true;
+        iv_mods.text = true;
+        iv_mods.image = true;
+        iv_mods.audio = false;
+        iv_mods.video = true;
+        tui.set_input_modalities(iv_mods, "Qwen4-35B-A3B-MIX");
+
+        assert(!tui.attach_media_file(wav_path.string(), ciel::AttachmentModality::Audio));
+        tui.feed_input_bytes("\x1b[200~" + wav_path.string() + "\x1b[201~", on_submit, on_cancel);
+        assert(tui.current_input_display().empty());
+
+        assert(tui.attach_image_file(png_path.string()));
+        tui.feed_input_bytes("\x1b[200~" + mp4_path.string() + "\x1b[201~", on_submit, on_cancel);
+        tui.feed_input_bytes("\r", on_submit, on_cancel);
+        assert(submitted.size() == 1);
+        assert(submitted[0].images.size() == 2);
+        assert(submitted[0].images[0].rfind("data:image/png;base64,", 0) == 0);
+        assert(submitted[0].images[1].rfind("data:video/mp4;base64,", 0) == 0);
+
+        auto msg = ciel::Agent::build_user_message("check", {
+            "data:image/png;base64,AAA",
+            "data:audio/wav;base64,BBB",
+            "data:video/mp4;base64,CCC"
+        });
+        assert(msg["content"].size() == 4);
+        assert(msg["content"][1]["type"] == "image_url");
+        assert(msg["content"][2]["type"] == "input_audio");
+        assert(msg["content"][2]["input_audio"]["format"] == "wav");
+        assert(msg["content"][3]["type"] == "input_video");
+
+        // Reactive safety net stays intact
+        auto llama = ciel::Provider::create("http://127.0.0.1:8912", "llama");
+        ciel::HttpResponse err_resp;
+        err_resp.status = 500;
+        err_resp.body = "audio input is not supported - hint: you may need to provide the mmproj";
+        assert(llama->is_vision_unsupported_error(err_resp));
+        assert(llama->is_media_unsupported_error(err_resp));
+
+        fs::remove_all(tmp_dir);
+    }
+}
+
 int main() {
     test_tool_schema();
     test_summarize_preserves_prefix();
@@ -3166,6 +3515,7 @@ int main() {
     test_agent_persistent_thread_lifecycle();
     test_agent_resume_and_continue_session();
     test_agent_memory_read_excludes_current_thread();
+    test_capability_gated_attachments();
 
     {
         auto llama = ciel::Provider::create("http://127.0.0.1:8912/", "llama");
