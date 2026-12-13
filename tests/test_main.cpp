@@ -4369,13 +4369,14 @@ int main() {
         std::string last_action;
         std::string last_path;
         bool allow_flag = false;
+        ciel::OutsideWorkspaceScope allow_scope = ciel::OutsideWorkspaceScope::Call;
 
         shell.set_confirm_outside_workspace_callback(
             [&](const std::string& action, const std::string& path, const std::string& /*workspace*/) {
                 ++confirm_calls;
                 last_action = action;
                 last_path = path;
-                return allow_flag;
+                return ciel::OutsideWorkspaceDecision{allow_flag, allow_scope};
             }
         );
 
@@ -4456,7 +4457,31 @@ int main() {
 
         auto r9 = shell.execute("import os\nos.remove('../outside/existing.txt')", nullptr);
         assert(r9.ok);
+        assert(confirm_calls == prev_calls + 2);
         assert(!fs::exists(outside_dir / "existing.txt"));
+
+        // 8b. Thread-scoped approval persists across tool calls until cleared
+        {
+            std::ofstream ofs(outside_dir / "thread_target.txt");
+            ofs << "initial\n";
+        }
+        allow_flag = true;
+        allow_scope = ciel::OutsideWorkspaceScope::Thread;
+        prev_calls = confirm_calls;
+        auto rt1 = shell.execute("with open('../outside/thread_target.txt', 'w') as f:\n    f.write('t1\\n')", nullptr);
+        assert(rt1.ok);
+        assert(confirm_calls == prev_calls + 1);
+
+        auto rt2 = shell.execute("with open('../outside/thread_target.txt', 'w') as f:\n    f.write('t2\\n')", nullptr);
+        assert(rt2.ok);
+        assert(confirm_calls == prev_calls + 1); // no re-prompt within thread
+
+        assert(shell.clear_thread_outside_approvals());
+        allow_flag = false;
+        allow_scope = ciel::OutsideWorkspaceScope::Call;
+        auto rt3 = shell.execute("with open('../outside/thread_target.txt', 'w') as f:\n    f.write('blocked\\n')", nullptr);
+        assert(!rt3.ok);
+        assert(confirm_calls == prev_calls + 2); // re-prompted after thread approval reset
 
         // 9. Fail-closed when no callback is set on existing file
         shell.set_confirm_outside_workspace_callback(nullptr);
@@ -4467,6 +4492,38 @@ int main() {
         shell.shutdown();
         fs::current_path(prev_cwd);
         fs::remove_all(base_dir);
+    }
+
+    // TUI outside-workspace confirmation parity ('y', 't', 'n', arrow selection)
+    {
+        ciel::Tui tui;
+        auto run_confirm = [&](const std::string& keys) {
+            ciel::OutsideWorkspaceDecision out{};
+            std::thread waiter([&]() {
+                out = tui.confirm_outside_workspace("modify", "/tmp/outside.txt", "/tmp/ws");
+            });
+            while (!tui.is_confirm_open()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            tui.feed_input_bytes(keys, nullptr, nullptr);
+            waiter.join();
+            return out;
+        };
+
+        auto d_deny = run_confirm("\r"); // default Deny
+        assert(!d_deny.approved);
+
+        auto d_call = run_confirm("y");
+        assert(d_call.approved && d_call.scope == ciel::OutsideWorkspaceScope::Call);
+
+        auto d_thread = run_confirm("t");
+        assert(d_thread.approved && d_thread.scope == ciel::OutsideWorkspaceScope::Thread);
+
+        auto d_arrow_allow = run_confirm("\x1b[D\x1b[D\r"); // Deny(2) -> Thread(1) -> Allow(0)
+        assert(d_arrow_allow.approved && d_arrow_allow.scope == ciel::OutsideWorkspaceScope::Call);
+
+        auto d_left_thread = run_confirm("\x1b[D\r");
+        assert(d_left_thread.approved && d_left_thread.scope == ciel::OutsideWorkspaceScope::Thread);
     }
 
     test_sse_resilience_and_null_tool_index();

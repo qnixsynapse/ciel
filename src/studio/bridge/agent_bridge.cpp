@@ -7,6 +7,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMetaMethod>
 #include <QMetaObject>
 #include <QStandardPaths>
 #include <QTimeZone>
@@ -122,6 +123,7 @@ AgentBridge::~AgentBridge() {
         std::lock_guard<std::mutex> lock(queue_mutex_);
         stopping_ = true;
     }
+    denyAllPendingConfirms();
     queue_cv_.notify_all();
     if (worker_.joinable()) {
         worker_.join();
@@ -199,15 +201,55 @@ void AgentBridge::createAgent() {
             emit toolEnded(idx, ok);
         }, Qt::QueuedConnection);
     };
-    cb.on_confirm_outside_workspace = [this](const std::string& action, const std::string& path, const std::string& workspace) -> bool {
-        bool approved = false;
+    cb.on_confirm_outside_workspace = [this](const std::string& action,
+                                             const std::string& path,
+                                             const std::string& workspace) -> ciel::OutsideWorkspaceDecision {
+        {
+            std::lock_guard<std::mutex> q_lock(queue_mutex_);
+            if (stopping_ || (agent_ && agent_->is_cancelled())) {
+                return {};
+            }
+        }
+        auto state = std::make_shared<PendingConfirmState>();
+        quint64 request_id = 0;
+        {
+            std::lock_guard<std::mutex> lock(pending_confirms_mutex_);
+            request_id = ++next_confirm_id_;
+            pending_confirms_.emplace(request_id, state);
+        }
+
         const QString qaction = QString::fromStdString(action);
         const QString qpath = QString::fromStdString(path);
         const QString qws = QString::fromStdString(workspace);
-        QMetaObject::invokeMethod(this, [this, &approved, qaction, qpath, qws]() {
-            emit outsideWorkspaceConfirmRequested(qaction, qpath, qws, &approved);
-        }, Qt::BlockingQueuedConnection);
-        return approved;
+        const bool posted = QMetaObject::invokeMethod(
+            this,
+            [this, request_id, qaction, qpath, qws, state]() {
+                {
+                    std::lock_guard<std::mutex> lock(state->mutex);
+                    if (state->resolved) return;
+                }
+                if (!isSignalConnected(QMetaMethod::fromSignal(&AgentBridge::outsideWorkspaceConfirmRequested))) {
+                    resolveOutsideWorkspaceConfirm(request_id, false, ciel::OutsideWorkspaceScope::Call);
+                    return;
+                }
+                emit outsideWorkspaceConfirmRequested(request_id, qaction, qpath, qws);
+            },
+            Qt::QueuedConnection
+        );
+        if (!posted) {
+            resolveOutsideWorkspaceConfirm(request_id, false, ciel::OutsideWorkspaceScope::Call);
+        }
+
+        {
+            std::unique_lock<std::mutex> lock(state->mutex);
+            state->cv.wait(lock, [&state]() { return state->resolved; });
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(pending_confirms_mutex_);
+            pending_confirms_.erase(request_id);
+        }
+        return state->decision;
     };
     cb.on_prompt_progress = [this](int processed, int total, int cache) {
         QMetaObject::invokeMethod(this, [this, processed, total, cache]() {
@@ -749,6 +791,37 @@ void AgentBridge::cancelTurn() {
     if (agent_) {
         agent_->request_cancel();
     }
+    denyAllPendingConfirms();
+}
+
+void AgentBridge::resolveOutsideWorkspaceConfirm(quint64 request_id, bool approved, ciel::OutsideWorkspaceScope scope) {
+    std::shared_ptr<PendingConfirmState> state;
+    {
+        std::lock_guard<std::mutex> lock(pending_confirms_mutex_);
+        auto it = pending_confirms_.find(request_id);
+        if (it != pending_confirms_.end()) {
+            state = it->second;
+            pending_confirms_.erase(it);
+        }
+    }
+    if (state) {
+        state->resolve(ciel::OutsideWorkspaceDecision{approved, scope});
+    }
+}
+
+void AgentBridge::denyAllPendingConfirms() {
+    std::vector<std::shared_ptr<PendingConfirmState>> states;
+    {
+        std::lock_guard<std::mutex> lock(pending_confirms_mutex_);
+        states.reserve(pending_confirms_.size());
+        for (const auto& [id, st] : pending_confirms_) {
+            if (st) states.push_back(st);
+        }
+        pending_confirms_.clear();
+    }
+    for (const auto& st : states) {
+        st->resolve(ciel::OutsideWorkspaceDecision{false, ciel::OutsideWorkspaceScope::Call});
+    }
 }
 
 void AgentBridge::cancelQueuedSteering() {
@@ -763,6 +836,7 @@ void AgentBridge::resetConversation() {
     if (busy_.load() && agent_) {
         agent_->request_cancel();
     }
+    denyAllPendingConfirms();
     enqueueTask([this]() {
         current_prose_block_.clear();
         last_turn_prose_.clear();

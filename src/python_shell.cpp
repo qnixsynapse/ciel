@@ -53,6 +53,7 @@ _diff_tracking_active = False
 _touched_backups = {}
 _touched_order = []
 _approved_outside_paths = set()
+_thread_approved_outside_paths = set()
 
 _real_open = builtins.open
 _real_io_open = io.open
@@ -114,7 +115,7 @@ def _confirm_outside_workspace(action: str, path_like):
     # Only existing file modifications and deletions trigger confirmation; new file creation is allowed.
     if not os.path.lexists(real_path):
         return
-    if real_path in _approved_outside_paths:
+    if real_path in _approved_outside_paths or real_path in _thread_approved_outside_paths:
         return
     req_msg = {
         "type": "confirm_outside_workspace",
@@ -125,13 +126,21 @@ def _confirm_outside_workspace(action: str, path_like):
     os.write(ctrl_fd, (json.dumps(req_msg) + "\n").encode("utf-8"))
     resp_line = sys.stdin.readline()
     approved = False
+    scope = "call"
     if resp_line:
         try:
-            approved = bool(json.loads(resp_line).get("approved", False))
+            resp = json.loads(resp_line)
+            approved = bool(resp.get("approved", False))
+            if resp.get("scope") == "thread":
+                scope = "thread"
         except Exception:
             approved = False
+            scope = "call"
     if approved:
-        _approved_outside_paths.add(real_path)
+        if scope == "thread":
+            _thread_approved_outside_paths.add(real_path)
+        else:
+            _approved_outside_paths.add(real_path)
         return
     raise PermissionError(
         f"Blocked {action} outside workspace '{_workspace_root}': {real_path}"
@@ -627,6 +636,10 @@ while True:
                 sys.stderr.flush()
                 ok = False
             os.write(ctrl_fd, (json.dumps({"ok": ok}) + "\n").encode("utf-8"))
+            continue
+        if req.get("clear_thread_approvals"):
+            _thread_approved_outside_paths.clear()
+            os.write(ctrl_fd, (json.dumps({"ok": True}) + "\n").encode("utf-8"))
             continue
         _diff_tracking_active = True
         code = req.get("code", "")
@@ -1273,6 +1286,8 @@ bool PythonShell::start_worker(std::string& err) {
             if (chdir(workspace_dir_.c_str()) == 0) {
                 setenv("CIEL_WORKSPACE_ROOT", workspace_dir_.c_str(), 1);
             }
+        } else {
+            unsetenv("CIEL_WORKSPACE_ROOT");
         }
 
         execl(py_bin.c_str(), py_bin.c_str(), "-u", "-c", kWorkerScript, nullptr);
@@ -1329,6 +1344,42 @@ void PythonShell::set_confirm_outside_workspace_callback(ConfirmOutsideWorkspace
     confirm_outside_workspace_cb_ = std::move(cb);
 }
 
+bool PythonShell::send_worker_control(const std::string& req_line) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (pid_ <= 0 || stdin_fd_ < 0 || ctrl_fd_ < 0) {
+        return true;
+    }
+    size_t written = 0;
+    while (written < req_line.size()) {
+        ssize_t n = write(stdin_fd_, req_line.data() + written, req_line.size() - written);
+        if (n <= 0) return false;
+        written += static_cast<size_t>(n);
+    }
+    std::string ack_buf;
+    char buf[512];
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+        struct pollfd pfd{ctrl_fd_, POLLIN, 0};
+        int pr = poll(&pfd, 1, 50);
+        if (pr > 0 && (pfd.revents & POLLIN)) {
+            ssize_t n = read(ctrl_fd_, buf, sizeof(buf));
+            if (n > 0) {
+                ack_buf.append(buf, static_cast<size_t>(n));
+                size_t nl = ack_buf.find('\n');
+                if (nl != std::string::npos) {
+                    try {
+                        auto j = json::parse(ack_buf.substr(0, nl));
+                        return j.value("ok", false);
+                    } catch (...) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
 bool PythonShell::set_working_directory(const std::string& dir) {
     if (dir.empty()) return false;
     std::error_code ec;
@@ -1341,48 +1392,11 @@ bool PythonShell::set_working_directory(const std::string& dir) {
         std::lock_guard<std::mutex> lock(confirm_mutex_);
         workspace_dir_ = abs_dir.empty() ? dir : abs_dir.string();
     }
-    bool worker_running = false;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        worker_running = (pid_ > 0);
-    }
-    if (worker_running) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (pid_ > 0 && stdin_fd_ >= 0) {
-            std::string req_line = json({{"set_workspace", workspace_dir()}}).dump() + "\n";
-            size_t written = 0;
-            while (written < req_line.size()) {
-                ssize_t n = write(stdin_fd_, req_line.data() + written, req_line.size() - written);
-                if (n <= 0) return false;
-                written += static_cast<size_t>(n);
-            }
-            // Wait for acknowledgement on ctrl_fd_
-            std::string ack_buf;
-            char buf[512];
-            auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-            while (std::chrono::steady_clock::now() < deadline) {
-                struct pollfd pfd{ctrl_fd_, POLLIN, 0};
-                int pr = poll(&pfd, 1, 50);
-                if (pr > 0 && (pfd.revents & POLLIN)) {
-                    ssize_t n = read(ctrl_fd_, buf, sizeof(buf));
-                    if (n > 0) {
-                        ack_buf.append(buf, static_cast<size_t>(n));
-                        size_t nl = ack_buf.find('\n');
-                        if (nl != std::string::npos) {
-                            try {
-                                auto j = json::parse(ack_buf.substr(0, nl));
-                                return j.value("ok", false);
-                            } catch (...) {
-                                return false;
-                            }
-                        }
-                    }
-                }
-            }
-            return false;
-        }
-    }
-    return true;
+    return send_worker_control(json({{"set_workspace", workspace_dir()}}).dump() + "\n");
+}
+
+bool PythonShell::clear_thread_outside_approvals() {
+    return send_worker_control(json({{"clear_thread_approvals", true}}).dump() + "\n");
 }
 
 void PythonShell::shutdown() {
@@ -2097,11 +2111,16 @@ ShellResult PythonShell::execute(
                                 cb = confirm_outside_workspace_cb_;
                             }
                             auto pause_start = std::chrono::steady_clock::now();
-                            bool approved = cb ? cb(action, path, workspace) : false;
+                            OutsideWorkspaceDecision decision = cb ? cb(action, path, workspace) : OutsideWorkspaceDecision{};
                             auto pause_end = std::chrono::steady_clock::now();
                             start_time += (pause_end - pause_start);
 
-                            std::string resp_line = json({{"approved", approved}}).dump() + "\n";
+                            const char* scope_str =
+                                (decision.scope == OutsideWorkspaceScope::Thread) ? "thread" : "call";
+                            std::string resp_line = json({
+                                {"approved", decision.approved},
+                                {"scope", scope_str}
+                            }).dump() + "\n";
                             size_t resp_written = 0;
                             while (resp_written < resp_line.size()) {
                                 ssize_t wn = write(stdin_fd_, resp_line.data() + resp_written,

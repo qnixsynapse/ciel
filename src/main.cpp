@@ -506,7 +506,7 @@ int main(int argc, char** argv) {
         }
         restore_base_status();
     };
-    cbs.on_confirm_outside_workspace = [&](const std::string& action, const std::string& path, const std::string& workspace) -> bool {
+    cbs.on_confirm_outside_workspace = [&](const std::string& action, const std::string& path, const std::string& workspace) -> ciel::OutsideWorkspaceDecision {
         return tui.confirm_outside_workspace(action, path, workspace);
     };
     cbs.on_notice = [&](const std::string& msg) {

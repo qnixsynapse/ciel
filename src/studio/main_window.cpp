@@ -9,7 +9,6 @@
 #include <QFontMetrics>
 #include <QHBoxLayout>
 #include <QKeySequence>
-#include <QMessageBox>
 #include <QProcess>
 #include <QResizeEvent>
 #include <QShortcut>
@@ -290,22 +289,21 @@ void MainWindow::wireSignals() {
     connect(bridge_, &AgentBridge::workingDirectoryUpdated, chat_view_->composer(), &ComposerBar::setWorkingDirectory);
 
     connect(bridge_, &AgentBridge::outsideWorkspaceConfirmRequested, this,
-            [this](const QString& action, const QString& path, const QString& workspace, bool* out_approved) {
-        if (!out_approved) return;
-        QMessageBox box(this);
-        box.setIcon(QMessageBox::Warning);
-        box.setWindowTitle(QStringLiteral("Confirm Action Outside Workspace"));
-        box.setText(QStringLiteral("The agent wants to <b>%1</b> a file outside the current workspace.")
-                        .arg(action.toHtmlEscaped()));
-        box.setInformativeText(QStringLiteral(
-            "Target path:\n%1\n\nCurrent workspace:\n%2\n\nDo you want to allow this action?")
-            .arg(path, workspace));
-        QPushButton* allow_btn = box.addButton(QStringLiteral("Allow"), QMessageBox::AcceptRole);
-        QPushButton* deny_btn = box.addButton(QStringLiteral("Deny"), QMessageBox::RejectRole);
-        box.setDefaultButton(deny_btn);
-        box.setEscapeButton(deny_btn);
-        box.exec();
-        *out_approved = (box.clickedButton() == allow_btn);
+            [this](quint64 request_id, const QString& action, const QString& path, const QString& workspace) {
+        if (in_dream_view_) {
+            exitDreamView();
+        }
+        if (stack_ && stack_->currentWidget() != chat_view_) {
+            stack_->setCurrentWidget(chat_view_);
+        }
+        chat_view_->onOutsideWorkspaceConfirmRequested(request_id, action, path, workspace);
+    });
+    connect(chat_view_, &ChatView::outsideWorkspaceConfirmResolved, this,
+            [this](quint64 request_id, bool approved, bool allow_in_thread) {
+        bridge_->resolveOutsideWorkspaceConfirm(
+            request_id,
+            approved,
+            allow_in_thread ? ciel::OutsideWorkspaceScope::Thread : ciel::OutsideWorkspaceScope::Call);
     });
 
     connect(bridge_, &AgentBridge::promptProgress, this, [this](int processed, int total, int cache) {

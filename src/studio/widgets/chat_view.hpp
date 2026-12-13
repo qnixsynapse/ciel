@@ -96,6 +96,61 @@ private:
     void rebuildDiffWidgets();
 };
 
+class OutsideWorkspaceConfirmCard final : public QFrame {
+    Q_OBJECT
+
+public:
+    enum class State {
+        Pending,
+        AllowedCall,
+        AllowedThread,
+        Denied
+    };
+
+    OutsideWorkspaceConfirmCard(ThemeManager* theme,
+                                quint64 request_id,
+                                const QString& action,
+                                const QString& path,
+                                const QString& workspace,
+                                QWidget* parent = nullptr);
+    ~OutsideWorkspaceConfirmCard() override;
+
+    [[nodiscard]] quint64 requestId() const noexcept { return request_id_; }
+    [[nodiscard]] State state() const noexcept { return state_; }
+    void resolve(State state);
+
+signals:
+    void decisionMade(quint64 request_id, bool approved, bool allow_in_thread);
+
+private slots:
+    void toggleExpanded();
+    void applyTheme();
+
+private:
+    ThemeManager* theme_ = nullptr;
+    quint64 request_id_ = 0;
+    QString action_;
+    QString path_;
+    QString workspace_;
+    State state_ = State::Pending;
+    bool expanded_ = true;
+
+    QPushButton* header_btn_ = nullptr;
+    QWidget* dot_widget_ = nullptr;
+    QLabel* title_label_ = nullptr;
+    QLabel* status_badge_ = nullptr;
+    QLabel* chevron_label_ = nullptr;
+    QWidget* body_widget_ = nullptr;
+    QLabel* action_val_label_ = nullptr;
+    QLabel* path_val_label_ = nullptr;
+    QLabel* workspace_val_label_ = nullptr;
+    QVector<QLabel*> field_key_labels_;
+    QWidget* actions_row_ = nullptr;
+    QPushButton* deny_btn_ = nullptr;
+    QPushButton* allow_btn_ = nullptr;
+    QPushButton* allow_thread_btn_ = nullptr;
+};
+
 class ChatView final : public QWidget {
     Q_OBJECT
 
@@ -126,6 +181,7 @@ public:
     void onToolOutput(qulonglong call_idx, const QString& chunk);
     void onToolDiffs(qulonglong call_idx, const QVector<ToolDiffItem>& diffs);
     void onToolEnd(qulonglong call_idx, bool ok);
+    void onOutsideWorkspaceConfirmRequested(quint64 request_id, const QString& action, const QString& path, const QString& workspace);
     void onProseStart();
     void onProseDelta(const QString& delta);
     void onProseEnd();
@@ -143,6 +199,7 @@ signals:
     void editUserTurnRequested(size_t user_turn_idx, const QString& new_text, const QStringList& image_data_uris);
     void retryAssistantTurnRequested(size_t user_turn_idx, const QString& user_text, const QStringList& image_data_uris);
     void cancelQueuedSteeringRequested();
+    void outsideWorkspaceConfirmResolved(quint64 request_id, bool approved, bool allow_in_thread);
 
 protected:
     void resizeEvent(QResizeEvent* event) override;
@@ -166,6 +223,7 @@ private:
         QVBoxLayout* timeline_layout = nullptr;
         QLabel* active_reasoning_label = nullptr;
         QString active_reasoning_text;
+        QVBoxLayout* confirm_layout = nullptr;
         QVBoxLayout* content_layout = nullptr;
         AutoHeightProseBrowser* prose = nullptr;
         QWidget* action_bar = nullptr;
@@ -180,6 +238,7 @@ private:
     };
 
     void clearThread();
+    void denyPendingConfirmCards();
     void truncateThreadFromWidget(QWidget* from_widget);
     void appendUserBubble(const QString& text,
                           const QStringList& image_data_uris,
@@ -220,6 +279,7 @@ private:
     bool is_empty_mode_ = true;
     AssistantTurnWidgets active_turn_;
     QMap<qulonglong, ToolCallCard*> active_tools_;
+    QMap<quint64, QPointer<OutsideWorkspaceConfirmCard>> pending_confirm_cards_;
     QString active_prose_raw_;
     QString full_turn_prose_raw_;
     bool has_emitted_prose_ = false;

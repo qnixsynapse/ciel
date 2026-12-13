@@ -163,8 +163,8 @@ public:
     bool is_jobs_kill_confirm_open() const;
 
     // Modal confirmation popup for file deletion/modification outside current workspace.
-    // Blocks calling thread until user responds (or returns false if TUI quits).
-    bool confirm_outside_workspace(
+    // Blocks calling thread until user responds (or returns denied if TUI quits).
+    OutsideWorkspaceDecision confirm_outside_workspace(
         const std::string& action,
         const std::string& path,
         const std::string& workspace
@@ -290,9 +290,9 @@ private:
     std::string confirm_action_;
     std::string confirm_path_;
     std::string confirm_workspace_;
-    bool confirm_selected_allow_ = false;
+    int confirm_selected_idx_ = 2; // 0=Allow, 1=Allow in thread, 2=Deny
     bool confirm_done_ = false;
-    bool confirm_result_ = false;
+    OutsideWorkspaceDecision confirm_result_;
     std::condition_variable confirm_cv_;
 
     int rows_ = 24;

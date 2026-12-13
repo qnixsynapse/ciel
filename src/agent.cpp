@@ -115,11 +115,11 @@ Agent::Agent(Config config, AgentCallbacks callbacks)
     normalize_reasoning_effort(config_.reasoning_effort, reasoning_effort_);
     memory_.set_reasoning_effort(reasoning_effort_);
     shell_.set_confirm_outside_workspace_callback(
-        [this](const std::string& action, const std::string& path, const std::string& workspace) -> bool {
+        [this](const std::string& action, const std::string& path, const std::string& workspace) -> OutsideWorkspaceDecision {
             if (callbacks_.on_confirm_outside_workspace) {
                 return callbacks_.on_confirm_outside_workspace(action, path, workspace);
             }
-            return false;
+            return {};
         }
     );
 }
@@ -931,6 +931,7 @@ void Agent::reset_conversation() {
     }
     reload_session_memory();
     refresh_system_prompt();
+    shell_.clear_thread_outside_approvals();
     if (callbacks_.on_stats_updated) {
         callbacks_.on_stats_updated();
     }
@@ -1069,6 +1070,7 @@ bool Agent::resume_thread(const std::string& thread_id_or_filename, std::string*
     if (callbacks_.on_stats_updated) {
         callbacks_.on_stats_updated();
     }
+    shell_.clear_thread_outside_approvals();
     return true;
 }
 

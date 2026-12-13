@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <netinet/in.h>
 #include <string>
 #include <sys/socket.h>
@@ -523,6 +524,163 @@ void test_studio_capability_gating(const fs::path& base_tmp) {
     assert(!mod_events.back().known);
 }
 
+void test_studio_outside_workspace_confirm(const fs::path& base_tmp, const fs::path& non_tmp_root) {
+    const fs::path outside_dir = non_tmp_root / ("ciel_studio_outside_" + std::to_string(::getpid()));
+    fs::remove_all(outside_dir);
+    fs::create_directories(outside_dir);
+    struct Cleanup {
+        fs::path p;
+        ~Cleanup() {
+            std::error_code ec;
+            fs::remove_all(p, ec);
+        }
+    } cleanup{outside_dir};
+    const fs::path target_file = outside_dir / "shared.txt";
+    {
+        std::ofstream ofs(target_file);
+        ofs << "v0\n";
+    }
+
+    std::atomic<int> chat_step{0};
+    MockServer srv;
+    srv.start([&](int cli, const std::string& req) {
+        if (req.find("GET /v1/models ") == 0) {
+            std::string body = R"({"data":[{"id":"mock-studio-model"}]})";
+            std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                               std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            ::send(cli, resp.data(), resp.size(), 0);
+            return;
+        }
+        if (req.find("POST /v1/chat/completions ") == 0) {
+            int step = chat_step.fetch_add(1);
+            std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+            ::send(cli, hdr.data(), hdr.size(), 0);
+
+            auto send_py = [&](const std::string& id, const std::string& code) {
+                nlohmann::json tcs = nlohmann::json::array({{
+                    {"index", 0}, {"id", id}, {"type", "function"},
+                    {"function", {
+                        {"name", "python_shell"},
+                        {"arguments", nlohmann::json({{"brief", "write outside"}, {"code", code}}).dump()}
+                    }}
+                }});
+                nlohmann::json chunk = {{"choices", nlohmann::json::array({{{"index", 0}, {"delta", {{"tool_calls", tcs}}}}})}};
+                std::string line = "data: " + chunk.dump() + "\n\ndata: [DONE]\n\n";
+                ::send(cli, line.data(), line.size(), 0);
+            };
+            auto send_done_text = [&](const std::string& txt) {
+                nlohmann::json chunk = {{"choices", nlohmann::json::array({{{"index", 0}, {"delta", {{"content", txt}}}}})}};
+                std::string line = "data: " + chunk.dump() + "\n\ndata: [DONE]\n\n";
+                ::send(cli, line.data(), line.size(), 0);
+            };
+
+            const std::string p_lit = nlohmann::json(target_file.string()).dump();
+            if (step == 0) {
+                send_py("c0", "with open(" + p_lit + ", 'w') as f:\n    f.write('v1\\n')\n");
+            } else if (step == 1) {
+                send_done_text("Turn 1 done.");
+            } else if (step == 2) {
+                send_py("c1", "with open(" + p_lit + ", 'w') as f:\n    f.write('v2\\n')\n");
+            } else if (step == 3) {
+                send_done_text("Turn 2 done.");
+            } else if (step == 4) {
+                send_py("c2", "with open(" + p_lit + ", 'w') as f:\n    f.write('blocked\\n')\n");
+            } else {
+                send_done_text("Turn 3 done.");
+            }
+        }
+    });
+
+    ciel::Config cfg;
+    cfg.provider = "openai";
+    cfg.llama_url = "http://127.0.0.1:" + std::to_string(srv.port);
+    cfg.memory_dir = (base_tmp / "mem_confirm").string();
+    cfg.jobs_registry_dir = (base_tmp / "jobs_confirm").string();
+    cfg.settings_path = (base_tmp / "settings_confirm.json").string();
+
+    ciel::studio::AgentBridge bridge(cfg);
+    bool initialized_done = false;
+    int finished_cnt = 0;
+    int prompt_count = 0;
+    bool next_approve = true;
+    ciel::OutsideWorkspaceScope next_scope = ciel::OutsideWorkspaceScope::Thread;
+
+    QObject::connect(&bridge, &ciel::studio::AgentBridge::initialized, &bridge, [&]() {
+        initialized_done = true;
+    });
+    QObject::connect(&bridge, &ciel::studio::AgentBridge::turnFinished, &bridge, [&]() {
+        ++finished_cnt;
+    });
+    QObject::connect(&bridge, &ciel::studio::AgentBridge::outsideWorkspaceConfirmRequested, &bridge,
+                     [&](quint64 request_id, const QString&, const QString&, const QString&) {
+        ++prompt_count;
+        const bool approve = next_approve;
+        const auto scope = next_scope;
+        QTimer::singleShot(35, &bridge, [&bridge, request_id, approve, scope]() {
+            bridge.resolveOutsideWorkspaceConfirm(request_id, approve, scope);
+        });
+    });
+
+    bridge.start();
+    assert(pumpUntil([&]() { return initialized_done; }, 10000));
+
+    // Turn 1: delayed async "Allow in thread" blocks worker until timer fires and resolves
+    bridge.sendUserTurn(QStringLiteral("Write v1"));
+    assert(pumpUntil([&]() { return finished_cnt >= 1 && !bridge.isBusy(); }, 10000));
+    assert(prompt_count == 1);
+    {
+        std::ifstream ifs(target_file);
+        std::string line;
+        std::getline(ifs, line);
+        assert(line == "v1");
+    }
+
+    // Turn 2: same thread -> no re-prompt
+    bridge.sendUserTurn(QStringLiteral("Write v2"));
+    assert(pumpUntil([&]() { return finished_cnt >= 2 && !bridge.isBusy(); }, 10000));
+    assert(prompt_count == 1);
+    {
+        std::ifstream ifs(target_file);
+        std::string line;
+        std::getline(ifs, line);
+        assert(line == "v2");
+    }
+
+    // New thread -> clears thread-scoped approvals; Turn 3 prompts again and Deny blocks write
+    next_approve = false;
+    next_scope = ciel::OutsideWorkspaceScope::Call;
+    bridge.resetConversation();
+    bridge.sendUserTurn(QStringLiteral("Try blocked"));
+    assert(pumpUntil([&]() { return finished_cnt >= 3 && !bridge.isBusy(); }, 10000));
+    assert(prompt_count == 2);
+    {
+        std::ifstream ifs(target_file);
+        std::string line;
+        std::getline(ifs, line);
+        assert(line == "v2");
+    }
+
+    // Pending confirmation unblocks cleanly without deadlock if AgentBridge is destroyed first
+    {
+        ciel::studio::AgentBridge ephemeral(cfg);
+        bool eph_init = false;
+        bool eph_prompted = false;
+        QObject::connect(&ephemeral, &ciel::studio::AgentBridge::initialized, &ephemeral, [&]() {
+            eph_init = true;
+        });
+        QObject::connect(&ephemeral, &ciel::studio::AgentBridge::outsideWorkspaceConfirmRequested, &ephemeral,
+                         [&](quint64, const QString&, const QString&, const QString&) {
+            eph_prompted = true;
+            // Intentionally leave unresolved; ~AgentBridge() must deny and unblock worker_.join()
+        });
+        chat_step.store(0);
+        ephemeral.start();
+        assert(pumpUntil([&]() { return eph_init; }, 10000));
+        ephemeral.sendUserTurn(QStringLiteral("Trigger pending confirm then destroy"));
+        assert(pumpUntil([&]() { return eph_prompted; }, 10000));
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -534,6 +692,7 @@ int main(int argc, char** argv) {
     fs::create_directories(base_tmp / "xdg_config");
     fs::create_directories(base_tmp / "xdg_data");
 
+    ::unsetenv("CIEL_WORKSPACE_ROOT");
     ::setenv("XDG_CONFIG_HOME", (base_tmp / "xdg_config").c_str(), 1);
     ::setenv("XDG_DATA_HOME", (base_tmp / "xdg_data").c_str(), 1);
 
@@ -543,6 +702,7 @@ int main(int argc, char** argv) {
     test_studio_inflight_no_duplicate(base_tmp);
     test_studio_notification_body(base_tmp);
     test_studio_capability_gating(base_tmp);
+    test_studio_outside_workspace_confirm(base_tmp, prev_cwd);
 
     fs::current_path(prev_cwd);
     fs::remove_all(base_tmp);

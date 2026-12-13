@@ -59,6 +59,16 @@ struct BgJobSnapshot {
 [[nodiscard]] std::string format_jobs_registry_listing(const std::string& registry_dir, int64_t now_epoch = -1);
 [[nodiscard]] std::string format_non_interactive_bg_jobs_summary(const std::vector<BgJobSnapshot>& jobs);
 
+enum class OutsideWorkspaceScope {
+    Call,
+    Thread
+};
+
+struct OutsideWorkspaceDecision {
+    bool approved = false;
+    OutsideWorkspaceScope scope = OutsideWorkspaceScope::Call;
+};
+
 class PythonShell {
 public:
     explicit PythonShell(std::string venv_dir = "");
@@ -82,7 +92,7 @@ public:
         const std::string& task_description = ""
     );
 
-    using ConfirmOutsideWorkspaceCallback = std::function<bool(
+    using ConfirmOutsideWorkspaceCallback = std::function<OutsideWorkspaceDecision(
         const std::string& action,
         const std::string& path,
         const std::string& workspace
@@ -110,6 +120,7 @@ public:
     const std::string& venv_dir() const { return venv_dir_; }
     std::string workspace_dir() const;
     bool set_working_directory(const std::string& dir);
+    bool clear_thread_outside_approvals();
     void shutdown();
 
 private:
@@ -118,6 +129,7 @@ private:
     bool ensure_venv(std::string& err);
     bool start_worker(std::string& err);
     void stop_worker();
+    bool send_worker_control(const std::string& req_line);
 
     void ensure_watcher_started();
     void stop_watcher();

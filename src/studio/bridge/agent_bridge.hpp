@@ -16,6 +16,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <unordered_map>
 
 namespace ciel::studio {
 
@@ -109,6 +110,7 @@ public:
     [[nodiscard]] QString defaultWorkspaceDir() const;
     void cancelTurn();
     void cancelQueuedSteering();
+    void resolveOutsideWorkspaceConfirm(quint64 request_id, bool approved, ciel::OutsideWorkspaceScope scope);
     void resetConversation();
     void resumeThread(const QString& thread_id);
     void deleteThread(const QString& thread_id);
@@ -145,7 +147,7 @@ signals:
     void toolDiffs(qulonglong call_idx, const QVector<ciel::studio::ToolDiffItem>& diffs);
     void sessionDiffsChanged(const QVector<ciel::studio::ToolDiffItem>& diffs);
     void toolEnded(qulonglong call_idx, bool ok);
-    void outsideWorkspaceConfirmRequested(const QString& action, const QString& path, const QString& workspace, bool* out_approved);
+    void outsideWorkspaceConfirmRequested(quint64 request_id, const QString& action, const QString& path, const QString& workspace);
 
     void promptProgress(int processed, int total, int cache);
     void compactStarted(const QString& reason);
@@ -200,6 +202,24 @@ private:
     [[nodiscard]] static QString extractMessageText(const nlohmann::json& msg);
     [[nodiscard]] static QStringList extractMessageImages(const nlohmann::json& msg);
 
+    struct PendingConfirmState {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool resolved = false;
+        ciel::OutsideWorkspaceDecision decision;
+
+        void resolve(ciel::OutsideWorkspaceDecision d) {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (resolved) return;
+                decision = d;
+                resolved = true;
+            }
+            cv.notify_all();
+        }
+    };
+    void denyAllPendingConfirms();
+
     mutable std::mutex config_mutex_;
     ciel::Config config_;
     std::optional<std::filesystem::file_time_type> last_settings_mtime_;
@@ -223,6 +243,10 @@ private:
     QVector<ToolDiffItem> session_diffs_;
     QString current_prose_block_;
     QString last_turn_prose_;
+    std::mutex pending_confirms_mutex_;
+    std::unordered_map<quint64, std::shared_ptr<PendingConfirmState>> pending_confirms_;
+    quint64 next_confirm_id_ = 0;
+
     void touchActivity();
 };
 

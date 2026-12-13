@@ -893,7 +893,7 @@ void Tui::request_quit() {
         std::lock_guard<std::mutex> lock(mutex_);
         if (confirm_open_) {
             confirm_open_ = false;
-            confirm_result_ = false;
+            confirm_result_ = OutsideWorkspaceDecision{};
             confirm_done_ = true;
             confirm_cv_.notify_all();
         }
@@ -1509,22 +1509,24 @@ void Tui::render_visible() {
         // Button row
         int btn_row = top_row + 1 + static_cast<int>(body_lines.size());
         frame << "\x1b[" << btn_row << ";" << left_col << "H\x1b[33m│\x1b[0m";
-        std::string allow_btn = confirm_selected_allow_
-            ? "\x1b[7;32m [ Allow (y) ] \x1b[0m"
-            : "\x1b[32m [ Allow (y) ] \x1b[0m";
-        std::string deny_btn = !confirm_selected_allow_
-            ? "\x1b[7;31m [ Deny (n) ] \x1b[0m"
-            : "\x1b[31m [ Deny (n) ] \x1b[0m";
-        int btn_vis_w = 15 + 3 + 14;
+        const bool wide_btns = (inner_w >= 58);
+        const std::string allow_lbl = wide_btns ? " [ Allow (y) ] " : "[y]Allow";
+        const std::string thread_lbl = wide_btns ? " [ Allow in thread (t) ] " : "[t]Thread";
+        const std::string deny_lbl = wide_btns ? " [ Deny (n) ] " : "[n]Deny";
+        const std::string gap = wide_btns ? "  " : " ";
+        std::string allow_btn = (confirm_selected_idx_ == 0 ? "\x1b[7;32m" : "\x1b[32m") + allow_lbl + "\x1b[0m";
+        std::string thread_btn = (confirm_selected_idx_ == 1 ? "\x1b[7;36m" : "\x1b[36m") + thread_lbl + "\x1b[0m";
+        std::string deny_btn = (confirm_selected_idx_ == 2 ? "\x1b[7;31m" : "\x1b[31m") + deny_lbl + "\x1b[0m";
+        int btn_vis_w = utf8_cols(allow_lbl) + utf8_cols(thread_lbl) + utf8_cols(deny_lbl) + 2 * utf8_cols(gap);
         int left_pad = std::max(1, (inner_w - btn_vis_w) / 2);
         int right_pad = std::max(0, inner_w - left_pad - btn_vis_w);
         frame << std::string(static_cast<size_t>(left_pad), ' ')
-              << allow_btn << "   " << deny_btn
+              << allow_btn << gap << thread_btn << gap << deny_btn
               << std::string(static_cast<size_t>(right_pad), ' ')
               << "\x1b[33m│\x1b[0m";
 
         int bot_row = btn_row + 1;
-        std::string hint = " ←/→:select · y:allow · n/Esc:deny · Enter:confirm ";
+        std::string hint = " ←/→:select · y:allow · t:thread · n/Esc:deny · Enter:confirm ";
         std::string clipped_hint = truncate_command(hint, inner_w);
         int bot_dashes = std::max(0, inner_w - utf8_cols(clipped_hint));
         frame << "\x1b[" << bot_row << ";" << left_col << "H\x1b[33m└\x1b[90m"
@@ -1696,26 +1698,26 @@ bool Tui::is_jobs_kill_confirm_open() const {
     return jobs_view_open_ && jobs_confirm_kill_id_ > 0;
 }
 
-bool Tui::confirm_outside_workspace(
+OutsideWorkspaceDecision Tui::confirm_outside_workspace(
     const std::string& action,
     const std::string& path,
     const std::string& workspace
 ) {
-    if (quit_.load()) return false;
+    if (quit_.load()) return {};
     {
         std::lock_guard<std::mutex> lock(mutex_);
         confirm_open_ = true;
         confirm_action_ = action;
         confirm_path_ = path;
         confirm_workspace_ = workspace;
-        confirm_selected_allow_ = false; // Default to Deny
+        confirm_selected_idx_ = 2; // Default to Deny
         confirm_done_ = false;
-        confirm_result_ = false;
+        confirm_result_ = OutsideWorkspaceDecision{};
     }
     notify_redraw();
     std::unique_lock<std::mutex> lock(mutex_);
     confirm_cv_.wait(lock, [this]() { return confirm_done_ || quit_.load(); });
-    bool res = confirm_done_ ? confirm_result_ : false;
+    OutsideWorkspaceDecision res = confirm_done_ ? confirm_result_ : OutsideWorkspaceDecision{};
     confirm_open_ = false;
     return res;
 }
@@ -2283,23 +2285,30 @@ bool Tui::handle_input_byte_seq(
             std::lock_guard<std::mutex> lock(mutex_);
             if (confirm_open_) {
                 handled_confirm = true;
+                auto finish_confirm = [&](bool approved, OutsideWorkspaceScope scope) {
+                    confirm_result_ = OutsideWorkspaceDecision{approved, scope};
+                    confirm_done_ = true;
+                    confirm_open_ = false;
+                    confirm_cv_.notify_all();
+                };
                 if (seq == "y" || seq == "Y") {
-                    confirm_result_ = true;
-                    confirm_done_ = true;
-                    confirm_open_ = false;
-                    confirm_cv_.notify_all();
+                    finish_confirm(true, OutsideWorkspaceScope::Call);
+                } else if (seq == "t" || seq == "T") {
+                    finish_confirm(true, OutsideWorkspaceScope::Thread);
                 } else if (seq == "n" || seq == "N" || seq == "\x1b" || (seq.size() == 1 && seq[0] == 3)) {
-                    confirm_result_ = false;
-                    confirm_done_ = true;
-                    confirm_open_ = false;
-                    confirm_cv_.notify_all();
-                } else if (seq == "\x1b[D" || seq == "\x1b[C" || seq == "\t") {
-                    confirm_selected_allow_ = !confirm_selected_allow_;
+                    finish_confirm(false, OutsideWorkspaceScope::Call);
+                } else if (seq == "\x1b[D") {
+                    confirm_selected_idx_ = (confirm_selected_idx_ + 2) % 3;
+                } else if (seq == "\x1b[C" || seq == "\t") {
+                    confirm_selected_idx_ = (confirm_selected_idx_ + 1) % 3;
                 } else if (seq == "\r" || seq == "\n") {
-                    confirm_result_ = confirm_selected_allow_;
-                    confirm_done_ = true;
-                    confirm_open_ = false;
-                    confirm_cv_.notify_all();
+                    if (confirm_selected_idx_ == 0) {
+                        finish_confirm(true, OutsideWorkspaceScope::Call);
+                    } else if (confirm_selected_idx_ == 1) {
+                        finish_confirm(true, OutsideWorkspaceScope::Thread);
+                    } else {
+                        finish_confirm(false, OutsideWorkspaceScope::Call);
+                    }
                 }
             }
         }

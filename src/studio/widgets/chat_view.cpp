@@ -8,6 +8,7 @@
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QFileInfo>
+#include <QGridLayout>
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QJsonArray>
@@ -759,6 +760,285 @@ void ToolCallCard::applyTheme() {
 }
 
 // ============================================================================
+// OutsideWorkspaceConfirmCard
+// ============================================================================
+OutsideWorkspaceConfirmCard::OutsideWorkspaceConfirmCard(
+    ThemeManager* theme,
+    quint64 request_id,
+    const QString& action,
+    const QString& path,
+    const QString& workspace,
+    QWidget* parent)
+    : QFrame(parent)
+    , theme_(theme)
+    , request_id_(request_id)
+    , action_(action.trimmed().isEmpty() ? QStringLiteral("modify") : action.trimmed())
+    , path_(path)
+    , workspace_(workspace) {
+    setObjectName(QStringLiteral("outsideWorkspaceConfirmCard"));
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+
+    auto* root = new QVBoxLayout(this);
+    root->setContentsMargins(10, 8, 10, 8);
+    root->setSpacing(6);
+
+    header_btn_ = new QPushButton(this);
+    header_btn_->setCursor(Qt::ArrowCursor);
+    header_btn_->setMinimumHeight(24);
+    auto* hdr = new QHBoxLayout(header_btn_);
+    hdr->setContentsMargins(2, 2, 2, 2);
+    hdr->setSpacing(8);
+
+    auto* dot = new DotWidget(theme_->palette().reasoningColor, header_btn_);
+    dot_widget_ = dot;
+
+    title_label_ = new QLabel(header_btn_);
+    title_label_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    title_label_->setToolTip(path_);
+
+    status_badge_ = new QLabel(header_btn_);
+    status_badge_->setAlignment(Qt::AlignCenter);
+
+    chevron_label_ = new QLabel(QStringLiteral("›"), header_btn_);
+    chevron_label_->setFixedWidth(14);
+    chevron_label_->setAlignment(Qt::AlignCenter);
+    chevron_label_->hide();
+
+    hdr->addWidget(dot, 0, Qt::AlignVCenter);
+    hdr->addWidget(title_label_, 1);
+    hdr->addWidget(status_badge_);
+    hdr->addWidget(chevron_label_);
+    root->addWidget(header_btn_);
+
+    body_widget_ = new QWidget(this);
+    auto* body_lay = new QVBoxLayout(body_widget_);
+    body_lay->setContentsMargins(22, 2, 2, 2);
+    body_lay->setSpacing(8);
+
+    auto* details_box = new QFrame(body_widget_);
+    details_box->setObjectName(QStringLiteral("confirmDetailsBox"));
+    auto* grid = new QGridLayout(details_box);
+    grid->setContentsMargins(8, 6, 8, 6);
+    grid->setHorizontalSpacing(10);
+    grid->setVerticalSpacing(4);
+    grid->setColumnStretch(1, 1);
+
+    auto addRow = [&](int row, const QString& key, QLabel*& val_lbl) {
+        auto* k = new QLabel(key, details_box);
+        k->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+        field_key_labels_.push_back(k);
+
+        val_lbl = new QLabel(details_box);
+        val_lbl->setWordWrap(true);
+        val_lbl->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        grid->addWidget(k, row, 0);
+        grid->addWidget(val_lbl, row, 1);
+    };
+
+    addRow(0, QStringLiteral("Action"), action_val_label_);
+    addRow(1, QStringLiteral("Target"), path_val_label_);
+    addRow(2, QStringLiteral("Workspace"), workspace_val_label_);
+    action_val_label_->setText(action_);
+    path_val_label_->setText(path_.isEmpty() ? QStringLiteral("(unknown)") : path_);
+    workspace_val_label_->setText(workspace_.isEmpty() ? QStringLiteral("(none)") : workspace_);
+    body_lay->addWidget(details_box);
+
+    actions_row_ = new QWidget(body_widget_);
+    auto* act_h = new QHBoxLayout(actions_row_);
+    act_h->setContentsMargins(0, 2, 0, 0);
+    act_h->setSpacing(8);
+    act_h->addStretch(1);
+
+    deny_btn_ = new QPushButton(QStringLiteral("Deny"), actions_row_);
+    deny_btn_->setCursor(Qt::PointingHandCursor);
+    deny_btn_->setToolTip(QStringLiteral("Block this outside-workspace action"));
+
+    allow_btn_ = new QPushButton(QStringLiteral("Allow"), actions_row_);
+    allow_btn_->setCursor(Qt::PointingHandCursor);
+    allow_btn_->setToolTip(QStringLiteral("Allow for this tool call only"));
+
+    allow_thread_btn_ = new QPushButton(QStringLiteral("Allow in thread"), actions_row_);
+    allow_thread_btn_->setCursor(Qt::PointingHandCursor);
+    allow_thread_btn_->setToolTip(QStringLiteral("Allow this path for all tool calls in the current thread"));
+
+    act_h->addWidget(deny_btn_);
+    act_h->addWidget(allow_btn_);
+    act_h->addWidget(allow_thread_btn_);
+    body_lay->addWidget(actions_row_);
+
+    root->addWidget(body_widget_);
+
+    connect(header_btn_, &QPushButton::clicked, this, &OutsideWorkspaceConfirmCard::toggleExpanded);
+    connect(deny_btn_, &QPushButton::clicked, this, [this]() { resolve(State::Denied); });
+    connect(allow_btn_, &QPushButton::clicked, this, [this]() { resolve(State::AllowedCall); });
+    connect(allow_thread_btn_, &QPushButton::clicked, this, [this]() { resolve(State::AllowedThread); });
+    connect(theme_, &ThemeManager::themeChanged, this, &OutsideWorkspaceConfirmCard::applyTheme);
+
+    applyTheme();
+}
+
+OutsideWorkspaceConfirmCard::~OutsideWorkspaceConfirmCard() {
+    if (state_ == State::Pending) {
+        state_ = State::Denied;
+        emit decisionMade(request_id_, false, false);
+    }
+}
+
+void OutsideWorkspaceConfirmCard::resolve(State state) {
+    if (state_ != State::Pending || state == State::Pending) {
+        return;
+    }
+    state_ = state;
+    deny_btn_->setEnabled(false);
+    allow_btn_->setEnabled(false);
+    allow_thread_btn_->setEnabled(false);
+    actions_row_->hide();
+
+    expanded_ = false;
+    body_widget_->hide();
+    chevron_label_->setText(QStringLiteral("›"));
+    chevron_label_->show();
+    header_btn_->setCursor(Qt::PointingHandCursor);
+
+    applyTheme();
+
+    const bool approved = (state_ == State::AllowedCall || state_ == State::AllowedThread);
+    const bool allow_in_thread = (state_ == State::AllowedThread);
+    emit decisionMade(request_id_, approved, allow_in_thread);
+}
+
+void OutsideWorkspaceConfirmCard::toggleExpanded() {
+    if (state_ == State::Pending) {
+        return;
+    }
+    expanded_ = !expanded_;
+    body_widget_->setVisible(expanded_);
+    chevron_label_->setText(expanded_ ? QStringLiteral("⌄") : QStringLiteral("›"));
+}
+
+void OutsideWorkspaceConfirmCard::applyTheme() {
+    const auto& pal = theme_->palette();
+    const bool dark = (pal.mode == ThemeMode::Dark);
+    const QString allow_fg = dark ? QStringLiteral("#4ade80") : QStringLiteral("#15803d");
+    const QString deny_fg = dark ? QStringLiteral("#f87171") : QStringLiteral("#b91c1c");
+    const QString warn_fg = dark ? QStringLiteral("#fbbf24") : QStringLiteral("#b45309");
+
+    const QColor border_col = (state_ == State::Pending)
+        ? ThemeManager::withAlpha(pal.reasoningColor, 0.55)
+        : pal.borderSubtle;
+    setStyleSheet(QStringLiteral(
+        "#outsideWorkspaceConfirmCard { background-color: %1; border: 1px solid %2; border-radius: 10px; }"
+    ).arg(pal.surfaceBg.name(), border_col.name(QColor::HexArgb)));
+
+    const QString hdr_hover = (state_ == State::Pending) ? QStringLiteral("transparent") : pal.hoverBg.name();
+    header_btn_->setStyleSheet(QStringLiteral(R"(
+        QPushButton {
+            background: transparent;
+            border: none;
+            border-radius: 6px;
+            text-align: left;
+        }
+        QPushButton:hover {
+            background-color: %1;
+        }
+    )").arg(hdr_hover));
+
+    const QColor dot_col = (state_ == State::Pending)
+        ? pal.reasoningColor
+        : (state_ == State::Denied ? QColor(239, 68, 68) : QColor(34, 197, 94));
+    if (dot_widget_) {
+        static_cast<DotWidget*>(dot_widget_)->setColor(dot_col);
+    }
+
+    const QString file_name = QFileInfo(path_).fileName();
+    const QString short_target = file_name.isEmpty() ? path_ : file_name;
+    QString title_text;
+    QString badge_text;
+    QString badge_fg;
+    switch (state_) {
+    case State::Pending:
+        title_text = QStringLiteral("Confirm outside-workspace %1").arg(action_);
+        badge_text = QStringLiteral("PENDING");
+        badge_fg = warn_fg;
+        break;
+    case State::AllowedCall:
+        title_text = QStringLiteral("Allowed (this call) · %1 · %2").arg(action_, short_target);
+        badge_text = QStringLiteral("ALLOWED");
+        badge_fg = allow_fg;
+        break;
+    case State::AllowedThread:
+        title_text = QStringLiteral("Allowed in thread · %1 · %2").arg(action_, short_target);
+        badge_text = QStringLiteral("THREAD");
+        badge_fg = pal.accentFg.name();
+        break;
+    case State::Denied:
+        title_text = QStringLiteral("Denied · %1 · %2").arg(action_, short_target);
+        badge_text = QStringLiteral("DENIED");
+        badge_fg = deny_fg;
+        break;
+    }
+
+    QFont title_font = title_label_->font();
+    title_font.setStrikeOut(state_ == State::Denied);
+    title_label_->setFont(title_font);
+    title_label_->setText(title_text);
+    const QColor title_col = (state_ == State::Pending)
+        ? pal.textPrimary
+        : (state_ == State::Denied ? pal.textMuted : pal.textSecondary);
+    title_label_->setStyleSheet(QStringLiteral(
+        "background: transparent; border: none; font-size: 12.5px; font-weight: %1; color: %2;"
+    ).arg(state_ == State::Pending ? 600 : 400).arg(title_col.name()));
+
+    status_badge_->setText(badge_text);
+    status_badge_->setStyleSheet(QStringLiteral(
+        "background-color: %1; border: 1px solid %2; border-radius: 5px; padding: 1px 6px; "
+        "font-family: \"JetBrains Mono\", \"Fira Code\", monospace; font-size: 10px; font-weight: 700; color: %3;"
+    ).arg(pal.windowBg.name(), pal.borderSubtle.name(), badge_fg));
+    chevron_label_->setStyleSheet(QStringLiteral("background: transparent; border: none; font-size: 12px; color: %1;").arg(pal.textMuted.name()));
+
+    if (auto* details_box = body_widget_->findChild<QFrame*>(QStringLiteral("confirmDetailsBox"))) {
+        details_box->setStyleSheet(QStringLiteral(
+            "#confirmDetailsBox { background-color: %1; border: 1px solid %2; border-radius: 8px; }"
+        ).arg(pal.windowBg.name(), pal.borderSubtle.name()));
+    }
+    for (QLabel* k : field_key_labels_) {
+        k->setStyleSheet(QStringLiteral(
+            "background: transparent; border: none; font-size: 11px; font-weight: 600; color: %1;"
+        ).arg(pal.textMuted.name()));
+    }
+    action_val_label_->setStyleSheet(QStringLiteral(
+        "background: transparent; border: none; font-family: \"JetBrains Mono\", \"Fira Code\", monospace; "
+        "font-size: 11.5px; font-weight: 600; color: %1;"
+    ).arg(pal.textPrimary.name()));
+    path_val_label_->setStyleSheet(QStringLiteral(
+        "background: transparent; border: none; font-family: \"JetBrains Mono\", \"Fira Code\", monospace; "
+        "font-size: 11.5px; color: %1;"
+    ).arg(state_ == State::Pending ? warn_fg : pal.textSecondary.name()));
+    workspace_val_label_->setStyleSheet(QStringLiteral(
+        "background: transparent; border: none; font-family: \"JetBrains Mono\", \"Fira Code\", monospace; "
+        "font-size: 11px; color: %1;"
+    ).arg(pal.textMuted.name()));
+
+    deny_btn_->setStyleSheet(QStringLiteral(
+        "QPushButton { background: transparent; color: %1; border: 1px solid %2; "
+        "border-radius: 6px; padding: 4px 12px; font-size: 12px; font-weight: 500; }"
+        "QPushButton:hover { background-color: %3; }"
+    ).arg(deny_fg, pal.border.name(), pal.hoverBg.name()));
+
+    allow_btn_->setStyleSheet(QStringLiteral(
+        "QPushButton { background-color: %1; color: %2; border: 1px solid %3; "
+        "border-radius: 6px; padding: 4px 12px; font-size: 12px; font-weight: 500; }"
+        "QPushButton:hover { background-color: %4; }"
+    ).arg(pal.elevatedBg.name(), pal.textPrimary.name(), pal.border.name(), pal.hoverBg.name()));
+
+    allow_thread_btn_->setStyleSheet(QStringLiteral(
+        "QPushButton { background-color: %1; color: %2; border: 1px solid %1; "
+        "border-radius: 6px; padding: 4px 12px; font-size: 12px; font-weight: 600; }"
+        "QPushButton:hover { background-color: %3; border-color: %3; }"
+    ).arg(pal.accent.name(), pal.accentText.name(), pal.accentHover.name()));
+}
+
+// ============================================================================
 // ChatView
 // ============================================================================
 ChatView::ChatView(ThemeManager* theme, QWidget* parent)
@@ -1055,7 +1335,17 @@ void ChatView::prepareForShutdown() {
     QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
 }
 
+void ChatView::denyPendingConfirmCards() {
+    const auto keys = pending_confirm_cards_.keys();
+    for (quint64 rid : keys) {
+        if (auto card = pending_confirm_cards_.take(rid)) {
+            card->resolve(OutsideWorkspaceConfirmCard::State::Denied);
+        }
+    }
+}
+
 void ChatView::clearThread() {
+    denyPendingConfirmCards();
     render_throttle_.stop();
     render_dirty_ = false;
     smooth_scroll_timer_.stop();
@@ -1094,8 +1384,16 @@ void ChatView::truncateThreadFromWidget(QWidget* from_widget) {
     if (idx < 0) return;
     while (thread_layout_->count() - 1 > idx) {
         QLayoutItem* item = thread_layout_->takeAt(idx);
-        if (item->widget()) {
-            item->widget()->deleteLater();
+        if (QWidget* w = item->widget()) {
+            const auto keys = pending_confirm_cards_.keys();
+            for (quint64 rid : keys) {
+                auto card = pending_confirm_cards_.value(rid);
+                if (card && (card == w || w->isAncestorOf(card))) {
+                    pending_confirm_cards_.remove(rid);
+                    card->resolve(OutsideWorkspaceConfirmCard::State::Denied);
+                }
+            }
+            w->deleteLater();
         }
         delete item;
     }
@@ -1478,6 +1776,11 @@ void ChatView::appendAssistantSegment(AssistantTurnWidgets& turn, const QString&
     react_drawer->hide();
     lay->addWidget(react_drawer);
 
+    auto* confirm_layout = new QVBoxLayout();
+    confirm_layout->setContentsMargins(0, 0, 0, 0);
+    confirm_layout->setSpacing(8);
+    lay->addLayout(confirm_layout);
+
     auto* content_layout = new QVBoxLayout();
     content_layout->setContentsMargins(0, 0, 0, 0);
     content_layout->setSpacing(10);
@@ -1506,6 +1809,7 @@ void ChatView::appendAssistantSegment(AssistantTurnWidgets& turn, const QString&
     turn.timeline_layout = timeline_layout;
     turn.active_reasoning_label = nullptr;
     turn.active_reasoning_text.clear();
+    turn.confirm_layout = confirm_layout;
     turn.content_layout = content_layout;
     turn.prose = prose;
     turn.react_expanded = false;
@@ -1815,6 +2119,41 @@ void ChatView::onToolEnd(qulonglong call_idx, bool ok) {
     }
 }
 
+void ChatView::onOutsideWorkspaceConfirmRequested(quint64 request_id,
+                                                  const QString& action,
+                                                  const QString& path,
+                                                  const QString& workspace) {
+    if (is_empty_mode_) {
+        setLayoutEmptyMode(false);
+    }
+    QWidget* parent_w = active_turn_.container ? active_turn_.container : thread_container_;
+    auto* card = new OutsideWorkspaceConfirmCard(theme_, request_id, action, path, workspace, parent_w);
+    pending_confirm_cards_.insert(request_id, card);
+    connect(card, &OutsideWorkspaceConfirmCard::decisionMade, this,
+            [this](quint64 rid, bool approved, bool allow_in_thread) {
+        pending_confirm_cards_.remove(rid);
+        if (approved && active_turn_.event_strip && is_generating_) {
+            active_turn_.event_strip->setText(QStringLiteral("Running tool..."));
+            static_cast<ShimmerStripButton*>(active_turn_.event_strip)->setShimmerActive(true);
+        }
+        emit outsideWorkspaceConfirmResolved(rid, approved, allow_in_thread);
+    });
+
+    if (active_turn_.confirm_layout) {
+        active_turn_.confirm_layout->addWidget(card);
+    } else if (thread_layout_) {
+        thread_layout_->insertWidget(thread_layout_->count() - 1, card);
+    }
+
+    if (active_turn_.event_strip) {
+        static_cast<ShimmerStripButton*>(active_turn_.event_strip)->setShimmerActive(false);
+        active_turn_.event_strip->setText(QStringLiteral("Waiting for confirmation..."));
+        active_turn_.event_row->show();
+    }
+    scrollToBottom();
+    QTimer::singleShot(10, this, &ChatView::syncOrbPosition);
+}
+
 void ChatView::onProseStart() {
     has_emitted_prose_ = true;
     if (in_reasoning_) {
@@ -1932,6 +2271,7 @@ void ChatView::finalizeActiveTurnVisuals(double tps, bool show_action_bar) {
 }
 
 void ChatView::onTurnFinished(double tps) {
+    denyPendingConfirmCards();
     is_generating_ = false;
     queued_steering_previews_.clear();
     if (queued_steering_banner_) {
