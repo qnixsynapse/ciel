@@ -1238,6 +1238,50 @@ void MemoryStore::save_last_triggered_slot(std::time_t slot_epoch, std::time_t d
     write_file_atomic(dream_state_file_, j.dump(2) + "\n");
 }
 
+std::time_t MemoryStore::load_last_dream_epoch() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::string raw;
+    if (!read_file_text(dream_state_file_, raw)) {
+        return 0;
+    }
+    try {
+        auto j = json::parse(raw);
+        if (j.is_object() && j.contains("last_dream_epoch") && j["last_dream_epoch"].is_number_integer()) {
+            return static_cast<std::time_t>(j["last_dream_epoch"].get<long long>());
+        }
+    } catch (...) {}
+    return 0;
+}
+
+static std::time_t parse_journal_iso_sec(const std::string& ts) {
+    // Expected format: "YYYY-MM-DDTHH:MM:SS+00:00" (see utc_iso_now)
+    if (ts.size() < 19) return 0;
+    std::tm tm_utc{};
+    int y = 0, mo = 0, d = 0, h = 0, mi = 0, se = 0;
+    if (std::sscanf(ts.c_str(), "%d-%d-%dT%d:%d:%d", &y, &mo, &d, &h, &mi, &se) != 6) {
+        return 0;
+    }
+    tm_utc.tm_year = y - 1900;
+    tm_utc.tm_mon = mo - 1;
+    tm_utc.tm_mday = d;
+    tm_utc.tm_hour = h;
+    tm_utc.tm_min = mi;
+    tm_utc.tm_sec = se;
+    return timegm(&tm_utc);
+}
+
+bool MemoryStore::has_journal_since(std::time_t epoch) {
+    auto entries = get_active_journal();
+    if (entries.empty()) return false;
+    if (epoch <= 0) return true;
+    for (const auto& e : entries) {
+        if (parse_journal_iso_sec(e.timestamp) > epoch) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void MemoryStore::touch_activity(const std::string& client_id, std::time_t now) {
     if (client_id.empty()) return;
     if (now == 0) now = std::time(nullptr);
@@ -1493,13 +1537,18 @@ bool MemoryManager::should_auto_dream(std::time_t now) {
         if (is_dreaming_) return false;
     }
     if (now == 0) now = std::time(nullptr);
-    std::time_t last_slot = store_.load_last_triggered_slot();
-    std::time_t due_slot = 0;
-    if (!DreamScheduler::is_dream_due(dream_times_, now, last_slot, due_slot)) {
+    constexpr int kMinDreamIdleSec = 300; // 5 minutes across CLI & Studio
+    if (!store_.all_clients_inactive_for(kMinDreamIdleSec, now)) {
         return false;
     }
-    constexpr int kMinDreamIdleSec = 300; // 5 minutes across CLI & Studio
-    return store_.all_clients_inactive_for(kMinDreamIdleSec, now);
+    // Pure idle trigger (2026-12-13): no clock slots. Anti-thrash cooldown
+    // since the last completed dream, plus unconsolidated journal content.
+    constexpr std::time_t kDreamMinIntervalSec = 2 * 60 * 60;
+    const std::time_t last_dream = store_.load_last_dream_epoch();
+    if (last_dream > 0 && now - last_dream < kDreamMinIntervalSec) {
+        return false;
+    }
+    return store_.has_journal_since(last_dream);
 }
 
 std::string MemoryManager::get_active_model(bool allow_unloaded) {
@@ -2391,15 +2440,10 @@ DreamResult MemoryManager::trigger_dream(
     } guard{dream_mutex_, is_dreaming_, dream_lock_fd};
 
     if (now == 0) now = std::time(nullptr);
-    std::time_t due_slot = DreamScheduler::latest_passed_slot(dream_times_, now);
-
-    auto mark_slot_done = [&]() {
-        if (due_slot > 0) {
-            std::time_t prev = store_.load_last_triggered_slot();
-            if (due_slot > prev) {
-                store_.save_last_triggered_slot(due_slot, now);
-            }
-        }
+    // Only a completed consolidation stamps last_dream_epoch; skips and
+    // postponements leave it untouched so the idle trigger can retry.
+    auto mark_dream_done = [&]() {
+        store_.save_last_triggered_slot(store_.load_last_triggered_slot(), now);
     };
 
     if (preferred_model_.empty() && !store_.has_pending_model_state()) {
@@ -2414,8 +2458,7 @@ DreamResult MemoryManager::trigger_dream(
     bool needs_housekeeping = needs_memory_housekeeping(current_memory);
     json prev_checkpoint;
     bool has_prev_checkpoint = store_.load_dream_checkpoint(prev_checkpoint);
-    if (active_entries.empty() && !force && !needs_housekeeping && !has_prev_checkpoint) {
-        mark_slot_done();
+    if (active_entries.empty() && !force && !needs_housekeeping  && !has_prev_checkpoint) {
         store_.clear_dream_checkpoint();
         DreamResult skip;
         skip.status = "skipped";
@@ -2992,7 +3035,7 @@ DreamResult MemoryManager::trigger_dream(
         notes
     );
 
-    mark_slot_done();
+    mark_dream_done();
     store_.clear_dream_checkpoint();
 
     DreamResult ok_res;

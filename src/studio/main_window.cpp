@@ -437,6 +437,9 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
         case QEvent::KeyPress:
         case QEvent::Wheel:
             last_ui_activity_tp_ = std::chrono::steady_clock::now();
+            if (bridge_) {
+                bridge_->noteUiActivity();
+            }
             break;
         default:
             break;

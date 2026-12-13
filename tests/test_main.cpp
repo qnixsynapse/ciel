@@ -1089,7 +1089,7 @@ void test_dream_scheduler_and_catchup() {
     auto j1 = ciel::MemoryManager::extract_json_block("```json\n{\"updated_memory_md\": \"hi\"}\n```");
     assert(j1.is_object() && j1["updated_memory_md"] == "hi");
 
-    // MemoryManager should_auto_dream + skip marks slot done
+    // MemoryManager idle trigger + empty-journal skip
     (void)h;
     (void)m;
     (void)slot_0300;
@@ -1104,7 +1104,8 @@ void test_dream_scheduler_and_catchup() {
     fs::remove_all(tmp_dir);
     {
         ciel::MemoryManager mgr(tmp_dir.string(), "http://127.0.0.1:1", {"03:00"}, true);
-        assert(mgr.should_auto_dream(later_1337));
+        // Pure idle trigger: no unconsolidated entries yet, so not due.
+        assert(!mgr.should_auto_dream(later_1337));
         auto res = mgr.trigger_dream(false, later_1337);
         assert(res.status == "skipped");
         assert(!mgr.should_auto_dream(later_1337));
@@ -1116,6 +1117,8 @@ void test_dream_scheduler_and_catchup() {
             &ok
         );
         assert(ok && rec.find("Recorded episodic memory") != std::string::npos);
+        // New episodic content + idle clients -> idle trigger becomes due.
+        assert(mgr.should_auto_dream(later_1337));
 
         // memory_update_topic should no longer be exposed to the main agent
         std::string upd = mgr.execute_tool(
@@ -4115,6 +4118,8 @@ int main() {
         fs::path tmp_dir = fs::temp_directory_path() / ("ciel_dream_idle_" + std::to_string(getpid()));
         fs::remove_all(tmp_dir);
         ciel::MemoryManager mgr(tmp_dir.string(), "http://127.0.0.1:1", {"03:00"}, true);
+        // Idle trigger also requires unconsolidated journal content.
+        mgr.record_journal("idle gating test entry", "fact", "normal");
 
         std::tm tm_base{};
         tm_base.tm_year = 2026 - 1900;
@@ -4138,6 +4143,22 @@ int main() {
 
         // Once both CLI and Studio are inactive >= 300s (5 minutes), auto-dream activates
         assert(mgr.should_auto_dream(t0 + 500));
+
+        // 2-hour anti-thrash cooldown and has_journal_since gating
+        const std::time_t now_real = std::time(nullptr);
+        mgr.touch_activity("cli", now_real);
+        mgr.touch_activity("studio", now_real);
+        // Journal entry was recorded at ~now_real, so last_dream = now_real - 10 is older
+        mgr.store().save_last_triggered_slot(0, now_real - 10);
+        assert(mgr.store().has_journal_since(now_real - 10));
+        assert(!mgr.should_auto_dream(now_real + 600));
+        assert(!mgr.should_auto_dream(now_real - 10 + 2 * 60 * 60 - 1));
+        assert(mgr.should_auto_dream(now_real - 10 + 2 * 60 * 60));
+
+        // No new journal entries since last_dream -> stays false even after cooldown
+        mgr.store().save_last_triggered_slot(0, now_real + 5);
+        assert(!mgr.store().has_journal_since(now_real + 5));
+        assert(!mgr.should_auto_dream(now_real + 5 + 2 * 60 * 60));
         fs::remove_all(tmp_dir);
     }
 

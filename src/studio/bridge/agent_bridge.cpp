@@ -285,6 +285,7 @@ void AgentBridge::createAgent() {
     };
     cb.on_dream_start = [this]() {
         dreaming_.store(true);
+        dream_cancel_noted_.store(false);
         QMetaObject::invokeMethod(this, [this]() {
             emit dreamStarted();
         }, Qt::QueuedConnection);
@@ -590,6 +591,26 @@ void AgentBridge::touchActivity() {
     auto_dream_ran_this_idle_.store(false);
     if (agent_) {
         agent_->touch_activity("studio");
+    }
+}
+
+void AgentBridge::noteUiActivity() {
+    // Any in-window UI activity (mouse move/click, key, wheel) counts as user
+    // presence: reset the cross-process idle timer and pause an active dream.
+    // Throttled because mouse-move events arrive at pointer rate.
+    const auto now_tp = std::chrono::steady_clock::now();
+    if (std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - last_ui_touch_tp_).count() < 5000) {
+        return;
+    }
+    last_ui_touch_tp_ = now_tp;
+    touchActivity();
+    if (dreaming_.load() && !dream_cancel_noted_.exchange(true)) {
+        if (agent_) {
+            agent_->request_cancel();
+        }
+        QMetaObject::invokeMethod(this, [this]() {
+            emit noticeMessage(QStringLiteral("Paused background dreaming (user activity detected)."));
+        }, Qt::QueuedConnection);
     }
 }
 

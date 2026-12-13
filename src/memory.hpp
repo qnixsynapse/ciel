@@ -156,6 +156,8 @@ public:
 
     // Dream schedule state persistence (memories/dream_state.json)
     std::time_t load_last_triggered_slot();
+    std::time_t load_last_dream_epoch();
+    bool has_journal_since(std::time_t epoch);
     void save_last_triggered_slot(std::time_t slot_epoch, std::time_t dream_epoch);
 
     // Cross-process client activity tracking (memories/activity_state.json)

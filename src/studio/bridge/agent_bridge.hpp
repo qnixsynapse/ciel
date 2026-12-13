@@ -127,6 +127,7 @@ public:
     void triggerDream();
     void requestDreamViewCheck();
     void triggerCompact();
+    void noteUiActivity();
 
 signals:
     void initialized(const QString& active_model, const QString& effort, int used_tokens, int max_tokens, double tps);
@@ -239,6 +240,8 @@ private:
     bool compacted_this_idle_ = false;
     std::atomic<bool> auto_dream_queued_{false};
     std::atomic<bool> dreaming_{false};
+    std::atomic<bool> dream_cancel_noted_{false};
+    std::chrono::steady_clock::time_point last_ui_touch_tp_{};
     std::atomic<bool> auto_dream_ran_this_idle_{false};
     QVector<ToolDiffItem> session_diffs_;
     QString current_prose_block_;
