@@ -8,6 +8,10 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(CURL REQUIRED)
 find_package(Threads REQUIRED)
+find_package(PkgConfig QUIET)
+if(PkgConfig_FOUND)
+    pkg_check_modules(LIBSYSTEMD QUIET libsystemd)
+endif()
 
 include(FetchContent)
 FetchContent_Declare(
@@ -28,6 +32,15 @@ add_library(ciel_core STATIC
     src/provider/llama-provider.cpp
     src/agent.cpp
     src/tui.cpp
+    src/watch/rotating_log.cpp
+    src/watch/watch_event.cpp
+    src/watch/watch_config.cpp
+    src/watch/sources.cpp
+    src/watch/feedback.cpp
+    src/watch/triage.cpp
+    src/watch/notifier.cpp
+    src/watch/tray_sni.cpp
+    src/watch/watch_daemon.cpp
 )
 
 target_include_directories(ciel_core
@@ -42,6 +55,12 @@ target_link_libraries(ciel_core
         nlohmann_json::nlohmann_json
 )
 
+if(LIBSYSTEMD_FOUND)
+    target_compile_definitions(ciel_core PUBLIC CIEL_HAVE_SDBUS=1)
+    target_include_directories(ciel_core PUBLIC ${LIBSYSTEMD_INCLUDE_DIRS})
+    target_link_libraries(ciel_core PUBLIC ${LIBSYSTEMD_LIBRARIES})
+endif()
+
 target_compile_options(ciel_core PRIVATE
     -Wall -Wextra -Wpedantic
 )
@@ -52,6 +71,19 @@ add_executable(ciel
 
 target_link_libraries(ciel PRIVATE ciel_core)
 target_compile_options(ciel PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(ciel-watch
+    src/watch/watch_main.cpp
+)
+
+target_link_libraries(ciel-watch PRIVATE ciel_core)
+target_compile_options(ciel-watch PRIVATE -Wall -Wextra -Wpedantic)
+
+configure_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/packaging/systemd/ciel-watch.service.in
+    ${CMAKE_CURRENT_BINARY_DIR}/ciel-watch.service
+    @ONLY
+)
 
 enable_testing()
 
@@ -68,3 +100,10 @@ target_compile_options(ciel_tests PRIVATE -Wall -Wextra -Wpedantic)
 # Keep asserts live in tests regardless of CMAKE_BUILD_TYPE (RelWithDebInfo defines NDEBUG).
 target_compile_options(ciel_tests PRIVATE -UNDEBUG -g)
 add_test(NAME ciel_tests COMMAND ciel_tests)
+
+add_executable(ciel_watch_tests
+    tests/watch_test_main.cpp
+)
+target_link_libraries(ciel_watch_tests PRIVATE ciel_core)
+target_compile_options(ciel_watch_tests PRIVATE -Wall -Wextra -Wpedantic -UNDEBUG -g)
+add_test(NAME ciel_watch_tests COMMAND ciel_watch_tests)

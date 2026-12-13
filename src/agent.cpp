@@ -630,7 +630,8 @@ std::string Agent::build_bootstrap_system_prompt(const std::string& model_name, 
         << "- Reply concisely `[NO_OP]` if no action or owner notification is needed.\n\n"
         << "## Harness Tools\n"
         << "- `python_shell`: stateful Python REPL (CodeAct) in an isolated venv; `subprocess` for bash/pip. Supports `display_image(...)`, `_repr_png_()`/`_repr_jpeg_()`, `matplotlib.pyplot.show()`.\n"
-        << "  Background jobs (timeout=0 or timed-out calls) keep running after the tool returns; manage them with the preloaded `jobs` helper: `jobs.list()`, `jobs.get(id)`, `jobs.kill(id, escalate=False)`, `jobs.wait(id, timeout)`, `jobs.tail(id, n)`. Job IDs survive compaction: call `jobs.list()` to re-orient.\n";
+        << "  Background jobs (timeout=0 or timed-out calls) keep running after the tool returns; manage them with the preloaded `jobs` helper: `jobs.list()`, `jobs.get(id)`, `jobs.kill(id, escalate=False)`, `jobs.wait(id, timeout)`, `jobs.tail(id, n)`. Job IDs survive compaction: call `jobs.list()` to re-orient.\n"
+        << "  Watching: standing watches run in `ciel-watch` (injecting `[SYSTEM EVENT]` messages; inspect/configure via `python_shell`); for ephemeral watches, launch a `python_shell` background job (`timeout=0`) that tees output to a size-capped log and exits on wake match so idle-completion wakes you.\n";
 
     if (memory_reachable) {
         sys << "\n## Memory Bootstrap\n"

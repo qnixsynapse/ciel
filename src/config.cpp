@@ -274,4 +274,23 @@ OnboardingState check_and_migrate_onboarding(
     return OnboardingState::NeedsOnboarding;
 }
 
+std::string parse_ciel_thread_uri(std::string_view input) {
+    std::string s = trim_ws(input);
+    if (s.rfind("ciel://", 0) != 0) {
+        return {};
+    }
+    std::string rest = s.substr(7);
+    if (rest.rfind("thread/", 0) == 0) {
+        rest = rest.substr(7);
+    }
+    const size_t qpos = rest.find_first_of("?#");
+    if (qpos != std::string::npos) {
+        rest = rest.substr(0, qpos);
+    }
+    while (!rest.empty() && rest.back() == '/') {
+        rest.pop_back();
+    }
+    return trim_ws(rest);
+}
+
 } // namespace ciel

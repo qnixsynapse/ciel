@@ -1,4 +1,6 @@
 #include "bridge/agent_bridge.hpp"
+#include "watch/notifier.hpp"
+#include "watch/watch_config.hpp"
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -113,6 +115,24 @@ void AgentBridge::initBridge(bool load_from_settings) {
         });
     });
     idle_compact_timer_->start();
+
+    if (load_from_settings) {
+        ciel::watch::WatchConfig watch_cfg;
+        (void)ciel::watch::load_watch_config(watch_cfg);
+        watch_outbox_path_ = watch_cfg.outbox_events_path();
+        watch_outbox_cursor_path_ = (std::filesystem::path(watch_cfg.state_dir()) / "studio_outbox_cursor.json").string();
+        watch_outbox_timer_ = new QTimer(this);
+        watch_outbox_timer_->setInterval(2500);
+        connect(watch_outbox_timer_, &QTimer::timeout, this, [this]() {
+            if (watch_outbox_path_.empty()) return;
+            const auto recs = ciel::watch::SystemEventOutbox::poll_unseen(
+                watch_outbox_path_, watch_outbox_cursor_path_);
+            for (const auto& rec : recs) {
+                dispatchSystemEvent(rec.text);
+            }
+        });
+        watch_outbox_timer_->start();
+    }
 }
 
 AgentBridge::~AgentBridge() {

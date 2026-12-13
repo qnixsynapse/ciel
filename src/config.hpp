@@ -64,5 +64,6 @@ bool save_user_profile(const UserProfile& profile, const std::string& path = "")
 [[nodiscard]] OnboardingState check_and_migrate_onboarding(
     const std::string& flag_path = "",
     const std::string& settings_path = "");
+[[nodiscard]] std::string parse_ciel_thread_uri(std::string_view input);
 
 } // namespace ciel

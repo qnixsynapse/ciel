@@ -235,6 +235,9 @@ private:
     std::atomic<bool> system_event_pump_scheduled_{false};
     bool has_custom_working_dir_ = false;
     QTimer* idle_compact_timer_ = nullptr;
+    QTimer* watch_outbox_timer_ = nullptr;
+    std::string watch_outbox_path_;
+    std::string watch_outbox_cursor_path_;
     std::chrono::steady_clock::time_point last_activity_tp_{std::chrono::steady_clock::now()};
     std::chrono::steady_clock::time_point last_dream_check_tp_{std::chrono::steady_clock::now()};
     bool compacted_this_idle_ = false;

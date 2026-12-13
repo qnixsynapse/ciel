@@ -23,6 +23,7 @@ void print_usage(const char* prog) {
               << "  --non-interactive          Read prompt from stdin and run non-interactively\n"
               << "  -c, --continue             Continue the most recent conversation session\n"
               << "  --resume <id>              Resume a specific conversation session by ID\n"
+              << "  open-thread <id>           Open a specific thread ID or ciel://thread/<id> URI\n"
               << "  --llama-url <url>          Provider base URL (default: http://127.0.0.1:8912)\n"
               << "  --provider <name>          Provider backend: llama, openai (default: llama)\n"
               << "  --memory-dir <path>        Memory directory (default: ~/.local/share/ciel/memories)\n"
@@ -285,12 +286,23 @@ int main(int argc, char** argv) {
             non_interactive = true;
         } else if (arg == "-c" || arg == "--continue") {
             continue_latest = true;
-        } else if (arg == "--resume") {
+        } else if (arg == "--resume" || arg == "--open-thread") {
             if (i + 1 >= argc) {
-                std::cerr << "--resume requires a session/thread ID.\n";
+                std::cerr << arg << " requires a session/thread ID.\n";
                 return 1;
             }
-            resume_id = argv[++i];
+            const std::string raw_id = argv[++i];
+            const std::string uri_id = ciel::parse_ciel_thread_uri(raw_id);
+            resume_id = uri_id.empty() ? raw_id : uri_id;
+        } else if (arg == "open-thread" && i + 1 < argc) {
+            const std::string raw_id = argv[++i];
+            const std::string uri_id = ciel::parse_ciel_thread_uri(raw_id);
+            resume_id = uri_id.empty() ? raw_id : uri_id;
+        } else if (arg.rfind("ciel://", 0) == 0) {
+            const std::string uri_id = ciel::parse_ciel_thread_uri(arg);
+            if (!uri_id.empty()) {
+                resume_id = uri_id;
+            }
         } else if (arg == "--llama-url" && i + 1 < argc) {
             cfg.llama_url = argv[++i];
         } else if (arg == "--provider" && i + 1 < argc) {

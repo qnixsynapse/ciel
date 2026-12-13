@@ -26,6 +26,8 @@ class MainWindow final : public QMainWindow {
 
 public:
     explicit MainWindow(ThemeManager* theme, QWidget* parent = nullptr);
+    void openThreadById(const QString& thread_id);
+    void raiseAndActivate();
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;

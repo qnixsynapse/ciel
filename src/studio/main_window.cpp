@@ -403,6 +403,26 @@ void MainWindow::handleNewChat() {
     chat_view_->showEmptyState();
 }
 
+void MainWindow::openThreadById(const QString& thread_id) {
+    raiseAndActivate();
+    const QString tid = thread_id.trimmed();
+    if (tid.isEmpty()) return;
+    if (in_dream_view_) {
+        exitDreamView();
+    }
+    stack_->setCurrentWidget(chat_view_);
+    bridge_->resumeThread(tid);
+}
+
+void MainWindow::raiseAndActivate() {
+    if (in_dream_view_) {
+        exitDreamView();
+    }
+    showNormal();
+    raise();
+    activateWindow();
+}
+
 void MainWindow::handleOpenSettings() {
     settings_page_->loadConfig(bridge_->config());
     stack_->setCurrentWidget(settings_page_);
