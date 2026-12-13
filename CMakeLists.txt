@@ -6,6 +6,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+include(GNUInstallDirs)
+
 find_package(CURL REQUIRED)
 find_package(Threads REQUIRED)
 find_package(PkgConfig QUIET)
@@ -78,6 +80,8 @@ add_executable(ciel-watch
 
 target_link_libraries(ciel-watch PRIVATE ciel_core)
 target_compile_options(ciel-watch PRIVATE -Wall -Wextra -Wpedantic)
+
+install(TARGETS ciel ciel-watch RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 enable_testing()
 

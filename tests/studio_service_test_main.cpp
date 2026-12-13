@@ -1,5 +1,6 @@
 #include "config.hpp"
 #include "service/autostart_manager.hpp"
+#include "service/tray_fallback_controller.hpp"
 #include "service/watch_daemon_manager.hpp"
 
 #include <QCoreApplication>
@@ -405,6 +406,92 @@ void test_config_run_watch_daemon_persistence() {
     fs::remove_all(tmp);
 }
 
+class MockTrayBackend final : public ciel::studio::ITrayFallbackBackend {
+    Q_OBJECT
+
+public:
+    explicit MockTrayBackend(QObject* parent = nullptr)
+        : ITrayFallbackBackend(parent) {}
+
+    [[nodiscard]] bool isAvailable() const override { return available; }
+    void setVisible(bool v) override {
+        visibility_calls.push_back(v);
+        visible = v;
+    }
+    [[nodiscard]] bool isVisible() const override { return visible; }
+
+    void emitRaise() { emit raiseRequested(); }
+    void emitQuit() { emit quitRequested(); }
+
+    bool available = true;
+    bool visible = false;
+    std::vector<bool> visibility_calls;
+};
+
+void test_tray_fallback_visibility_and_live_toggle() {
+    auto backend_owned = std::make_unique<MockTrayBackend>();
+    MockTrayBackend* backend = backend_owned.get();
+    ciel::studio::TrayFallbackController ctrl(std::move(backend_owned));
+
+    std::vector<bool> visibility_events;
+    int raise_count = 0;
+    int quit_count = 0;
+    QObject::connect(&ctrl, &ciel::studio::TrayFallbackController::visibilityChanged,
+                     [&](bool vis) { visibility_events.push_back(vis); });
+    QObject::connect(&ctrl, &ciel::studio::TrayFallbackController::raiseRequested,
+                     [&]() { ++raise_count; });
+    QObject::connect(&ctrl, &ciel::studio::TrayFallbackController::quitRequested,
+                     [&]() { ++quit_count; });
+
+    // Initial state: daemon OFF -> fallback tray should be shown
+    assert(ctrl.shouldShowFallbackTray());
+    ctrl.setWatchDaemonEnabled(false);
+    assert(ctrl.isFallbackTrayVisible());
+    assert((backend->visibility_calls == std::vector<bool>{true}));
+    assert((visibility_events == std::vector<bool>{true}));
+
+    // Live toggle ON -> hides/removes studio fallback tray (no duplicate with watch SNI)
+    ctrl.setWatchDaemonEnabled(true);
+    assert(!ctrl.shouldShowFallbackTray());
+    assert(!ctrl.isFallbackTrayVisible());
+    assert((backend->visibility_calls == std::vector<bool>{true, false}));
+    assert((visibility_events == std::vector<bool>{true, false}));
+
+    // Idempotent ON -> no redundant setVisible call
+    ctrl.setWatchDaemonEnabled(true);
+    assert((backend->visibility_calls == std::vector<bool>{true, false}));
+
+    // Live toggle OFF -> restores studio fallback tray
+    ctrl.setWatchDaemonEnabled(false);
+    assert(ctrl.shouldShowFallbackTray());
+    assert(ctrl.isFallbackTrayVisible());
+    assert((backend->visibility_calls == std::vector<bool>{true, false, true}));
+    assert((visibility_events == std::vector<bool>{true, false, true}));
+
+    // Raise & Quit forwarding
+    backend->emitRaise();
+    backend->emitQuit();
+    assert(raise_count == 1);
+    assert(quit_count == 1);
+
+    // Shutdown suppresses fallback tray even when watch daemon is OFF
+    ctrl.setShuttingDown(true);
+    assert(!ctrl.shouldShowFallbackTray());
+    assert(!ctrl.isFallbackTrayVisible());
+    assert((backend->visibility_calls == std::vector<bool>{true, false, true, false}));
+    ctrl.setWatchDaemonEnabled(false);
+    assert(!ctrl.isFallbackTrayVisible());
+
+    // Unavailable system tray: does not attempt to show
+    auto unavail_owned = std::make_unique<MockTrayBackend>();
+    MockTrayBackend* unavail = unavail_owned.get();
+    unavail->available = false;
+    ciel::studio::TrayFallbackController unavail_ctrl(std::move(unavail_owned));
+    unavail_ctrl.setWatchDaemonEnabled(false);
+    assert(!unavail_ctrl.isFallbackTrayVisible());
+    assert(unavail->visibility_calls.empty());
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -414,6 +501,7 @@ int main(int argc, char** argv) {
     test_watch_binary_resolution();
     test_watch_daemon_lifecycle_with_mock_runner();
     test_config_run_watch_daemon_persistence();
+    test_tray_fallback_visibility_and_live_toggle();
 
     std::cout << "All ciel_studio_service tests passed!\n";
     return 0;

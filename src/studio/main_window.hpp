@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bridge/agent_bridge.hpp"
+#include "service/tray_fallback_controller.hpp"
 #include "service/watch_daemon_manager.hpp"
 #include "ui/theme_manager.hpp"
 #include "widgets/chat_view.hpp"
@@ -46,6 +47,7 @@ private slots:
     void handleBackFromSettings();
     void handleToggleSidebar();
     void handleConfigApplied(const ciel::Config& cfg);
+    void applyWatchDaemonSetting(bool enabled);
     void handleQuitRequested();
     void applyTheme();
     void enterDreamView(bool trigger_if_due = false);
@@ -61,6 +63,7 @@ private:
     ThemeManager* theme_ = nullptr;
     AgentBridge* bridge_ = nullptr;
     WatchDaemonManager* watch_daemon_mgr_ = nullptr;
+    TrayFallbackController* tray_fallback_ctrl_ = nullptr;
 
     SidebarWidget* sidebar_ = nullptr;
     SessionDiffSidebarWidget* diff_sidebar_ = nullptr;

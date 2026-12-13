@@ -25,6 +25,8 @@ add_executable(ciel-studio
     bridge/agent_bridge.cpp
     service/autostart_manager.hpp
     service/autostart_manager.cpp
+    service/tray_fallback_controller.hpp
+    service/tray_fallback_controller.cpp
     service/watch_daemon_manager.hpp
     service/watch_daemon_manager.cpp
     widgets/transformer_orb_widget.hpp
@@ -110,6 +112,8 @@ add_executable(ciel_studio_service_tests
     ${CMAKE_SOURCE_DIR}/tests/studio_service_test_main.cpp
     service/autostart_manager.hpp
     service/autostart_manager.cpp
+    service/tray_fallback_controller.hpp
+    service/tray_fallback_controller.cpp
     service/watch_daemon_manager.hpp
     service/watch_daemon_manager.cpp
 )

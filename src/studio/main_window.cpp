@@ -2,6 +2,7 @@
 
 #include "widgets/onboarding_dialog.hpp"
 
+#include <QAction>
 #include <QCloseEvent>
 #include <QKeyEvent>
 #include <QApplication>
@@ -9,19 +10,101 @@
 #include <QFontMetrics>
 #include <QHBoxLayout>
 #include <QKeySequence>
+#include <QMenu>
 #include <QProcess>
 #include <QResizeEvent>
 #include <QShortcut>
 #include <QStandardPaths>
+#include <QSystemTrayIcon>
 #include <QVBoxLayout>
 
 namespace ciel::studio {
+
+namespace {
+
+class QtTrayFallbackBackend final : public ITrayFallbackBackend {
+public:
+    explicit QtTrayFallbackBackend(QObject* parent = nullptr)
+        : ITrayFallbackBackend(parent) {}
+
+    ~QtTrayFallbackBackend() override {
+        teardown(false);
+    }
+
+    [[nodiscard]] bool isAvailable() const override {
+        return QSystemTrayIcon::isSystemTrayAvailable();
+    }
+
+    void setVisible(bool visible) override {
+        if (visible) {
+            if (!tray_) {
+                QIcon icon = QApplication::windowIcon();
+                if (icon.isNull()) {
+                    icon.addFile(QStringLiteral(":/icons/ciel-studio-64.png"));
+                }
+                tray_ = new QSystemTrayIcon(icon, this);
+                tray_->setToolTip(QStringLiteral("Ciel Studio"));
+
+                menu_ = new QMenu();
+                QAction* show_action = menu_->addAction(QStringLiteral("Show Ciel Studio"));
+                connect(show_action, &QAction::triggered, this, &ITrayFallbackBackend::raiseRequested);
+                menu_->addSeparator();
+                QAction* quit_action = menu_->addAction(QStringLiteral("Quit"));
+                connect(quit_action, &QAction::triggered, this, &ITrayFallbackBackend::quitRequested);
+
+                tray_->setContextMenu(menu_);
+                connect(tray_, &QSystemTrayIcon::activated,
+                        this, [this](QSystemTrayIcon::ActivationReason reason) {
+                    if (reason == QSystemTrayIcon::Trigger ||
+                        reason == QSystemTrayIcon::DoubleClick) {
+                        emit raiseRequested();
+                    }
+                });
+            }
+            tray_->show();
+            return;
+        }
+        teardown(true);
+    }
+
+    [[nodiscard]] bool isVisible() const override {
+        return tray_ && tray_->isVisible();
+    }
+
+private:
+    void teardown(bool deferred) {
+        if (tray_) {
+            tray_->hide();
+            tray_->setContextMenu(nullptr);
+            if (deferred) {
+                tray_->deleteLater();
+            } else {
+                delete tray_;
+            }
+            tray_ = nullptr;
+        }
+        if (menu_) {
+            if (deferred) {
+                menu_->deleteLater();
+            } else {
+                delete menu_;
+            }
+            menu_ = nullptr;
+        }
+    }
+
+    QSystemTrayIcon* tray_ = nullptr;
+    QMenu* menu_ = nullptr;
+};
+
+} // namespace
 
 MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
     : QMainWindow(parent)
     , theme_(theme)
     , bridge_(new AgentBridge(this))
-    , watch_daemon_mgr_(new WatchDaemonManager(this)) {
+    , watch_daemon_mgr_(new WatchDaemonManager(this))
+    , tray_fallback_ctrl_(new TrayFallbackController(std::make_unique<QtTrayFallbackBackend>(), this)) {
     setWindowTitle(QStringLiteral("Ciel Studio"));
     resize(1120, 760);
     setMinimumSize(520, 480);
@@ -139,7 +222,7 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
     }
 
     bridge_->start();
-    watch_daemon_mgr_->setEnabled(bridge_->config().run_watch_daemon);
+    applyWatchDaemonSetting(bridge_->config().run_watch_daemon);
     QTimer::singleShot(0, this, [this]() {
         runFirstLaunchOnboardingIfNeeded();
         if (stack_->currentWidget() == chat_view_) {
@@ -178,12 +261,16 @@ void MainWindow::wireSignals() {
     connect(sidebar_, &SidebarWidget::themeToggleRequested, theme_, &ThemeManager::toggleMode);
     connect(sidebar_, &SidebarWidget::quitRequested, this, &MainWindow::handleQuitRequested);
 
-    // Watch daemon manager
+    // Watch daemon manager & fallback tray
     connect(watch_daemon_mgr_, &WatchDaemonManager::errorOccurred, this, [this](const QString& err) {
         showToast(err, 4500);
     });
     connect(bridge_, &AgentBridge::watchDaemonSettingChanged,
-            watch_daemon_mgr_, &WatchDaemonManager::setEnabled);
+            this, &MainWindow::applyWatchDaemonSetting);
+    connect(tray_fallback_ctrl_, &TrayFallbackController::raiseRequested,
+            this, &MainWindow::raiseAndActivate);
+    connect(tray_fallback_ctrl_, &TrayFallbackController::quitRequested,
+            this, &MainWindow::handleQuitRequested);
 
     // Settings actions
     connect(settings_page_, &SettingsPage::backRequested, this, &MainWindow::handleBackFromSettings);
@@ -467,8 +554,15 @@ void MainWindow::handleConfigApplied(const ciel::Config& cfg) {
     user_collapsed_sidebar_ = hide;
     auto_collapsed_ = false;
     sidebar_->setVisible(!hide);
+    applyWatchDaemonSetting(cfg.run_watch_daemon);
+}
+
+void MainWindow::applyWatchDaemonSetting(bool enabled) {
     if (watch_daemon_mgr_) {
-        watch_daemon_mgr_->setEnabled(cfg.run_watch_daemon);
+        watch_daemon_mgr_->setEnabled(enabled);
+    }
+    if (tray_fallback_ctrl_) {
+        tray_fallback_ctrl_->setWatchDaemonEnabled(enabled);
     }
 }
 
@@ -477,6 +571,9 @@ MainWindow::~MainWindow() {
 }
 
 void MainWindow::shutdownBeforeQuit() {
+    if (tray_fallback_ctrl_) {
+        tray_fallback_ctrl_->setShuttingDown(true);
+    }
     if (watch_daemon_mgr_) {
         watch_daemon_mgr_->stop();
     }
