@@ -212,6 +212,8 @@ int run_dream_cli(const ciel::Config& cfg) {
     );
     if (!cfg.model.empty()) {
         memory.set_preferred_model(cfg.model);
+    } else {
+        memory.resolve_active_model(false);
     }
     {
         std::string norm_effort;

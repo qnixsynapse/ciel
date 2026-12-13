@@ -25,45 +25,34 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* INITIAL_MEMORY_MD =
-R"(# Core Agent Memory
-
-## User Profile & Directives
-
-## Active Projects & Goals
-
-## Knowledge & Decisions
-
-## Topic Directory
-)";
-
 constexpr const char* DREAM_SYSTEM_PROMPT =
-R"(You are the Subconscious Memory Consolidator ("The Dreamer") of yourself.
+R"(You are the Subconscious Memory Consolidator ("The Dreamer") for this model.
 
 You have dedicated memory consolidation and housekeeping tools (available only to you).
 
-`memory.md` is injected into your system prompt on EVERY session, so every line costs context tokens forever. Treat it as a minimal, high-value index, not a notebook.
+`memory.md` IS this model's system prompt for future sessions (scoped per model). Once created, it replaces the default onboarding prompt, and every line costs context tokens forever. Treat it as a minimal, high-value system prompt & index, not a notebook.
 
 Rules for memory.md (top priority):
 - Keep it as compact as possible: short one-line bullets only, no prose, no narratives, no historical detail.
-- Include ONLY what must be visible in every session: user profile, standing directives, active project state, key decisions, critical gotchas/caveats, and the Topic Directory index.
-- Everything else belongs in `topics/<topic>.md`. Topics are searchable (`memory_search` / `dream_search`) and cost no context until read, so move detail out of memory.md instead of keeping it.
+- Include ONLY what must be visible in every session: model identity/role, user profile, standing directives, essential harness/workflow habits, active project state, key decisions, critical gotchas/caveats, and the Topic Directory index.
+- Everything else belongs in `topics/<topic>.md`. Topics are searchable (`memory_read` / `dream_search`) and cost no context until read, so move detail out of memory.md instead of keeping it.
 - You can search past conversation threads and the episodic journal at any time, so nothing is lost by pruning. Never keep entries "just in case".
 - Prune aggressively: stale, superseded, duplicated, or one-time-only entries must be deleted or moved to a topic. When in doubt, move it out rather than keep it.
 - Budget: aim well under 100 lines; never exceed 120 lines.
 
 Consolidation workflow:
-1. Examine `memory.md`, existing topic pages, and the new episodic journal entries.
+1. Examine `memory.md` (if created), existing topic pages, and the new episodic journal entries.
    - Use `dream_search` to find line numbers (`[file:L123]`), then `dream_read_memory` / `dream_read_topic` with optional `start_line` and `end_line` to pinpoint exact lines before editing.
 2. Filter out ephemeral noise; extract only enduring, high-value facts.
 3. Integrate findings into `memory.md` and topic files.
-   - Prefer `dream_edit_memory` and `dream_edit_topic` (`old_string` -> `new_string`) for targeted edits instead of rewriting files from scratch.
+   - If `memory.md` does not exist yet (first dream), use `dream_write_memory` to create it cleanly so it serves as a complete, compact system prompt for future sessions.
+   - Otherwise, prefer `dream_edit_memory` and `dream_edit_topic` (`old_string` -> `new_string`) for targeted edits instead of rewriting files from scratch.
    - Use `dream_write_topic` to create new topic pages; use `dream_write_memory` or full rewrites only when a structural change is needed.
 4. Detect and resolve contradictions: newer observations supersede older facts.
 5. Housekeeping: compact memory.md within its budget, move deep details into `topics/<topic>.md` (creating new topics when appropriate), delete stale or redundant topic files, and archive low-importance or ephemeral conversation threads from the Recent Threads list using `dream_archive_thread`.
 6. When finished, call `dream_finish` with a concise `dream_summary` and `pruned_count`.
 
-The user can't see memory contents, so store anything that helps future sessions. But remember: memory.md is always in context while topics are searched on demand. Anything not needed every session goes to topics, not memory.md.
+The user can't see memory contents, so store anything that helps future sessions. But remember: memory.md IS your system prompt while topics are searched on demand. Anything not needed every session goes to topics, not memory.md.
 )";
 
 std::string trim_copy(const std::string& s) {
@@ -160,41 +149,95 @@ std::string truncate_utf8_snippet(const std::string& s, size_t max_bytes = 300) 
 // MemoryStore
 // ---------------------------------------------------------------------------
 
-MemoryStore::MemoryStore(std::string memory_dir)
+MemoryStore::MemoryStore(std::string memory_dir, std::string model_id)
     : memory_dir_(std::move(memory_dir)) {
     fs::path base(memory_dir_);
-    topics_dir_ = (base / "topics").string();
-    journal_dir_ = (base / "journal").string();
-    archive_dir_ = (base / "journal" / "archive").string();
-    dreams_dir_ = (base / "dreams").string();
     threads_dir_ = (base / "threads").string();
-    memory_file_ = (base / "memory.md").string();
-    active_journal_file_ = (base / "journal" / "active.jsonl").string();
-    dream_state_file_ = (base / "dream_state.json").string();
     activity_state_file_ = (base / "activity_state.json").string();
     dream_lock_file_ = (base / "dream.lock").string();
-    dream_checkpoint_file_ = (base / "dream_checkpoint.json").string();
+    apply_model_paths(model_id);
     init_filesystem();
 }
 
-void MemoryStore::init_filesystem() {
+std::string MemoryStore::model_key_for(const std::string& model_id) {
+    if (trim_copy(model_id).empty()) {
+        return "default";
+    }
+    return sanitize_slug(model_id);
+}
+
+void MemoryStore::apply_model_paths(const std::string& model_id) {
+    model_id_ = trim_copy(model_id);
+    model_key_ = model_key_for(model_id_);
+    fs::path model_base = fs::path(memory_dir_) / "models" / model_key_;
+    model_dir_ = model_base.string();
+    topics_dir_ = (model_base / "topics").string();
+    journal_dir_ = (model_base / "journal").string();
+    archive_dir_ = (model_base / "journal" / "archive").string();
+    dreams_dir_ = (model_base / "dreams").string();
+    memory_file_ = (model_base / "memory.md").string();
+    active_journal_file_ = (model_base / "journal" / "active.jsonl").string();
+    dream_state_file_ = (model_base / "dream_state.json").string();
+    dream_checkpoint_file_ = (model_base / "dream_checkpoint.json").string();
+}
+
+void MemoryStore::set_model(const std::string& model_id) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::string trimmed = trim_copy(model_id);
+    if (trimmed == model_id_ && model_key_ == model_key_for(trimmed)) {
+        return;
+    }
+    apply_model_paths(trimmed);
+    if (!model_id_.empty()) {
+        init_model_filesystem();
+    }
+}
+
+bool MemoryStore::init_model_filesystem() {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     try {
         fs::create_directories(topics_dir_);
         fs::create_directories(archive_dir_);
         fs::create_directories(dreams_dir_);
-        fs::create_directories(threads_dir_);
-
-        if (!fs::exists(memory_file_)) {
-            write_file_atomic(memory_file_, INITIAL_MEMORY_MD);
-        }
         if (!fs::exists(active_journal_file_)) {
             std::ofstream ofs(active_journal_file_, std::ios::app);
+        }
+        return fs::exists(model_dir_) && fs::is_directory(model_dir_);
+    } catch (...) {
+        return false;
+    }
+}
+
+void MemoryStore::init_filesystem() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    try {
+        fs::create_directories(memory_dir_);
+        fs::create_directories(threads_dir_);
+        if (!model_id_.empty()) {
+            init_model_filesystem();
         }
         initialized_ = fs::exists(memory_dir_) && fs::is_directory(memory_dir_);
     } catch (...) {
         initialized_ = false;
     }
+}
+
+bool MemoryStore::has_memory() const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::string content;
+    if (!read_file_text(memory_file_, content)) {
+        return false;
+    }
+    return !trim_copy(content).empty();
+}
+
+bool MemoryStore::has_pending_model_state() const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (has_memory() || has_dream_checkpoint()) {
+        return true;
+    }
+    auto* self = const_cast<MemoryStore*>(this);
+    return !self->get_active_journal().empty() || !self->list_topics().empty();
 }
 
 std::string MemoryStore::sanitize_slug(const std::string& name) {
@@ -247,6 +290,7 @@ std::string MemoryStore::read_memory() {
 
 bool MemoryStore::write_memory(const std::string& content) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
+    init_model_filesystem();
     return write_file_atomic(memory_file_, content);
 }
 
@@ -374,6 +418,7 @@ std::string MemoryStore::write_topic(
         }
     }
 
+    init_model_filesystem();
     write_file_atomic(path.string(), new_content);
     ensure_topic_in_index(slug);
     return slug;
@@ -421,6 +466,9 @@ bool MemoryStore::delete_topic(const std::string& topic_name) {
 }
 
 void MemoryStore::ensure_topic_in_index(const std::string& slug) {
+    if (!has_memory()) {
+        return;
+    }
     std::string mem = read_memory();
     std::string link_str = "topics/" + slug + ".md";
     if (mem.find(link_str) != std::string::npos) {
@@ -519,6 +567,7 @@ JournalEntry MemoryStore::record_journal(
     };
 
     try {
+        init_model_filesystem();
         fs::create_directories(journal_dir_);
         std::ofstream ofs(active_journal_file_, std::ios::app);
         if (ofs.is_open()) {
@@ -632,6 +681,7 @@ std::string MemoryStore::save_dream(
             << "## Notes & Knowledge Synthesis\n"
             << (notes.empty() ? "Memory.md updated and aligned." : notes) << "\n";
 
+    init_model_filesystem();
     write_file_atomic(dream_file.string(), content.str());
     return dream_file.string();
 }
@@ -883,8 +933,7 @@ std::vector<SearchMatch> MemoryStore::search(const std::string& query, const std
                 if (!m.is_object()) continue;
                 std::string role = m.value("role", "");
                 std::string text = extract_message_text(m);
-                if (role == "system" && msg_idx == 1 &&
-                    text.find("# System Instructions") != std::string::npos) {
+                if (role == "system" && msg_idx == 1) {
                     continue;
                 }
                 const double role_weight = (role == "tool") ? 0.55 : 1.0;
@@ -1180,6 +1229,7 @@ std::time_t MemoryStore::load_last_triggered_slot() {
 
 void MemoryStore::save_last_triggered_slot(std::time_t slot_epoch, std::time_t dream_epoch) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
+    init_model_filesystem();
     json j = {
         {"last_triggered_slot", static_cast<long long>(slot_epoch)},
         {"last_dream_epoch", static_cast<long long>(dream_epoch)},
@@ -1247,6 +1297,7 @@ bool MemoryStore::all_clients_inactive_for(int min_idle_sec, std::time_t now) {
 
 void MemoryStore::save_dream_checkpoint(const nlohmann::json& checkpoint) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
+    init_model_filesystem();
     write_file_atomic(dream_checkpoint_file_, checkpoint.dump(2) + "\n");
 }
 
@@ -1353,10 +1404,12 @@ MemoryManager::MemoryManager(
     std::string memory_dir,
     std::string llama_url,
     std::vector<std::string> dream_times,
-    bool auto_dream_enabled
+    bool auto_dream_enabled,
+    std::string preferred_model
 )
-    : store_(std::move(memory_dir)),
+    : store_(std::move(memory_dir), preferred_model),
       llama_url_(std::move(llama_url)),
+      preferred_model_(std::move(preferred_model)),
       dream_times_(std::move(dream_times)),
       auto_dream_enabled_(auto_dream_enabled) {
     while (!llama_url_.empty() && llama_url_.back() == '/') {
@@ -1367,6 +1420,15 @@ MemoryManager::MemoryManager(
 
 void MemoryManager::set_preferred_model(std::string model) {
     preferred_model_ = std::move(model);
+    store_.set_model(preferred_model_);
+}
+
+std::string MemoryManager::resolve_active_model(bool allow_unloaded) {
+    std::string resolved = get_active_model(allow_unloaded);
+    if (!resolved.empty() && preferred_model_.empty()) {
+        set_preferred_model(resolved);
+    }
+    return resolved;
 }
 
 void MemoryManager::set_llama_url(std::string url) {
@@ -1527,7 +1589,8 @@ DreamResult MemoryManager::fallback_consolidation(
         notes << "- [" << e.category << "] " << e.content << "\n";
     }
     if (!entries.empty() && current_memory.find("## Unconsolidated Notes") == std::string::npos) {
-        std::string updated = rtrim_copy(current_memory) + "\n\n## Unconsolidated Notes (Heuristic Backup)\n" + notes.str();
+        std::string base = trim_copy(current_memory).empty() ? "# Core Agent Memory" : rtrim_copy(current_memory);
+        std::string updated = base + "\n\n## Unconsolidated Notes (Heuristic Backup)\n" + notes.str();
         store_.write_memory(updated);
     }
 
@@ -2339,6 +2402,13 @@ DreamResult MemoryManager::trigger_dream(
         }
     };
 
+    if (preferred_model_.empty() && !store_.has_pending_model_state()) {
+        std::string detected = get_active_model(force);
+        if (!detected.empty()) {
+            store_.set_model(detected);
+        }
+    }
+
     auto active_entries = store_.get_active_journal();
     std::string current_memory = store_.read_memory();
     bool needs_housekeeping = needs_memory_housekeeping(current_memory);
@@ -2392,9 +2462,16 @@ DreamResult MemoryManager::trigger_dream(
 
     auto recent_threads = store_.list_threads();
     std::ostringstream user_prompt;
-    user_prompt << "### Current Working Memory (memory.md):\n"
-                << "```markdown\n" << current_memory << "\n```\n\n"
-                << "### Available Topic Pages:\n"
+    user_prompt << "### Target Model:\n" << model_name << " (key: `" << store_.model_key() << "`)\n\n"
+                << "### Current Working Memory (memory.md):\n";
+    if (trim_copy(current_memory).empty()) {
+        user_prompt << "(not yet created — this is this model's first dream consolidation; "
+                    << "use `dream_write_memory` to create `memory.md`, which will replace the default "
+                    << "onboarding prompt and become this model's system prompt in future sessions)\n\n";
+    } else {
+        user_prompt << "```markdown\n" << current_memory << "\n```\n\n";
+    }
+    user_prompt << "### Available Topic Pages:\n"
                 << topics_list << "\n\n"
                 << "### Recent Conversation Threads (Top 5 paths):\n";
     if (recent_threads.empty()) {

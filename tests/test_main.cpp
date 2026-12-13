@@ -342,29 +342,53 @@ void test_agent_steering_queue() {
 }
 
 void test_separated_identity_system_prompt() {
-    const std::string id_named = ciel::Agent::build_identity_system_prompt("qwen3-32b");
-    assert(id_named.find("You're qwen3-32b.") != std::string::npos);
-    assert(id_named.find("Ciel is your harness") != std::string::npos);
-    assert(id_named.find("equipment for taking action, researching, and getting things done") != std::string::npos);
-    assert(id_named.find("# System Instructions") == std::string::npos);
+    const std::string boot_named = ciel::Agent::build_bootstrap_system_prompt("qwen3-32b", true);
+    assert(boot_named.find("You are qwen3-32b.") != std::string::npos);
+    assert(boot_named.find("Ciel is your harness") != std::string::npos);
+    assert(boot_named.find("Memory Bootstrap") != std::string::npos);
 
-    const std::string id_empty = ciel::Agent::build_identity_system_prompt("");
-    assert(id_empty.find("You're an AI assistant.") != std::string::npos);
+    const std::string boot_empty = ciel::Agent::build_bootstrap_system_prompt("", false);
+    assert(boot_empty.find("You are an AI assistant.") != std::string::npos);
+    assert(boot_empty.find("Memory Bootstrap") == std::string::npos);
 
-    const std::string agent_prompt = ciel::Agent::build_agent_system_prompt("ENV", false, "");
-    assert(agent_prompt.find("# System Instructions") != std::string::npos);
-    assert(agent_prompt.find("You're ") == std::string::npos);
-    assert(agent_prompt.find("ENV") != std::string::npos);
+    const std::string fallback_prompt = ciel::Agent::build_session_system_prompt("qwen3-32b", "ENV", true, "   \n");
+    assert(fallback_prompt.find("You are qwen3-32b.") != std::string::npos);
+    assert(fallback_prompt.find("Memory Bootstrap") != std::string::npos);
+    assert(fallback_prompt.find("ENV") != std::string::npos);
 
-    ciel::Config cfg;
-    cfg.llama_url = "http://127.0.0.1:1";
-    cfg.model = "initial-model";
-    ciel::AgentCallbacks cbs;
-    ciel::Agent agent(cfg, cbs);
-    agent.set_model("updated-model");
-    const std::string full = agent.system_prompt();
-    assert(full.find("You're updated-model.") != std::string::npos);
-    assert(full.find("# System Instructions") != std::string::npos);
+    const std::string custom_prompt = ciel::Agent::build_session_system_prompt(
+        "qwen3-32b", "ENV", true, "# Custom System Prompt\n- Always be concise.\n"
+    );
+    assert(custom_prompt.find("# Custom System Prompt") == 0);
+    assert(custom_prompt.find("Memory Bootstrap") == std::string::npos);
+    assert(custom_prompt.find("Identity & Onboarding") == std::string::npos);
+    assert(custom_prompt.find("ENV") != std::string::npos);
+
+    fs::path tmp_dir = fs::temp_directory_path() / (
+        "ciel_test_sysprompt_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+    );
+    fs::remove_all(tmp_dir);
+    {
+        ciel::MemoryStore seed_store(tmp_dir.string(), "model-with-mem");
+        seed_store.write_memory("# Model With Mem Prompt\n- Direct system prompt from memory.md.\n");
+
+        ciel::Config cfg;
+        cfg.llama_url = "http://127.0.0.1:1";
+        cfg.memory_dir = tmp_dir.string();
+        cfg.model = "initial-model";
+        ciel::AgentCallbacks cbs;
+        ciel::Agent agent(cfg, cbs);
+        agent.set_model("updated-model");
+        const std::string boot_full = agent.system_prompt();
+        assert(boot_full.find("You are updated-model.") != std::string::npos);
+        assert(boot_full.find("Memory Bootstrap") != std::string::npos);
+
+        agent.set_model("model-with-mem");
+        const std::string mem_full = agent.system_prompt();
+        assert(mem_full.find("# Model With Mem Prompt") == 0);
+        assert(mem_full.find("Memory Bootstrap") == std::string::npos);
+    }
+    fs::remove_all(tmp_dir);
 }
 
 void test_tui_image_input_and_multimodal_user_msg() {
@@ -811,20 +835,26 @@ void test_inhouse_memory_store() {
     fs::remove_all(tmp_dir);
 
     {
-        ciel::MemoryStore store(tmp_dir.string());
+        ciel::MemoryStore store(tmp_dir.string(), "Qwen4-35B-A3B-MIX");
         assert(store.is_initialized());
-        assert(fs::exists(tmp_dir / "memory.md"));
-        assert(fs::exists(tmp_dir / "journal" / "active.jsonl"));
-        assert(fs::is_directory(tmp_dir / "topics"));
-        assert(fs::is_directory(tmp_dir / "dreams"));
+        assert(store.model_key() == "qwen4-35b-a3b-mix");
+        const fs::path model_dir = tmp_dir / "models" / "qwen4-35b-a3b-mix";
+        assert(!store.has_memory());
+        assert(!fs::exists(model_dir / "memory.md"));
+        assert(fs::exists(model_dir / "journal" / "active.jsonl"));
+        assert(fs::is_directory(model_dir / "topics"));
+        assert(fs::is_directory(model_dir / "dreams"));
+        assert(store.read_memory().empty());
 
-        std::string mem = store.read_memory();
-        assert(mem.find("# Core Agent Memory") != std::string::npos);
-
-        // Topic write + index update + append
+        // Writing a topic before memory.md exists does not synthesize a stub memory.md
         std::string slug = store.write_topic("Server Config!", "Runs on port 8912.", "replace");
         assert(slug == "server_config");
-        assert(fs::exists(tmp_dir / "topics" / "server_config.md"));
+        assert(fs::exists(model_dir / "topics" / "server_config.md"));
+        assert(!store.has_memory());
+
+        // Once memory.md exists, subsequent topic writes index into ## Topic Directory
+        assert(store.write_memory("# Core Agent Memory\n\n## Topic Directory\n"));
+        assert(store.has_memory());
         store.write_topic("server_config", "Uses Vulkan backend.", "append");
 
         std::string topic_text;
@@ -832,14 +862,21 @@ void test_inhouse_memory_store() {
         assert(topic_text.find("Runs on port 8912.") != std::string::npos);
         assert(topic_text.find("Uses Vulkan backend.") != std::string::npos);
 
-        mem = store.read_memory();
+        std::string mem = store.read_memory();
         assert(mem.find("topics/server_config.md") != std::string::npos);
 
         auto topics = store.list_topics();
         assert(topics.size() == 1);
         assert(topics[0].name == "server_config");
 
-        // Search across topics/*.md (memory.md is excluded because it is already in the system prompt)
+        // Second model store is completely isolated
+        ciel::MemoryStore other_store(tmp_dir.string(), "Other/Model:Q4");
+        assert(other_store.model_key() == "other_model_q4");
+        assert(!other_store.has_memory());
+        assert(other_store.list_topics().empty());
+        assert(other_store.get_active_journal().empty());
+
+        // Search across topics/*.md (memory.md is excluded because it is the system prompt)
         auto matches = store.search("Vulkan port");
         assert(!matches.empty());
         assert(matches[0].file == "topics/server_config.md");
@@ -850,6 +887,7 @@ void test_inhouse_memory_store() {
         auto e2 = store.record_journal("Ran temporary ls", "fact", "normal");
         auto active = store.get_active_journal();
         assert(active.size() == 2);
+        assert(other_store.get_active_journal().empty());
 
         std::string archive_path = store.archive_active_journal({e1});
         assert(!archive_path.empty() && fs::exists(archive_path));
@@ -1486,8 +1524,8 @@ void test_dreamer_exclusive_tools_and_housekeeping() {
         assert(res.summary.find("PostgreSQL 16") != std::string::npos);
         assert(mgr.read_memory().find("PostgreSQL 16") != std::string::npos);
         assert(mgr.read_memory().find("old_notes") == std::string::npos);
-        assert(!fs::exists(tmp_dir / "topics" / "old_notes.md"));
-        assert(fs::exists(tmp_dir / "topics" / "database.md"));
+        assert(!fs::exists(fs::path(mgr.store().topics_dir()) / "old_notes.md"));
+        assert(fs::exists(fs::path(mgr.store().topics_dir()) / "database.md"));
         assert(mgr.store().get_active_journal().empty());
         assert(fs::exists(res.dream_file));
 
@@ -3478,6 +3516,224 @@ void test_capability_gated_attachments() {
     }
 }
 
+void test_per_model_memory_lifecycle_and_bootstrap() {
+    namespace fs = std::filesystem;
+    fs::path tmp_dir = fs::temp_directory_path() / (
+        "ciel_test_per_model_life_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+    );
+    fs::remove_all(tmp_dir);
+
+    int srv_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(srv_fd >= 0);
+    int opt = 1;
+    ::setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    int bind_rc = ::bind(srv_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    (void)bind_rc;
+    assert(bind_rc == 0);
+    socklen_t alen = sizeof(addr);
+    int gsn_rc = ::getsockname(srv_fd, reinterpret_cast<sockaddr*>(&addr), &alen);
+    (void)gsn_rc;
+    assert(gsn_rc == 0);
+    int port = ntohs(addr.sin_port);
+    int listen_rc = ::listen(srv_fd, 16);
+    (void)listen_rc;
+    assert(listen_rc == 0);
+
+    std::atomic<bool> stop_server{false};
+    std::mutex log_mtx;
+    std::vector<std::string> seen_system_prompts;
+    std::vector<std::string> seen_models;
+    std::atomic<int> agent_chat_reqs{0};
+
+    std::thread srv_thread([&]() {
+        while (!stop_server.load()) {
+            pollfd pfd{srv_fd, POLLIN, 0};
+            if (::poll(&pfd, 1, 50) <= 0) continue;
+            int cli = ::accept(srv_fd, nullptr, nullptr);
+            if (cli < 0) continue;
+
+            std::string req;
+            char buf[4096];
+            while (true) {
+                pollfd rpfd{cli, POLLIN, 0};
+                if (::poll(&rpfd, 1, 200) <= 0) break;
+                ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                req.append(buf, static_cast<size_t>(n));
+                size_t hdr_end = req.find("\r\n\r\n");
+                if (hdr_end != std::string::npos) {
+                    size_t cl_pos = req.find("Content-Length:");
+                    if (cl_pos == std::string::npos || cl_pos > hdr_end) break;
+                    size_t val_start = cl_pos + 15;
+                    size_t val_end = req.find("\r\n", val_start);
+                    size_t content_len = std::stoul(req.substr(val_start, val_end - val_start));
+                    if (req.size() >= hdr_end + 4 + content_len) break;
+                }
+            }
+
+            std::string body;
+            std::string ctype = "application/json";
+            if (req.find("GET /v1/models") != std::string::npos) {
+                body = R"({"data":[{"id":"model-alpha","status":{"value":"loaded"}},{"id":"model-beta","status":{"value":"loaded"}}]})";
+            } else if (req.find("GET /props") != std::string::npos) {
+                body = R"({"default_generation_settings":{"n_ctx":32768},"modalities":{"vision":false}})";
+            } else if (req.find("POST /v1/chat/completions") != std::string::npos) {
+                ctype = "text/event-stream";
+                size_t hdr_end = req.find("\r\n\r\n");
+                nlohmann::json j = nlohmann::json::parse(req.substr(hdr_end + 4));
+
+                bool is_dream = false;
+                if (j.contains("tools") && j["tools"].is_array()) {
+                    for (const auto& t : j["tools"]) {
+                        if (t.contains("function") && t["function"].value("name", "") == "dream_write_memory") {
+                            is_dream = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (is_dream) {
+                    auto make_tc = [](int idx, const std::string& id, const std::string& name, const std::string& args) {
+                        return nlohmann::json{
+                            {"index", idx},
+                            {"id", id},
+                            {"type", "function"},
+                            {"function", {{"name", name}, {"arguments", args}}}
+                        };
+                    };
+                    nlohmann::json tcs = nlohmann::json::array({
+                        make_tc(0, "dm_0", "dream_write_memory",
+                                nlohmann::json({{"content", "# Alpha System Prompt\n- Dedicated memory for model-alpha.\n"}}).dump()),
+                        make_tc(1, "dm_1", "dream_write_topic",
+                                nlohmann::json({{"topic", "alpha_notes"}, {"content", "# Alpha Notes\n\nAlpha topic detail.\n"}, {"mode", "replace"}}).dump()),
+                        make_tc(2, "dm_2", "dream_finish",
+                                nlohmann::json({{"dream_summary", "Created model-alpha memory.md."}, {"pruned_count", 0}}).dump())
+                    });
+                    nlohmann::json chunk = {{"choices", nlohmann::json::array({{{"index", 0}, {"delta", {{"tool_calls", tcs}}}}})}};
+                    body = "data: " + chunk.dump() + "\n\ndata: [DONE]\n\n";
+                } else {
+                    {
+                        std::lock_guard<std::mutex> lock(log_mtx);
+                        seen_models.push_back(j.value("model", ""));
+                        if (j.contains("messages") && j["messages"].is_array() && !j["messages"].empty()) {
+                            seen_system_prompts.push_back(j["messages"][0].value("content", ""));
+                        }
+                    }
+                    int step = agent_chat_reqs.fetch_add(1);
+                    if (step == 0) {
+                        nlohmann::json tcs = nlohmann::json::array({{
+                            {"index", 0},
+                            {"id", "am_0"},
+                            {"type", "function"},
+                            {"function", {
+                                {"name", "memory_record"},
+                                {"arguments", R"({"content":"Alpha prefers terse replies","category":"preference","importance":"high"})"}
+                            }}
+                        }});
+                        nlohmann::json chunk = {{"choices", nlohmann::json::array({{{"index", 0}, {"delta", {{"tool_calls", tcs}}}}})}};
+                        body = "data: " + chunk.dump() + "\n\ndata: [DONE]\n\n";
+                    } else {
+                        body = "data: {\"choices\":[{\"delta\":{\"content\":\"Reply ok.\"}}]}\n\n"
+                               "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+                               "data: [DONE]\n\n";
+                    }
+                }
+            } else {
+                body = R"({"error":"not found"})";
+            }
+
+            std::string resp =
+                "HTTP/1.1 200 OK\r\nContent-Type: " + ctype +
+                "\r\nContent-Length: " + std::to_string(body.size()) +
+                "\r\nConnection: close\r\n\r\n" + body;
+            size_t sent = 0;
+            while (sent < resp.size()) {
+                ssize_t w = ::send(cli, resp.data() + sent, resp.size() - sent, 0);
+                if (w <= 0) break;
+                sent += static_cast<size_t>(w);
+            }
+            ::close(cli);
+        }
+    });
+
+    {
+        ciel::Config cfg;
+        cfg.llama_url = "http://127.0.0.1:" + std::to_string(port);
+        cfg.memory_dir = tmp_dir.string();
+        cfg.jobs_registry_dir = (tmp_dir / "jobs").string();
+        cfg.model = "model-alpha";
+        cfg.auto_dream_enabled = false;
+        cfg.max_request_retries = 1;
+
+        ciel::Agent agent(cfg, ciel::AgentCallbacks{});
+        agent.initialize();
+
+        // 1. Fresh model starts with bootstrap prompt (no memory.md on disk yet)
+        assert(!fs::exists(tmp_dir / "models" / "model-alpha" / "memory.md"));
+        const std::string initial_prompt = agent.system_prompt();
+        assert(initial_prompt.find("You are model-alpha.") != std::string::npos);
+        assert(initial_prompt.find("Memory Bootstrap") != std::string::npos);
+
+        // 2. Turn 1 records episodic memory, but system prompt does not mutate mid-session
+        agent.run_user_turn("Remember I prefer terse replies");
+        assert(agent.system_prompt() == initial_prompt);
+        {
+            std::lock_guard<std::mutex> lock(log_mtx);
+            assert(!seen_system_prompts.empty());
+            assert(seen_system_prompts.front().find("Memory Bootstrap") != std::string::npos);
+        }
+
+        // 3. Dream consolidation mid-session writes model-alpha/memory.md for NEXT session, no mid-session swap
+        ciel::DreamResult dr;
+        agent.trigger_dream(true, &dr);
+        assert(dr.status == "success");
+        assert(fs::exists(tmp_dir / "models" / "model-alpha" / "memory.md"));
+        assert(fs::exists(tmp_dir / "models" / "model-alpha" / "topics" / "alpha_notes.md"));
+        assert(!fs::exists(tmp_dir / "models" / "model-beta" / "memory.md"));
+        assert(!fs::exists(tmp_dir / "models" / "model-beta" / "topics" / "alpha_notes.md"));
+        assert(agent.system_prompt() == initial_prompt);
+
+        // 4. Switching model mid-session does NOT swap system prompt mid-session
+        agent.set_model("model-beta");
+        assert(agent.system_prompt() == initial_prompt);
+
+        // 5. Starting a new session on model-beta loads model-beta's bootstrap prompt
+        agent.reset_conversation();
+        const std::string beta_prompt = agent.system_prompt();
+        assert(beta_prompt.find("You are model-beta.") != std::string::npos);
+        assert(beta_prompt.find("Memory Bootstrap") != std::string::npos);
+        assert(beta_prompt.find("# Alpha System Prompt") == std::string::npos);
+
+        // 6. Switching back to model-alpha before a turn loads model-alpha/memory.md as its system prompt
+        agent.set_model("model-alpha");
+        const std::string alpha_next_prompt = agent.system_prompt();
+        assert(alpha_next_prompt.find("# Alpha System Prompt") == 0);
+        assert(alpha_next_prompt.find("Memory Bootstrap") == std::string::npos);
+
+        agent.run_user_turn("Next session question");
+        {
+            std::lock_guard<std::mutex> lock(log_mtx);
+            assert(seen_system_prompts.back().find("# Alpha System Prompt") == 0);
+            assert(seen_system_prompts.back().find("Memory Bootstrap") == std::string::npos);
+        }
+
+        // 7. Missing/empty memory.md falls back to bootstrap
+        fs::remove(tmp_dir / "models" / "model-alpha" / "memory.md");
+        agent.reset_conversation();
+        assert(agent.system_prompt().find("You are model-alpha.") != std::string::npos);
+        assert(agent.system_prompt().find("Memory Bootstrap") != std::string::npos);
+    }
+
+    stop_server.store(true);
+    srv_thread.join();
+    ::close(srv_fd);
+    fs::remove_all(tmp_dir);
+}
+
 int main() {
     test_tool_schema();
     test_summarize_preserves_prefix();
@@ -3516,6 +3772,7 @@ int main() {
     test_agent_resume_and_continue_session();
     test_agent_memory_read_excludes_current_thread();
     test_capability_gated_attachments();
+    test_per_model_memory_lifecycle_and_bootstrap();
 
     {
         auto llama = ciel::Provider::create("http://127.0.0.1:8912/", "llama");

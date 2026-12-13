@@ -196,8 +196,12 @@ public:
         const std::string& summary,
         const std::string& reason
     );
-    [[nodiscard]] static std::string build_identity_system_prompt(const std::string& model_name);
-    [[nodiscard]] static std::string build_agent_system_prompt(
+    [[nodiscard]] static std::string build_bootstrap_system_prompt(
+        const std::string& model_name,
+        bool memory_reachable = true
+    );
+    [[nodiscard]] static std::string build_session_system_prompt(
+        const std::string& model_name,
         const std::string& env_info,
         bool memory_reachable,
         const std::string& memory_markdown
@@ -207,6 +211,7 @@ public:
 private:
     void detect_model_and_context(std::string* out_error = nullptr);
     void update_modalities_from_models(const std::vector<ProviderModelInfo>& models, const std::string& list_error);
+    void reload_session_memory();
     void refresh_system_prompt();
     void run_turn_with_message(nlohmann::json initial_message);
     bool sleep_with_cancel(int seconds) const;

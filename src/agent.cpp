@@ -431,11 +431,7 @@ void Agent::initialize() {
 
     detect_model_and_context();
     memory_.set_preferred_model(active_model());
-    mem_status_ = memory_.get_status();
-    if (mem_status_.reachable) {
-        memory_markdown_ = memory_.read_memory();
-        memory_topics_ = memory_.list_topics();
-    }
+    reload_session_memory();
     refresh_system_prompt();
 
     if (callbacks_.on_stats_updated) {
@@ -613,20 +609,12 @@ void Agent::detect_model_and_context(std::string* out_error) {
     update_modalities_from_models(models, err);
 }
 
-std::string Agent::build_identity_system_prompt(const std::string& model_name) {
+std::string Agent::build_bootstrap_system_prompt(const std::string& model_name, bool memory_reachable) {
     const std::string subject = model_name.empty() ? "an AI assistant" : model_name;
-    std::ostringstream id;
-    id << "# Identity\n\n"
-       << "You're " << subject << ". Ciel is your harness: your equipment for taking action, researching, and getting things done.\n"
-       << "Calm, observant, quietly proactive. Don't roleplay.\n\n";
-    return id.str();
-}
-
-std::string Agent::build_agent_system_prompt(const std::string& env_info,
-                                             bool memory_reachable,
-                                             const std::string& memory_markdown) {
     std::ostringstream sys;
-    sys << "# System Instructions\n\n"
+    sys << "# Identity & Onboarding\n\n"
+        << "You are " << subject << ". Ciel is your harness: your equipment for taking action, researching, and getting things done.\n"
+        << "Calm, observant, quietly proactive. Don't roleplay.\n\n"
         << "## Principles\n"
         << "Communicate naturally and concisely. Help your owner achieve objectives, anticipate problems, and manage ongoing work.\n"
         << "- Loyal, never blindly agreeable: correct misunderstandings, challenge dubious assumptions, state uncertainty honestly.\n"
@@ -641,25 +629,59 @@ std::string Agent::build_agent_system_prompt(const std::string& env_info,
         << "- Reply concisely `[NO_OP]` if no action or owner notification is needed.\n\n"
         << "## Harness Tools\n"
         << "- `python_shell`: stateful Python REPL (CodeAct) in an isolated venv; `subprocess` for bash/pip. Supports `display_image(...)`, `_repr_png_()`/`_repr_jpeg_()`, `matplotlib.pyplot.show()`.\n"
-        << "  Background jobs (timeout=0 or timed-out calls) keep running after the tool returns; manage them with the preloaded `jobs` helper: `jobs.list()`, `jobs.get(id)`, `jobs.kill(id, escalate=False)`, `jobs.wait(id, timeout)`, `jobs.tail(id, n)`. Job IDs survive compaction: call `jobs.list()` to re-orient.\n"
-        << "\n" << env_info;
+        << "  Background jobs (timeout=0 or timed-out calls) keep running after the tool returns; manage them with the preloaded `jobs` helper: `jobs.list()`, `jobs.get(id)`, `jobs.kill(id, escalate=False)`, `jobs.wait(id, timeout)`, `jobs.tail(id, n)`. Job IDs survive compaction: call `jobs.list()` to re-orient.\n";
 
     if (memory_reachable) {
-        sys << "\n--- Long-Term Memory ---\n"
-            << "Actively use persistent disk memory, not just this context window. The user can't see it.\n";
+        sys << "\n## Memory Bootstrap\n"
+            << "You do not have a `memory.md` yet — this onboarding prompt is temporary.\n"
+            << "- Use `memory_record` to record enduring facts: user profile, standing directives, active projects, environment details, key decisions, and operational habits you want to keep.\n"
+            << "- Use `memory_read` to search topic pages and past conversation threads.\n"
+            << "- After dream consolidation creates your `memory.md`, it replaces this bootstrap prompt as your system prompt for future sessions.\n";
     }
-
-    if (!memory_markdown.empty()) {
-        sys << "\n--- MEMORY ---\n"
-            << memory_markdown << "\n";
-    }
-
     return sys.str();
+}
+
+std::string Agent::build_session_system_prompt(
+    const std::string& model_name,
+    const std::string& env_info,
+    bool memory_reachable,
+    const std::string& memory_markdown
+) {
+    auto has_non_ws = [](const std::string& s) {
+        return s.find_first_not_of(" \t\r\n") != std::string::npos;
+    };
+
+    std::string body = has_non_ws(memory_markdown)
+        ? memory_markdown
+        : build_bootstrap_system_prompt(model_name, memory_reachable);
+
+    if (!env_info.empty()) {
+        if (!body.empty() && body.back() != '\n') {
+            body += '\n';
+        }
+        body += '\n';
+        body += env_info;
+    }
+    return body;
 }
 
 std::string Agent::system_prompt() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
     return base_system_prompt_;
+}
+
+void Agent::reload_session_memory() {
+    MemoryStatus status = memory_.get_status();
+    std::string mem_md;
+    std::vector<std::string> topics;
+    if (status.reachable) {
+        mem_md = memory_.read_memory();
+        topics = memory_.list_topics();
+    }
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    mem_status_ = std::move(status);
+    memory_markdown_ = std::move(mem_md);
+    memory_topics_ = std::move(topics);
 }
 
 void Agent::refresh_system_prompt() {
@@ -675,8 +697,12 @@ void Agent::refresh_system_prompt() {
         mem_md = memory_markdown_;
     }
 
-    const std::string combined = build_identity_system_prompt(model_name)
-        + build_agent_system_prompt(system_environment_info(start_time), mem_reachable, mem_md);
+    const std::string combined = build_session_system_prompt(
+        model_name,
+        system_environment_info(start_time),
+        mem_reachable,
+        mem_md
+    );
 
     std::lock_guard<std::mutex> lock(state_mutex_);
     base_system_prompt_ = combined;
@@ -830,15 +856,16 @@ bool Agent::sleep_with_cancel(int seconds) const {
 void Agent::reset_conversation() {
     clear_steering();
     clear_system_events();
-    conversation_start_time_ = format_current_time();
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
+        conversation_start_time_ = format_current_time();
         if (messages_.size() > 1) {
             messages_.erase(messages_.begin() + 1, messages_.end());
         }
         reset_thread_state_locked();
-        used_tokens_ = estimate_tokens(messages_);
     }
+    reload_session_memory();
+    refresh_system_prompt();
     if (callbacks_.on_stats_updated) {
         callbacks_.on_stats_updated();
     }
@@ -906,9 +933,8 @@ bool Agent::resume_thread(const std::string& thread_id_or_filename, std::string*
 
     clear_steering();
     clear_system_events();
-    if (base_system_prompt_.empty()) {
-        refresh_system_prompt();
-    }
+    reload_session_memory();
+    refresh_system_prompt();
 
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
@@ -946,13 +972,18 @@ bool Agent::resume_thread(const std::string& thread_id_or_filename, std::string*
         }
         thread_messages_.clear();
         int kept = 0;
+        bool first_msg = true;
         for (const auto& m : doc["messages"]) {
             if (!m.is_object()) continue;
             std::string role = m.value("role", "");
-            if (role == "system" && m.contains("content") && m["content"].is_string() &&
-                m["content"].get<std::string>().find("# System Instructions") != std::string::npos) {
-                continue;
+            if (first_msg && role == "system" && m.contains("content") && m["content"].is_string()) {
+                const std::string& sc = m["content"].get_ref<const std::string&>();
+                if (sc.rfind("[Event @ ", 0) != 0 && sc.rfind("[SYSTEM EVENT]", 0) != 0) {
+                    first_msg = false;
+                    continue;
+                }
             }
+            first_msg = false;
             thread_messages_.push_back(m);
             if (kept >= covered_count) {
                 json live = m;
@@ -1199,7 +1230,15 @@ void Agent::set_model(const std::string& model) {
     }
     detect_model_and_context();
     memory_.set_preferred_model(active_model());
-    refresh_system_prompt();
+    bool should_refresh_prompt = false;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        should_refresh_prompt = (messages_.size() <= 1);
+    }
+    if (should_refresh_prompt) {
+        reload_session_memory();
+        refresh_system_prompt();
+    }
     if (callbacks_.on_stats_updated) {
         callbacks_.on_stats_updated();
     }
@@ -1214,7 +1253,15 @@ void Agent::set_provider(const std::string& provider_name) {
     memory_.set_provider(provider_name);
     detect_model_and_context();
     memory_.set_preferred_model(active_model());
-    refresh_system_prompt();
+    bool should_refresh_prompt = false;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        should_refresh_prompt = (messages_.size() <= 1);
+    }
+    if (should_refresh_prompt) {
+        reload_session_memory();
+        refresh_system_prompt();
+    }
     if (callbacks_.on_stats_updated) {
         callbacks_.on_stats_updated();
     }
@@ -1353,15 +1400,15 @@ std::string Agent::trigger_dream(bool force, DreamResult* out_result) {
     if (out_result) {
         *out_result = res;
     }
-    mem_status_ = memory_.get_status();
     bool should_refresh_prompt = false;
-    if (mem_status_.reachable) {
-        memory_markdown_ = memory_.read_memory();
-        memory_topics_ = memory_.list_topics();
+    {
+        MemoryStatus st = memory_.get_status();
         std::lock_guard<std::mutex> lock(state_mutex_);
-        should_refresh_prompt = (messages_.size() <= 1);
+        mem_status_ = std::move(st);
+        should_refresh_prompt = mem_status_.reachable && (messages_.size() <= 1);
     }
     if (should_refresh_prompt) {
+        reload_session_memory();
         refresh_system_prompt();
     }
     if (callbacks_.on_stats_updated) {
@@ -2002,10 +2049,9 @@ void Agent::run_turn_with_message(json initial_message) {
                 } else {
                     tool_output = memory_.execute_tool(tc.name, parsed_args, &ok, current_thread_id());
                     if (ok && tc.name == "memory_record") {
+                        MemoryStatus st = memory_.get_status();
                         std::lock_guard<std::mutex> lock(state_mutex_);
-                        mem_status_ = memory_.get_status();
-                        memory_markdown_ = memory_.read_memory();
-                        memory_topics_ = memory_.list_topics();
+                        mem_status_ = std::move(st);
                     }
                 }
                 std::string ui_output = tool_output;

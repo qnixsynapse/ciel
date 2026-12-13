@@ -79,14 +79,24 @@ struct DreamCallbacks {
 
 class MemoryStore {
 public:
-    explicit MemoryStore(std::string memory_dir);
+    explicit MemoryStore(std::string memory_dir, std::string model_id = "");
 
     const std::string& memory_dir() const { return memory_dir_; }
+    const std::string& model_id() const { return model_id_; }
+    const std::string& model_key() const { return model_key_; }
+    const std::string& model_dir() const { return model_dir_; }
+    const std::string& topics_dir() const { return topics_dir_; }
+    const std::string& memory_file() const { return memory_file_; }
     bool is_initialized() const { return initialized_; }
 
     static std::string sanitize_slug(const std::string& name);
+    static std::string model_key_for(const std::string& model_id);
     static std::string utc_iso_now(std::time_t t = 0);
     static std::string generate_thread_id();
+
+    void set_model(const std::string& model_id);
+    bool has_memory() const;
+    bool has_pending_model_state() const;
 
     std::string read_memory();
     bool write_memory(const std::string& content);
@@ -160,11 +170,16 @@ public:
     bool has_dream_checkpoint() const;
 
 private:
+    void apply_model_paths(const std::string& model_id);
     void init_filesystem();
+    bool init_model_filesystem();
     void ensure_topic_in_index(const std::string& slug);
     void remove_topic_from_index(const std::string& slug);
 
     std::string memory_dir_;
+    std::string model_id_;
+    std::string model_key_;
+    std::string model_dir_;
     std::string topics_dir_;
     std::string journal_dir_;
     std::string archive_dir_;
@@ -205,13 +220,15 @@ public:
         std::string memory_dir,
         std::string llama_url,
         std::vector<std::string> dream_times,
-        bool auto_dream_enabled
+        bool auto_dream_enabled,
+        std::string preferred_model = ""
     );
 
     const std::string& memory_dir() const { return store_.memory_dir(); }
     MemoryStore& store() { return store_; }
 
     void set_preferred_model(std::string model);
+    std::string resolve_active_model(bool allow_unloaded = false);
     void set_llama_url(std::string url);
     void set_provider(std::string provider_name);
     void set_reasoning_effort(std::string effort);
