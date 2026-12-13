@@ -1,5 +1,7 @@
 #include "main_window.hpp"
 
+#include "widgets/onboarding_dialog.hpp"
+
 #include <QCloseEvent>
 #include <QKeyEvent>
 #include <QApplication>
@@ -135,10 +137,26 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
 
     bridge_->start();
     QTimer::singleShot(0, this, [this]() {
+        runFirstLaunchOnboardingIfNeeded();
         if (stack_->currentWidget() == chat_view_) {
             chat_view_->composer()->focusInput();
         }
     });
+}
+
+void MainWindow::runFirstLaunchOnboardingIfNeeded() {
+    if (ciel::check_and_migrate_onboarding() != ciel::OnboardingState::NeedsOnboarding) {
+        return;
+    }
+    OnboardingDialog dlg(theme_, this);
+    const int rc = dlg.exec();
+    (void)ciel::mark_onboarding_complete();
+    if (rc == QDialog::Accepted) {
+        const ciel::UserProfile prof = dlg.profile();
+        if (ciel::save_user_profile(prof)) {
+            bridge_->reloadUserProfile();
+        }
+    }
 }
 
 void MainWindow::wireSignals() {

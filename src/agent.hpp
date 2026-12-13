@@ -200,13 +200,16 @@ public:
         const std::string& model_name,
         bool memory_reachable = true
     );
+    [[nodiscard]] static std::string format_owner_profile_section(const UserProfile& owner_profile);
     [[nodiscard]] static std::string build_session_system_prompt(
         const std::string& model_name,
         const std::string& env_info,
         bool memory_reachable,
-        const std::string& memory_markdown
+        const std::string& memory_markdown,
+        const UserProfile& owner_profile = {}
     );
     [[nodiscard]] std::string system_prompt() const;
+    void refresh_user_profile();
 
 private:
     void detect_model_and_context(std::string* out_error = nullptr);

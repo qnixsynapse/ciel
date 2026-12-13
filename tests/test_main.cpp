@@ -391,6 +391,142 @@ void test_separated_identity_system_prompt() {
     fs::remove_all(tmp_dir);
 }
 
+void test_onboarding_and_owner_profile() {
+    const fs::path base = fs::temp_directory_path() / (
+        "ciel_test_onboarding_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+    );
+    std::error_code ec;
+    fs::remove_all(base, ec);
+
+    // 1. Flag & migration logic: fresh -> NeedsOnboarding; mark -> Completed
+    {
+        const fs::path fresh_dir = base / "fresh" / "ciel";
+        const std::string flag = (fresh_dir / "onboarding_complete").string();
+        const std::string settings = (fresh_dir / "settings.json").string();
+
+        assert(!fs::exists(fresh_dir));
+        assert(ciel::check_and_migrate_onboarding(flag, settings) == ciel::OnboardingState::NeedsOnboarding);
+        assert(!fs::exists(flag));
+
+        assert(ciel::mark_onboarding_complete(flag));
+        assert(fs::exists(flag));
+        assert(ciel::check_and_migrate_onboarding(flag, settings) == ciel::OnboardingState::Completed);
+    }
+
+    // 2. Legacy user: settings.json exists without flag -> silent migration to Completed
+    {
+        const fs::path legacy_dir = base / "legacy" / "ciel";
+        const std::string flag = (legacy_dir / "onboarding_complete").string();
+        const std::string settings = (legacy_dir / "settings.json").string();
+        fs::create_directories(legacy_dir);
+        {
+            std::ofstream ofs(settings);
+            ofs << "{}\n";
+        }
+        assert(!fs::exists(flag));
+        assert(ciel::check_and_migrate_onboarding(flag, settings) == ciel::OnboardingState::LegacyMigrated);
+        assert(fs::exists(flag));
+        assert(ciel::check_and_migrate_onboarding(flag, settings) == ciel::OnboardingState::Completed);
+    }
+
+    // 3. UserProfile persistence & empty handling
+    const fs::path profile_path = base / "profile" / "user_profile.json";
+    {
+        ciel::UserProfile missing;
+        assert(!ciel::load_user_profile(missing, profile_path.string()));
+
+        ciel::UserProfile empty_prof;
+        empty_prof.name = "   \n ";
+        assert(empty_prof.empty());
+
+        ciel::UserProfile saved;
+        saved.name = "  Alice  ";
+        saved.pronouns = "she/her";
+        saved.interests = "compilers, photography";
+        saved.extra_info = "Uses Arch Linux\nPrefers concise answers";
+        assert(!saved.empty());
+        assert(ciel::save_user_profile(saved, profile_path.string()));
+
+        ciel::UserProfile loaded;
+        assert(ciel::load_user_profile(loaded, profile_path.string()));
+        assert(loaded.name == "Alice");
+        assert(loaded.pronouns == "she/her");
+        assert(loaded.interests == "compilers, photography");
+        assert(loaded.extra_info == "Uses Arch Linux\nPrefers concise answers");
+    }
+
+    // 4. Bootstrap privacy notice + memory.md dream note + About your owner rendering
+    {
+        const std::string boot = ciel::Agent::build_bootstrap_system_prompt("qwen3-32b", true);
+        assert(boot.find("Privacy:") != std::string::npos);
+        assert(boot.find("local model") != std::string::npos);
+        assert(boot.find("After dream consolidation creates your `memory.md`, it replaces this bootstrap prompt") != std::string::npos);
+
+        // Empty profile omits section
+        const std::string no_owner = ciel::Agent::build_session_system_prompt("qwen3-32b", "ENV", true, "");
+        assert(no_owner.find("About your owner") == std::string::npos);
+
+        // Partial profile renders only non-empty fields
+        ciel::UserProfile partial;
+        partial.name = "Alice";
+        partial.interests = "systems";
+        const std::string partial_boot = ciel::Agent::build_session_system_prompt("qwen3-32b", "ENV", true, "", partial);
+        assert(partial_boot.find("## About your owner") != std::string::npos);
+        assert(partial_boot.find("- Name: Alice") != std::string::npos);
+        assert(partial_boot.find("- Interests: systems") != std::string::npos);
+        assert(partial_boot.find("- Pronouns:") == std::string::npos);
+        assert(partial_boot.find("- Extra information:") == std::string::npos);
+
+        // memory.md present still appends About your owner
+        ciel::UserProfile full;
+        assert(ciel::load_user_profile(full, profile_path.string()));
+        const std::string with_mem = ciel::Agent::build_session_system_prompt(
+            "qwen3-32b", "ENV", true, "# Model Memory\n- Prefers terse diffs.\n", full
+        );
+        assert(with_mem.find("# Model Memory") == 0);
+        assert(with_mem.find("## About your owner") != std::string::npos);
+        assert(with_mem.find("- Name: Alice") != std::string::npos);
+        assert(with_mem.find("- Pronouns: she/her") != std::string::npos);
+        assert(with_mem.find("- Extra information:\n  Uses Arch Linux\n  Prefers concise answers") != std::string::npos);
+    }
+
+    // 5. End-to-end Agent survives model switches with shared user_profile.json
+    {
+        const fs::path mem_dir = base / "memories";
+        ciel::MemoryStore seed(mem_dir.string(), "model-b");
+        seed.write_memory("# Model B Memory\n- Specialized prompt.\n");
+
+        ciel::Config cfg;
+        cfg.llama_url = "http://127.0.0.1:1";
+        cfg.memory_dir = mem_dir.string();
+        cfg.user_profile_path = profile_path.string();
+        cfg.model = "model-a";
+        ciel::AgentCallbacks cbs;
+        ciel::Agent agent(cfg, cbs);
+        agent.set_model("model-a");
+        const std::string prompt_a = agent.system_prompt();
+        assert(prompt_a.find("Identity & Onboarding") != std::string::npos);
+        assert(prompt_a.find("## About your owner") != std::string::npos);
+        assert(prompt_a.find("- Name: Alice") != std::string::npos);
+
+        agent.set_model("model-b");
+        const std::string prompt_b = agent.system_prompt();
+        assert(prompt_b.find("# Model B Memory") == 0);
+        assert(prompt_b.find("## About your owner") != std::string::npos);
+        assert(prompt_b.find("- Name: Alice") != std::string::npos);
+
+        ciel::UserProfile updated;
+        updated.name = "Bob";
+        assert(ciel::save_user_profile(updated, profile_path.string()));
+        agent.refresh_user_profile();
+        const std::string prompt_b2 = agent.system_prompt();
+        assert(prompt_b2.find("- Name: Bob") != std::string::npos);
+        assert(prompt_b2.find("- Name: Alice") == std::string::npos);
+    }
+
+    fs::remove_all(base, ec);
+}
+
 void test_tui_image_input_and_multimodal_user_msg() {
     fs::path tmp_dir = fs::temp_directory_path() / "ciel_test_tui_img";
     std::error_code ec;
@@ -3750,6 +3886,7 @@ int main() {
     test_http_post_json_cancel();
     test_agent_steering_queue();
     test_separated_identity_system_prompt();
+    test_onboarding_and_owner_profile();
     test_tui_image_input_and_multimodal_user_msg();
     test_markdown_inline_and_blocks();
     test_markdown_tables();

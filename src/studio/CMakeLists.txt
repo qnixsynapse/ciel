@@ -37,6 +37,8 @@ add_executable(ciel-studio
     widgets/chat_view.cpp
     widgets/code_block_widget.hpp
     widgets/code_block_widget.cpp
+    widgets/onboarding_dialog.hpp
+    widgets/onboarding_dialog.cpp
     widgets/settings_page.hpp
     widgets/settings_page.cpp
     resources.qrc

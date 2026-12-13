@@ -1278,6 +1278,14 @@ void AgentBridge::applyConfig(const ciel::Config& cfg) {
     });
 }
 
+void AgentBridge::reloadUserProfile() {
+    enqueueTask([this]() {
+        if (agent_) {
+            agent_->refresh_user_profile();
+        }
+    });
+}
+
 void AgentBridge::syncSettingsIfChanged() {
     if (!agent_) return;
     ciel::Config cfg_snapshot;

@@ -614,7 +614,8 @@ std::string Agent::build_bootstrap_system_prompt(const std::string& model_name, 
     std::ostringstream sys;
     sys << "# Identity & Onboarding\n\n"
         << "You are " << subject << ". Ciel is your harness: your equipment for taking action, researching, and getting things done.\n"
-        << "Calm, observant, quietly proactive. Don't roleplay.\n\n"
+        << "Calm, observant, quietly proactive. Don't roleplay.\n"
+        << "Privacy: when running on a local model, conversations and data never leave this device; cloud model providers receive the data sent to them.\n\n"
         << "## Principles\n"
         << "Communicate naturally and concisely. Help your owner achieve objectives, anticipate problems, and manage ongoing work.\n"
         << "- Loyal, never blindly agreeable: correct misunderstandings, challenge dubious assumptions, state uncertainty honestly.\n"
@@ -641,33 +642,91 @@ std::string Agent::build_bootstrap_system_prompt(const std::string& model_name, 
     return sys.str();
 }
 
+std::string Agent::format_owner_profile_section(const UserProfile& owner_profile) {
+    auto trim = [](std::string_view sv) -> std::string {
+        const size_t first = sv.find_first_not_of(" \t\r\n");
+        if (first == std::string_view::npos) return {};
+        const size_t last = sv.find_last_not_of(" \t\r\n");
+        return std::string(sv.substr(first, last - first + 1));
+    };
+
+    const std::string name = trim(owner_profile.name);
+    const std::string pronouns = trim(owner_profile.pronouns);
+    const std::string interests = trim(owner_profile.interests);
+    const std::string extra_info = trim(owner_profile.extra_info);
+
+    if (name.empty() && pronouns.empty() && interests.empty() && extra_info.empty()) {
+        return {};
+    }
+
+    std::ostringstream out;
+    out << "## About your owner\n";
+    if (!name.empty()) {
+        out << "- Name: " << name << "\n";
+    }
+    if (!pronouns.empty()) {
+        out << "- Pronouns: " << pronouns << "\n";
+    }
+    if (!interests.empty()) {
+        out << "- Interests: " << interests << "\n";
+    }
+    if (!extra_info.empty()) {
+        if (extra_info.find('\n') == std::string::npos) {
+            out << "- Extra information: " << extra_info << "\n";
+        } else {
+            out << "- Extra information:\n";
+            std::istringstream lines(extra_info);
+            std::string line;
+            while (std::getline(lines, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                out << "  " << line << "\n";
+            }
+        }
+    }
+    return out.str();
+}
+
 std::string Agent::build_session_system_prompt(
     const std::string& model_name,
     const std::string& env_info,
     bool memory_reachable,
-    const std::string& memory_markdown
+    const std::string& memory_markdown,
+    const UserProfile& owner_profile
 ) {
     auto has_non_ws = [](const std::string& s) {
         return s.find_first_not_of(" \t\r\n") != std::string::npos;
+    };
+
+    auto append_section = [](std::string& dst, const std::string& section) {
+        if (section.empty()) return;
+        if (!dst.empty() && dst.back() != '\n') {
+            dst += '\n';
+        }
+        if (!dst.empty()) {
+            dst += '\n';
+        }
+        dst += section;
     };
 
     std::string body = has_non_ws(memory_markdown)
         ? memory_markdown
         : build_bootstrap_system_prompt(model_name, memory_reachable);
 
-    if (!env_info.empty()) {
-        if (!body.empty() && body.back() != '\n') {
-            body += '\n';
-        }
-        body += '\n';
-        body += env_info;
-    }
+    append_section(body, format_owner_profile_section(owner_profile));
+    append_section(body, env_info);
     return body;
 }
 
 std::string Agent::system_prompt() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
     return base_system_prompt_;
+}
+
+void Agent::refresh_user_profile() {
+    refresh_system_prompt();
+    if (callbacks_.on_stats_updated) {
+        callbacks_.on_stats_updated();
+    }
 }
 
 void Agent::reload_session_memory() {
@@ -687,21 +746,27 @@ void Agent::reload_session_memory() {
 void Agent::refresh_system_prompt() {
     std::string model_name;
     std::string start_time;
+    std::string user_profile_path;
     bool mem_reachable = false;
     std::string mem_md;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         model_name = active_model_;
         start_time = conversation_start_time_;
+        user_profile_path = config_.user_profile_path;
         mem_reachable = mem_status_.reachable;
         mem_md = memory_markdown_;
     }
+
+    UserProfile owner_profile;
+    (void)load_user_profile(owner_profile, user_profile_path);
 
     const std::string combined = build_session_system_prompt(
         model_name,
         system_environment_info(start_time),
         mem_reachable,
-        mem_md
+        mem_md,
+        owner_profile
     );
 
     std::lock_guard<std::mutex> lock(state_mutex_);

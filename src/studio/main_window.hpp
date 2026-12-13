@@ -45,6 +45,7 @@ private slots:
 
 private:
     void wireSignals();
+    void runFirstLaunchOnboardingIfNeeded();
     void showToast(const QString& text, int duration_ms = 3500);
     void repositionToast();
     void dismissToast(QFrame* card);

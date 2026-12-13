@@ -17,6 +17,7 @@ struct Config {
     std::string model = "";
     std::string reasoning_effort = ""; // empty = server default; e.g. none, minimal, low, medium, high, xhigh, max
     std::string settings_path = "";    // empty = $XDG_CONFIG_HOME/ciel/settings.json
+    std::string user_profile_path = ""; // empty = $XDG_CONFIG_HOME/ciel/user_profile.json (not persisted to settings)
     std::string venv_dir = "";
     int context_length = 0;       // 0 = auto-detect from llama-server
     int idle_compact_sec = 120;   // idle seconds before checking >50% compaction (2 min)
@@ -33,11 +34,35 @@ struct Config {
     bool bg_job_auto_kill = false;  // auto-kill jobs exceeding bg_job_max_runtime_sec instead of notifying
 };
 
+struct UserProfile {
+    std::string name;
+    std::string pronouns;
+    std::string interests;
+    std::string extra_info;
+
+    [[nodiscard]] bool empty() const noexcept;
+};
+
+enum class OnboardingState {
+    Completed,
+    LegacyMigrated,
+    NeedsOnboarding
+};
+
+[[nodiscard]] std::string default_config_dir();
 std::string default_settings_path();
+[[nodiscard]] std::string default_user_profile_path();
+[[nodiscard]] std::string default_onboarding_flag_path();
 std::string default_memory_dir();
 bool load_settings(Config& cfg, const std::string& path = "");
 bool save_settings(const Config& cfg, const std::string& path = "");
 [[nodiscard]] std::optional<std::filesystem::file_time_type> settings_mtime(
     const Config& cfg = {}, const std::string& path = "");
+bool load_user_profile(UserProfile& profile, const std::string& path = "");
+bool save_user_profile(const UserProfile& profile, const std::string& path = "");
+[[nodiscard]] bool mark_onboarding_complete(const std::string& flag_path = "");
+[[nodiscard]] OnboardingState check_and_migrate_onboarding(
+    const std::string& flag_path = "",
+    const std::string& settings_path = "");
 
 } // namespace ciel

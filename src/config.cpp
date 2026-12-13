@@ -17,9 +17,24 @@ std::string resolve_settings_path(const Config& cfg, const std::string& path) {
     return default_settings_path();
 }
 
+std::string trim_ws(std::string_view sv) {
+    const size_t first = sv.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos) return {};
+    const size_t last = sv.find_last_not_of(" \t\r\n");
+    return std::string(sv.substr(first, last - first + 1));
+}
+
 } // namespace
 
-std::string default_settings_path() {
+bool UserProfile::empty() const noexcept {
+    auto has_non_ws = [](const std::string& s) {
+        return s.find_first_not_of(" \t\r\n") != std::string::npos;
+    };
+    return !has_non_ws(name) && !has_non_ws(pronouns) &&
+           !has_non_ws(interests) && !has_non_ws(extra_info);
+}
+
+std::string default_config_dir() {
     const char* xdg = std::getenv("XDG_CONFIG_HOME");
     fs::path base;
     if (xdg && *xdg) {
@@ -28,7 +43,19 @@ std::string default_settings_path() {
         const char* home = std::getenv("HOME");
         base = home ? (fs::path(home) / ".config") : fs::temp_directory_path();
     }
-    return (base / "ciel" / "settings.json").string();
+    return (base / "ciel").string();
+}
+
+std::string default_settings_path() {
+    return (fs::path(default_config_dir()) / "settings.json").string();
+}
+
+std::string default_user_profile_path() {
+    return (fs::path(default_config_dir()) / "user_profile.json").string();
+}
+
+std::string default_onboarding_flag_path() {
+    return (fs::path(default_config_dir()) / "onboarding_complete").string();
 }
 
 std::string default_memory_dir() {
@@ -144,6 +171,107 @@ std::optional<fs::file_time_type> settings_mtime(const Config& cfg, const std::s
         return std::nullopt;
     }
     return tp;
+}
+
+bool load_user_profile(UserProfile& profile, const std::string& path) {
+    const std::string target = path.empty() ? default_user_profile_path() : path;
+    std::ifstream ifs(target);
+    if (!ifs.is_open()) {
+        return false;
+    }
+    try {
+        nlohmann::json j = nlohmann::json::parse(ifs);
+        if (!j.is_object()) return false;
+        UserProfile parsed;
+        if (j.contains("name") && j["name"].is_string()) {
+            parsed.name = trim_ws(j["name"].get<std::string>());
+        }
+        if (j.contains("pronouns") && j["pronouns"].is_string()) {
+            parsed.pronouns = trim_ws(j["pronouns"].get<std::string>());
+        }
+        if (j.contains("interests") && j["interests"].is_string()) {
+            parsed.interests = trim_ws(j["interests"].get<std::string>());
+        }
+        if (j.contains("extra_info") && j["extra_info"].is_string()) {
+            parsed.extra_info = trim_ws(j["extra_info"].get<std::string>());
+        } else if (j.contains("extra_information") && j["extra_information"].is_string()) {
+            parsed.extra_info = trim_ws(j["extra_information"].get<std::string>());
+        }
+        profile = std::move(parsed);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool save_user_profile(const UserProfile& profile, const std::string& path) {
+    const std::string target = path.empty() ? default_user_profile_path() : path;
+    try {
+        fs::path p(target);
+        if (p.has_parent_path()) {
+            fs::create_directories(p.parent_path());
+        }
+        nlohmann::json j = nlohmann::json::object();
+        {
+            std::ifstream ifs(target);
+            if (ifs.is_open()) {
+                try {
+                    auto existing = nlohmann::json::parse(ifs);
+                    if (existing.is_object()) {
+                        j = std::move(existing);
+                    }
+                } catch (...) {}
+            }
+        }
+        j["name"] = trim_ws(profile.name);
+        j["pronouns"] = trim_ws(profile.pronouns);
+        j["interests"] = trim_ws(profile.interests);
+        j["extra_info"] = trim_ws(profile.extra_info);
+
+        std::ofstream ofs(target, std::ios::trunc);
+        if (!ofs.is_open()) {
+            return false;
+        }
+        ofs << j.dump(2) << "\n";
+        return ofs.good();
+    } catch (...) {
+        return false;
+    }
+}
+
+bool mark_onboarding_complete(const std::string& flag_path) {
+    const std::string target = flag_path.empty() ? default_onboarding_flag_path() : flag_path;
+    try {
+        fs::path p(target);
+        if (p.has_parent_path()) {
+            fs::create_directories(p.parent_path());
+        }
+        std::ofstream ofs(target, std::ios::trunc);
+        if (!ofs.is_open()) {
+            return false;
+        }
+        ofs << "completed\n";
+        return ofs.good();
+    } catch (...) {
+        return false;
+    }
+}
+
+OnboardingState check_and_migrate_onboarding(
+    const std::string& flag_path,
+    const std::string& settings_path
+) {
+    const std::string target_flag = flag_path.empty() ? default_onboarding_flag_path() : flag_path;
+    const std::string target_settings = settings_path.empty() ? default_settings_path() : settings_path;
+    std::error_code ec;
+    if (fs::exists(target_flag, ec)) {
+        return OnboardingState::Completed;
+    }
+    if (fs::exists(target_settings, ec)) {
+        (void)mark_onboarding_complete(target_flag);
+        return OnboardingState::LegacyMigrated;
+    }
+    return OnboardingState::NeedsOnboarding;
 }
 
 } // namespace ciel
