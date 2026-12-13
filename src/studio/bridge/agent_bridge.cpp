@@ -787,6 +787,14 @@ void AgentBridge::drainAndRunPendingSystemEvents() {
     }, Qt::QueuedConnection);
 
     if (!cancelled) {
+        bool has_more = agent_->has_pending_system_events() || agent_->has_pending_steering();
+        if (!has_more) {
+            std::lock_guard<std::mutex> lock(queue_mutex_);
+            has_more = !tasks_.empty();
+        }
+        if (!has_more) {
+            agent_->schedule_idle_slot_save();
+        }
         scheduleSystemEventPumpIfPending();
     }
 }
@@ -846,6 +854,14 @@ void AgentBridge::runUserTurnImpl(std::optional<size_t> rewind_user_turn_idx,
         }, Qt::QueuedConnection);
 
         if (!cancelled) {
+            bool has_more = agent_->has_pending_system_events() || agent_->has_pending_steering();
+            if (!has_more) {
+                std::lock_guard<std::mutex> lock(queue_mutex_);
+                has_more = !tasks_.empty();
+            }
+            if (!has_more) {
+                agent_->schedule_idle_slot_save();
+            }
             scheduleSystemEventPumpIfPending();
         }
     });
@@ -1160,9 +1176,11 @@ void AgentBridge::deleteThread(const QString& thread_id) {
     const std::string tid = thread_id.toStdString();
     enqueueTask([this, tid]() {
         std::string mem_dir;
+        std::string slot_path;
         {
             std::lock_guard<std::mutex> lock(config_mutex_);
             mem_dir = config_.memory_dir.empty() ? ciel::default_memory_dir() : config_.memory_dir;
+            slot_path = config_.slot_save_path;
         }
         ciel::MemoryStore store(mem_dir);
         std::string resolved_tid = tid;
@@ -1174,6 +1192,7 @@ void AgentBridge::deleteThread(const QString& thread_id) {
                 break;
             }
         }
+        ciel::SlotStateStore(mem_dir, slot_path).invalidate_thread(resolved_tid);
         {
             std::error_code ws_ec;
             const std::filesystem::path ws_dir(threadWorkspaceDir(resolved_tid).toStdString());
@@ -1418,6 +1437,10 @@ void AgentBridge::applyConfig(const ciel::Config& cfg) {
             agent_->set_model(saved_cfg.model);
         }
         agent_->set_reasoning_effort(saved_cfg.reasoning_effort);
+        agent_->update_slot_save_config(
+            saved_cfg.slot_save_enabled,
+            saved_cfg.slot_save_path,
+            saved_cfg.slot_save_min_tokens);
         const QString active = QString::fromStdString(agent_->active_model());
         const auto mods = agent_->active_model_modalities();
         const QString eff = QString::fromStdString(agent_->reasoning_effort());
@@ -1487,8 +1510,18 @@ void AgentBridge::syncSettingsIfChanged() {
         config_.bg_job_stall_min = disk_cfg.bg_job_stall_min;
         config_.bg_job_max_runtime_sec = disk_cfg.bg_job_max_runtime_sec;
         config_.bg_job_auto_kill = disk_cfg.bg_job_auto_kill;
+        config_.slot_save_enabled = disk_cfg.slot_save_enabled;
+        config_.slot_save_path = disk_cfg.slot_save_path;
+        config_.slot_save_min_tokens = disk_cfg.slot_save_min_tokens;
         ++config_generation_;
         last_settings_mtime_ = cur_mtime;
+    }
+
+    if (agent_) {
+        agent_->update_slot_save_config(
+            disk_cfg.slot_save_enabled,
+            disk_cfg.slot_save_path,
+            disk_cfg.slot_save_min_tokens);
     }
 
     if (watch_daemon_changed) {
@@ -1566,6 +1599,10 @@ void AgentBridge::triggerCompact() {
         busy_.store(false);
         scheduleSystemEventPumpIfPending();
     });
+}
+
+bool AgentBridge::waitForIdleSlotSave(int timeout_ms) {
+    return agent_ ? agent_->wait_for_idle_slot_save(timeout_ms) : true;
 }
 
 QVector<JobSummary> AgentBridge::snapshotJobs() const {

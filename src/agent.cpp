@@ -89,7 +89,11 @@ Agent::Agent(Config config, AgentCallbacks callbacks)
           config_.dream_times,
           config_.auto_dream_enabled
       ),
-      shell_(config_.venv_dir) {
+      shell_(config_.venv_dir),
+      slot_store_(
+          config_.memory_dir.empty() ? default_memory_dir() : config_.memory_dir,
+          config_.slot_save_path
+      ) {
     while (!config_.llama_url.empty() && config_.llama_url.back() == '/') {
         config_.llama_url.pop_back();
     }
@@ -102,6 +106,7 @@ Agent::Agent(Config config, AgentCallbacks callbacks)
     }
     if (!config_.api_key.empty()) {
         http_.set_bearer_token(config_.api_key);
+        slot_http_.set_bearer_token(config_.api_key);
     }
     provider_->set_base_url(config_.llama_url);
     memory_.set_llama_url(config_.llama_url);
@@ -122,6 +127,20 @@ Agent::Agent(Config config, AgentCallbacks callbacks)
             return {};
         }
     );
+}
+
+Agent::~Agent() {
+    slot_save_cancel_.store(true);
+    {
+        std::lock_guard<std::mutex> lock(slot_mu_);
+        slot_worker_stopping_ = true;
+        slot_save_pending_ = false;
+        pending_slot_snapshot_.reset();
+    }
+    slot_cv_.notify_all();
+    if (slot_save_thread_.joinable()) {
+        slot_save_thread_.join();
+    }
 }
 
 bool Agent::normalize_reasoning_effort(const std::string& raw, std::string& out_normalized) {
@@ -920,6 +939,7 @@ bool Agent::sleep_with_cancel(int seconds) const {
 }
 
 void Agent::reset_conversation() {
+    cancel_and_wait_idle_slot_save();
     clear_steering();
     clear_system_events();
     {
@@ -929,6 +949,10 @@ void Agent::reset_conversation() {
             messages_.erase(messages_.begin() + 1, messages_.end());
         }
         reset_thread_state_locked();
+        slot_evaluated_on_server_ = false;
+        resumed_from_disk_ = false;
+        last_used_slot_id_ = -1;
+        last_saved_prefix_hash_.clear();
     }
     reload_session_memory();
     refresh_system_prompt();
@@ -975,6 +999,7 @@ std::vector<json> Agent::thread_messages() const {
 }
 
 bool Agent::resume_thread(const std::string& thread_id_or_filename, std::string* out_error) {
+    cancel_and_wait_idle_slot_save();
     json doc;
     if (!memory_.store().load_thread(thread_id_or_filename, doc)) {
         if (out_error) *out_error = "Thread '" + thread_id_or_filename + "' not found or ambiguous.";
@@ -989,6 +1014,7 @@ bool Agent::resume_thread(const std::string& thread_id_or_filename, std::string*
     if (tid.empty()) tid = thread_id_or_filename;
     std::string created_at = doc.value("created_at", "");
     if (created_at.empty()) created_at = MemoryStore::utc_iso_now();
+    std::string saved_start_time = doc.value("session_start_time", "");
 
     std::string resolved_path;
     for (const auto& t : memory_.store().list_threads()) {
@@ -1000,6 +1026,12 @@ bool Agent::resume_thread(const std::string& thread_id_or_filename, std::string*
 
     clear_steering();
     clear_system_events();
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (!saved_start_time.empty()) {
+            conversation_start_time_ = saved_start_time;
+        }
+    }
     reload_session_memory();
     refresh_system_prompt();
 
@@ -1066,6 +1098,10 @@ bool Agent::resume_thread(const std::string& thread_id_or_filename, std::string*
         current_thread_path_ = resolved_path;
         workspace_dir_ = doc.value("workspace_dir", "");
         used_tokens_ = estimate_tokens(messages_);
+        slot_evaluated_on_server_ = false;
+        resumed_from_disk_ = true;
+        last_used_slot_id_ = -1;
+        last_saved_prefix_hash_.clear();
     }
 
     if (callbacks_.on_stats_updated) {
@@ -1076,6 +1112,7 @@ bool Agent::resume_thread(const std::string& thread_id_or_filename, std::string*
 }
 
 bool Agent::rewind_to_user_turn(size_t user_turn_idx) {
+    cancel_and_wait_idle_slot_save();
     clear_steering();
     clear_system_events();
     {
@@ -1142,7 +1179,12 @@ bool Agent::rewind_to_user_turn(size_t user_turn_idx) {
         }
         used_tokens_ = estimate_tokens(messages_);
         predicted_tps_ = 0.0;
+        slot_evaluated_on_server_ = false;
+        resumed_from_disk_ = false;
+        last_used_slot_id_ = -1;
+        last_saved_prefix_hash_.clear();
     }
+    invalidate_current_thread_slot_state();
     persist_thread();
     if (callbacks_.on_stats_updated) {
         callbacks_.on_stats_updated();
@@ -1182,6 +1224,7 @@ void Agent::persist_thread() {
     std::string created_at;
     std::string model;
     std::string ws_dir;
+    std::string start_time;
     std::vector<json> msgs;
     nlohmann::json compaction;
     {
@@ -1191,10 +1234,12 @@ void Agent::persist_thread() {
         created_at = thread_created_at_;
         model = active_model_;
         ws_dir = workspace_dir_;
+        start_time = conversation_start_time_;
         msgs = thread_messages_;
         compaction = thread_compaction_;
     }
-    std::string saved_path = memory_.store().save_thread(tid, created_at, msgs, model, ws_dir, compaction);
+    std::string saved_path = memory_.store().save_thread(
+        tid, created_at, msgs, model, ws_dir, compaction, start_time);
     if (!saved_path.empty()) {
         std::lock_guard<std::mutex> lock(state_mutex_);
         if (thread_id_ == tid) {
@@ -1329,13 +1374,25 @@ ModelInputModalities Agent::active_model_modalities() const {
 }
 
 void Agent::set_model(const std::string& model) {
+    std::string prev_model;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
+        prev_model = active_model_;
         config_.model = model;
         active_model_ = model;
     }
     detect_model_and_context();
-    memory_.set_preferred_model(active_model());
+    const std::string new_model = active_model();
+    if (new_model != prev_model) {
+        cancel_and_wait_idle_slot_save();
+        invalidate_current_thread_slot_state();
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        slot_evaluated_on_server_ = false;
+        resumed_from_disk_ = false;
+        last_used_slot_id_ = -1;
+        last_saved_prefix_hash_.clear();
+    }
+    memory_.set_preferred_model(new_model);
     bool should_refresh_prompt = false;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
@@ -1351,10 +1408,25 @@ void Agent::set_model(const std::string& model) {
 }
 
 void Agent::set_provider(const std::string& provider_name) {
+    std::string prev_provider;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
+        prev_provider = provider_ ? provider_->name() : "";
         config_.provider = provider_name;
         provider_ = Provider::create(config_.llama_url, provider_name);
+    }
+    const std::string new_provider = provider_->name();
+    if (new_provider != prev_provider) {
+        cancel_and_wait_idle_slot_save();
+        invalidate_current_thread_slot_state();
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        slot_evaluated_on_server_ = false;
+        resumed_from_disk_ = false;
+        last_used_slot_id_ = -1;
+        last_saved_prefix_hash_.clear();
+        slot_save_unsupported_ = false;
+        slot_support_checked_provider_.clear();
+        slot_support_checked_url_.clear();
     }
     memory_.set_provider(provider_name);
     detect_model_and_context();
@@ -1383,10 +1455,22 @@ bool Agent::set_reasoning_effort(const std::string& effort) {
     if (!normalize_reasoning_effort(effort, normalized)) {
         return false;
     }
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    config_.reasoning_effort = normalized;
-    reasoning_effort_ = normalized;
-    memory_.set_reasoning_effort(reasoning_effort_);
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        changed = (reasoning_effort_ != normalized);
+        config_.reasoning_effort = normalized;
+        reasoning_effort_ = normalized;
+        memory_.set_reasoning_effort(reasoning_effort_);
+        if (changed) {
+            slot_evaluated_on_server_ = false;
+            last_saved_prefix_hash_.clear();
+        }
+    }
+    if (changed) {
+        cancel_and_wait_idle_slot_save();
+        invalidate_current_thread_slot_state();
+    }
     return true;
 }
 
@@ -1464,6 +1548,9 @@ bool Agent::is_selected_model_loaded() {
 }
 
 std::string Agent::trigger_dream(bool force, DreamResult* out_result) {
+    if (!wait_for_idle_slot_save(2000)) {
+        cancel_and_wait_idle_slot_save();
+    }
     if (callbacks_.on_dream_start) {
         callbacks_.on_dream_start();
     }
@@ -1556,6 +1643,10 @@ void Agent::run_turn_with_message(json initial_message) {
         ~BusyGuard() { flag.store(false); }
     } busy_guard(is_busy_);
 
+    if (!wait_for_idle_slot_save(2000)) {
+        cancel_and_wait_idle_slot_save();
+    }
+
     clear_cancel();
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
@@ -1569,6 +1660,7 @@ void Agent::run_turn_with_message(json initial_message) {
         callbacks_.on_stats_updated();
     }
 
+    const std::optional<int> pinned_slot_id = maybe_restore_slot_before_inference();
     const json tools = build_tool_schema();
     int continuation_nudges = 0;
     bool exited_early = false;
@@ -1613,10 +1705,27 @@ void Agent::run_turn_with_message(json initial_message) {
 
         while (!is_cancelled()) {
             json req;
+            std::string req_tid;
+            std::string req_model;
+            std::string req_url;
+            bool supports_slots = false;
+            SlotStateStore store_copy("", "");
             {
                 std::lock_guard<std::mutex> lock(state_mutex_);
                 sanitize_tool_call_arguments(messages_);
                 req = provider_->build_chat_request(messages_, tools, active_model_, reasoning_effort_);
+                supports_slots = provider_->capabilities().supports_slots;
+                if (pinned_slot_id.has_value() && supports_slots) {
+                    req["id_slot"] = *pinned_slot_id;
+                }
+                req_tid = thread_id_;
+                req_model = active_model_;
+                req_url = provider_->base_url();
+                store_copy = slot_store_;
+            }
+            if (supports_slots && !req_tid.empty() && !req_model.empty() && !req_url.empty()) {
+                store_copy.claim_slot_owner(
+                    req_url, req_model, req_tid, "agent", pinned_slot_id.value_or(0));
             }
 
             assistant_text.clear();
@@ -1723,6 +1832,15 @@ void Agent::run_turn_with_message(json initial_message) {
             }
 
             if (resp.ok()) {
+                {
+                    std::lock_guard<std::mutex> lock(state_mutex_);
+                    slot_evaluated_on_server_ = true;
+                    resumed_from_disk_ = false;
+                    last_saved_prefix_hash_.clear();
+                    if (pinned_slot_id.has_value()) {
+                        last_used_slot_id_ = *pinned_slot_id;
+                    }
+                }
                 step_succeeded = true;
                 break;
             }
@@ -1770,7 +1888,11 @@ void Agent::run_turn_with_message(json initial_message) {
                     used_tokens_ = estimate_tokens(messages_);
                     new_used = used_tokens_;
                     max_tok = max_tokens_;
+                    slot_evaluated_on_server_ = false;
+                    resumed_from_disk_ = false;
+                    last_saved_prefix_hash_.clear();
                 }
+                invalidate_current_thread_slot_state();
                 if (callbacks_.on_compact_end) {
                     callbacks_.on_compact_end();
                 }
@@ -2285,6 +2407,7 @@ bool Agent::compact_if_needed(bool force, const std::string& reason, bool clear_
 }
 
 bool Agent::run_compaction(const std::string& reason, bool clear_cancel_flag) {
+    cancel_and_wait_idle_slot_save();
     std::vector<json> snapshot;
     int prev_used = 0;
     int max_tok = 0;
@@ -2326,6 +2449,18 @@ bool Agent::run_compaction(const std::string& reason, bool clear_cancel_flag) {
         }
         auto summarize_msgs = build_summarize_messages(sum_prefix, use_sys_role);
         json req = provider_->build_compaction_request(summarize_msgs, tools, model, reasoning_effort_);
+        if (provider_->capabilities().supports_slots && !model.empty() && !provider_->base_url().empty()) {
+            SlotStateStore store_copy("", "");
+            std::string tid_copy;
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                store_copy = slot_store_;
+                tid_copy = thread_id_;
+            }
+            if (!tid_copy.empty()) {
+                store_copy.claim_slot_owner(provider_->base_url(), model, tid_copy, "compact", 0);
+            }
+        }
 
         ProviderStreamCallbacks stream_cbs;
         stream_cbs.on_content_delta = [&](const std::string& tok) {
@@ -2446,11 +2581,16 @@ bool Agent::run_compaction(const std::string& reason, bool clear_cancel_flag) {
                 thread_compaction_ = std::move(cp);
                 checkpointed = true;
             }
+            slot_evaluated_on_server_ = false;
+            resumed_from_disk_ = false;
+            last_used_slot_id_ = -1;
+            last_saved_prefix_hash_.clear();
         } else {
             if (callbacks_.on_compact_end) callbacks_.on_compact_end();
             return false;
         }
     }
+    invalidate_current_thread_slot_state();
     if (checkpointed) {
         persist_thread();
     }
@@ -2469,6 +2609,425 @@ bool Agent::run_compaction(const std::string& reason, bool clear_cancel_flag) {
         callbacks_.on_stats_updated();
     }
     return true;
+}
+
+bool Agent::is_slot_save_unsupported_locked(const std::string& prov, const std::string& url) const {
+    return slot_save_unsupported_ &&
+           slot_support_checked_provider_ == prov &&
+           slot_support_checked_url_ == url;
+}
+
+void Agent::mark_slot_save_unsupported(const std::string& prov, const std::string& url) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (provider_ && provider_->name() == prov && provider_->base_url() == url) {
+        slot_save_unsupported_ = true;
+        slot_support_checked_provider_ = prov;
+        slot_support_checked_url_ = url;
+    }
+}
+
+void Agent::invalidate_current_thread_slot_state() {
+    std::string tid;
+    SlotStateStore store_copy("", "");
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        tid = thread_id_;
+        store_copy = slot_store_;
+    }
+    if (!tid.empty()) {
+        store_copy.invalidate_thread(tid);
+    }
+}
+
+void Agent::update_slot_save_config(bool enabled, std::string slot_save_path, int min_tokens) {
+    bool path_changed = false;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        path_changed = (config_.slot_save_path != slot_save_path);
+        config_.slot_save_enabled = enabled;
+        config_.slot_save_path = std::move(slot_save_path);
+        config_.slot_save_min_tokens = std::max(0, min_tokens);
+        slot_store_.set_slot_save_path_override(config_.slot_save_path);
+        if (path_changed || !enabled) {
+            last_saved_prefix_hash_.clear();
+        }
+    }
+    if (!enabled || path_changed) {
+        cancel_and_wait_idle_slot_save();
+    }
+}
+
+bool Agent::has_saved_slot_for_current_thread() const {
+    std::string tid;
+    std::string model;
+    std::string prov_name;
+    std::string base_url;
+    std::string effort;
+    std::vector<json> msgs;
+    SlotStateStore store_copy("", "");
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (!config_.slot_save_enabled || !provider_ || !provider_->capabilities().supports_slots) {
+            return false;
+        }
+        tid = thread_id_;
+        model = active_model_;
+        prov_name = provider_->name();
+        base_url = provider_->base_url();
+        effort = reasoning_effort_;
+        msgs = messages_;
+        store_copy = slot_store_;
+    }
+    auto meta = store_copy.load_metadata(tid);
+    if (!meta.has_value()) return false;
+    return store_copy.is_metadata_valid_for(*meta, tid, model, prov_name, base_url, effort, msgs);
+}
+
+void Agent::cancel_and_wait_idle_slot_save() {
+    slot_save_cancel_.store(true);
+    {
+        std::lock_guard<std::mutex> lock(slot_mu_);
+        slot_save_pending_ = false;
+        pending_slot_snapshot_.reset();
+    }
+    slot_cv_.notify_all();
+    std::unique_lock<std::mutex> lock(slot_mu_);
+    slot_cv_.wait(lock, [this]() { return !slot_save_in_flight_ && !slot_save_pending_; });
+}
+
+bool Agent::wait_for_idle_slot_save(int timeout_ms) {
+    std::unique_lock<std::mutex> lock(slot_mu_);
+    return slot_cv_.wait_for(
+        lock,
+        std::chrono::milliseconds(std::max(0, timeout_ms)),
+        [this]() { return !slot_save_in_flight_ && !slot_save_pending_; }
+    );
+}
+
+void Agent::schedule_idle_slot_save() {
+    SlotSaveSnapshot snap;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (!config_.slot_save_enabled || !provider_ || !provider_->capabilities().supports_slots) {
+            return;
+        }
+        if (!slot_evaluated_on_server_ || thread_id_.empty() || active_model_.empty()) {
+            return;
+        }
+        const std::string prov_name = provider_->name();
+        const std::string base_url = provider_->base_url();
+        if (base_url.empty() || is_slot_save_unsupported_locked(prov_name, base_url)) {
+            return;
+        }
+        if (used_tokens_ < config_.slot_save_min_tokens || messages_.empty()) {
+            return;
+        }
+        const std::string hash = SlotStateStore::compute_prefix_hash(messages_, messages_.size());
+        if (hash == last_saved_prefix_hash_) {
+            return;
+        }
+        snap.thread_id = thread_id_;
+        snap.model = active_model_;
+        snap.provider_name = prov_name;
+        snap.base_url = base_url;
+        snap.reasoning_effort = reasoning_effort_;
+        snap.messages = messages_;
+        snap.used_tokens = used_tokens_;
+        snap.preferred_slot_id = last_used_slot_id_;
+        snap.prefix_hash = hash;
+    }
+
+    slot_save_cancel_.store(false);
+    {
+        std::lock_guard<std::mutex> lock(slot_mu_);
+        if (slot_worker_stopping_) return;
+        if (!slot_save_thread_.joinable()) {
+            slot_save_thread_ = std::thread(&Agent::slot_save_worker_loop, this);
+        }
+        pending_slot_snapshot_ = std::move(snap);
+        slot_save_pending_ = true;
+    }
+    slot_cv_.notify_one();
+}
+
+void Agent::slot_save_worker_loop() {
+    while (true) {
+        SlotSaveSnapshot snap;
+        {
+            std::unique_lock<std::mutex> lock(slot_mu_);
+            slot_cv_.wait(lock, [this]() { return slot_worker_stopping_ || slot_save_pending_; });
+            if (slot_worker_stopping_ && !slot_save_pending_) {
+                return;
+            }
+            if (!pending_slot_snapshot_.has_value()) {
+                slot_save_pending_ = false;
+                slot_cv_.notify_all();
+                continue;
+            }
+            snap = std::move(*pending_slot_snapshot_);
+            pending_slot_snapshot_.reset();
+            slot_save_pending_ = false;
+            slot_save_in_flight_ = true;
+        }
+
+        (void)execute_idle_slot_save(snap);
+
+        {
+            std::lock_guard<std::mutex> lock(slot_mu_);
+            slot_save_in_flight_ = false;
+        }
+        slot_cv_.notify_all();
+    }
+}
+
+bool Agent::execute_idle_slot_save(const SlotSaveSnapshot& snap) {
+    if (slot_save_cancel_.load()) return false;
+
+    std::unique_ptr<Provider> slot_provider;
+    SlotStateStore store_copy("", "");
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (!config_.slot_save_enabled || !provider_ || !provider_->capabilities().supports_slots) {
+            return false;
+        }
+        if (thread_id_ != snap.thread_id || active_model_ != snap.model ||
+            provider_->name() != snap.provider_name || provider_->base_url() != snap.base_url ||
+            is_slot_save_unsupported_locked(snap.provider_name, snap.base_url)) {
+            return false;
+        }
+        slot_provider = Provider::create(snap.base_url, snap.provider_name);
+        store_copy = slot_store_;
+    }
+
+    auto owner = store_copy.current_slot_owner(snap.base_url, snap.model);
+    if (owner.has_value() && owner->owner_id != snap.thread_id) {
+        return false;
+    }
+
+    const ServerSlotProbe sp = slot_provider->probe_server_slots(slot_http_, snap.model, 1500);
+    if (slot_save_cancel_.load()) return false;
+    if (!sp.slots_endpoint_supported) {
+        mark_slot_save_unsupported(snap.provider_name, snap.base_url);
+        return false;
+    }
+    if (!sp.reachable || !sp.healthy) {
+        return false;
+    }
+
+    std::optional<ServerSlotDetail> chosen;
+    if (snap.preferred_slot_id >= 0) {
+        for (const auto& s : sp.slot_details) {
+            if (s.id == snap.preferred_slot_id && !s.is_processing) {
+                chosen = s;
+                break;
+            }
+        }
+    }
+    if (!chosen.has_value() && sp.idle_slot_id.has_value()) {
+        for (const auto& s : sp.slot_details) {
+            if (s.id == *sp.idle_slot_id && !s.is_processing) {
+                chosen = s;
+                break;
+            }
+        }
+        if (!chosen.has_value()) {
+            ServerSlotDetail fallback;
+            fallback.id = *sp.idle_slot_id;
+            chosen = fallback;
+        }
+    }
+    if (!chosen.has_value() || chosen->id < 0) {
+        return false;
+    }
+    if (chosen->has_prompt_tokens && chosen->n_prompt_tokens == 0) {
+        return false;
+    }
+
+    owner = store_copy.current_slot_owner(snap.base_url, snap.model);
+    if (owner.has_value() && owner->owner_id != snap.thread_id) {
+        return false;
+    }
+    if (slot_save_cancel_.load()) return false;
+
+    const std::string filename = SlotStateStore::slot_filename_for_thread(snap.thread_id);
+    if (filename.empty()) return false;
+
+    const SlotActionResult res = slot_provider->save_slot_ex(
+        slot_http_,
+        snap.model,
+        chosen->id,
+        filename,
+        15000,
+        [this]() { return slot_save_cancel_.load(); }
+    );
+    if (res.not_supported) {
+        mark_slot_save_unsupported(snap.provider_name, snap.base_url);
+        return false;
+    }
+    if (!res.ok || slot_save_cancel_.load()) {
+        return false;
+    }
+
+    owner = store_copy.current_slot_owner(snap.base_url, snap.model);
+    if (owner.has_value() && owner->owner_id != snap.thread_id) {
+        return false;
+    }
+
+    ThreadSlotMetadata meta;
+    meta.thread_id = snap.thread_id;
+    meta.filename = filename;
+    meta.model = snap.model;
+    meta.provider = snap.provider_name;
+    meta.base_url = snap.base_url;
+    meta.reasoning_effort = snap.reasoning_effort;
+    meta.message_count = snap.messages.size();
+    meta.prefix_hash = snap.prefix_hash;
+    meta.estimated_tokens = snap.used_tokens;
+    meta.n_saved_tokens = res.n_tokens > 0
+        ? res.n_tokens
+        : (chosen->has_prompt_tokens ? chosen->n_prompt_tokens : 0);
+    meta.slot_id = chosen->id;
+    meta.id_task = chosen->id_task;
+    meta.server_reports_slot_tokens = chosen->has_prompt_tokens;
+    if (!store_copy.slot_save_path_override().empty()) {
+        std::error_code ec;
+        meta.local_file_verified = std::filesystem::exists(
+            std::filesystem::path(store_copy.slot_save_path_override()) / filename, ec);
+    }
+    meta.saved_at = static_cast<int64_t>(std::time(nullptr));
+
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (slot_save_cancel_.load() || thread_id_ != snap.thread_id ||
+            messages_.size() < snap.messages.size() ||
+            SlotStateStore::compute_prefix_hash(messages_, snap.messages.size()) != snap.prefix_hash) {
+            return false;
+        }
+        if (!store_copy.save_metadata(meta)) {
+            return false;
+        }
+        last_saved_prefix_hash_ = snap.prefix_hash;
+        last_used_slot_id_ = chosen->id;
+    }
+    return true;
+}
+
+std::optional<int> Agent::maybe_restore_slot_before_inference() {
+    std::string tid;
+    std::string model;
+    std::string prov_name;
+    std::string base_url;
+    std::string effort;
+    std::vector<json> msgs;
+    bool resumed = false;
+    SlotStateStore store_copy("", "");
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (!config_.slot_save_enabled || !provider_ || !provider_->capabilities().supports_slots) {
+            return std::nullopt;
+        }
+        prov_name = provider_->name();
+        base_url = provider_->base_url();
+        if (base_url.empty() || active_model_.empty() || thread_id_.empty() ||
+            is_slot_save_unsupported_locked(prov_name, base_url)) {
+            return std::nullopt;
+        }
+        tid = thread_id_;
+        model = active_model_;
+        effort = reasoning_effort_;
+        msgs = messages_;
+        resumed = resumed_from_disk_;
+        store_copy = slot_store_;
+    }
+
+    const auto meta = store_copy.load_metadata(tid);
+    if (!meta.has_value()) {
+        return std::nullopt;
+    }
+    if (!store_copy.is_metadata_valid_for(*meta, tid, model, prov_name, base_url, effort, msgs)) {
+        store_copy.invalidate_thread(tid);
+        return std::nullopt;
+    }
+
+    const auto owner = store_copy.current_slot_owner(base_url, model);
+    const bool owner_mismatch = !owner.has_value() || owner->owner_id != tid;
+
+    const ServerSlotProbe sp = provider_->probe_server_slots(http_, model, 1500);
+    if (!sp.slots_endpoint_supported) {
+        mark_slot_save_unsupported(prov_name, base_url);
+        return std::nullopt;
+    }
+    if (!sp.reachable || !sp.healthy) {
+        return std::nullopt;
+    }
+
+    std::optional<ServerSlotDetail> chosen;
+    for (const auto& s : sp.slot_details) {
+        if (s.id == meta->slot_id && !s.is_processing) {
+            chosen = s;
+            break;
+        }
+    }
+    if (!chosen.has_value() && sp.idle_slot_id.has_value()) {
+        for (const auto& s : sp.slot_details) {
+            if (s.id == *sp.idle_slot_id && !s.is_processing) {
+                chosen = s;
+                break;
+            }
+        }
+        if (!chosen.has_value()) {
+            ServerSlotDetail fallback;
+            fallback.id = *sp.idle_slot_id;
+            chosen = fallback;
+        }
+    }
+    if (!chosen.has_value() || chosen->id < 0) {
+        return std::nullopt;
+    }
+
+    bool slot_matches = !owner_mismatch;
+    if (meta->server_reports_slot_tokens) {
+        if (!chosen->has_prompt_tokens || chosen->n_prompt_tokens < meta->n_saved_tokens) {
+            slot_matches = false;
+        }
+        if (meta->id_task >= 0 && chosen->id_task >= 0 && chosen->id_task != meta->id_task) {
+            slot_matches = false;
+        }
+    } else if (resumed) {
+        slot_matches = false;
+    }
+
+    if (slot_matches) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        last_used_slot_id_ = chosen->id;
+        resumed_from_disk_ = false;
+        return chosen->id;
+    }
+
+    const SlotActionResult res = provider_->restore_slot_ex(
+        http_,
+        model,
+        chosen->id,
+        meta->filename,
+        15000,
+        [this]() { return is_cancelled(); }
+    );
+    if (res.not_supported) {
+        mark_slot_save_unsupported(prov_name, base_url);
+        return std::nullopt;
+    }
+    if (!res.ok) {
+        store_copy.invalidate_thread(tid);
+        return std::nullopt;
+    }
+
+    store_copy.claim_slot_owner(base_url, model, tid, "agent", chosen->id);
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        last_used_slot_id_ = chosen->id;
+        resumed_from_disk_ = false;
+    }
+    return chosen->id;
 }
 
 } // namespace ciel

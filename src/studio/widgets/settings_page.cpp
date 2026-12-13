@@ -169,11 +169,29 @@ SettingsPage::SettingsPage(ThemeManager* theme, QWidget* parent)
     ctx_spin_->setSingleStep(4096);
     ctx_spin_->setSpecialValueText(QStringLiteral("Auto-detect"));
 
+    slot_save_enabled_check_ = new QCheckBox(
+        QStringLiteral("Save and restore llama-server KV slot state on idle/resume"), col);
+    slot_save_path_edit_ = new QLineEdit(col);
+    slot_save_path_edit_->setPlaceholderText(QStringLiteral("Optional local dir matching --slot-save-path"));
+    slot_save_min_tokens_spin_ = new QSpinBox(col);
+    slot_save_min_tokens_spin_->setRange(0, 1048576);
+    slot_save_min_tokens_spin_->setSingleStep(512);
+    slot_save_min_tokens_spin_->setSuffix(QStringLiteral(" tokens"));
+    auto* slot_hint = new QLabel(
+        QStringLiteral("Requires llama-server started with --slot-save-path DIR (no-ops automatically if unsupported)."),
+        col);
+    slot_hint->setWordWrap(true);
+    slot_hint->setObjectName(QStringLiteral("settingsHint"));
+
     inf_form->addRow(QStringLiteral("Provider"), provider_combo_);
     inf_form->addRow(QStringLiteral("Server URL"), url_edit_);
     inf_form->addRow(QStringLiteral("Model"), model_edit_);
     inf_form->addRow(QStringLiteral("Reasoning Effort"), effort_combo_);
     inf_form->addRow(QStringLiteral("Context Length"), ctx_spin_);
+    inf_form->addRow(QStringLiteral("KV Slot Save"), slot_save_enabled_check_);
+    inf_form->addRow(QStringLiteral("Slot Save Path"), slot_save_path_edit_);
+    inf_form->addRow(QStringLiteral("Min Prompt Tokens"), slot_save_min_tokens_spin_);
+    inf_form->addRow(QString(), slot_hint);
 
     // 3. Memory & Compaction
     auto* mem_form = makeSection(QStringLiteral("Memory & Compaction"));
@@ -250,6 +268,9 @@ void SettingsPage::loadConfig(const ciel::Config& cfg) {
     effort_combo_->setCurrentIndex(eff_idx >= 0 ? eff_idx : 0);
 
     ctx_spin_->setValue(cfg.context_length);
+    slot_save_enabled_check_->setChecked(cfg.slot_save_enabled);
+    slot_save_path_edit_->setText(QString::fromStdString(cfg.slot_save_path));
+    slot_save_min_tokens_spin_->setValue(cfg.slot_save_min_tokens);
     memory_dir_edit_->setText(QString::fromStdString(cfg.memory_dir));
     auto_dream_check_->setChecked(cfg.auto_dream_enabled);
     compact_thresh_spin_->setValue(cfg.compact_threshold);
@@ -264,6 +285,9 @@ void SettingsPage::handleSave() {
     cfg.model = model_edit_->text().trimmed().toStdString();
     cfg.reasoning_effort = effort_combo_->currentData().toString().toStdString();
     cfg.context_length = ctx_spin_->value();
+    cfg.slot_save_enabled = slot_save_enabled_check_->isChecked();
+    cfg.slot_save_path = slot_save_path_edit_->text().trimmed().toStdString();
+    cfg.slot_save_min_tokens = slot_save_min_tokens_spin_->value();
     cfg.memory_dir = memory_dir_edit_->text().trimmed().toStdString();
     cfg.auto_dream_enabled = auto_dream_check_->isChecked();
     cfg.compact_threshold = compact_thresh_spin_->value();

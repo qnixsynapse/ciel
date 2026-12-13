@@ -94,7 +94,15 @@ Artifacts:
 
 Key options: `--llama-url`, `--provider`, `--model`, `--effort`,
 `--venv-dir`, `--memory-dir`, `--ctx-size`, `--idle-compact-sec`,
-`--dream-times`, `--no-auto-dream`. See `--help` for the full list.
+`--dream-times`, `--no-auto-dream`, `--no-slot-save`, `--slot-save-path`,
+`--slot-save-min-tokens`. See `--help` for the full list.
+
+### KV Slot Save/Restore (`llama-server`)
+Ciel automatically saves a thread's KV cache slot when idle and restores it on
+resume when another consumer (such as scheduled dreaming, `ciel-watch`, or
+another thread) evicted the slot. To enable this on the server side, start
+`llama-server` with `--slot-save-path DIR`. If the server is started without
+`--slot-save-path`, Ciel detects this and degrades to a silent no-op.
 
 ## License
 

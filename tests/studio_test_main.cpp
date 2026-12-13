@@ -5,8 +5,10 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QEventLoop>
+#include <QLineEdit>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QSpinBox>
 #include <QStringList>
 #include <QTimer>
 
@@ -966,6 +968,53 @@ void test_studio_settings_page_watch_daemon_navigation_persistence(const fs::pat
 
     page.loadConfig(bridge.config());
     assert(!watch_check->isChecked());
+
+    // Verify KV Slot Save controls round-trip through SettingsPage -> AgentBridge -> disk
+    QCheckBox* slot_save_check = nullptr;
+    for (auto* cb : page.findChildren<QCheckBox*>()) {
+        if (cb->text().contains(QStringLiteral("KV slot state"))) {
+            slot_save_check = cb;
+            break;
+        }
+    }
+    assert(slot_save_check != nullptr);
+    assert(slot_save_check->isChecked());
+
+    QLineEdit* slot_path_edit = nullptr;
+    for (auto* le : page.findChildren<QLineEdit*>()) {
+        if (le->placeholderText().contains(QStringLiteral("--slot-save-path"))) {
+            slot_path_edit = le;
+            break;
+        }
+    }
+    assert(slot_path_edit != nullptr);
+
+    QSpinBox* slot_min_spin = nullptr;
+    for (auto* sb : page.findChildren<QSpinBox*>()) {
+        if (sb->suffix() == QLatin1String(" tokens")) {
+            slot_min_spin = sb;
+            break;
+        }
+    }
+    assert(slot_min_spin != nullptr);
+
+    notices.clear();
+    slot_save_check->setChecked(false);
+    slot_path_edit->setText(QStringLiteral("/tmp/studio-slot-dir"));
+    slot_min_spin->setValue(4096);
+    save_btn->click();
+    assert(pumpUntil([&]() { return notices.contains(QStringLiteral("Settings saved.")); }, 10000));
+
+    ciel::Config disk_after_slot_save;
+    assert(ciel::load_settings(disk_after_slot_save, settings_file.string()));
+    assert(disk_after_slot_save.slot_save_enabled == false);
+    assert(disk_after_slot_save.slot_save_path == "/tmp/studio-slot-dir");
+    assert(disk_after_slot_save.slot_save_min_tokens == 4096);
+
+    page.loadConfig(disk_after_slot_save);
+    assert(!slot_save_check->isChecked());
+    assert(slot_path_edit->text() == QStringLiteral("/tmp/studio-slot-dir"));
+    assert(slot_min_spin->value() == 4096);
 }
 
 } // namespace

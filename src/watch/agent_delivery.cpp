@@ -279,6 +279,10 @@ AgentTurnResult CielAgentDeliveryBackend::run_new_thread_turn(
 
     res.thread_id = agent.current_thread_id();
     res.ok = !had_error && !agent.is_cancelled();
+    if (res.ok) {
+        agent.schedule_idle_slot_save();
+        (void)agent.wait_for_idle_slot_save(2000);
+    }
     res.response_summary = truncate_summary(prose_acc);
     res.error = error_acc;
     return res;

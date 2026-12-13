@@ -129,6 +129,7 @@ public:
     void requestDreamViewCheck();
     void triggerCompact();
     void noteUiActivity();
+    bool waitForIdleSlotSave(int timeout_ms = 5000);
 
 signals:
     void initialized(const QString& active_model, const QString& effort, int used_tokens, int max_tokens, double tps);

@@ -577,6 +577,9 @@ void MainWindow::shutdownBeforeQuit() {
     if (watch_daemon_mgr_) {
         watch_daemon_mgr_->stop();
     }
+    if (bridge_) {
+        bridge_->waitForIdleSlotSave(1500);
+    }
 }
 
 void MainWindow::handleQuitRequested() {
