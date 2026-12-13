@@ -242,6 +242,8 @@ private:
     QTimer* watch_outbox_timer_ = nullptr;
     std::string watch_outbox_path_;
     std::string watch_outbox_cursor_path_;
+    std::string watch_handled_events_path_;
+    bool outbox_polling_enabled_ = false;
     std::chrono::steady_clock::time_point last_activity_tp_{std::chrono::steady_clock::now()};
     std::chrono::steady_clock::time_point last_dream_check_tp_{std::chrono::steady_clock::now()};
     bool compacted_this_idle_ = false;

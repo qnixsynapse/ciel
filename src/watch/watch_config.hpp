@@ -46,6 +46,14 @@ struct WatchConfig {
     std::string triage_model = "";
     int triage_timeout_ms = 5000;
 
+    // Autonomous agent event delivery
+    bool agent_delivery_enabled = true;
+    std::string agent_llama_url = "";
+    std::string agent_model = "";
+    int max_concurrent_agent_threads = 2;
+    int agent_delivery_dedup_sec = 60;
+    int agent_max_tool_iterations = 16;
+
     // Source adapter configuration
     bool reminders_enabled = true;
     std::string reminders_path; // empty = $XDG_DATA_HOME/ciel/reminders.json
@@ -80,6 +88,7 @@ struct WatchConfig {
     [[nodiscard]] std::string daemon_log_path() const;
     [[nodiscard]] std::string suppression_rules_path() const;
     [[nodiscard]] std::string outbox_events_path() const;
+    [[nodiscard]] std::string handled_events_path() const;
     [[nodiscard]] std::string state_dir() const;
 };
 

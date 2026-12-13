@@ -1,4 +1,5 @@
 #include "watch/notifier.hpp"
+#include "watch/agent_delivery.hpp"
 
 #include "memory.hpp"
 
@@ -371,7 +372,7 @@ void DigestBatcher::save_state_locked() const {
 SystemEventOutbox::SystemEventOutbox(std::string path, size_t max_bytes, int max_rotations)
     : log_(std::move(path), max_bytes, max_rotations) {}
 
-bool SystemEventOutbox::publish(const WatchEvent& ev, const TriageDecision& decision) {
+std::string SystemEventOutbox::format_event_text(const WatchEvent& ev, const TriageDecision& decision) {
     std::ostringstream oss;
     oss << "[Event @ " << format_epoch_iso(ev.ts) << "] "
         << "[source=" << ev.source
@@ -384,20 +385,34 @@ bool SystemEventOutbox::publish(const WatchEvent& ev, const TriageDecision& deci
     if (!decision.reason.empty()) {
         oss << "\nTriage reason: " << decision.reason;
     }
+    return oss.str();
+}
+
+bool SystemEventOutbox::publish(const WatchEvent& ev, const TriageDecision& decision, std::string* out_id) {
     const std::string thread_id = ev.metadata.value("thread_id", "");
-    return publish_raw(ev.source, triage_action_to_string(decision.action), oss.str(), thread_id);
+    return publish_raw(
+        ev.source,
+        triage_action_to_string(decision.action),
+        format_event_text(ev, decision),
+        thread_id,
+        out_id
+    );
 }
 
 bool SystemEventOutbox::publish_raw(
     std::string source,
     std::string action,
     std::string text,
-    std::string thread_id
+    std::string thread_id,
+    std::string* out_id
 ) {
     std::lock_guard<std::mutex> lock(mutex_);
     const int64_t now_ts = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
     const std::string id = "sys-" + std::to_string(now_ts) + "-" + std::to_string(++seq_);
+    if (out_id) {
+        *out_id = id;
+    }
     nlohmann::json row = {
         {"id", id},
         {"ts", now_ts},
@@ -407,6 +422,62 @@ bool SystemEventOutbox::publish_raw(
         {"text", std::move(text)}
     };
     return log_.append_line(row.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+}
+
+bool SystemEventOutbox::mark_handled(const std::string& state_path, const std::string& event_id) {
+    if (state_path.empty() || event_id.empty()) {
+        return false;
+    }
+    static std::mutex handled_mu;
+    std::lock_guard<std::mutex> lock(handled_mu);
+    std::vector<std::string> ids;
+    {
+        std::ifstream ifs(state_path);
+        if (ifs.is_open()) {
+            try {
+                auto j = nlohmann::json::parse(ifs);
+                if (j.is_object() && j.contains("handled_ids") && j["handled_ids"].is_array()) {
+                    for (const auto& el : j["handled_ids"]) {
+                        if (el.is_string()) {
+                            ids.push_back(el.get<std::string>());
+                        }
+                    }
+                }
+            } catch (...) {}
+        }
+    }
+    if (std::find(ids.begin(), ids.end(), event_id) != ids.end()) {
+        return true;
+    }
+    ids.push_back(event_id);
+    constexpr size_t kMaxHandledIds = 256;
+    if (ids.size() > kMaxHandledIds) {
+        ids.erase(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(ids.size() - kMaxHandledIds));
+    }
+    nlohmann::json doc = {{"handled_ids", std::move(ids)}};
+    return write_json_atomic(state_path, doc);
+}
+
+std::unordered_set<std::string> SystemEventOutbox::load_handled_ids(const std::string& state_path) {
+    std::unordered_set<std::string> out;
+    if (state_path.empty()) {
+        return out;
+    }
+    std::ifstream ifs(state_path);
+    if (!ifs.is_open()) {
+        return out;
+    }
+    try {
+        auto j = nlohmann::json::parse(ifs);
+        if (j.is_object() && j.contains("handled_ids") && j["handled_ids"].is_array()) {
+            for (const auto& el : j["handled_ids"]) {
+                if (el.is_string()) {
+                    out.insert(el.get<std::string>());
+                }
+            }
+        }
+    } catch (...) {}
+    return out;
 }
 
 std::vector<OutboxEventRecord> SystemEventOutbox::poll_unseen(
@@ -546,7 +617,7 @@ NotificationPayload Notifier::build_toast_payload(const TriagedEvent& item) cons
     return p;
 }
 
-void Notifier::deliver(const TriagedEvent& item, int64_t /*now_epoch*/) {
+void Notifier::deliver(const TriagedEvent& item, int64_t now_epoch) {
     switch (item.decision.action) {
         case TriageAction::Ignore:
             return;
@@ -562,17 +633,24 @@ void Notifier::deliver(const TriagedEvent& item, int64_t /*now_epoch*/) {
                     handle_notification_action(act, p);
                 });
             }
+            if (agent_dispatcher_ && should_deliver_to_agent(item)) {
+                (void)agent_dispatcher_->submit(item, "", now_epoch);
+            }
             return;
         }
         case TriageAction::Act: {
+            std::string outbox_id;
             if (outbox_) {
-                (void)outbox_->publish(item.event, item.decision);
+                (void)outbox_->publish(item.event, item.decision, &outbox_id);
             }
             const NotificationPayload payload = build_toast_payload(item);
             if (sink_) {
                 (void)sink_->send(payload, [this](const std::string& act, const NotificationPayload& p) {
                     handle_notification_action(act, p);
                 });
+            }
+            if (agent_dispatcher_) {
+                (void)agent_dispatcher_->submit(item, std::move(outbox_id), now_epoch);
             }
             return;
         }

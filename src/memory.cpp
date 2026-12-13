@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <fcntl.h>
 #include <filesystem>
@@ -154,6 +156,7 @@ MemoryStore::MemoryStore(std::string memory_dir, std::string model_id)
     fs::path base(memory_dir_);
     threads_dir_ = (base / "threads").string();
     activity_state_file_ = (base / "activity_state.json").string();
+    active_sessions_file_ = (base / "active_sessions.json").string();
     dream_lock_file_ = (base / "dream.lock").string();
     apply_model_paths(model_id);
     init_filesystem();
@@ -1337,6 +1340,319 @@ bool MemoryStore::all_clients_inactive_for(int min_idle_sec, std::time_t now) {
         return true;
     }
     return true;
+}
+
+namespace {
+
+bool is_pid_alive(long pid) {
+    if (pid <= 0) {
+        return true;
+    }
+    if (::kill(static_cast<pid_t>(pid), 0) == 0) {
+        return true;
+    }
+    return errno != ESRCH;
+}
+
+std::string active_session_key(const ActiveSessionInfo& info) {
+    if (info.client == "watch_agent" && !info.thread_id.empty()) {
+        return "watch_agent:" + info.thread_id;
+    }
+    if (!info.client.empty()) {
+        return std::to_string(info.pid) + ":" + info.client;
+    }
+    return std::to_string(info.pid);
+}
+
+std::string thread_inbox_path(const std::string& threads_dir, const std::string& thread_id) {
+    if (threads_dir.empty() || thread_id.empty()) {
+        return "";
+    }
+    return (fs::path(threads_dir) / (".inbox_" + MemoryStore::sanitize_slug(thread_id) + ".jsonl")).string();
+}
+
+} // namespace
+
+void MemoryStore::register_active_session(const ActiveSessionInfo& info) {
+    if (active_sessions_file_.empty()) {
+        return;
+    }
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    try {
+        fs::create_directories(fs::path(active_sessions_file_).parent_path());
+    } catch (...) {}
+
+    const std::string lock_path = active_sessions_file_ + ".lock";
+    int lfd = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0644);
+    if (lfd >= 0) {
+        ::flock(lfd, LOCK_EX);
+    }
+
+    json j = json::object();
+    std::string raw;
+    if (read_file_text(active_sessions_file_, raw)) {
+        try {
+            auto parsed = json::parse(raw);
+            if (parsed.is_object()) {
+                j = std::move(parsed);
+            }
+        } catch (...) {}
+    }
+    if (!j.contains("sessions") || !j["sessions"].is_object()) {
+        j["sessions"] = json::object();
+    }
+
+    auto& sessions = j["sessions"];
+    for (auto it = sessions.begin(); it != sessions.end();) {
+        if (!it.value().is_object() || !is_pid_alive(it.value().value("pid", 0L))) {
+            it = sessions.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    const int64_t ts = info.updated_at > 0 ? info.updated_at : static_cast<int64_t>(std::time(nullptr));
+    sessions[active_session_key(info)] = {
+        {"pid", info.pid},
+        {"client", info.client},
+        {"thread_id", info.thread_id},
+        {"busy", info.busy},
+        {"outbox_capable", info.outbox_capable},
+        {"updated_at", ts}
+    };
+    write_file_atomic(active_sessions_file_, j.dump(2) + "\n");
+
+    if (lfd >= 0) {
+        ::flock(lfd, LOCK_UN);
+        ::close(lfd);
+    }
+}
+
+void MemoryStore::unregister_active_session(long pid, const std::string& client, const std::string& thread_id) {
+    if (active_sessions_file_.empty()) {
+        return;
+    }
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::string lock_path = active_sessions_file_ + ".lock";
+    int lfd = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0644);
+    if (lfd >= 0) {
+        ::flock(lfd, LOCK_EX);
+    }
+
+    json j = json::object();
+    std::string raw;
+    if (read_file_text(active_sessions_file_, raw)) {
+        try {
+            auto parsed = json::parse(raw);
+            if (parsed.is_object()) {
+                j = std::move(parsed);
+            }
+        } catch (...) {}
+    }
+    if (j.contains("sessions") && j["sessions"].is_object()) {
+        auto& sessions = j["sessions"];
+        for (auto it = sessions.begin(); it != sessions.end();) {
+            const bool dead = !it.value().is_object() || !is_pid_alive(it.value().value("pid", 0L));
+            bool match = false;
+            if (!dead) {
+                const long spid = it.value().value("pid", 0L);
+                const std::string sclient = it.value().value("client", "");
+                const std::string stid = it.value().value("thread_id", "");
+                if (spid == pid &&
+                    (client.empty() || sclient == client) &&
+                    (thread_id.empty() || stid == thread_id)) {
+                    match = true;
+                }
+            }
+            if (dead || match) {
+                it = sessions.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        write_file_atomic(active_sessions_file_, j.dump(2) + "\n");
+    }
+
+    if (lfd >= 0) {
+        ::flock(lfd, LOCK_UN);
+        ::close(lfd);
+    }
+}
+
+std::vector<ActiveSessionInfo> MemoryStore::list_active_sessions(bool prune_dead) {
+    std::vector<ActiveSessionInfo> out;
+    if (active_sessions_file_.empty()) {
+        return out;
+    }
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::string lock_path = active_sessions_file_ + ".lock";
+    int lfd = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0644);
+    if (lfd >= 0) {
+        ::flock(lfd, LOCK_EX);
+    }
+
+    std::string raw;
+    if (read_file_text(active_sessions_file_, raw)) {
+        try {
+            auto j = json::parse(raw);
+            if (j.is_object() && j.contains("sessions") && j["sessions"].is_object()) {
+                bool modified = false;
+                auto& sessions = j["sessions"];
+                for (auto it = sessions.begin(); it != sessions.end();) {
+                    if (!it.value().is_object()) {
+                        if (prune_dead) {
+                            it = sessions.erase(it);
+                            modified = true;
+                        } else {
+                            ++it;
+                        }
+                        continue;
+                    }
+                    const long spid = it.value().value("pid", 0L);
+                    if (prune_dead && !is_pid_alive(spid)) {
+                        it = sessions.erase(it);
+                        modified = true;
+                        continue;
+                    }
+                    ActiveSessionInfo info;
+                    info.pid = spid;
+                    info.client = it.value().value("client", "");
+                    info.thread_id = it.value().value("thread_id", "");
+                    info.busy = it.value().value("busy", false);
+                    info.outbox_capable = it.value().value("outbox_capable", false);
+                    info.updated_at = it.value().value("updated_at", int64_t{0});
+                    out.push_back(std::move(info));
+                    ++it;
+                }
+                if (modified) {
+                    write_file_atomic(active_sessions_file_, j.dump(2) + "\n");
+                }
+            }
+        } catch (...) {}
+    }
+
+    if (lfd >= 0) {
+        ::flock(lfd, LOCK_UN);
+        ::close(lfd);
+    }
+
+    std::sort(out.begin(), out.end(), [](const ActiveSessionInfo& a, const ActiveSessionInfo& b) {
+        if (a.busy != b.busy) return a.busy > b.busy;
+        return a.updated_at > b.updated_at;
+    });
+    return out;
+}
+
+bool MemoryStore::enqueue_thread_system_event(const std::string& thread_id, const std::string& event_text) {
+    if (thread_id.empty() || event_text.empty()) {
+        return false;
+    }
+    const std::string path = thread_inbox_path(threads_dir_, thread_id);
+    if (path.empty()) {
+        return false;
+    }
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    try {
+        fs::create_directories(threads_dir_);
+    } catch (...) {
+        return false;
+    }
+    const std::string lock_path = path + ".lock";
+    int lfd = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0644);
+    if (lfd >= 0) {
+        ::flock(lfd, LOCK_EX);
+    }
+    bool ok = false;
+    {
+        std::ofstream ofs(path, std::ios::app);
+        if (ofs.is_open()) {
+            json row = {
+                {"ts", static_cast<int64_t>(std::time(nullptr))},
+                {"text", event_text}
+            };
+            ofs << row.dump(-1, ' ', false, json::error_handler_t::replace) << "\n";
+            ofs.flush();
+            ok = ofs.good();
+        }
+    }
+    if (lfd >= 0) {
+        ::flock(lfd, LOCK_UN);
+        ::close(lfd);
+    }
+    return ok;
+}
+
+bool MemoryStore::has_thread_system_events(const std::string& thread_id) const {
+    const std::string path = thread_inbox_path(threads_dir_, thread_id);
+    if (path.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    return fs::exists(path, ec) && fs::file_size(path, ec) > 0;
+}
+
+std::vector<std::string> MemoryStore::drain_thread_system_events(const std::string& thread_id) {
+    std::vector<std::string> out;
+    const std::string path = thread_inbox_path(threads_dir_, thread_id);
+    if (path.empty()) {
+        return out;
+    }
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::error_code ec;
+    if (!fs::exists(path, ec)) {
+        return out;
+    }
+    const std::string lock_path = path + ".lock";
+    int lfd = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0644);
+    if (lfd >= 0) {
+        ::flock(lfd, LOCK_EX);
+    }
+    {
+        std::ifstream ifs(path);
+        std::string line;
+        while (std::getline(ifs, line)) {
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            if (line.empty()) continue;
+            try {
+                auto j = json::parse(line);
+                if (j.is_object()) {
+                    const std::string text = j.value("text", "");
+                    if (!text.empty()) {
+                        out.push_back(text);
+                    }
+                }
+            } catch (...) {}
+        }
+    }
+    fs::remove(path, ec);
+    if (lfd >= 0) {
+        ::flock(lfd, LOCK_UN);
+        ::close(lfd);
+    }
+    return out;
+}
+
+bool MemoryStore::append_thread_system_message(const std::string& thread_id, const nlohmann::json& system_message) {
+    if (thread_id.empty() || !system_message.is_object()) {
+        return false;
+    }
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    json doc;
+    if (!load_thread(thread_id, doc) || !doc.contains("messages") || !doc["messages"].is_array()) {
+        return false;
+    }
+    json msg = system_message;
+    if (!msg.contains("timestamp")) {
+        msg["timestamp"] = utc_iso_now();
+    }
+    doc["messages"].push_back(std::move(msg));
+    doc["message_count"] = doc["messages"].size();
+    doc["updated_at"] = utc_iso_now();
+
+    const fs::path path = fs::path(threads_dir_) / resolve_thread_filename(thread_id);
+    return write_file_atomic(path.string(), doc.dump(2, ' ', false, json::error_handler_t::replace) + "\n");
 }
 
 void MemoryStore::save_dream_checkpoint(const nlohmann::json& checkpoint) {

@@ -3893,9 +3893,179 @@ void test_per_model_memory_lifecycle_and_bootstrap() {
     fs::remove_all(tmp_dir);
 }
 
+void test_provider_slots_and_thread_inbox() {
+    const fs::path tmp_dir = fs::temp_directory_path() / ("ciel_slot_inbox_test_" + std::to_string(::getpid()));
+    fs::remove_all(tmp_dir);
+    fs::create_directories(tmp_dir);
+
+    // 1. MemoryStore active session registry + dead PID pruning + thread inbox
+    {
+        ciel::MemoryStore store((tmp_dir / "mem").string());
+        ciel::ActiveSessionInfo dead{99999999L, "cli", "dead_t", true, true, 1000};
+        ciel::ActiveSessionInfo live{static_cast<long>(::getpid()), "studio", "live_t", false, true, 2000};
+        store.register_active_session(dead);
+        store.register_active_session(live);
+
+        auto sessions = store.list_active_sessions(true);
+        assert(sessions.size() == 1);
+        assert(sessions[0].thread_id == "live_t");
+        assert(sessions[0].client == "studio");
+        assert(sessions[0].outbox_capable);
+
+        store.unregister_active_session(static_cast<long>(::getpid()), "studio");
+        assert(store.list_active_sessions(true).empty());
+    }
+
+    // 2. LlamaProvider /health + /slots + Agent mid-turn thread inbox drain
+    int srv_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(srv_fd >= 0);
+    int opt = 1;
+    setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    assert(::bind(srv_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    assert(::listen(srv_fd, 8) == 0);
+    socklen_t len = sizeof(addr);
+    assert(::getsockname(srv_fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+    const int port = ntohs(addr.sin_port);
+
+    std::atomic<bool> stop_srv{false};
+    std::atomic<int> health_status{200};
+    std::atomic<int> slot_mode{0}; // 0: mixed [busy, idle], 1: all busy
+    std::atomic<int> chat_step{0};
+    std::atomic<bool> saw_injected_system{false};
+
+    std::thread srv_thread([&]() {
+        while (!stop_srv.load()) {
+            pollfd pfd{srv_fd, POLLIN, 0};
+            if (::poll(&pfd, 1, 50) <= 0) continue;
+            int cli = ::accept(srv_fd, nullptr, nullptr);
+            if (cli < 0) continue;
+            std::string req;
+            char buf[4096];
+            while (true) {
+                ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                req.append(buf, static_cast<size_t>(n));
+                size_t hdr_end = req.find("\r\n\r\n");
+                if (hdr_end != std::string::npos) {
+                    size_t cl_pos = req.find("Content-Length:");
+                    size_t cl = 0;
+                    if (cl_pos != std::string::npos && cl_pos < hdr_end) {
+                        cl = static_cast<size_t>(std::stoul(req.substr(cl_pos + 15)));
+                    }
+                    if (req.size() >= hdr_end + 4 + cl) break;
+                }
+            }
+            if (req.find("GET /health ") == 0) {
+                const int st = health_status.load();
+                std::string body = (st == 200) ? R"({"status":"ok"})" : R"({"status":"loading"})";
+                std::string resp = "HTTP/1.1 " + std::to_string(st) + (st == 200 ? " OK" : " Service Unavailable") +
+                                   "\r\nContent-Type: application/json\r\nContent-Length: " +
+                                   std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                ::send(cli, resp.data(), resp.size(), 0);
+            } else if (req.find("GET /v1/models ") == 0) {
+                std::string body = R"({"data":[{"id":"slot-test-model","status":{"value":"loaded"}}]})";
+                std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                   std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                ::send(cli, resp.data(), resp.size(), 0);
+            } else if (req.find("GET /slots") == 0) {
+                std::string body = (slot_mode.load() == 0)
+                    ? R"([{"id":0,"is_processing":true},{"id":1,"is_processing":false}])"
+                    : R"([{"id":0,"is_processing":true},{"id":1,"is_processing":true}])";
+                std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                   std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                ::send(cli, resp.data(), resp.size(), 0);
+            } else if (req.find("POST /v1/chat/completions ") == 0) {
+                const int step = chat_step.fetch_add(1);
+                size_t hdr_end = req.find("\r\n\r\n");
+                auto body_j = nlohmann::json::parse(req.substr(hdr_end + 4));
+                std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                ::send(cli, hdr.data(), hdr.size(), 0);
+                if (step == 0) {
+                    nlohmann::json tcs = nlohmann::json::array({{
+                        {"index", 0}, {"id", "tc_inbox_0"}, {"type", "function"},
+                        {"function", {
+                            {"name", "python_shell"},
+                            {"arguments", nlohmann::json({{"brief", "wait step"}, {"code", "print('ok')"}}).dump()}
+                        }}
+                    }});
+                    std::string sse =
+                        "data: " + nlohmann::json({{"choices", {{{"delta", {{"tool_calls", tcs}}}, {"finish_reason", nullptr}}}}}).dump() + "\n\n" +
+                        "data: " + nlohmann::json({{"choices", {{{"delta", nlohmann::json::object()}, {"finish_reason", "tool_calls"}}}}}).dump() + "\n\n" +
+                        "data: [DONE]\n\n";
+                    ::send(cli, sse.data(), sse.size(), 0);
+                } else {
+                    for (const auto& m : body_j["messages"]) {
+                        if (m.value("role", "") == "system" &&
+                            m.value("content", "").find("mid-turn watch alert") != std::string::npos) {
+                            saw_injected_system.store(true);
+                        }
+                    }
+                    std::string sse =
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Handled alert.\"},\"finish_reason\":null}]}\n\n"
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+                        "data: [DONE]\n\n";
+                    ::send(cli, sse.data(), sse.size(), 0);
+                }
+            }
+            ::close(cli);
+        }
+    });
+
+    {
+        const std::string base_url = "http://127.0.0.1:" + std::to_string(port);
+        ciel::HttpClient http;
+        ciel::LlamaProvider provider(base_url);
+
+        auto sp = provider.probe_server_slots(http, "", 1500);
+        assert(sp.reachable);
+        assert(sp.healthy);
+        assert(sp.any_busy);
+        assert(sp.total_slots == 2);
+        assert(sp.idle_slot_id.has_value() && *sp.idle_slot_id == 1);
+        assert(provider.is_model_busy(http, ""));
+        assert(provider.find_idle_slot(http, "slot-test-model") == 1);
+
+        slot_mode.store(1);
+        assert(!provider.find_idle_slot(http, "").has_value());
+
+        health_status.store(503);
+        auto sp_unhealthy = provider.probe_server_slots(http, "", 1500);
+        assert(sp_unhealthy.reachable);
+        assert(!sp_unhealthy.healthy);
+        health_status.store(200);
+
+        // Agent mid-turn thread inbox drain
+        ciel::Config cfg;
+        cfg.llama_url = base_url;
+        cfg.memory_dir = (tmp_dir / "agent_mem").string();
+        cfg.venv_dir = (tmp_dir / "venv").string();
+        std::string agent_tid;
+        ciel::AgentCallbacks cbs;
+        cbs.on_tool_end = [&](size_t, bool) {
+            ciel::MemoryStore ms(cfg.memory_dir);
+            assert(ms.enqueue_thread_system_event(agent_tid, "mid-turn watch alert"));
+        };
+        ciel::Agent agent(cfg, cbs);
+        agent.initialize();
+        agent_tid = agent.current_thread_id();
+        agent.run_user_turn("Run a quick check");
+        assert(saw_injected_system.load());
+    }
+
+    stop_srv.store(true);
+    srv_thread.join();
+    ::close(srv_fd);
+    fs::remove_all(tmp_dir);
+}
+
 int main() {
     test_tool_schema();
     test_summarize_preserves_prefix();
+    test_provider_slots_and_thread_inbox();
     test_tui_markers_and_truncation();
     test_tui_expanded_python_code_formatting();
     test_server_error_reflection();

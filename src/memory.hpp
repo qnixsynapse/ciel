@@ -46,6 +46,15 @@ struct ThreadInfo {
     size_t message_count = 0;
 };
 
+struct ActiveSessionInfo {
+    long pid = 0;
+    std::string client;
+    std::string thread_id;
+    bool busy = false;
+    bool outbox_capable = false;
+    int64_t updated_at = 0;
+};
+
 struct SearchMatch {
     std::string file;
     int line = 0;
@@ -165,6 +174,15 @@ public:
     bool all_clients_inactive_for(int min_idle_sec = 300, std::time_t now = 0);
     const std::string& dream_lock_file() const { return dream_lock_file_; }
 
+    // Cross-process active session & per-thread system event inbox
+    void register_active_session(const ActiveSessionInfo& info);
+    void unregister_active_session(long pid, const std::string& client = "", const std::string& thread_id = "");
+    std::vector<ActiveSessionInfo> list_active_sessions(bool prune_dead = true);
+    bool enqueue_thread_system_event(const std::string& thread_id, const std::string& event_text);
+    bool has_thread_system_events(const std::string& thread_id) const;
+    std::vector<std::string> drain_thread_system_events(const std::string& thread_id);
+    bool append_thread_system_message(const std::string& thread_id, const nlohmann::json& system_message);
+
     // Dream failure/interruption recovery checkpoint (memories/dream_checkpoint.json)
     void save_dream_checkpoint(const nlohmann::json& checkpoint);
     bool load_dream_checkpoint(nlohmann::json& out_checkpoint) const;
@@ -191,6 +209,7 @@ private:
     std::string active_journal_file_;
     std::string dream_state_file_;
     std::string activity_state_file_;
+    std::string active_sessions_file_;
     std::string dream_lock_file_;
     std::string dream_checkpoint_file_;
     bool initialized_ = false;
@@ -228,6 +247,7 @@ public:
 
     const std::string& memory_dir() const { return store_.memory_dir(); }
     MemoryStore& store() { return store_; }
+    const MemoryStore& store() const { return store_; }
 
     void set_preferred_model(std::string model);
     std::string resolve_active_model(bool allow_unloaded = false);

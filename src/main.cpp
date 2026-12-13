@@ -1,6 +1,8 @@
 #include "agent.hpp"
 #include "config.hpp"
 #include "tui.hpp"
+#include "watch/notifier.hpp"
+#include "watch/watch_config.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -117,10 +119,13 @@ int run_non_interactive(
         std::cerr << "└ Continued session: " << agent.current_thread_id() << "\n" << std::flush;
     }
     if (is_system_event) {
+        agent.register_session("cli", true, false);
         agent.run_system_event(prompt);
     } else {
+        agent.register_session("cli", true, false);
         agent.run_user_turn(prompt);
     }
+    agent.unregister_session("cli");
     auto bg_jobs = agent.list_jobs();
     if (!bg_jobs.empty()) {
         std::lock_guard<std::mutex> lock(io_mutex);
@@ -757,6 +762,7 @@ int main(int argc, char** argv) {
         }
         set_header_status("Idle");
         agent.touch_activity("cli");
+        agent.register_session("cli", false, true);
 
         while (true) {
             Task t;
@@ -779,6 +785,7 @@ int main(int argc, char** argv) {
                 agent.clear_cancel();
             }
             busy.store(true);
+            agent.register_session("cli", true, true);
             if (t.type == Task::UserPrompt) {
                 compacted_this_idle.store(false);
                 idle_event_sent_this_idle.store(false);
@@ -858,6 +865,7 @@ int main(int argc, char** argv) {
                     busy.store(false);
                 }
             }
+            agent.register_session("cli", busy.load(), true);
             if (t.type == Task::UserPrompt) {
                 agent.touch_activity("cli");
             }
@@ -1128,10 +1136,11 @@ int main(int argc, char** argv) {
                 }
                 if (input.text == "/new") {
                     if (busy.load()) {
-                        tui.add_notice("Busy — wait for the current turn to finish before starting a new thread.");
+                        tui.add_notice("Busy - wait for the current turn to finish before starting a new thread.");
                         return;
                     }
                     agent.reset_conversation();
+                    agent.register_session("cli", false, true);
                     tui.clear_blocks();
                     tui.add_notice("Started new thread: " + agent.current_thread_id());
                     return;
@@ -1139,6 +1148,7 @@ int main(int argc, char** argv) {
                 if (input.text == "/clear") {
                     if (!busy.load()) {
                         agent.reset_conversation();
+                        agent.register_session("cli", false, true);
                         tui.clear_blocks();
                         tui.add_notice("Conversation cleared.");
                     }
@@ -1178,6 +1188,32 @@ int main(int argc, char** argv) {
         [&](int idle_seconds) {
             if (busy.load()) return;
             sync_settings_if_changed();
+            if (agent.has_pending_system_events()) {
+                std::string sys_ev = agent.drain_system_events_combined();
+                if (!sys_ev.empty()) {
+                    dispatch_system_event(sys_ev);
+                    return;
+                }
+            }
+            {
+                ciel::watch::WatchConfig watch_cfg;
+                (void)ciel::watch::load_watch_config(watch_cfg);
+                const std::string outbox_path = watch_cfg.outbox_events_path();
+                const std::string cursor_path =
+                    (std::filesystem::path(watch_cfg.state_dir()) / "cli_outbox_cursor.json").string();
+                const auto recs = ciel::watch::SystemEventOutbox::poll_unseen(outbox_path, cursor_path);
+                if (!recs.empty()) {
+                    const auto handled = ciel::watch::SystemEventOutbox::load_handled_ids(
+                        watch_cfg.handled_events_path());
+                    const std::string cur_tid = agent.current_thread_id();
+                    for (const auto& rec : recs) {
+                        if (!rec.id.empty() && handled.find(rec.id) != handled.end()) continue;
+                        if (!rec.thread_id.empty() && !cur_tid.empty() && rec.thread_id != cur_tid) continue;
+                        dispatch_system_event(rec.text);
+                    }
+                    if (busy.load()) return;
+                }
+            }
             auto now_steady = std::chrono::steady_clock::now();
             if (!auto_dream_queued.load() &&
                 idle_seconds >= 300 &&
@@ -1219,6 +1255,7 @@ int main(int argc, char** argv) {
     }
     q_cv.notify_one();
     if (worker.joinable()) worker.join();
+    agent.unregister_session("cli");
     tui.leave_raw_mode();
     return 0;
 }

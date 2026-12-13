@@ -87,6 +87,10 @@ public:
     void request_cancel() { cancel_requested_.store(true); }
     void clear_cancel() { cancel_requested_.store(false); }
     bool is_cancelled() const { return cancel_requested_.load(); }
+    bool is_busy() const { return is_busy_.load(); }
+
+    void register_session(const std::string& client_id, bool busy, bool outbox_capable);
+    void unregister_session(const std::string& client_id);
 
     void enqueue_steering(const std::string& message, const std::vector<std::string>& images = {});
     bool has_pending_steering() const;

@@ -19,7 +19,8 @@ WatchDaemon::WatchDaemon(
     std::unique_ptr<INotifySink> notify_sink,
     std::unique_ptr<ITriageModelBackend> triage_backend,
     std::vector<std::unique_ptr<ISourceAdapter>> custom_sources,
-    bool use_default_sources
+    bool use_default_sources,
+    std::unique_ptr<IAgentDeliveryBackend> agent_backend
 )
     : cfg_(std::move(cfg))
     , daemon_log_(cfg_.daemon_log_path(), cfg_.max_log_bytes, cfg_.max_log_rotations)
@@ -29,7 +30,18 @@ WatchDaemon::WatchDaemon(
     , digest_batcher_(cfg_.digest_queue_path(), cfg_.digest_state_path())
     , outbox_(cfg_.outbox_events_path(), cfg_.max_log_bytes, cfg_.max_log_rotations)
     , triage_(cfg_, &feedback_, &audit_log_, std::move(triage_backend))
-    , notifier_(cfg_, std::move(notify_sink), &digest_batcher_, &outbox_, &feedback_, &daemon_log_) {
+    , notifier_(cfg_, std::move(notify_sink), &digest_batcher_, &outbox_, &feedback_, &daemon_log_)
+    , agent_dispatcher_(
+          cfg_,
+          std::move(agent_backend),
+          &outbox_,
+          notifier_.sink(),
+          &daemon_log_,
+          [this](const std::string& act, const NotificationPayload& p) {
+              notifier_.handle_notification_action(act, p);
+          }
+      ) {
+    notifier_.set_agent_dispatcher(&agent_dispatcher_);
     if (use_default_sources) {
         sources_ = build_default_sources(cfg_);
     }
@@ -89,6 +101,10 @@ WatchStepReport WatchDaemon::run_once(int64_t now_epoch) {
     }
 
     const uint64_t calls_before = triage_.model_calls_count();
+    const uint64_t dispatched_before = agent_dispatcher_.dispatched_count();
+    const uint64_t suppressed_before =
+        agent_dispatcher_.suppressed_self_count() +
+        agent_dispatcher_.suppressed_dedup_count();
     auto pending = queue_.drain();
     if (!pending.empty()) {
         publish_state(
@@ -118,6 +134,11 @@ WatchStepReport WatchDaemon::run_once(int64_t now_epoch) {
         }
     }
     report.model_calls = triage_.model_calls_count() - calls_before;
+    report.agent_dispatched_count = static_cast<size_t>(agent_dispatcher_.dispatched_count() - dispatched_before);
+    const uint64_t suppressed_after =
+        agent_dispatcher_.suppressed_self_count() +
+        agent_dispatcher_.suppressed_dedup_count();
+    report.agent_suppressed_count = static_cast<size_t>(suppressed_after - suppressed_before);
 
     if (notifier_.flush_digest_if_due(now_epoch, /*force=*/false)) {
         report.digest_flushed = true;

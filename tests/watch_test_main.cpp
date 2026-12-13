@@ -1,6 +1,7 @@
 #include "agent.hpp"
 #include "config.hpp"
 #include "memory.hpp"
+#include "watch/agent_delivery.hpp"
 #include "watch/feedback.hpp"
 #include "watch/notifier.hpp"
 #include "watch/rotating_log.hpp"
@@ -11,15 +12,21 @@
 #include "watch/watch_daemon.hpp"
 #include "watch/watch_event.hpp"
 
+#include <arpa/inet.h>
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <condition_variable>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
+#include <netinet/in.h>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -476,6 +483,7 @@ void test_sources_and_outbox_and_sni_pixmap() {
         ciel::watch::WatchConfig cfg;
         cfg.data_dir = (tmp / "wdata").string();
         cfg.memory_dir = (tmp / "memories").string();
+        cfg.agent_llama_url = "http://127.0.0.1:1";
         cfg.reminders_enabled = false;
         cfg.journal_enabled = false;
         cfg.systemd_units_enabled = false;
@@ -521,6 +529,508 @@ void test_sources_and_outbox_and_sni_pixmap() {
     fs::remove_all(tmp);
 }
 
+struct MockWatchServer {
+    int fd = -1;
+    int port = 0;
+    std::atomic<bool> stop{false};
+    std::thread thread;
+
+    template <typename Handler>
+    void start(Handler handler) {
+        fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(fd >= 0);
+        int opt = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        assert(::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        assert(::listen(fd, 8) == 0);
+
+        socklen_t len = sizeof(addr);
+        int rc = ::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len);
+        assert(rc == 0);
+        (void)rc;
+        port = ntohs(addr.sin_port);
+
+        thread = std::thread([this, handler = std::move(handler)]() mutable {
+            while (!stop.load()) {
+                fd_set rfds;
+                FD_ZERO(&rfds);
+                FD_SET(fd, &rfds);
+                timeval tv{0, 50000};
+                int r = ::select(fd + 1, &rfds, nullptr, nullptr, &tv);
+                if (r <= 0) continue;
+                int cli = ::accept(fd, nullptr, nullptr);
+                if (cli < 0) continue;
+
+                std::string req;
+                char buf[4096];
+                while (true) {
+                    ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
+                    if (n <= 0) break;
+                    req.append(buf, static_cast<size_t>(n));
+                    size_t hdr_end = req.find("\r\n\r\n");
+                    if (hdr_end != std::string::npos) {
+                        size_t cl_pos = req.find("Content-Length:");
+                        size_t cl = 0;
+                        if (cl_pos != std::string::npos && cl_pos < hdr_end) {
+                            cl = static_cast<size_t>(std::stoul(req.substr(cl_pos + 15)));
+                        }
+                        if (req.size() >= hdr_end + 4 + cl) break;
+                    }
+                }
+                handler(cli, req);
+                ::close(cli);
+            }
+        });
+    }
+
+    ~MockWatchServer() {
+        stop.store(true);
+        if (thread.joinable()) thread.join();
+        if (fd >= 0) ::close(fd);
+    }
+};
+
+class StubAgentDeliveryBackend final : public ciel::watch::IAgentDeliveryBackend {
+public:
+    ciel::watch::ActiveAgentSession probe_session(const ciel::watch::WatchConfig& /*cfg*/) override {
+        std::lock_guard<std::mutex> lock(mu);
+        ++probe_calls;
+        return session_to_return;
+    }
+
+    bool append_to_active_thread(
+        const ciel::watch::WatchConfig& /*cfg*/,
+        const ciel::watch::ActiveAgentSession& session,
+        const ciel::watch::TriagedEvent& item,
+        const std::string& formatted_event
+    ) override {
+        std::lock_guard<std::mutex> lock(mu);
+        appended_threads.push_back(session.thread_id);
+        appended_events.push_back(formatted_event);
+        appended_sources.push_back(item.event.source);
+        return append_ok;
+    }
+
+    ciel::watch::AgentTurnResult run_new_thread_turn(
+        const ciel::watch::WatchConfig& /*cfg*/,
+        const ciel::watch::TriagedEvent& /*item*/,
+        const std::string& formatted_event,
+        const std::atomic<bool>& /*cancel_flag*/,
+        const std::function<void(std::function<void()>)>& /*register_cancel*/
+    ) override {
+        {
+            std::unique_lock<std::mutex> lock(mu);
+            const int cur = ++in_flight;
+            max_in_flight = std::max(max_in_flight, cur);
+            new_thread_events.push_back(formatted_event);
+            cv.notify_all();
+            if (block_new_turns) {
+                cv.wait(lock, [this]() { return !block_new_turns; });
+            }
+            --in_flight;
+        }
+        return turn_result;
+    }
+
+    std::mutex mu;
+    std::condition_variable cv;
+    ciel::watch::ActiveAgentSession session_to_return;
+    bool append_ok = true;
+    bool block_new_turns = false;
+    ciel::watch::AgentTurnResult turn_result{true, "auto-thread-1", "Mitigated issue", ""};
+
+    int probe_calls = 0;
+    int in_flight = 0;
+    int max_in_flight = 0;
+    std::vector<std::string> appended_threads;
+    std::vector<std::string> appended_events;
+    std::vector<std::string> appended_sources;
+    std::vector<std::string> new_thread_events;
+};
+
+void test_watch_agent_delivery_active_and_autonomous() {
+    const fs::path tmp = make_temp_dir("ciel_watch_agent_delivery");
+
+    // 1. Active session: Act and Critical InterruptNow append to active thread; non-critical InterruptNow stays toast-only.
+    {
+        ciel::watch::WatchConfig cfg;
+        cfg.data_dir = (tmp / "active_data").string();
+        cfg.memory_dir = (tmp / "active_mem").string();
+        cfg.reminders_enabled = false;
+        cfg.journal_enabled = false;
+        cfg.systemd_units_enabled = false;
+        cfg.engine_health_enabled = false;
+        cfg.jobs_enabled = false;
+        cfg.default_debounce_sec = 0;
+
+        auto sink = std::make_unique<RecordingNotifySink>();
+        auto* sink_ptr = sink.get();
+        auto backend = std::make_unique<StubAgentDeliveryBackend>();
+        backend->session_to_return.active = true;
+        backend->session_to_return.server_slot_busy = true;
+        backend->session_to_return.thread_id = "active_t1";
+        backend->session_to_return.client = "cli";
+        auto* backend_ptr = backend.get();
+
+        ciel::watch::WatchDaemon daemon(cfg, std::move(sink), nullptr, {}, false, std::move(backend));
+
+        // Reminder (Warn, InterruptNow) -> toast only, no agent delivery
+        ciel::watch::WatchEvent rem;
+        rem.source = "reminders";
+        rem.severity_hint = ciel::watch::SeverityHint::Warn;
+        rem.text = "Standup in 5m";
+        rem.ts = 1700000100;
+        assert(daemon.submit_event(rem));
+
+        // Critical journal event -> InterruptNow + Critical -> delivered to active thread
+        ciel::watch::WatchEvent crit;
+        crit.source = "journal";
+        crit.severity_hint = ciel::watch::SeverityHint::Critical;
+        crit.text = "kernel: Out of memory: Killed process 999";
+        crit.dedup_key = "oom-999";
+        crit.ts = 1700000101;
+        assert(daemon.submit_event(crit));
+
+        // Failed job -> Act -> delivered to active thread + outbox
+        ciel::watch::WatchEvent job;
+        job.source = "jobs";
+        job.severity_hint = ciel::watch::SeverityHint::Error;
+        job.text = "Background job #4 failed";
+        job.dedup_key = "job-4";
+        job.metadata = {{"ok", false}, {"harness_pid", 999999L}};
+        job.ts = 1700000102;
+        assert(daemon.submit_event(job));
+
+        const auto rep = daemon.run_once(1700000103);
+        assert(rep.triaged_events == 3);
+        assert(rep.interrupt_count == 2);
+        assert(rep.act_count == 1);
+        assert(rep.agent_dispatched_count == 2);
+        assert(daemon.wait_for_agent_delivery(3000));
+
+        assert(sink_ptr->sent.size() == 3);
+        assert(backend_ptr->appended_threads.size() == 2);
+        assert(backend_ptr->appended_threads[0] == "active_t1");
+        assert(backend_ptr->appended_threads[1] == "active_t1");
+        assert(backend_ptr->new_thread_events.empty());
+        assert(daemon.agent_dispatcher().active_thread_deliveries() == 2);
+    }
+
+    // 2. No active thread -> starts NEW autonomous thread, non-blocking poll loop
+    {
+        ciel::watch::WatchConfig cfg;
+        cfg.data_dir = (tmp / "auto_data").string();
+        cfg.memory_dir = (tmp / "auto_mem").string();
+        cfg.reminders_enabled = false;
+        cfg.journal_enabled = false;
+        cfg.systemd_units_enabled = false;
+        cfg.engine_health_enabled = false;
+        cfg.jobs_enabled = false;
+        cfg.default_debounce_sec = 0;
+
+        auto sink = std::make_unique<RecordingNotifySink>();
+        auto* sink_ptr = sink.get();
+        auto backend = std::make_unique<StubAgentDeliveryBackend>();
+        backend->session_to_return.active = false;
+        backend->block_new_turns = true;
+        backend->turn_result = {true, "new_auto_t1", "Killed runaway process", ""};
+        auto* backend_ptr = backend.get();
+
+        ciel::watch::WatchDaemon daemon(cfg, std::move(sink), nullptr, {}, false, std::move(backend));
+
+        ciel::watch::WatchEvent crit;
+        crit.source = "journal";
+        crit.severity_hint = ciel::watch::SeverityHint::Critical;
+        crit.text = "kernel: BUG: soft lockup on CPU#2";
+        crit.dedup_key = "soft-lockup";
+        crit.ts = 1700000200;
+        assert(daemon.submit_event(crit));
+
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto rep = daemon.run_once(1700000201);
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        assert(rep.agent_dispatched_count == 1);
+        assert(elapsed_ms < 250); // poll loop did not block on blocked inference
+
+        {
+            std::unique_lock<std::mutex> lock(backend_ptr->mu);
+            backend_ptr->cv.wait_for(lock, std::chrono::seconds(2), [&]() {
+                return !backend_ptr->new_thread_events.empty();
+            });
+            assert(backend_ptr->new_thread_events.size() == 1);
+            backend_ptr->block_new_turns = false;
+            backend_ptr->cv.notify_all();
+        }
+
+        assert(daemon.wait_for_agent_delivery(3000));
+        assert(daemon.agent_dispatcher().autonomous_thread_launches() == 1);
+        assert(sink_ptr->sent.size() == 2); // initial critical toast + autonomous completion toast
+        assert(sink_ptr->sent[1].thread_id == "new_auto_t1");
+    }
+
+    // 3. Feedback-loop guard + delivery dedup
+    {
+        ciel::watch::WatchConfig cfg;
+        cfg.data_dir = (tmp / "guard_data").string();
+        cfg.memory_dir = (tmp / "guard_mem").string();
+        cfg.reminders_enabled = false;
+        cfg.journal_enabled = false;
+        cfg.systemd_units_enabled = false;
+        cfg.engine_health_enabled = false;
+        cfg.jobs_enabled = false;
+        cfg.default_debounce_sec = 0;
+        cfg.agent_delivery_dedup_sec = 60;
+
+        auto sink = std::make_unique<RecordingNotifySink>();
+        auto backend = std::make_unique<StubAgentDeliveryBackend>();
+        auto* backend_ptr = backend.get();
+        ciel::watch::WatchDaemon daemon(cfg, std::move(sink), nullptr, {}, false, std::move(backend));
+
+        // Self-spawned background job (harness_pid == getpid()) must not trigger delivery
+        ciel::watch::WatchEvent self_job;
+        self_job.source = "jobs";
+        self_job.severity_hint = ciel::watch::SeverityHint::Error;
+        self_job.text = "Background job #1 failed";
+        self_job.metadata = {{"ok", false}, {"harness_pid", static_cast<long>(::getpid())}};
+        self_job.ts = 1700000300;
+        assert(daemon.submit_event(self_job));
+
+        // Event from ciel-watch.service or containing [SYSTEM EVENT] must not re-trigger
+        ciel::watch::WatchEvent self_unit;
+        self_unit.source = "journal";
+        self_unit.severity_hint = ciel::watch::SeverityHint::Critical;
+        self_unit.text = "ciel-watch log error";
+        self_unit.metadata = {{"unit", "ciel-watch.service"}};
+        self_unit.ts = 1700000301;
+        assert(daemon.submit_event(self_unit));
+
+        // Valid event delivered once, duplicate within cooldown suppressed
+        ciel::watch::WatchEvent ext_job;
+        ext_job.source = "jobs";
+        ext_job.severity_hint = ciel::watch::SeverityHint::Error;
+        ext_job.text = "External job failed";
+        ext_job.dedup_key = "ext-job-1";
+        ext_job.metadata = {{"ok", false}, {"harness_pid", 123456L}};
+        ext_job.ts = 1700000302;
+        assert(daemon.submit_event(ext_job));
+
+        const auto rep1 = daemon.run_once(1700000303);
+        assert(rep1.agent_dispatched_count == 1);
+        assert(rep1.agent_suppressed_count == 2);
+        assert(daemon.wait_for_agent_delivery(3000));
+
+        // Repeat same dedup key inside 60s window
+        ext_job.ts = 1700000320;
+        assert(daemon.submit_event(ext_job));
+        const auto rep2 = daemon.run_once(1700000321);
+        assert(rep2.agent_dispatched_count == 0);
+        assert(rep2.agent_suppressed_count == 1);
+        assert(backend_ptr->new_thread_events.size() == 1);
+    }
+
+    // 4. Concurrency bound + graceful failure degradation
+    {
+        ciel::watch::WatchConfig cfg;
+        cfg.data_dir = (tmp / "bound_data").string();
+        cfg.memory_dir = (tmp / "bound_mem").string();
+        cfg.reminders_enabled = false;
+        cfg.journal_enabled = false;
+        cfg.systemd_units_enabled = false;
+        cfg.engine_health_enabled = false;
+        cfg.jobs_enabled = false;
+        cfg.default_debounce_sec = 0;
+        cfg.max_concurrent_agent_threads = 2;
+
+        auto sink = std::make_unique<RecordingNotifySink>();
+        auto* sink_ptr = sink.get();
+        auto backend = std::make_unique<StubAgentDeliveryBackend>();
+        backend->block_new_turns = true;
+        backend->turn_result = {false, "", "", "simulated failure"};
+        auto* backend_ptr = backend.get();
+
+        ciel::watch::WatchDaemon daemon(cfg, std::move(sink), nullptr, {}, false, std::move(backend));
+
+        for (int i = 0; i < 4; ++i) {
+            ciel::watch::WatchEvent ev;
+            ev.source = "journal";
+            ev.severity_hint = ciel::watch::SeverityHint::Critical;
+            ev.text = "Critical disk error #" + std::to_string(i);
+            ev.dedup_key = "disk-" + std::to_string(i);
+            ev.ts = 1700000400 + i;
+            assert(daemon.submit_event(ev));
+        }
+
+        const auto rep = daemon.run_once(1700000410);
+        assert(rep.interrupt_count == 4);
+        assert(rep.agent_dispatched_count == 2);
+        assert(daemon.agent_dispatcher().concurrency_limited_count() == 2);
+
+        {
+            std::unique_lock<std::mutex> lock(backend_ptr->mu);
+            backend_ptr->cv.wait_for(lock, std::chrono::seconds(2), [&]() {
+                return backend_ptr->in_flight == 2;
+            });
+            assert(backend_ptr->max_in_flight <= 2);
+            backend_ptr->block_new_turns = false;
+            backend_ptr->cv.notify_all();
+        }
+
+        assert(daemon.wait_for_agent_delivery(3000));
+        // All 4 failed or were concurrency-limited -> all 4 degraded to outbox + toasts
+        assert(daemon.agent_dispatcher().fallback_count() == 4);
+        assert(sink_ptr->sent.size() == 4);
+        const auto recs = ciel::watch::SystemEventOutbox::poll_unseen(
+            cfg.outbox_events_path(), (tmp / "bound_cursor.json").string());
+        assert(recs.size() == 4);
+    }
+
+    fs::remove_all(tmp);
+}
+
+void test_watch_real_backend_with_mock_llama_server() {
+    const fs::path tmp = make_temp_dir("ciel_watch_mock_srv");
+    std::atomic<bool> slots_busy{true};
+    std::atomic<int> chat_calls{0};
+    std::string captured_messages;
+    std::mutex srv_mu;
+
+    MockWatchServer srv;
+    srv.start([&](int cli, const std::string& req) {
+        if (req.find("GET /health ") == 0) {
+            std::string body = R"({"status":"ok"})";
+            std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                               std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            ::send(cli, resp.data(), resp.size(), 0);
+            return;
+        }
+        if (req.find("GET /v1/models ") == 0) {
+            std::string body = R"({"data":[{"id":"mock-watch-model","status":{"value":"loaded"}}]})";
+            std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                               std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            ::send(cli, resp.data(), resp.size(), 0);
+            return;
+        }
+        if (req.find("GET /slots") == 0) {
+            std::string body = slots_busy.load()
+                ? R"([{"id":0,"is_processing":true}])"
+                : R"([{"id":0,"is_processing":false}])";
+            std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                               std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            ::send(cli, resp.data(), resp.size(), 0);
+            return;
+        }
+        if (req.find("POST /v1/chat/completions ") == 0) {
+            ++chat_calls;
+            size_t hdr_end = req.find("\r\n\r\n");
+            if (hdr_end != std::string::npos) {
+                std::lock_guard<std::mutex> lock(srv_mu);
+                captured_messages = req.substr(hdr_end + 4);
+            }
+            std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+            std::string sse =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Checked system status.\"},\"finish_reason\":null}]}\n\n"
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":5}}\n\n"
+                "data: [DONE]\n\n";
+            std::string full = hdr + sse;
+            ::send(cli, full.data(), full.size(), 0);
+            return;
+        }
+        std::string resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        ::send(cli, resp.data(), resp.size(), 0);
+    });
+
+    ciel::watch::WatchConfig cfg;
+    cfg.data_dir = (tmp / "wdata").string();
+    cfg.memory_dir = (tmp / "memories").string();
+    cfg.agent_llama_url = "http://127.0.0.1:" + std::to_string(srv.port);
+    cfg.triage_llama_url = cfg.agent_llama_url;
+    cfg.reminders_enabled = false;
+    cfg.journal_enabled = false;
+    cfg.systemd_units_enabled = false;
+    cfg.engine_health_enabled = false;
+    cfg.jobs_enabled = false;
+    cfg.default_debounce_sec = 0;
+
+    // Seed an existing thread on disk so busy /slots appends to it
+    {
+        ciel::MemoryStore store(cfg.memory_dir);
+        std::vector<nlohmann::json> msgs = {
+            {{"role", "user"}, {"content", "Working on build"}},
+            {{"role", "assistant"}, {"content", "Running checks..."}}
+        };
+        assert(!store.save_thread("busy_thread_1", "2026-12-13T10:00:00+00:00", msgs, "mock-watch-model").empty());
+    }
+
+    auto sink = std::make_unique<RecordingNotifySink>();
+    ciel::watch::WatchDaemon daemon(cfg, std::move(sink), nullptr, {}, false);
+
+    // 1. Slot busy -> appends role:system event to active thread conversation without spawning new chat turn
+    {
+        ciel::watch::WatchEvent ev;
+        ev.source = "journal";
+        ev.severity_hint = ciel::watch::SeverityHint::Critical;
+        ev.text = "kernel oops on nvme0";
+        ev.dedup_key = "nvme0-oops";
+        ev.ts = 1700000500;
+        assert(daemon.submit_event(ev));
+        const auto rep = daemon.run_once(1700000501);
+        assert(rep.agent_dispatched_count == 1);
+        assert(daemon.wait_for_agent_delivery(5000));
+        assert(daemon.agent_dispatcher().active_thread_deliveries() == 1);
+        assert(chat_calls.load() == 0);
+
+        ciel::MemoryStore store(cfg.memory_dir);
+        nlohmann::json doc;
+        assert(store.load_thread("busy_thread_1", doc));
+        assert(doc["messages"].size() == 3);
+        assert(doc["messages"][2]["role"] == "system");
+        assert(doc["messages"][2]["content"].get<std::string>().find("kernel oops on nvme0") != std::string::npos);
+        assert(store.has_thread_system_events("busy_thread_1"));
+    }
+
+    // 2. Slot idle & no active session -> creates NEW autonomous thread and runs role:system turn
+    slots_busy.store(false);
+    {
+        ciel::watch::WatchEvent ev;
+        ev.source = "journal";
+        ev.severity_hint = ciel::watch::SeverityHint::Critical;
+        ev.text = "system thrashing swap exhausted";
+        ev.dedup_key = "swap-thrash";
+        ev.ts = 1700000600;
+        assert(daemon.submit_event(ev));
+        const auto rep = daemon.run_once(1700000601);
+        assert(rep.agent_dispatched_count == 1);
+        assert(daemon.wait_for_agent_delivery(8000));
+        assert(daemon.agent_dispatcher().autonomous_thread_launches() == 1);
+        assert(chat_calls.load() == 1);
+
+        {
+            std::lock_guard<std::mutex> lock(srv_mu);
+            auto req_j = nlohmann::json::parse(captured_messages);
+            bool found_sys = false;
+            for (const auto& m : req_j["messages"]) {
+                if (m.value("role", "") == "system" &&
+                    m.value("content", "").find("system thrashing swap exhausted") != std::string::npos) {
+                    found_sys = true;
+                }
+            }
+            assert(found_sys);
+        }
+
+        ciel::MemoryStore store(cfg.memory_dir);
+        const auto threads = store.list_threads();
+        assert(threads.size() == 2);
+    }
+
+    fs::remove_all(tmp);
+}
+
 } // namespace
 
 int main() {
@@ -531,6 +1041,8 @@ int main() {
     test_simulated_log_triage_instant_vs_digest_and_quiet_hours();
     test_feedback_suppression_and_long_term_memory();
     test_sources_and_outbox_and_sni_pixmap();
+    test_watch_agent_delivery_active_and_autonomous();
+    test_watch_real_backend_with_mock_llama_server();
 
     std::cout << "All ciel_watch tests passed!\n";
     return 0;

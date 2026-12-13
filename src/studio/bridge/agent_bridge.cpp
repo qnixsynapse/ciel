@@ -54,6 +54,10 @@ void AgentBridge::initBridge(bool load_from_settings) {
     std::filesystem::current_path(ws.toStdString(), ec);
 
     createAgent();
+    outbox_polling_enabled_ = load_from_settings;
+    if (agent_) {
+        agent_->register_session("studio", false, outbox_polling_enabled_);
+    }
 
     idle_compact_timer_ = new QTimer(this);
     idle_compact_timer_->setInterval(5000);
@@ -122,15 +126,26 @@ void AgentBridge::initBridge(bool load_from_settings) {
         (void)ciel::watch::load_watch_config(watch_cfg);
         watch_outbox_path_ = watch_cfg.outbox_events_path();
         watch_outbox_cursor_path_ = (std::filesystem::path(watch_cfg.state_dir()) / "studio_outbox_cursor.json").string();
+        watch_handled_events_path_ = watch_cfg.handled_events_path();
         watch_outbox_timer_ = new QTimer(this);
         watch_outbox_timer_->setInterval(2500);
         connect(watch_outbox_timer_, &QTimer::timeout, this, [this]() {
-            if (watch_outbox_path_.empty()) return;
-            const auto recs = ciel::watch::SystemEventOutbox::poll_unseen(
-                watch_outbox_path_, watch_outbox_cursor_path_);
-            for (const auto& rec : recs) {
-                dispatchSystemEvent(rec.text);
+            if (!watch_outbox_path_.empty()) {
+                const auto recs = ciel::watch::SystemEventOutbox::poll_unseen(
+                    watch_outbox_path_, watch_outbox_cursor_path_);
+                const auto handled = ciel::watch::SystemEventOutbox::load_handled_ids(watch_handled_events_path_);
+                const std::string cur_tid = agent_ ? agent_->current_thread_id() : std::string();
+                for (const auto& rec : recs) {
+                    if (!rec.id.empty() && handled.find(rec.id) != handled.end()) {
+                        continue;
+                    }
+                    if (!rec.thread_id.empty() && !cur_tid.empty() && rec.thread_id != cur_tid) {
+                        continue;
+                    }
+                    dispatchSystemEvent(rec.text);
+                }
             }
+            scheduleSystemEventPumpIfPending();
         });
         watch_outbox_timer_->start();
     }
@@ -148,6 +163,9 @@ AgentBridge::~AgentBridge() {
     queue_cv_.notify_all();
     if (worker_.joinable()) {
         worker_.join();
+    }
+    if (agent_) {
+        agent_->unregister_session("studio");
     }
 }
 
@@ -747,6 +765,7 @@ void AgentBridge::drainAndRunPendingSystemEvents() {
     current_prose_block_.clear();
     last_turn_prose_.clear();
     syncSettingsIfChanged();
+    agent_->register_session("studio", true, outbox_polling_enabled_);
     QMetaObject::invokeMethod(this, [this]() { emit turnStarted(); }, Qt::QueuedConnection);
 
     agent_->run_system_event(sys_ev);
@@ -758,6 +777,7 @@ void AgentBridge::drainAndRunPendingSystemEvents() {
     const double tps = agent_->context_stats().predicted_tps;
 
     busy_.store(false);
+    agent_->register_session("studio", false, outbox_polling_enabled_);
     QMetaObject::invokeMethod(this, [this, threads = std::move(threads), tps, cancelled, notification_body]() {
         emit threadsRefreshed(threads);
         emit turnFinished(tps);
@@ -806,6 +826,7 @@ void AgentBridge::runUserTurnImpl(std::optional<size_t> rewind_user_turn_idx,
             copyAttachmentsToThreadWorkspace(tid, attached_files);
         }
 
+        agent_->register_session("studio", true, outbox_polling_enabled_);
         agent_->run_user_turn(prompt, images);
         drainTurnQueues();
         const bool cancelled = agent_->is_cancelled();
@@ -814,6 +835,7 @@ void AgentBridge::runUserTurnImpl(std::optional<size_t> rewind_user_turn_idx,
         const double tps = agent_->context_stats().predicted_tps;
 
         busy_.store(false);
+        agent_->register_session("studio", false, outbox_polling_enabled_);
         QMetaObject::invokeMethod(this, [this, threads = std::move(threads), tps, cancelled, notification_body]() {
             touchActivity();
             emit threadsRefreshed(threads);
@@ -885,6 +907,7 @@ void AgentBridge::resetConversation() {
         agent_->reset_conversation();
         has_custom_working_dir_ = false;
         agent_->set_working_directory(defaultWorkspaceDir().toStdString());
+        agent_->register_session("studio", false, outbox_polling_enabled_);
         const auto st = agent_->context_stats();
         QMetaObject::invokeMethod(this, [this, st]() {
             session_diffs_.clear();
@@ -1095,6 +1118,7 @@ void AgentBridge::resumeThread(const QString& thread_id) {
         }
 
         const std::string resumed_tid = agent_->current_thread_id();
+        agent_->register_session("studio", false, outbox_polling_enabled_);
         const QString pinned_ws = QString::fromStdString(agent_->workspace_dir());
         QString active_pinned_ws;
         {
