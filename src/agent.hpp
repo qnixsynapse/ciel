@@ -200,13 +200,23 @@ public:
         const std::string& model_name,
         bool memory_reachable = true
     );
+    static constexpr size_t kMaxUnconsolidatedPromptEntries = 32;
+    static constexpr size_t kMaxUnconsolidatedPromptChars = 6000;
+    static constexpr size_t kMaxUnconsolidatedEntryChars = 800;
+
     [[nodiscard]] static std::string format_owner_profile_section(const UserProfile& owner_profile);
+    [[nodiscard]] static std::string format_unconsolidated_memories_section(
+        const std::vector<JournalEntry>& entries,
+        size_t max_entries = kMaxUnconsolidatedPromptEntries,
+        size_t max_chars = kMaxUnconsolidatedPromptChars
+    );
     [[nodiscard]] static std::string build_session_system_prompt(
         const std::string& model_name,
         const std::string& env_info,
         bool memory_reachable,
         const std::string& memory_markdown,
-        const UserProfile& owner_profile = {}
+        const UserProfile& owner_profile = {},
+        const std::vector<JournalEntry>& unconsolidated_memories = {}
     );
     [[nodiscard]] std::string system_prompt() const;
     void refresh_user_profile();
@@ -248,6 +258,7 @@ private:
     MemoryStatus mem_status_;
     std::string memory_markdown_;
     std::vector<std::string> memory_topics_;
+    std::vector<JournalEntry> unconsolidated_memories_;
     std::string base_system_prompt_;
     std::string conversation_start_time_;
     std::string thread_id_;

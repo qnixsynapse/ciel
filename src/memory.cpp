@@ -1515,6 +1515,10 @@ std::vector<std::string> MemoryManager::list_topics() {
     return out;
 }
 
+std::vector<JournalEntry> MemoryManager::get_active_journal() {
+    return store_.get_active_journal();
+}
+
 bool MemoryManager::record_journal(
     const std::string& content,
     const std::string& category,

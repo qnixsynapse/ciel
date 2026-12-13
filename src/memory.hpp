@@ -239,6 +239,7 @@ public:
     MemoryStatus get_status();
     std::string read_memory();
     std::vector<std::string> list_topics();
+    std::vector<JournalEntry> get_active_journal();
     bool record_journal(
         const std::string& content,
         const std::string& category = "session",

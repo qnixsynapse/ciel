@@ -3893,6 +3893,363 @@ void test_per_model_memory_lifecycle_and_bootstrap() {
     fs::remove_all(tmp_dir);
 }
 
+void test_unconsolidated_memories_in_system_prompt() {
+    namespace fs = std::filesystem;
+
+    // 1. Empty / whitespace-only entries omit the section
+    {
+        ciel::JournalEntry blank;
+        blank.id = "00000001";
+        blank.timestamp = "2026-12-13T10:00:00+00:00";
+        blank.category = "fact";
+        blank.importance = "normal";
+        blank.content = "   \n\t ";
+        assert(ciel::Agent::format_unconsolidated_memories_section({}).empty());
+        assert(ciel::Agent::format_unconsolidated_memories_section({blank}).empty());
+
+        const std::string prompt = ciel::Agent::build_session_system_prompt(
+            "qwen3-32b", "ENV", true, "# Core Memory\n- Rule 1\n", {}, {blank}
+        );
+        assert(prompt.find("Unconsolidated Episodic Memories") == std::string::npos);
+    }
+
+    // 2. Formatting includes category, importance, timestamp, content, clear delimiters, no em-dashes
+    {
+        ciel::JournalEntry e1;
+        e1.id = "11111111";
+        e1.timestamp = "2026-12-13T09:00:00+00:00";
+        e1.category = "preference";
+        e1.importance = "high";
+        e1.content = "Prefers concise diffs.";
+
+        ciel::JournalEntry e2;
+        e2.id = "22222222";
+        e2.timestamp = "2026-12-13T09:05:00+00:00";
+        e2.category = "project";
+        e2.importance = "critical";
+        e2.content = "Line one\nLine two";
+
+        const std::string section = ciel::Agent::format_unconsolidated_memories_section({e1, e2});
+        assert(section.find("--- Unconsolidated Episodic Memories ---") == 0);
+        assert(section.find("--- End Unconsolidated Episodic Memories ---") != std::string::npos);
+        assert(section.find("\xe2\x80\x94") == std::string::npos);
+        assert(section.find("- [2026-12-13T09:00:00+00:00] [preference/high] Prefers concise diffs.") != std::string::npos);
+        assert(section.find("- [2026-12-13T09:05:00+00:00] [project/critical] Line one\n  Line two") != std::string::npos);
+        assert(section.find("omitted") == std::string::npos);
+
+        const std::string prompt = ciel::Agent::build_session_system_prompt(
+            "qwen3-32b", "ENV", true, "# Core Memory\n- Rule 1\n", {}, {e1, e2}
+        );
+        assert(prompt.find("# Core Memory") == 0);
+        assert(prompt.find("ENV") != std::string::npos);
+        assert(prompt.find("--- Unconsolidated Episodic Memories ---") != std::string::npos);
+        assert(prompt.find("Prefers concise diffs.") != std::string::npos);
+    }
+
+    // 3. Entry-count cap & oldest-first overflow note (singular & plural)
+    {
+        std::vector<ciel::JournalEntry> entries;
+        for (int i = 0; i < 5; ++i) {
+            ciel::JournalEntry e;
+            e.id = "id_" + std::to_string(i);
+            e.timestamp = "2026-12-13T10:0" + std::to_string(i) + ":00+00:00";
+            e.category = "fact";
+            e.importance = "normal";
+            e.content = "entry_payload_" + std::to_string(i);
+            entries.push_back(std::move(e));
+        }
+
+        const std::string cap4 = ciel::Agent::format_unconsolidated_memories_section(entries, 4, 8000);
+        assert(cap4.find("1 older entry omitted; use memory_read to search") != std::string::npos);
+        assert(cap4.find("entry_payload_0") == std::string::npos);
+        assert(cap4.find("entry_payload_1") != std::string::npos);
+        assert(cap4.find("entry_payload_4") != std::string::npos);
+
+        const std::string cap3 = ciel::Agent::format_unconsolidated_memories_section(entries, 3, 8000);
+        assert(cap3.find("2 older entries omitted; use memory_read to search") != std::string::npos);
+        assert(cap3.find("entry_payload_0") == std::string::npos);
+        assert(cap3.find("entry_payload_1") == std::string::npos);
+        assert(cap3.find("entry_payload_2") != std::string::npos);
+        assert(cap3.find("entry_payload_3") != std::string::npos);
+        assert(cap3.find("entry_payload_4") != std::string::npos);
+        assert(cap3.find("entry_payload_2") < cap3.find("entry_payload_3"));
+        assert(cap3.find("entry_payload_3") < cap3.find("entry_payload_4"));
+    }
+
+    // 4. Character-count cap, oversized entry UTF-8 truncation, and default cap via build_session_system_prompt
+    {
+        std::vector<ciel::JournalEntry> entries;
+        for (int i = 0; i < 4; ++i) {
+            ciel::JournalEntry e;
+            e.id = "c_" + std::to_string(i);
+            e.timestamp = "2026-12-13T11:0" + std::to_string(i) + ":00+00:00";
+            e.category = "insight";
+            e.importance = "high";
+            e.content = "char_item_" + std::to_string(i) + "_" + std::string(120, static_cast<char>('a' + i));
+            entries.push_back(std::move(e));
+        }
+        const size_t cap_bytes = 560;
+        const std::string bounded = ciel::Agent::format_unconsolidated_memories_section(entries, 32, cap_bytes);
+        assert(!bounded.empty());
+        assert(bounded.size() <= cap_bytes);
+        assert(bounded.find("older") != std::string::npos);
+        assert(bounded.find("omitted; use memory_read to search") != std::string::npos);
+        assert(bounded.find("char_item_0_") == std::string::npos);
+        assert(bounded.find("char_item_3_") != std::string::npos);
+
+        ciel::JournalEntry big;
+        big.id = "big_1";
+        big.timestamp = "2026-12-13T12:00:00+00:00";
+        big.category = "session_compaction";
+        big.importance = "normal";
+        for (int i = 0; i < 400; ++i) {
+            big.content += "\xc3\xa9";
+        }
+        const std::string big_sec = ciel::Agent::format_unconsolidated_memories_section({big}, 32, 350);
+        assert(!big_sec.empty());
+        assert(big_sec.size() <= 350);
+        assert(big_sec.find("...") != std::string::npos);
+        for (size_t k = 0; k < big_sec.size(); ++k) {
+            if (static_cast<unsigned char>(big_sec[k]) == 0xC3) {
+                assert(k + 1 < big_sec.size() && static_cast<unsigned char>(big_sec[k + 1]) == 0xA9);
+            }
+        }
+
+        std::vector<ciel::JournalEntry> many;
+        const size_t total_many = ciel::Agent::kMaxUnconsolidatedPromptEntries + 5;
+        for (size_t i = 0; i < total_many; ++i) {
+            ciel::JournalEntry e;
+            e.id = "m_" + std::to_string(i);
+            e.timestamp = "2026-12-13T13:00:00+00:00";
+            e.category = "fact";
+            e.importance = "normal";
+            e.content = "bulk_entry_token_" + std::to_string(i) + "_end";
+            many.push_back(std::move(e));
+        }
+        const std::string many_prompt = ciel::Agent::build_session_system_prompt(
+            "qwen3-32b", "ENV", true, "# Mem\n", {}, many
+        );
+        assert(many_prompt.find("5 older entries omitted; use memory_read to search") != std::string::npos);
+        assert(many_prompt.find("bulk_entry_token_0_end") == std::string::npos);
+        assert(many_prompt.find("bulk_entry_token_4_end") == std::string::npos);
+        assert(many_prompt.find("bulk_entry_token_5_end") != std::string::npos);
+        assert(many_prompt.find("bulk_entry_token_" + std::to_string(total_many - 1) + "_end") != std::string::npos);
+    }
+
+    // 5. End-to-end Agent: unconsolidated entry visible in new & resumed threads, per-model scoped, gone after dream
+    fs::path tmp_dir = fs::temp_directory_path() / (
+        "ciel_test_unconsolidated_e2e_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+    );
+    fs::remove_all(tmp_dir);
+
+    int srv_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(srv_fd >= 0);
+    int opt = 1;
+    ::setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    int bind_rc = ::bind(srv_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    (void)bind_rc;
+    assert(bind_rc == 0);
+    socklen_t alen = sizeof(addr);
+    int gsn_rc = ::getsockname(srv_fd, reinterpret_cast<sockaddr*>(&addr), &alen);
+    (void)gsn_rc;
+    assert(gsn_rc == 0);
+    int port = ntohs(addr.sin_port);
+    int listen_rc = ::listen(srv_fd, 16);
+    (void)listen_rc;
+    assert(listen_rc == 0);
+
+    std::atomic<bool> stop_server{false};
+    std::mutex log_mtx;
+    std::vector<std::string> seen_system_prompts;
+    std::atomic<int> agent_chat_reqs{0};
+
+    std::thread srv_thread([&]() {
+        while (!stop_server.load()) {
+            pollfd pfd{srv_fd, POLLIN, 0};
+            if (::poll(&pfd, 1, 50) <= 0) continue;
+            int cli = ::accept(srv_fd, nullptr, nullptr);
+            if (cli < 0) continue;
+
+            std::string req;
+            char buf[4096];
+            while (true) {
+                pollfd rpfd{cli, POLLIN, 0};
+                if (::poll(&rpfd, 1, 200) <= 0) break;
+                ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                req.append(buf, static_cast<size_t>(n));
+                size_t hdr_end = req.find("\r\n\r\n");
+                if (hdr_end != std::string::npos) {
+                    size_t cl_pos = req.find("Content-Length:");
+                    if (cl_pos == std::string::npos || cl_pos > hdr_end) break;
+                    size_t val_start = cl_pos + 15;
+                    size_t val_end = req.find("\r\n", val_start);
+                    size_t content_len = std::stoul(req.substr(val_start, val_end - val_start));
+                    if (req.size() >= hdr_end + 4 + content_len) break;
+                }
+            }
+
+            std::string body;
+            std::string ctype = "application/json";
+            if (req.find("GET /v1/models") != std::string::npos) {
+                body = R"({"data":[{"id":"model-alpha","status":{"value":"loaded"}},{"id":"model-beta","status":{"value":"loaded"}}]})";
+            } else if (req.find("GET /props") != std::string::npos) {
+                body = R"({"default_generation_settings":{"n_ctx":32768},"modalities":{"vision":false}})";
+            } else if (req.find("POST /v1/chat/completions") != std::string::npos) {
+                ctype = "text/event-stream";
+                size_t hdr_end = req.find("\r\n\r\n");
+                nlohmann::json j = nlohmann::json::parse(req.substr(hdr_end + 4));
+
+                bool is_dream = false;
+                if (j.contains("tools") && j["tools"].is_array()) {
+                    for (const auto& t : j["tools"]) {
+                        if (t.contains("function") && t["function"].value("name", "") == "dream_write_memory") {
+                            is_dream = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (is_dream) {
+                    nlohmann::json tcs = nlohmann::json::array({
+                        {
+                            {"index", 0},
+                            {"id", "dm_0"},
+                            {"type", "function"},
+                            {"function", {
+                                {"name", "dream_write_memory"},
+                                {"arguments", nlohmann::json({{"content", "# Alpha Consolidated\n- Uses PostgreSQL 16 on port 5433.\n"}}).dump()}
+                            }}
+                        },
+                        {
+                            {"index", 1},
+                            {"id", "dm_1"},
+                            {"type", "function"},
+                            {"function", {
+                                {"name", "dream_finish"},
+                                {"arguments", nlohmann::json({{"dream_summary", "Consolidated DB port."}, {"pruned_count", 0}}).dump()}
+                            }}
+                        }
+                    });
+                    nlohmann::json chunk = {{"choices", nlohmann::json::array({{{"index", 0}, {"delta", {{"tool_calls", tcs}}}}})}};
+                    body = "data: " + chunk.dump() + "\n\ndata: [DONE]\n\n";
+                } else {
+                    {
+                        std::lock_guard<std::mutex> lock(log_mtx);
+                        if (j.contains("messages") && j["messages"].is_array() && !j["messages"].empty()) {
+                            seen_system_prompts.push_back(j["messages"][0].value("content", ""));
+                        }
+                    }
+                    int step = agent_chat_reqs.fetch_add(1);
+                    if (step == 0) {
+                        nlohmann::json tcs = nlohmann::json::array({{
+                            {"index", 0},
+                            {"id", "rec_0"},
+                            {"type", "function"},
+                            {"function", {
+                                {"name", "memory_record"},
+                                {"arguments", R"({"content":"Alpha project uses PostgreSQL 16 on port 5433","category":"project","importance":"critical"})"}
+                            }}
+                        }});
+                        nlohmann::json chunk = {{"choices", nlohmann::json::array({{{"index", 0}, {"delta", {{"tool_calls", tcs}}}}})}};
+                        body = "data: " + chunk.dump() + "\n\ndata: [DONE]\n\n";
+                    } else {
+                        body = "data: {\"choices\":[{\"delta\":{\"content\":\"Noted.\"}}]}\n\n"
+                               "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+                               "data: [DONE]\n\n";
+                    }
+                }
+            } else {
+                body = R"({"error":"not found"})";
+            }
+
+            std::string resp =
+                "HTTP/1.1 200 OK\r\nContent-Type: " + ctype +
+                "\r\nContent-Length: " + std::to_string(body.size()) +
+                "\r\nConnection: close\r\n\r\n" + body;
+            size_t sent = 0;
+            while (sent < resp.size()) {
+                ssize_t w = ::send(cli, resp.data() + sent, resp.size() - sent, 0);
+                if (w <= 0) break;
+                sent += static_cast<size_t>(w);
+            }
+            ::close(cli);
+        }
+    });
+
+    {
+        ciel::MemoryStore beta_seed(tmp_dir.string(), "model-beta");
+        beta_seed.record_journal("Beta secret directive", "instruction", "high");
+
+        ciel::Config cfg;
+        cfg.llama_url = "http://127.0.0.1:" + std::to_string(port);
+        cfg.memory_dir = tmp_dir.string();
+        cfg.jobs_registry_dir = (tmp_dir / "jobs").string();
+        cfg.model = "model-alpha";
+        cfg.auto_dream_enabled = false;
+        cfg.max_request_retries = 1;
+
+        ciel::Agent agent(cfg, ciel::AgentCallbacks{});
+        agent.initialize();
+
+        // Turn 1 on model-alpha calls memory_record
+        agent.run_user_turn("Remember our DB setup");
+        const std::string first_tid = agent.current_thread_id();
+
+        // New thread before dream sees the unconsolidated entry in system_prompt and in LLM request
+        agent.reset_conversation();
+        const std::string alpha_new_prompt = agent.system_prompt();
+        assert(alpha_new_prompt.find("--- Unconsolidated Episodic Memories ---") != std::string::npos);
+        assert(alpha_new_prompt.find("[project/critical] Alpha project uses PostgreSQL 16 on port 5433") != std::string::npos);
+        assert(alpha_new_prompt.find("Beta secret directive") == std::string::npos);
+
+        agent.run_user_turn("Which DB port do we use?");
+        {
+            std::lock_guard<std::mutex> lock(log_mtx);
+            assert(seen_system_prompts.back().find("Alpha project uses PostgreSQL 16 on port 5433") != std::string::npos);
+            assert(seen_system_prompts.back().find("Beta secret directive") == std::string::npos);
+        }
+
+        // Resuming an existing thread before dream also sees the unconsolidated entry
+        std::string resume_err;
+        assert(agent.resume_thread(first_tid, &resume_err));
+        assert(agent.system_prompt().find("Alpha project uses PostgreSQL 16 on port 5433") != std::string::npos);
+
+        // Model scoping: switching to model-beta on a new chat sees only model-beta's unconsolidated entry
+        agent.reset_conversation();
+        agent.set_model("model-beta");
+        const std::string beta_prompt = agent.system_prompt();
+        assert(beta_prompt.find("[instruction/high] Beta secret directive") != std::string::npos);
+        assert(beta_prompt.find("Alpha project uses PostgreSQL 16 on port 5433") == std::string::npos);
+
+        // Switch back to model-alpha and trigger dream on an idle chat: consolidated entry disappears from prompt
+        agent.set_model("model-alpha");
+        assert(agent.system_prompt().find("Alpha project uses PostgreSQL 16 on port 5433") != std::string::npos);
+
+        ciel::DreamResult dr;
+        agent.trigger_dream(true, &dr);
+        assert(dr.status == "success");
+
+        const std::string post_dream_prompt = agent.system_prompt();
+        assert(post_dream_prompt.find("# Alpha Consolidated") == 0);
+        assert(post_dream_prompt.find("--- Unconsolidated Episodic Memories ---") == std::string::npos);
+        assert(post_dream_prompt.find("Alpha project uses PostgreSQL 16 on port 5433") == std::string::npos);
+
+        // model-beta's unconsolidated entry was untouched by model-alpha's dream
+        agent.set_model("model-beta");
+        assert(agent.system_prompt().find("[instruction/high] Beta secret directive") != std::string::npos);
+    }
+
+    stop_server.store(true);
+    srv_thread.join();
+    ::close(srv_fd);
+    fs::remove_all(tmp_dir);
+}
+
 int main() {
     test_tool_schema();
     test_summarize_preserves_prefix();
@@ -3933,6 +4290,7 @@ int main() {
     test_agent_memory_read_excludes_current_thread();
     test_capability_gated_attachments();
     test_per_model_memory_lifecycle_and_bootstrap();
+    test_unconsolidated_memories_in_system_prompt();
 
     {
         auto llama = ciel::Provider::create("http://127.0.0.1:8912/", "llama");
