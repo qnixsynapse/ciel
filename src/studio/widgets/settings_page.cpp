@@ -8,6 +8,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QScrollArea>
+#include <QSignalBlocker>
 #include <QVBoxLayout>
 
 namespace ciel::studio {
@@ -19,6 +20,38 @@ SettingsPage::SettingsPage(ThemeManager* theme, QWidget* parent)
 
     auto* root = new QVBoxLayout(this);
     root->setContentsMargins(0, 0, 0, 0);
+    root->setSpacing(0);
+
+    // Sticky Header (remains visible when scrolling down to Background & Startup)
+    auto* hdr_bar = new QWidget(this);
+    auto* hdr_outer = new QHBoxLayout(hdr_bar);
+    hdr_outer->setContentsMargins(24, 18, 24, 12);
+    hdr_outer->addStretch(1);
+
+    auto* hdr_col = new QWidget(hdr_bar);
+    hdr_col->setMaximumWidth(640);
+    hdr_col->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    auto* hdr_row = new QHBoxLayout(hdr_col);
+    hdr_row->setContentsMargins(0, 0, 0, 0);
+
+    back_btn_ = new QPushButton(QStringLiteral("← Back to chat"), hdr_col);
+    back_btn_->setCursor(Qt::PointingHandCursor);
+    connect(back_btn_, &QPushButton::clicked, this, &SettingsPage::backRequested);
+
+    auto* title = new QLabel(QStringLiteral("Settings"), hdr_col);
+    title->setStyleSheet(QStringLiteral("font-size: 20px; font-weight: 600;"));
+
+    save_btn_ = new QPushButton(QStringLiteral("Save Changes"), hdr_col);
+    save_btn_->setCursor(Qt::PointingHandCursor);
+    connect(save_btn_, &QPushButton::clicked, this, &SettingsPage::handleSave);
+
+    hdr_row->addWidget(back_btn_);
+    hdr_row->addSpacing(12);
+    hdr_row->addWidget(title, 1);
+    hdr_row->addWidget(save_btn_);
+    hdr_outer->addWidget(hdr_col, 10);
+    hdr_outer->addStretch(1);
+    root->addWidget(hdr_bar);
 
     auto* scroll = new QScrollArea(this);
     scroll->setFrameShape(QFrame::NoFrame);
@@ -27,7 +60,7 @@ SettingsPage::SettingsPage(ThemeManager* theme, QWidget* parent)
 
     auto* content = new QWidget(scroll);
     auto* center_h = new QHBoxLayout(content);
-    center_h->setContentsMargins(24, 24, 24, 32);
+    center_h->setContentsMargins(24, 6, 24, 32);
     center_h->addStretch(1);
 
     auto* col = new QWidget(content);
@@ -36,25 +69,6 @@ SettingsPage::SettingsPage(ThemeManager* theme, QWidget* parent)
     auto* col_lay = new QVBoxLayout(col);
     col_lay->setContentsMargins(0, 0, 0, 0);
     col_lay->setSpacing(18);
-
-    // Header
-    auto* hdr_row = new QHBoxLayout();
-    back_btn_ = new QPushButton(QStringLiteral("← Back to chat"), col);
-    back_btn_->setCursor(Qt::PointingHandCursor);
-    connect(back_btn_, &QPushButton::clicked, this, &SettingsPage::backRequested);
-
-    auto* title = new QLabel(QStringLiteral("Settings"), col);
-    title->setStyleSheet(QStringLiteral("font-size: 20px; font-weight: 600;"));
-
-    save_btn_ = new QPushButton(QStringLiteral("Save Changes"), col);
-    save_btn_->setCursor(Qt::PointingHandCursor);
-    connect(save_btn_, &QPushButton::clicked, this, &SettingsPage::handleSave);
-
-    hdr_row->addWidget(back_btn_);
-    hdr_row->addSpacing(12);
-    hdr_row->addWidget(title, 1);
-    hdr_row->addWidget(save_btn_);
-    col_lay->addLayout(hdr_row);
 
     auto makeSection = [&](const QString& heading) {
         auto* card = new QFrame(col);
@@ -180,6 +194,10 @@ SettingsPage::SettingsPage(ThemeManager* theme, QWidget* parent)
     auto* bg_form = makeSection(QStringLiteral("Background & Startup"));
     run_watch_daemon_check_ = new QCheckBox(
         QStringLiteral("Run watch daemon (ciel-watch) while Studio runs"), col);
+    connect(run_watch_daemon_check_, &QCheckBox::toggled, this, [this](bool checked) {
+        current_cfg_.run_watch_daemon = checked;
+        emit configSaved(current_cfg_);
+    });
     start_at_login_check_ = new QCheckBox(
         QStringLiteral("Start Ciel Studio at login (XDG autostart)"), col);
     auto* bg_hint = new QLabel(
@@ -207,6 +225,10 @@ void SettingsPage::loadConfig(const ciel::Config& cfg) {
     current_cfg_ = cfg;
 
     hide_sidebar_check_->setChecked(cfg.hide_sidebar_by_default);
+
+    const QSignalBlocker block_theme(theme_combo_);
+    const QSignalBlocker block_accent(accent_combo_);
+    const QSignalBlocker block_watch(run_watch_daemon_check_);
 
     const int theme_idx = theme_combo_->findData(static_cast<int>(theme_->preference()));
     if (theme_idx >= 0) theme_combo_->setCurrentIndex(theme_idx);

@@ -1,7 +1,12 @@
 #include "bridge/agent_bridge.hpp"
+#include "ui/theme_manager.hpp"
+#include "widgets/settings_page.hpp"
 
-#include <QCoreApplication>
+#include <QApplication>
+#include <QCheckBox>
 #include <QEventLoop>
+#include <QPushButton>
+#include <QScrollArea>
 #include <QStringList>
 #include <QTimer>
 
@@ -840,9 +845,136 @@ void test_studio_settings_persistence_and_sync(const fs::path& base_tmp) {
     }
 }
 
+void test_studio_settings_page_watch_daemon_navigation_persistence(const fs::path& base_tmp) {
+    MockServer srv;
+    srv.start([](int cli, const std::string& req) {
+        if (req.find("GET /v1/models ") == 0 || req.find("GET /models ") == 0) {
+            std::string body = R"({"object":"list","data":[{"id":"mock-studio-model","object":"model"}]})";
+            std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                               std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            ::send(cli, resp.data(), resp.size(), 0);
+            return;
+        }
+        if (req.find("GET /props ") == 0) {
+            std::string body = R"({"default_generation_settings":{"n_ctx":4096}})";
+            std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                               std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            ::send(cli, resp.data(), resp.size(), 0);
+            return;
+        }
+    });
+
+    const fs::path settings_file = base_tmp / "settings_page_nav.json";
+    {
+        std::ofstream ofs(settings_file, std::ios::trunc);
+        ofs << R"({"provider":"openai","model":"mock-studio-model"})" << "\n";
+    }
+
+    ciel::Config cfg;
+    cfg.provider = "openai";
+    cfg.model = "mock-studio-model";
+    cfg.llama_url = "http://127.0.0.1:" + std::to_string(srv.port);
+    cfg.memory_dir = (base_tmp / "mem_page_nav").string();
+    cfg.jobs_registry_dir = (base_tmp / "jobs_page_nav").string();
+    cfg.settings_path = settings_file.string();
+    assert(ciel::load_settings(cfg));
+    assert(cfg.run_watch_daemon == false);
+
+    ciel::studio::ThemeManager theme;
+    ciel::studio::SettingsPage page(&theme);
+    ciel::studio::AgentBridge bridge(cfg);
+
+    bool initialized_done = false;
+    int back_count = 0;
+    int applied_count = 0;
+    QStringList notices;
+    QObject::connect(&bridge, &ciel::studio::AgentBridge::initialized, &bridge, [&]() {
+        initialized_done = true;
+    });
+    QObject::connect(&page, &ciel::studio::SettingsPage::configSaved, &bridge, &ciel::studio::AgentBridge::applyConfig);
+    QObject::connect(&page, &ciel::studio::SettingsPage::backRequested, &page, [&]() {
+        ++back_count;
+    });
+    QObject::connect(&bridge, &ciel::studio::AgentBridge::configApplied, &bridge, [&](const ciel::Config&) {
+        ++applied_count;
+    });
+    QObject::connect(&bridge, &ciel::studio::AgentBridge::noticeMessage, &bridge, [&](const QString& msg) {
+        notices.push_back(msg);
+    });
+
+    bridge.start();
+    assert(pumpUntil([&]() { return initialized_done; }, 10000));
+
+    QCheckBox* watch_check = nullptr;
+    for (auto* cb : page.findChildren<QCheckBox*>()) {
+        if (cb->text().contains(QStringLiteral("Run watch daemon"))) {
+            watch_check = cb;
+            break;
+        }
+    }
+    assert(watch_check != nullptr);
+
+    QPushButton* back_btn = nullptr;
+    QPushButton* save_btn = nullptr;
+    for (auto* btn : page.findChildren<QPushButton*>()) {
+        if (btn->text().contains(QStringLiteral("Back to chat"))) {
+            back_btn = btn;
+        } else if (btn->text() == QLatin1String("Save Changes")) {
+            save_btn = btn;
+        }
+    }
+    assert(back_btn != nullptr);
+    assert(save_btn != nullptr);
+
+    auto* scroll = page.findChild<QScrollArea*>();
+    assert(scroll != nullptr);
+    assert(scroll->widget() != nullptr);
+    assert(!scroll->widget()->isAncestorOf(save_btn));
+    assert(!scroll->widget()->isAncestorOf(back_btn));
+
+    // Open settings -> loadConfig must not trigger configSaved
+    page.loadConfig(bridge.config());
+    assert(!watch_check->isChecked());
+    assert(applied_count == 0);
+
+    // Toggle Watch Daemon ON and navigate back without clicking Save Changes
+    watch_check->setChecked(true);
+    assert(applied_count == 1);
+    back_btn->click();
+    assert(back_count == 1);
+    assert(bridge.config().run_watch_daemon == true);
+
+    ciel::Config disk_after_toggle;
+    assert(ciel::load_settings(disk_after_toggle, settings_file.string()));
+    assert(disk_after_toggle.run_watch_daemon == true);
+
+    // Reopening Settings must preserve the checked state
+    page.loadConfig(bridge.config());
+    assert(watch_check->isChecked());
+
+    // Toggle Watch Daemon OFF via Save Changes and reopen Settings
+    notices.clear();
+    watch_check->setChecked(false);
+    save_btn->click();
+    assert(back_count == 2);
+    assert(bridge.config().run_watch_daemon == false);
+    assert(pumpUntil([&]() { return notices.contains(QStringLiteral("Settings saved.")); }, 10000));
+
+    ciel::Config disk_after_save;
+    assert(ciel::load_settings(disk_after_save, settings_file.string()));
+    assert(disk_after_save.run_watch_daemon == false);
+
+    page.loadConfig(bridge.config());
+    assert(!watch_check->isChecked());
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) {
+        qputenv("QT_QPA_PLATFORM", QByteArray("offscreen"));
+    }
+
     const fs::path prev_cwd = fs::current_path();
     const fs::path base_tmp = fs::temp_directory_path() / (
         "ciel_studio_tests_" + std::to_string(::getpid())
@@ -855,7 +987,7 @@ int main(int argc, char** argv) {
     ::setenv("XDG_CONFIG_HOME", (base_tmp / "xdg_config").c_str(), 1);
     ::setenv("XDG_DATA_HOME", (base_tmp / "xdg_data").c_str(), 1);
 
-    QCoreApplication app(argc, argv);
+    QApplication app(argc, argv);
 
     test_studio_idle_wakeup(base_tmp);
     test_studio_inflight_no_duplicate(base_tmp);
@@ -863,6 +995,7 @@ int main(int argc, char** argv) {
     test_studio_capability_gating(base_tmp);
     test_studio_outside_workspace_confirm(base_tmp, prev_cwd);
     test_studio_settings_persistence_and_sync(base_tmp);
+    test_studio_settings_page_watch_daemon_navigation_persistence(base_tmp);
 
     fs::current_path(prev_cwd);
     fs::remove_all(base_tmp);

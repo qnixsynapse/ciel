@@ -29,6 +29,7 @@ AgentBridge::AgentBridge(ciel::Config initial_config, QObject* parent)
 }
 
 void AgentBridge::initBridge(bool load_from_settings) {
+    qRegisterMetaType<ciel::Config>("ciel::Config");
     qRegisterMetaType<ThreadSummary>("ciel::studio::ThreadSummary");
     qRegisterMetaType<ToolDiffItem>("ciel::studio::ToolDiffItem");
     qRegisterMetaType<ReActEventItem>("ciel::studio::ReActEventItem");

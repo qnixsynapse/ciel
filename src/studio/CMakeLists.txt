@@ -91,6 +91,10 @@ add_executable(ciel_studio_tests
     service/autostart_manager.cpp
     service/watch_daemon_manager.hpp
     service/watch_daemon_manager.cpp
+    ui/theme_manager.hpp
+    ui/theme_manager.cpp
+    widgets/settings_page.hpp
+    widgets/settings_page.cpp
 )
 set_target_properties(ciel_studio_tests PROPERTIES
     AUTOMOC ON
@@ -103,7 +107,7 @@ target_include_directories(ciel_studio_tests PRIVATE
 )
 target_link_libraries(ciel_studio_tests PRIVATE
     ciel_core
-    Qt6::Core
+    Qt6::Widgets
 )
 target_compile_options(ciel_studio_tests PRIVATE -Wall -Wextra -Wpedantic -UNDEBUG -g)
 add_test(NAME ciel_studio_tests COMMAND ciel_studio_tests)

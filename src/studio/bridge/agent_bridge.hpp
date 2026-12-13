@@ -262,6 +262,7 @@ private:
 
 } // namespace ciel::studio
 
+Q_DECLARE_METATYPE(ciel::Config)
 Q_DECLARE_METATYPE(ciel::studio::ThreadSummary)
 Q_DECLARE_METATYPE(ciel::studio::ReActEventItem)
 Q_DECLARE_METATYPE(ciel::studio::ChatMessageItem)
