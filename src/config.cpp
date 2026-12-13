@@ -1,5 +1,6 @@
 #include "config.hpp"
 
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -22,6 +23,40 @@ std::string trim_ws(std::string_view sv) {
     if (first == std::string_view::npos) return {};
     const size_t last = sv.find_last_not_of(" \t\r\n");
     return std::string(sv.substr(first, last - first + 1));
+}
+
+bool write_json_atomic(const fs::path& p, const nlohmann::json& j) {
+    std::error_code sym_ec;
+    fs::path write_target = p;
+    if (fs::is_symlink(p, sym_ec)) {
+        fs::path resolved = fs::canonical(p, sym_ec);
+        if (!sym_ec) {
+            write_target = std::move(resolved);
+        }
+    }
+    const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path tmp_path(write_target.string() + ".tmp." + std::to_string(nonce));
+    {
+        std::ofstream ofs(tmp_path, std::ios::trunc);
+        if (!ofs.is_open()) {
+            return false;
+        }
+        ofs << j.dump(2) << "\n";
+        ofs.flush();
+        if (!ofs.good()) {
+            std::error_code rm_ec;
+            fs::remove(tmp_path, rm_ec);
+            return false;
+        }
+    }
+    std::error_code ren_ec;
+    fs::rename(tmp_path, write_target, ren_ec);
+    if (ren_ec) {
+        std::error_code rm_ec;
+        fs::remove(tmp_path, rm_ec);
+        return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -156,12 +191,7 @@ bool save_settings(const Config& cfg, const std::string& path) {
         j["bg_job_max_runtime_sec"] = cfg.bg_job_max_runtime_sec;
         j["bg_job_auto_kill"] = cfg.bg_job_auto_kill;
 
-        std::ofstream ofs(target, std::ios::trunc);
-        if (!ofs.is_open()) {
-            return false;
-        }
-        ofs << j.dump(2) << "\n";
-        return ofs.good();
+        return write_json_atomic(p, j);
     } catch (...) {
         return false;
     }
@@ -232,12 +262,7 @@ bool save_user_profile(const UserProfile& profile, const std::string& path) {
         j["interests"] = trim_ws(profile.interests);
         j["extra_info"] = trim_ws(profile.extra_info);
 
-        std::ofstream ofs(target, std::ios::trunc);
-        if (!ofs.is_open()) {
-            return false;
-        }
-        ofs << j.dump(2) << "\n";
-        return ofs.good();
+        return write_json_atomic(p, j);
     } catch (...) {
         return false;
     }

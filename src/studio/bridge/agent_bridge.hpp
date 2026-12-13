@@ -10,6 +10,7 @@
 #include <QVector>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -175,6 +176,7 @@ signals:
     void activeModalitiesChanged(const ciel::ModelInputModalities& modalities, const QString& model);
     void effortChanged(const QString& effort);
     void workingDirectoryUpdated(const QString& dir);
+    void configApplied(const ciel::Config& cfg);
     void watchDaemonSettingChanged(bool enabled);
 
 private:
@@ -225,6 +227,7 @@ private:
     mutable std::mutex config_mutex_;
     ciel::Config config_;
     std::optional<std::filesystem::file_time_type> last_settings_mtime_;
+    uint64_t config_generation_ = 0;
     std::unique_ptr<ciel::Agent> agent_;
 
     std::mutex queue_mutex_;

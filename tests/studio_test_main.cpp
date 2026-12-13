@@ -681,6 +681,165 @@ void test_studio_outside_workspace_confirm(const fs::path& base_tmp, const fs::p
     }
 }
 
+void test_studio_settings_persistence_and_sync(const fs::path& base_tmp) {
+    MockServer srv;
+    srv.start([&](int cli, const std::string& req) {
+        if (req.find("GET /v1/models ") == 0) {
+            std::string body = R"({"data":[{"id":"mock-studio-model"}]})";
+            std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                               std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            ::send(cli, resp.data(), resp.size(), 0);
+            return;
+        }
+        if (req.find("POST /v1/chat/completions ") == 0) {
+            std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+            ::send(cli, hdr.data(), hdr.size(), 0);
+            nlohmann::json chunk = {{"choices", nlohmann::json::array({{{"index", 0}, {"delta", {{"content", "ok"}}}}})}};
+            std::string line = "data: " + chunk.dump() + "\n\ndata: [DONE]\n\n";
+            ::send(cli, line.data(), line.size(), 0);
+        }
+    });
+
+    // Case 1: applyConfig writes run_watch_daemon=true and emits configApplied + notice
+    const fs::path settings_file = base_tmp / "settings_persist.json";
+    {
+        std::ofstream ofs(settings_file, std::ios::trunc);
+        ofs << R"({"provider":"openai","model":"mock-studio-model"})" << "\n";
+    }
+
+    ciel::Config cfg;
+    cfg.provider = "openai";
+    cfg.model = "mock-studio-model";
+    cfg.llama_url = "http://127.0.0.1:" + std::to_string(srv.port);
+    cfg.memory_dir = (base_tmp / "mem_persist").string();
+    cfg.jobs_registry_dir = (base_tmp / "jobs_persist").string();
+    cfg.settings_path = settings_file.string();
+    assert(ciel::load_settings(cfg));
+    assert(cfg.run_watch_daemon == false);
+
+    {
+        ciel::studio::AgentBridge bridge(cfg);
+        bool initialized_done = false;
+        int applied_count = 0;
+        bool last_applied_watch = false;
+        int finished_cnt = 0;
+        QStringList notices;
+        QStringList errors;
+        std::vector<bool> watch_signals;
+
+        QObject::connect(&bridge, &ciel::studio::AgentBridge::initialized, &bridge, [&]() {
+            initialized_done = true;
+        });
+        QObject::connect(&bridge, &ciel::studio::AgentBridge::configApplied, &bridge, [&](const ciel::Config& c) {
+            ++applied_count;
+            last_applied_watch = c.run_watch_daemon;
+        });
+        QObject::connect(&bridge, &ciel::studio::AgentBridge::noticeMessage, &bridge, [&](const QString& msg) {
+            notices.push_back(msg);
+        });
+        QObject::connect(&bridge, &ciel::studio::AgentBridge::errorMessage, &bridge, [&](const QString& err) {
+            errors.push_back(err);
+        });
+        QObject::connect(&bridge, &ciel::studio::AgentBridge::watchDaemonSettingChanged, &bridge, [&](bool en) {
+            watch_signals.push_back(en);
+        });
+        QObject::connect(&bridge, &ciel::studio::AgentBridge::turnFinished, &bridge, [&](double) {
+            ++finished_cnt;
+        });
+
+        bridge.start();
+        assert(pumpUntil([&]() { return initialized_done; }, 10000));
+
+        ciel::Config updated = bridge.config();
+        updated.run_watch_daemon = true;
+        bridge.applyConfig(updated);
+
+        assert(applied_count == 1);
+        assert(last_applied_watch == true);
+        assert(bridge.config().run_watch_daemon == true);
+        assert(pumpUntil([&]() { return notices.contains(QStringLiteral("Settings saved.")); }, 10000));
+        assert(errors.isEmpty());
+
+        ciel::Config disk_verify;
+        assert(ciel::load_settings(disk_verify, settings_file.string()));
+        assert(disk_verify.run_watch_daemon == true);
+
+        // External write missing run_watch_daemon (simulates old binary/partial JSON) must NOT disable it
+        {
+            std::ofstream ofs(settings_file, std::ios::trunc);
+            ofs << R"({"provider":"openai","model":"mock-studio-model"})" << "\n";
+        }
+        fs::last_write_time(settings_file, fs::last_write_time(settings_file) + std::chrono::seconds(2));
+
+        bridge.sendUserTurn(QStringLiteral("sync after partial write"));
+        assert(pumpUntil([&]() { return finished_cnt >= 1 && !bridge.isBusy(); }, 10000));
+        assert(bridge.config().run_watch_daemon == true);
+        assert(watch_signals.empty());
+
+        // External write explicitly setting run_watch_daemon=false DOES propagate
+        {
+            std::ofstream ofs(settings_file, std::ios::trunc);
+            ofs << R"({"provider":"openai","model":"mock-studio-model","run_watch_daemon":false})" << "\n";
+        }
+        fs::last_write_time(settings_file, fs::last_write_time(settings_file) + std::chrono::seconds(4));
+
+        bridge.sendUserTurn(QStringLiteral("sync after explicit false"));
+        assert(pumpUntil([&]() { return finished_cnt >= 2 && !bridge.isBusy() && !watch_signals.empty(); }, 10000));
+        assert(watch_signals.size() == 1);
+        assert(watch_signals[0] == false);
+        assert(bridge.config().run_watch_daemon == false);
+    }
+
+    // Case 2: applyConfig failure must NOT silently succeed, emit configApplied, or mutate config_
+    const fs::path blocking_file = base_tmp / "not_a_directory";
+    {
+        std::ofstream ofs(blocking_file);
+        ofs << "blocker\n";
+    }
+    ciel::Config fail_cfg;
+    fail_cfg.provider = "openai";
+    fail_cfg.model = "mock-studio-model";
+    fail_cfg.llama_url = "http://127.0.0.1:" + std::to_string(srv.port);
+    fail_cfg.memory_dir = (base_tmp / "mem_persist_fail").string();
+    fail_cfg.jobs_registry_dir = (base_tmp / "jobs_persist_fail").string();
+    fail_cfg.settings_path = (blocking_file / "settings.json").string();
+    fail_cfg.run_watch_daemon = false;
+
+    {
+        ciel::studio::AgentBridge bridge(fail_cfg);
+        bool initialized_done = false;
+        int applied_count = 0;
+        QStringList notices;
+        QStringList errors;
+
+        QObject::connect(&bridge, &ciel::studio::AgentBridge::initialized, &bridge, [&]() {
+            initialized_done = true;
+        });
+        QObject::connect(&bridge, &ciel::studio::AgentBridge::configApplied, &bridge, [&](const ciel::Config&) {
+            ++applied_count;
+        });
+        QObject::connect(&bridge, &ciel::studio::AgentBridge::noticeMessage, &bridge, [&](const QString& msg) {
+            notices.push_back(msg);
+        });
+        QObject::connect(&bridge, &ciel::studio::AgentBridge::errorMessage, &bridge, [&](const QString& err) {
+            errors.push_back(err);
+        });
+
+        bridge.start();
+        assert(pumpUntil([&]() { return initialized_done; }, 10000));
+
+        ciel::Config attempt = bridge.config();
+        attempt.run_watch_daemon = true;
+        bridge.applyConfig(attempt);
+        pumpUntil([]() { return false; }, 100);
+
+        assert(applied_count == 0);
+        assert(!notices.contains(QStringLiteral("Settings saved.")));
+        assert(!errors.isEmpty());
+        assert(bridge.config().run_watch_daemon == false);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -703,6 +862,7 @@ int main(int argc, char** argv) {
     test_studio_notification_body(base_tmp);
     test_studio_capability_gating(base_tmp);
     test_studio_outside_workspace_confirm(base_tmp, prev_cwd);
+    test_studio_settings_persistence_and_sync(base_tmp);
 
     fs::current_path(prev_cwd);
     fs::remove_all(base_tmp);

@@ -940,7 +940,13 @@ void test_settings_persistence() {
     cfg_save.reasoning_effort = "high";
     cfg_save.auto_dream_enabled = false;
     cfg_save.dream_times = {"04:30", "16:45"};
+    cfg_save.run_watch_daemon = true;
     assert(ciel::save_settings(cfg_save));
+
+    // Atomic save must not leave behind temporary files.
+    for (const auto& entry : fs::directory_iterator(tmp_dir)) {
+        assert(entry.path().filename().string() == "settings.json");
+    }
 
     ciel::Config cfg_loaded;
     cfg_loaded.settings_path = cfg_path;
@@ -948,9 +954,23 @@ void test_settings_persistence() {
     assert(cfg_loaded.model == "qwen3-32b-q4");
     assert(cfg_loaded.reasoning_effort == "high");
     assert(cfg_loaded.auto_dream_enabled == false);
+    assert(cfg_loaded.run_watch_daemon == true);
     assert(cfg_loaded.dream_times.size() == 2);
     assert(cfg_loaded.dream_times[0] == "04:30");
     assert(cfg_loaded.dream_times[1] == "16:45");
+
+    // Missing run_watch_daemon key keeps caller's current value (false on fresh Config, true if already set).
+    {
+        std::ofstream ofs(cfg_path, std::ios::trunc);
+        ofs << R"({"model":"qwen3-32b-q4"})" << "\n";
+    }
+    ciel::Config fresh_missing;
+    assert(ciel::load_settings(fresh_missing, cfg_path));
+    assert(fresh_missing.run_watch_daemon == false);
+    ciel::Config pre_true;
+    pre_true.run_watch_daemon = true;
+    assert(ciel::load_settings(pre_true, cfg_path));
+    assert(pre_true.run_watch_daemon == true);
 
     cfg_save.model.clear();
     cfg_save.reasoning_effort.clear();

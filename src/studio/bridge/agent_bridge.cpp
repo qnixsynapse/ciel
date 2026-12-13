@@ -1330,8 +1330,10 @@ void AgentBridge::setModel(const QString& model) {
         {
             std::lock_guard<std::mutex> lock(config_mutex_);
             config_.model = m;
-            ciel::save_settings(config_);
-            last_settings_mtime_ = ciel::settings_mtime(config_);
+            ++config_generation_;
+            if (ciel::save_settings(config_)) {
+                last_settings_mtime_ = ciel::settings_mtime(config_);
+            }
         }
         const QString active = QString::fromStdString(agent_->active_model());
         const auto mods = agent_->active_model_modalities();
@@ -1351,8 +1353,10 @@ void AgentBridge::setReasoningEffort(const QString& effort) {
             {
                 std::lock_guard<std::mutex> lock(config_mutex_);
                 config_.reasoning_effort = canonical;
-                ciel::save_settings(config_);
-                last_settings_mtime_ = ciel::settings_mtime(config_);
+                ++config_generation_;
+                if (ciel::save_settings(config_)) {
+                    last_settings_mtime_ = ciel::settings_mtime(config_);
+                }
             }
             const QString eff = QString::fromStdString(canonical);
             QMetaObject::invokeMethod(this, [this, eff]() {
@@ -1368,12 +1372,21 @@ void AgentBridge::applyConfig(const ciel::Config& cfg) {
     if (ciel::Agent::normalize_reasoning_effort(saved_cfg.reasoning_effort, norm_effort)) {
         saved_cfg.reasoning_effort = norm_effort;
     }
+    bool saved = false;
     {
         std::lock_guard<std::mutex> lock(config_mutex_);
-        config_ = saved_cfg;
-        ciel::save_settings(config_);
-        last_settings_mtime_ = ciel::settings_mtime(config_);
+        saved = ciel::save_settings(saved_cfg);
+        if (saved) {
+            config_ = saved_cfg;
+            ++config_generation_;
+            last_settings_mtime_ = ciel::settings_mtime(config_);
+        }
     }
+    if (!saved) {
+        emit errorMessage(QStringLiteral("Failed to save settings; changes were not persisted."));
+        return;
+    }
+    emit configApplied(saved_cfg);
     enqueueTask([this, saved_cfg]() {
         agent_->set_provider(saved_cfg.provider);
         if (!saved_cfg.model.empty()) {
@@ -1405,10 +1418,12 @@ void AgentBridge::syncSettingsIfChanged() {
     if (!agent_) return;
     ciel::Config cfg_snapshot;
     std::optional<std::filesystem::file_time_type> prev_mtime;
+    uint64_t snap_gen = 0;
     {
         std::lock_guard<std::mutex> lock(config_mutex_);
         cfg_snapshot = config_;
         prev_mtime = last_settings_mtime_;
+        snap_gen = config_generation_;
     }
 
     auto cur_mtime = ciel::settings_mtime(cfg_snapshot);
@@ -1434,6 +1449,9 @@ void AgentBridge::syncSettingsIfChanged() {
 
     {
         std::lock_guard<std::mutex> lock(config_mutex_);
+        if (config_generation_ != snap_gen || last_settings_mtime_ != prev_mtime) {
+            return;
+        }
         config_.provider = disk_cfg.provider;
         config_.model = disk_cfg.model;
         config_.reasoning_effort = disk_cfg.reasoning_effort;
@@ -1441,6 +1459,10 @@ void AgentBridge::syncSettingsIfChanged() {
         config_.dream_times = disk_cfg.dream_times;
         config_.hide_sidebar_by_default = disk_cfg.hide_sidebar_by_default;
         config_.run_watch_daemon = disk_cfg.run_watch_daemon;
+        config_.bg_job_stall_min = disk_cfg.bg_job_stall_min;
+        config_.bg_job_max_runtime_sec = disk_cfg.bg_job_max_runtime_sec;
+        config_.bg_job_auto_kill = disk_cfg.bg_job_auto_kill;
+        ++config_generation_;
         last_settings_mtime_ = cur_mtime;
     }
 

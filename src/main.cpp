@@ -622,6 +622,10 @@ int main(int argc, char** argv) {
         cfg.auto_dream_enabled = disk_cfg.auto_dream_enabled;
         cfg.dream_times = disk_cfg.dream_times;
         cfg.hide_sidebar_by_default = disk_cfg.hide_sidebar_by_default;
+        cfg.run_watch_daemon = disk_cfg.run_watch_daemon;
+        cfg.bg_job_stall_min = disk_cfg.bg_job_stall_min;
+        cfg.bg_job_max_runtime_sec = disk_cfg.bg_job_max_runtime_sec;
+        cfg.bg_job_auto_kill = disk_cfg.bg_job_auto_kill;
     };
 
     struct Task {

@@ -275,7 +275,7 @@ void MainWindow::wireSignals() {
     // Settings actions
     connect(settings_page_, &SettingsPage::backRequested, this, &MainWindow::handleBackFromSettings);
     connect(settings_page_, &SettingsPage::configSaved, bridge_, &AgentBridge::applyConfig);
-    connect(settings_page_, &SettingsPage::configSaved, this, &MainWindow::handleConfigApplied);
+    connect(bridge_, &AgentBridge::configApplied, this, &MainWindow::handleConfigApplied);
     connect(settings_page_, &SettingsPage::noticeRequested, this, [this](const QString& msg) {
         showToast(msg, 4500);
     });
