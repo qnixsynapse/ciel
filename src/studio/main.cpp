@@ -45,6 +45,7 @@ int main(int argc, char* argv[]) {
     app.setApplicationName(QStringLiteral("Ciel Studio"));
     app.setOrganizationName(QStringLiteral("Ciel"));
     app.setDesktopFileName(QStringLiteral("ciel-studio"));
+    app.setQuitOnLastWindowClosed(false);
 
     const QString initial_thread = extractInitialThreadId(app.arguments());
     const QString ipc_name = QStringLiteral("ciel-studio-ipc");
@@ -81,6 +82,8 @@ int main(int argc, char* argv[]) {
     theme.applyToApplication(&app);
 
     ciel::studio::MainWindow window(&theme);
+    QObject::connect(&app, &QCoreApplication::aboutToQuit,
+                     &window, &ciel::studio::MainWindow::shutdownBeforeQuit);
     window.show();
 
     QLocalServer::removeServer(ipc_name);

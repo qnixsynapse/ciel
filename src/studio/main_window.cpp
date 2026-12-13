@@ -20,7 +20,8 @@ namespace ciel::studio {
 MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
     : QMainWindow(parent)
     , theme_(theme)
-    , bridge_(new AgentBridge(this)) {
+    , bridge_(new AgentBridge(this))
+    , watch_daemon_mgr_(new WatchDaemonManager(this)) {
     setWindowTitle(QStringLiteral("Ciel Studio"));
     resize(1120, 760);
     setMinimumSize(520, 480);
@@ -87,6 +88,9 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
     auto* new_chat_shortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+N")), this);
     connect(new_chat_shortcut, &QShortcut::activated, this, &MainWindow::handleNewChat);
 
+    auto* quit_shortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+Q")), this);
+    connect(quit_shortcut, &QShortcut::activated, this, &MainWindow::handleQuitRequested);
+
     auto* dream_preview_shortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+D")), this);
     connect(dream_preview_shortcut, &QShortcut::activated, this, [this]() {
         if (in_dream_view_) {
@@ -135,6 +139,7 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
     }
 
     bridge_->start();
+    watch_daemon_mgr_->setEnabled(bridge_->config().run_watch_daemon);
     QTimer::singleShot(0, this, [this]() {
         runFirstLaunchOnboardingIfNeeded();
         if (stack_->currentWidget() == chat_view_) {
@@ -171,11 +176,22 @@ void MainWindow::wireSignals() {
     connect(sidebar_, &SidebarWidget::threadDeleteRequested, bridge_, &AgentBridge::deleteThread);
     connect(bridge_, &AgentBridge::threadDeletedActive, this, &MainWindow::handleNewChat);
     connect(sidebar_, &SidebarWidget::themeToggleRequested, theme_, &ThemeManager::toggleMode);
+    connect(sidebar_, &SidebarWidget::quitRequested, this, &MainWindow::handleQuitRequested);
+
+    // Watch daemon manager
+    connect(watch_daemon_mgr_, &WatchDaemonManager::errorOccurred, this, [this](const QString& err) {
+        showToast(err, 4500);
+    });
+    connect(bridge_, &AgentBridge::watchDaemonSettingChanged,
+            watch_daemon_mgr_, &WatchDaemonManager::setEnabled);
 
     // Settings actions
     connect(settings_page_, &SettingsPage::backRequested, this, &MainWindow::handleBackFromSettings);
     connect(settings_page_, &SettingsPage::configSaved, bridge_, &AgentBridge::applyConfig);
     connect(settings_page_, &SettingsPage::configSaved, this, &MainWindow::handleConfigApplied);
+    connect(settings_page_, &SettingsPage::noticeRequested, this, [this](const QString& msg) {
+        showToast(msg, 4500);
+    });
 
     // Composer actions
     connect(composer, &ComposerBar::submitMessage, this,
@@ -418,7 +434,11 @@ void MainWindow::raiseAndActivate() {
     if (in_dream_view_) {
         exitDreamView();
     }
-    showNormal();
+    if (isMinimized()) {
+        showNormal();
+    } else if (!isVisible()) {
+        show();
+    }
     raise();
     activateWindow();
 }
@@ -447,6 +467,29 @@ void MainWindow::handleConfigApplied(const ciel::Config& cfg) {
     user_collapsed_sidebar_ = hide;
     auto_collapsed_ = false;
     sidebar_->setVisible(!hide);
+    if (watch_daemon_mgr_) {
+        watch_daemon_mgr_->setEnabled(cfg.run_watch_daemon);
+    }
+}
+
+MainWindow::~MainWindow() {
+    shutdownBeforeQuit();
+}
+
+void MainWindow::shutdownBeforeQuit() {
+    if (watch_daemon_mgr_) {
+        watch_daemon_mgr_->stop();
+    }
+}
+
+void MainWindow::handleQuitRequested() {
+    force_quit_ = true;
+    shutdownBeforeQuit();
+    if (chat_view_) {
+        chat_view_->prepareForShutdown();
+    }
+    close();
+    QCoreApplication::quit();
 }
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
@@ -514,10 +557,16 @@ void MainWindow::keyPressEvent(QKeyEvent* event) {
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
-    if (chat_view_) {
-        chat_view_->prepareForShutdown();
+    if (force_quit_) {
+        shutdownBeforeQuit();
+        if (chat_view_) {
+            chat_view_->prepareForShutdown();
+        }
+        QMainWindow::closeEvent(event);
+        return;
     }
-    QMainWindow::closeEvent(event);
+    event->ignore();
+    hide();
 }
 
 void MainWindow::resizeEvent(QResizeEvent* event) {

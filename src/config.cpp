@@ -97,6 +97,9 @@ bool load_settings(Config& cfg, const std::string& path) {
         if (j.contains("hide_sidebar_by_default") && j["hide_sidebar_by_default"].is_boolean()) {
             cfg.hide_sidebar_by_default = j["hide_sidebar_by_default"].get<bool>();
         }
+        if (j.contains("run_watch_daemon") && j["run_watch_daemon"].is_boolean()) {
+            cfg.run_watch_daemon = j["run_watch_daemon"].get<bool>();
+        }
         if (j.contains("bg_job_stall_min") && j["bg_job_stall_min"].is_number_integer()) {
             cfg.bg_job_stall_min = j["bg_job_stall_min"].get<int>();
         }
@@ -148,6 +151,7 @@ bool save_settings(const Config& cfg, const std::string& path) {
         j["auto_dream_enabled"] = cfg.auto_dream_enabled;
         j["dream_times"] = cfg.dream_times;
         j["hide_sidebar_by_default"] = cfg.hide_sidebar_by_default;
+        j["run_watch_daemon"] = cfg.run_watch_daemon;
         j["bg_job_stall_min"] = cfg.bg_job_stall_min;
         j["bg_job_max_runtime_sec"] = cfg.bg_job_max_runtime_sec;
         j["bg_job_auto_kill"] = cfg.bg_job_auto_kill;

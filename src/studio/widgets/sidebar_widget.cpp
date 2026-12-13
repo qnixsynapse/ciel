@@ -269,8 +269,15 @@ SidebarWidget::SidebarWidget(ThemeManager* theme, QWidget* parent)
     theme_btn_->setToolTip(QStringLiteral("Toggle light/dark theme"));
     connect(theme_btn_, &QPushButton::clicked, this, &SidebarWidget::themeToggleRequested);
 
+    quit_btn_ = new QPushButton(QStringLiteral("Quit"), this);
+    quit_btn_->setCursor(Qt::PointingHandCursor);
+    quit_btn_->setFixedHeight(32);
+    quit_btn_->setToolTip(QStringLiteral("Quit Ciel Studio and stop background services (Ctrl+Q)"));
+    connect(quit_btn_, &QPushButton::clicked, this, &SidebarWidget::quitRequested);
+
     footer_row->addWidget(settings_btn_, 1);
     footer_row->addWidget(theme_btn_);
+    footer_row->addWidget(quit_btn_);
     root->addLayout(footer_row);
 
     connect(theme_, &ThemeManager::themeChanged, this, &SidebarWidget::applyTheme);
@@ -673,6 +680,22 @@ void SidebarWidget::applyTheme() {
         }
     )").arg(pal.textPrimary.name(), pal.hoverBg.name(), pal.textPrimary.name()));
     theme_btn_->setText(theme_->isDark() ? QStringLiteral("\u263E") : QStringLiteral("\u2600")); // ☾ / ☀
+
+    quit_btn_->setStyleSheet(QStringLiteral(R"(
+        QPushButton {
+            background-color: transparent;
+            border: none;
+            border-radius: 9px;
+            padding: 0 9px;
+            font-size: 12px;
+            font-weight: 500;
+            color: %1;
+        }
+        QPushButton:hover {
+            background-color: %2;
+            color: %3;
+        }
+    )").arg(pal.textSecondary.name(), pal.hoverBg.name(), pal.textPrimary.name()));
 
     model_icon_->setStyleSheet(QStringLiteral("background: transparent; color: %1; font-size: 11px;").arg(pal.accentFg.name()));
     model_label_->setStyleSheet(QStringLiteral("background: transparent; font-size: 12px; font-weight: 500; color: %1;").arg(pal.textPrimary.name()));

@@ -25,6 +25,7 @@ public:
 signals:
     void backRequested();
     void configSaved(const ciel::Config& cfg);
+    void noticeRequested(const QString& message);
 
 private slots:
     void applyTheme();
@@ -55,6 +56,9 @@ private:
     QLineEdit* memory_dir_edit_ = nullptr;
     QCheckBox* auto_dream_check_ = nullptr;
     QDoubleSpinBox* compact_thresh_spin_ = nullptr;
+
+    QCheckBox* run_watch_daemon_check_ = nullptr;
+    QCheckBox* start_at_login_check_ = nullptr;
 };
 
 } // namespace ciel::studio

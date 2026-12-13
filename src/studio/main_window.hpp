@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bridge/agent_bridge.hpp"
+#include "service/watch_daemon_manager.hpp"
 #include "ui/theme_manager.hpp"
 #include "widgets/chat_view.hpp"
 #include "widgets/diff_sidebar_widget.hpp"
@@ -26,8 +27,12 @@ class MainWindow final : public QMainWindow {
 
 public:
     explicit MainWindow(ThemeManager* theme, QWidget* parent = nullptr);
+    ~MainWindow() override;
     void openThreadById(const QString& thread_id);
     void raiseAndActivate();
+
+public slots:
+    void shutdownBeforeQuit();
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -41,6 +46,7 @@ private slots:
     void handleBackFromSettings();
     void handleToggleSidebar();
     void handleConfigApplied(const ciel::Config& cfg);
+    void handleQuitRequested();
     void applyTheme();
     void enterDreamView(bool trigger_if_due = false);
     void exitDreamView();
@@ -54,6 +60,7 @@ private:
 
     ThemeManager* theme_ = nullptr;
     AgentBridge* bridge_ = nullptr;
+    WatchDaemonManager* watch_daemon_mgr_ = nullptr;
 
     SidebarWidget* sidebar_ = nullptr;
     SessionDiffSidebarWidget* diff_sidebar_ = nullptr;
@@ -79,6 +86,7 @@ private:
 
     bool user_collapsed_sidebar_ = false;
     bool auto_collapsed_ = false;
+    bool force_quit_ = false;
 };
 
 } // namespace ciel::studio

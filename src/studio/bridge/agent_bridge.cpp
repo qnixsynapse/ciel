@@ -1430,6 +1430,7 @@ void AgentBridge::syncSettingsIfChanged() {
     const bool effort_changed = (norm_effort != agent_->reasoning_effort());
     const bool model_changed = (disk_cfg.model != cfg_snapshot.model && !disk_cfg.model.empty());
     const bool provider_changed = (disk_cfg.provider != cfg_snapshot.provider && !disk_cfg.provider.empty());
+    const bool watch_daemon_changed = (disk_cfg.run_watch_daemon != cfg_snapshot.run_watch_daemon);
 
     {
         std::lock_guard<std::mutex> lock(config_mutex_);
@@ -1439,7 +1440,15 @@ void AgentBridge::syncSettingsIfChanged() {
         config_.auto_dream_enabled = disk_cfg.auto_dream_enabled;
         config_.dream_times = disk_cfg.dream_times;
         config_.hide_sidebar_by_default = disk_cfg.hide_sidebar_by_default;
+        config_.run_watch_daemon = disk_cfg.run_watch_daemon;
         last_settings_mtime_ = cur_mtime;
+    }
+
+    if (watch_daemon_changed) {
+        const bool enabled = disk_cfg.run_watch_daemon;
+        QMetaObject::invokeMethod(this, [this, enabled]() {
+            emit watchDaemonSettingChanged(enabled);
+        }, Qt::QueuedConnection);
     }
 
     if (provider_changed) {

@@ -175,6 +175,7 @@ signals:
     void activeModalitiesChanged(const ciel::ModelInputModalities& modalities, const QString& model);
     void effortChanged(const QString& effort);
     void workingDirectoryUpdated(const QString& dir);
+    void watchDaemonSettingChanged(bool enabled);
 
 private:
     void enqueueTask(std::function<void()> fn);

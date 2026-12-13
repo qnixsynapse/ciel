@@ -1,6 +1,7 @@
 #include "widgets/settings_page.hpp"
 
 #include "agent.hpp"
+#include "service/autostart_manager.hpp"
 
 #include <QFormLayout>
 #include <QFrame>
@@ -175,6 +176,22 @@ SettingsPage::SettingsPage(ThemeManager* theme, QWidget* parent)
     mem_form->addRow(QStringLiteral("Auto-Dream"), auto_dream_check_);
     mem_form->addRow(QStringLiteral("Compact Threshold"), compact_thresh_spin_);
 
+    // 4. Background Service & Startup
+    auto* bg_form = makeSection(QStringLiteral("Background & Startup"));
+    run_watch_daemon_check_ = new QCheckBox(
+        QStringLiteral("Run watch daemon (ciel-watch) while Studio runs"), col);
+    start_at_login_check_ = new QCheckBox(
+        QStringLiteral("Start Ciel Studio at login (XDG autostart)"), col);
+    auto* bg_hint = new QLabel(
+        QStringLiteral("Closing the window minimizes Studio to the background. Use Quit (Ctrl+Q) to stop both Studio and the watch daemon."),
+        col);
+    bg_hint->setWordWrap(true);
+    bg_hint->setObjectName(QStringLiteral("settingsHint"));
+
+    bg_form->addRow(QStringLiteral("Watch Daemon"), run_watch_daemon_check_);
+    bg_form->addRow(QStringLiteral("Start at Login"), start_at_login_check_);
+    bg_form->addRow(QString(), bg_hint);
+
     col_lay->addStretch(1);
 
     center_h->addWidget(col, 10);
@@ -214,6 +231,8 @@ void SettingsPage::loadConfig(const ciel::Config& cfg) {
     memory_dir_edit_->setText(QString::fromStdString(cfg.memory_dir));
     auto_dream_check_->setChecked(cfg.auto_dream_enabled);
     compact_thresh_spin_->setValue(cfg.compact_threshold);
+    run_watch_daemon_check_->setChecked(cfg.run_watch_daemon);
+    start_at_login_check_->setChecked(AutostartManager::isEnabled());
 }
 
 void SettingsPage::handleSave() {
@@ -227,6 +246,13 @@ void SettingsPage::handleSave() {
     cfg.auto_dream_enabled = auto_dream_check_->isChecked();
     cfg.compact_threshold = compact_thresh_spin_->value();
     cfg.hide_sidebar_by_default = hide_sidebar_check_->isChecked();
+    cfg.run_watch_daemon = run_watch_daemon_check_->isChecked();
+
+    QString autostart_err;
+    if (!AutostartManager::setEnabled(start_at_login_check_->isChecked(), {}, &autostart_err) &&
+        !autostart_err.isEmpty()) {
+        emit noticeRequested(autostart_err);
+    }
 
     current_cfg_ = cfg;
     emit configSaved(cfg);
@@ -257,12 +283,17 @@ void SettingsPage::applyTheme() {
         QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
             border-color: %5;
         }
+        #settingsHint {
+            font-size: 11.5px;
+            color: %6;
+        }
     )").arg(
         pal.windowBg.name(),
         pal.textPrimary.name(),
         pal.surfaceBg.name(),
         pal.border.name(),
-        pal.accent.name()
+        pal.accent.name(),
+        pal.textMuted.name()
     ));
 
     back_btn_->setStyleSheet(QStringLiteral(R"(

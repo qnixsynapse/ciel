@@ -1,0 +1,422 @@
+#include "config.hpp"
+#include "service/autostart_manager.hpp"
+#include "service/watch_daemon_manager.hpp"
+
+#include <QCoreApplication>
+#include <QEventLoop>
+#include <QFile>
+#include <QFileInfo>
+#include <QTimer>
+
+#include <cassert>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+fs::path make_temp_dir(const std::string& prefix) {
+    const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
+    fs::path dir = fs::temp_directory_path() /
+        (prefix + "_" + std::to_string(::getpid()) + "_" + std::to_string(ts));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    return dir;
+}
+
+void write_executable_stub(const fs::path& p) {
+    fs::create_directories(p.parent_path());
+    {
+        std::ofstream ofs(p);
+        ofs << "#!/bin/sh\nexit 0\n";
+    }
+    ::chmod(p.c_str(), 0755);
+}
+
+void write_non_executable_stub(const fs::path& p) {
+    fs::create_directories(p.parent_path());
+    {
+        std::ofstream ofs(p);
+        ofs << "not executable\n";
+    }
+    ::chmod(p.c_str(), 0644);
+}
+
+bool pumpUntil(const std::function<bool()>& pred, int timeout_ms = 5000) {
+    if (pred()) return true;
+    QEventLoop loop;
+    QTimer check;
+    QTimer timeout;
+    bool ok = false;
+    check.setInterval(5);
+    timeout.setSingleShot(true);
+    QObject::connect(&check, &QTimer::timeout, [&]() {
+        if (pred()) {
+            ok = true;
+            loop.quit();
+        }
+    });
+    QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+    check.start();
+    timeout.start(timeout_ms);
+    loop.exec();
+    return ok;
+}
+
+struct MockProcessLog {
+    struct Launch {
+        QString program;
+        QStringList arguments;
+        bool terminated = false;
+        bool killed = false;
+        bool waited = false;
+        int wait_msecs = 0;
+    };
+    std::vector<Launch> launches;
+    bool wait_returns = true;
+    std::vector<class MockWatchProcess*> live_instances;
+};
+
+class MockWatchProcess final : public ciel::studio::IWatchProcess {
+    Q_OBJECT
+
+public:
+    explicit MockWatchProcess(MockProcessLog* log, QObject* parent = nullptr)
+        : IWatchProcess(parent)
+        , log_(log) {}
+
+    ~MockWatchProcess() override {
+        auto it = std::find(log_->live_instances.begin(), log_->live_instances.end(), this);
+        if (it != log_->live_instances.end()) {
+            log_->live_instances.erase(it);
+        }
+    }
+
+    void start(const QString& program, const QStringList& arguments) override {
+        launch_idx_ = log_->launches.size();
+        log_->launches.push_back({program, arguments, false, false, false, 0});
+        log_->live_instances.push_back(this);
+        if (!fail_on_start) {
+            running_ = true;
+            pid_ = 10000 + static_cast<qint64>(launch_idx_);
+            emit started();
+        } else {
+            running_ = false;
+            emit errorOccurred(QProcess::FailedToStart);
+        }
+    }
+
+    void terminate() override {
+        if (launch_idx_ < log_->launches.size()) {
+            log_->launches[launch_idx_].terminated = true;
+        }
+    }
+
+    void kill() override {
+        if (launch_idx_ < log_->launches.size()) {
+            log_->launches[launch_idx_].killed = true;
+        }
+        running_ = false;
+    }
+
+    bool waitForFinished(int msecs) override {
+        if (launch_idx_ < log_->launches.size()) {
+            log_->launches[launch_idx_].waited = true;
+            log_->launches[launch_idx_].wait_msecs = msecs;
+        }
+        if (log_->wait_returns) {
+            running_ = false;
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool isRunning() const override { return running_; }
+    [[nodiscard]] qint64 processId() const override { return pid_; }
+
+    void simulateExit(int code, QProcess::ExitStatus status) {
+        running_ = false;
+        emit finished(code, status);
+    }
+
+    bool fail_on_start = false;
+
+private:
+    MockProcessLog* log_ = nullptr;
+    size_t launch_idx_ = 0;
+    bool running_ = false;
+    qint64 pid_ = 0;
+};
+
+void test_autostart_temp_home() {
+    const fs::path tmp = make_temp_dir("ciel_autostart_test");
+    const fs::path fake_home = tmp / "home";
+    fs::create_directories(fake_home);
+
+    // Point HOME and clear XDG_CONFIG_HOME so default resolution targets temp HOME
+    const std::string prev_home = std::getenv("HOME") ? std::getenv("HOME") : "";
+    const char* prev_xdg_ptr = std::getenv("XDG_CONFIG_HOME");
+    const bool had_xdg = (prev_xdg_ptr != nullptr);
+    const std::string prev_xdg = had_xdg ? prev_xdg_ptr : "";
+
+    ::unsetenv("XDG_CONFIG_HOME");
+    ::setenv("HOME", fake_home.c_str(), 1);
+
+    ciel::studio::AutostartManager::Options opts;
+    opts.exec_path_override = QStringLiteral("/opt/ciel/bin/ciel-studio");
+
+    const QString expected_path = QString::fromStdString(
+        (fake_home / ".config" / "autostart" / "ciel-studio.desktop").string());
+    assert(ciel::studio::AutostartManager::desktopFilePath(opts) == expected_path);
+    assert(!ciel::studio::AutostartManager::isEnabled(opts));
+
+    QString err;
+    assert(ciel::studio::AutostartManager::setEnabled(true, opts, &err));
+    assert(err.isEmpty());
+    assert(fs::exists(expected_path.toStdString()));
+    assert(ciel::studio::AutostartManager::isEnabled(opts));
+
+    {
+        std::ifstream ifs(expected_path.toStdString());
+        std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        assert(content.find("[Desktop Entry]") != std::string::npos);
+        assert(content.find("Type=Application") != std::string::npos);
+        assert(content.find("Exec=/opt/ciel/bin/ciel-studio\n") != std::string::npos);
+        assert(content.find("Comment=") != std::string::npos);
+        assert(content.find("Icon=ciel-studio\n") != std::string::npos);
+        assert(content.find("X-GNOME-Autostart-enabled=true\n") != std::string::npos);
+    }
+
+    // Uninstall removes the file
+    assert(ciel::studio::AutostartManager::setEnabled(false, opts, &err));
+    assert(!fs::exists(expected_path.toStdString()));
+    assert(!ciel::studio::AutostartManager::isEnabled(opts));
+    // Removing when already absent stays idempotent
+    assert(ciel::studio::AutostartManager::setEnabled(false, opts, &err));
+
+    // Spaces in Exec path are quoted properly
+    opts.exec_path_override = QStringLiteral("/tmp/Ciel Studio/bin/ciel-studio");
+    assert(ciel::studio::AutostartManager::setEnabled(true, opts, &err));
+    {
+        std::ifstream ifs(expected_path.toStdString());
+        std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        assert(content.find("Exec=\"/tmp/Ciel Studio/bin/ciel-studio\"\n") != std::string::npos);
+    }
+
+    // Respects XDG_CONFIG_HOME when set
+    const fs::path custom_xdg = tmp / "xdg_cfg";
+    ::setenv("XDG_CONFIG_HOME", custom_xdg.c_str(), 1);
+    assert(ciel::studio::AutostartManager::setEnabled(true, opts, &err));
+    assert(fs::exists(custom_xdg / "autostart" / "ciel-studio.desktop"));
+
+    // Restore environment
+    if (!prev_home.empty()) {
+        ::setenv("HOME", prev_home.c_str(), 1);
+    }
+    if (had_xdg) {
+        ::setenv("XDG_CONFIG_HOME", prev_xdg.c_str(), 1);
+    } else {
+        ::unsetenv("XDG_CONFIG_HOME");
+    }
+    fs::remove_all(tmp);
+}
+
+void test_watch_binary_resolution() {
+    const fs::path tmp = make_temp_dir("ciel_watch_resolve");
+    const fs::path studio_dir = tmp / "studio_bin";
+    const fs::path path_dir = tmp / "path_bin";
+    const fs::path sibling_watch = studio_dir / "ciel-watch";
+    const fs::path path_watch = path_dir / "ciel-watch";
+
+    write_executable_stub(path_watch);
+    auto fake_path_finder = [&](const QString& name) -> QString {
+        if (name == QLatin1String("ciel-watch") && fs::exists(path_watch)) {
+            return QString::fromStdString(path_watch.string());
+        }
+        return {};
+    };
+
+    // Sibling absent -> falls back to PATH
+    assert(ciel::studio::WatchDaemonManager::resolveBinary(
+               QString::fromStdString(studio_dir.string()), fake_path_finder) ==
+           QString::fromStdString(path_watch.string()));
+
+    // Non-executable sibling -> still falls back to PATH
+    write_non_executable_stub(sibling_watch);
+    assert(ciel::studio::WatchDaemonManager::resolveBinary(
+               QString::fromStdString(studio_dir.string()), fake_path_finder) ==
+           QString::fromStdString(path_watch.string()));
+
+    // Executable sibling present -> preferred over PATH
+    write_executable_stub(sibling_watch);
+    assert(ciel::studio::WatchDaemonManager::resolveBinary(
+               QString::fromStdString(studio_dir.string()), fake_path_finder) ==
+           fs::canonical(sibling_watch).string().c_str());
+
+    // Neither present -> empty
+    fs::remove(sibling_watch);
+    fs::remove(path_watch);
+    assert(ciel::studio::WatchDaemonManager::resolveBinary(
+               QString::fromStdString(studio_dir.string()), fake_path_finder).isEmpty());
+
+    fs::remove_all(tmp);
+}
+
+void test_watch_daemon_lifecycle_with_mock_runner() {
+    const fs::path tmp = make_temp_dir("ciel_watch_mgr");
+    const fs::path studio_dir = tmp / "bin";
+    const fs::path watch_bin = studio_dir / "ciel-watch";
+    write_executable_stub(watch_bin);
+
+    MockProcessLog log;
+    bool next_fail_start = false;
+
+    ciel::studio::WatchDaemonManager::Options opts;
+    opts.studio_dir_override = QString::fromStdString(studio_dir.string());
+    opts.path_finder = [](const QString&) { return QString(); };
+    opts.process_factory = [&](QObject* parent) -> std::unique_ptr<ciel::studio::IWatchProcess> {
+        auto p = std::make_unique<MockWatchProcess>(&log, parent);
+        p->fail_on_start = next_fail_start;
+        return p;
+    };
+    opts.initial_backoff_ms = 20;
+    opts.max_backoff_ms = 60;
+    opts.stable_run_ms = 80;
+    opts.shutdown_timeout_ms = 50;
+
+    {
+        ciel::studio::WatchDaemonManager mgr(opts);
+        std::vector<int> scheduled_delays;
+        QObject::connect(&mgr, &ciel::studio::WatchDaemonManager::restartScheduled,
+                         &mgr, [&](int delay_ms, int /*attempt*/) {
+            scheduled_delays.push_back(delay_ms);
+        });
+
+        // Default off
+        assert(!mgr.isEnabled());
+        assert(!mgr.isRunning());
+        assert(log.launches.empty());
+
+        // Enable -> spawns `ciel-watch run`
+        mgr.setEnabled(true);
+        assert(mgr.isEnabled());
+        assert(mgr.isRunning());
+        assert(log.launches.size() == 1);
+        assert(log.launches[0].program == QString::fromStdString(watch_bin.string()));
+        assert(log.launches[0].arguments == QStringList{QStringLiteral("run")});
+
+        // Idempotent enable does not spawn duplicate
+        mgr.setEnabled(true);
+        assert(log.launches.size() == 1);
+
+        // Unexpected exit #1 -> backoff 20ms -> restarts
+        assert(log.live_instances.size() == 1);
+        log.live_instances.back()->simulateExit(1, QProcess::NormalExit);
+        assert(!mgr.isRunning());
+        assert(mgr.isRestartScheduled());
+        assert(pumpUntil([&]() { return log.launches.size() == 2; }, 2000));
+        assert(scheduled_delays.size() == 1 && scheduled_delays[0] == 20);
+
+        // Unexpected exit #2 -> backoff 40ms -> restarts
+        log.live_instances.back()->simulateExit(2, QProcess::CrashExit);
+        assert(pumpUntil([&]() { return log.launches.size() == 3; }, 2000));
+        assert(scheduled_delays.size() == 2 && scheduled_delays[1] == 40);
+
+        // Unexpected exit #3 -> capped at max_backoff_ms (60ms)
+        log.live_instances.back()->simulateExit(1, QProcess::NormalExit);
+        assert(pumpUntil([&]() { return log.launches.size() == 4; }, 2000));
+        assert(scheduled_delays.size() == 3 && scheduled_delays[2] == 60);
+
+        // Wait >= stable_run_ms -> unexpected exit resets backoff back to initial (20ms)
+        std::this_thread::sleep_for(std::chrono::milliseconds(95));
+        log.live_instances.back()->simulateExit(1, QProcess::NormalExit);
+        assert(pumpUntil([&]() { return log.launches.size() == 5; }, 2000));
+        assert(scheduled_delays.size() == 4 && scheduled_delays[3] == 20);
+
+        // Disable while running -> SIGTERM (terminate) + wait, NO SIGKILL when clean exit
+        mgr.setEnabled(false);
+        assert(!mgr.isEnabled());
+        assert(!mgr.isRunning());
+        assert(log.launches[4].terminated);
+        assert(log.launches[4].waited);
+        assert(!log.launches[4].killed);
+
+        // Ensure no restart happens after explicit disable
+        pumpUntil([]() { return false; }, 100);
+        assert(log.launches.size() == 5);
+
+        // Re-enable, then simulate unresponsive child -> escalates from SIGTERM to SIGKILL
+        log.wait_returns = false;
+        mgr.setEnabled(true);
+        assert(log.launches.size() == 6);
+        mgr.stop();
+        assert(log.launches[5].terminated);
+        assert(log.launches[5].waited);
+        assert(log.launches[5].killed);
+
+        // FailedToStart triggers backoff, and setEnabled(false) cancels pending restart
+        log.wait_returns = true;
+        next_fail_start = true;
+        mgr.setEnabled(true);
+        assert(log.launches.size() == 7);
+        assert(mgr.isRestartScheduled());
+        mgr.setEnabled(false);
+        assert(!mgr.isRestartScheduled());
+        pumpUntil([]() { return false; }, 80);
+        assert(log.launches.size() == 7);
+    }
+
+    fs::remove_all(tmp);
+}
+
+void test_config_run_watch_daemon_persistence() {
+    const fs::path tmp = make_temp_dir("ciel_watch_cfg_persist");
+    const std::string settings_path = (tmp / "settings.json").string();
+
+    ciel::Config def_cfg;
+    assert(def_cfg.run_watch_daemon == false);
+
+    def_cfg.run_watch_daemon = true;
+    assert(ciel::save_settings(def_cfg, settings_path));
+
+    ciel::Config reloaded;
+    assert(reloaded.run_watch_daemon == false);
+    assert(ciel::load_settings(reloaded, settings_path));
+    assert(reloaded.run_watch_daemon == true);
+
+    reloaded.run_watch_daemon = false;
+    assert(ciel::save_settings(reloaded, settings_path));
+    ciel::Config reloaded2;
+    reloaded2.run_watch_daemon = true;
+    assert(ciel::load_settings(reloaded2, settings_path));
+    assert(reloaded2.run_watch_daemon == false);
+
+    fs::remove_all(tmp);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    QCoreApplication app(argc, argv);
+
+    test_autostart_temp_home();
+    test_watch_binary_resolution();
+    test_watch_daemon_lifecycle_with_mock_runner();
+    test_config_run_watch_daemon_persistence();
+
+    std::cout << "All ciel_studio_service tests passed!\n";
+    return 0;
+}
+
+#include "studio_service_test_main.moc"

@@ -23,6 +23,10 @@ add_executable(ciel-studio
     ui/theme_manager.cpp
     bridge/agent_bridge.hpp
     bridge/agent_bridge.cpp
+    service/autostart_manager.hpp
+    service/autostart_manager.cpp
+    service/watch_daemon_manager.hpp
+    service/watch_daemon_manager.cpp
     widgets/transformer_orb_widget.hpp
     widgets/transformer_orb_widget.cpp
     widgets/sidebar_widget.hpp
@@ -70,6 +74,7 @@ target_link_libraries(ciel-studio
 target_compile_definitions(ciel-studio
     PRIVATE
         CIEL_KATEX_DIR="${CMAKE_BINARY_DIR}/katex_res"
+        CIEL_STUDIO_INSTALL_BIN="${CMAKE_INSTALL_FULL_BINDIR}/ciel-studio"
 )
 
 target_compile_options(ciel-studio PRIVATE
@@ -80,6 +85,10 @@ add_executable(ciel_studio_tests
     ${CMAKE_SOURCE_DIR}/tests/studio_test_main.cpp
     bridge/agent_bridge.hpp
     bridge/agent_bridge.cpp
+    service/autostart_manager.hpp
+    service/autostart_manager.cpp
+    service/watch_daemon_manager.hpp
+    service/watch_daemon_manager.cpp
 )
 set_target_properties(ciel_studio_tests PROPERTIES
     AUTOMOC ON
@@ -96,6 +105,29 @@ target_link_libraries(ciel_studio_tests PRIVATE
 )
 target_compile_options(ciel_studio_tests PRIVATE -Wall -Wextra -Wpedantic -UNDEBUG -g)
 add_test(NAME ciel_studio_tests COMMAND ciel_studio_tests)
+
+add_executable(ciel_studio_service_tests
+    ${CMAKE_SOURCE_DIR}/tests/studio_service_test_main.cpp
+    service/autostart_manager.hpp
+    service/autostart_manager.cpp
+    service/watch_daemon_manager.hpp
+    service/watch_daemon_manager.cpp
+)
+set_target_properties(ciel_studio_service_tests PROPERTIES
+    AUTOMOC ON
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+target_include_directories(ciel_studio_service_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+)
+target_link_libraries(ciel_studio_service_tests PRIVATE
+    ciel_core
+    Qt6::Core
+)
+target_compile_options(ciel_studio_service_tests PRIVATE -Wall -Wextra -Wpedantic -UNDEBUG -g)
+add_test(NAME ciel_studio_service_tests COMMAND ciel_studio_service_tests)
 
 install(TARGETS ciel-studio RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 

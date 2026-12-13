@@ -34,6 +34,7 @@ signals:
     void settingsRequested();
     void jobsPanelRequested();
     void themeToggleRequested();
+    void quitRequested();
 
 private slots:
     void applyTheme();
@@ -67,6 +68,7 @@ private:
     QPushButton* settings_btn_ = nullptr;
     QLabel* settings_icon_ = nullptr;
     QPushButton* theme_btn_ = nullptr;
+    QPushButton* quit_btn_ = nullptr;
 
     QString active_thread_id_;
     QVector<JobSummary> jobs_;

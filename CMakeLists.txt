@@ -79,12 +79,6 @@ add_executable(ciel-watch
 target_link_libraries(ciel-watch PRIVATE ciel_core)
 target_compile_options(ciel-watch PRIVATE -Wall -Wextra -Wpedantic)
 
-configure_file(
-    ${CMAKE_CURRENT_SOURCE_DIR}/packaging/systemd/ciel-watch.service.in
-    ${CMAKE_CURRENT_BINARY_DIR}/ciel-watch.service
-    @ONLY
-)
-
 enable_testing()
 
 option(BUILD_STUDIO "Build Ciel Studio Qt 6 desktop GUI" ON)
