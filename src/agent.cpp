@@ -77,6 +77,65 @@ static std::string system_environment_info(const std::string& conversation_start
     return env.str();
 }
 
+std::string trim_sv(std::string_view sv) {
+    const size_t first = sv.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos) return {};
+    const size_t last = sv.find_last_not_of(" \t\r\n");
+    return std::string(sv.substr(first, last - first + 1));
+}
+
+std::string truncate_utf8_with_marker(std::string_view sv, size_t max_bytes, std::string_view marker) {
+    if (sv.size() <= max_bytes) return std::string(sv);
+    if (max_bytes <= marker.size()) {
+        size_t cut = max_bytes;
+        while (cut > 0 && (static_cast<unsigned char>(sv[cut]) & 0xC0) == 0x80) {
+            --cut;
+        }
+        return std::string(sv.substr(0, cut));
+    }
+    size_t cut = max_bytes - marker.size();
+    while (cut > 0 && (static_cast<unsigned char>(sv[cut]) & 0xC0) == 0x80) {
+        --cut;
+    }
+    std::string out(sv.substr(0, cut));
+    out += marker;
+    return out;
+}
+
+std::string format_journal_entry_line(const JournalEntry& e, size_t max_content_chars) {
+    std::string ts = trim_sv(e.timestamp);
+    if (ts.empty()) ts = "unknown";
+    std::string cat = trim_sv(e.category);
+    if (cat.empty()) cat = "fact";
+    std::string imp = trim_sv(e.importance);
+    if (imp.empty()) imp = "normal";
+
+    const std::string content = truncate_utf8_with_marker(
+        trim_sv(e.content), max_content_chars, "... [truncated]");
+    std::string out = "- [" + ts + "] [" + cat + "/" + imp + "] ";
+    if (content.find('\n') == std::string::npos) {
+        out += content;
+        out += '\n';
+        return out;
+    }
+    std::istringstream lines(content);
+    std::string line;
+    bool first = true;
+    while (std::getline(lines, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (first) {
+            out += line;
+            out += '\n';
+            first = false;
+        } else {
+            out += "  ";
+            out += line;
+            out += '\n';
+        }
+    }
+    return out;
+}
+
 } // namespace
 
 Agent::Agent(Config config, AgentCallbacks callbacks)
@@ -687,12 +746,116 @@ std::string Agent::format_owner_profile_section(const UserProfile& owner_profile
     return out.str();
 }
 
+std::string Agent::format_unconsolidated_memories_section(
+    const std::vector<JournalEntry>& entries,
+    size_t max_entries,
+    size_t max_chars
+) {
+    if (entries.empty() || max_entries == 0 || max_chars == 0) {
+        return {};
+    }
+
+    std::vector<const JournalEntry*> valid;
+    valid.reserve(entries.size());
+    for (const auto& e : entries) {
+        if (!trim_sv(e.content).empty()) {
+            valid.push_back(&e);
+        }
+    }
+    if (valid.empty()) {
+        return {};
+    }
+
+    const std::string header =
+        "--- Unconsolidated Episodic Memories ---\n"
+        "Recorded since the last dream consolidation (not yet in memory.md):\n";
+    const std::string footer = "--- End Unconsolidated Episodic Memories ---\n";
+    if (max_chars <= header.size() + footer.size()) {
+        return {};
+    }
+
+    const size_t total = valid.size();
+    if (total <= max_entries) {
+        std::vector<std::string> all_lines;
+        all_lines.reserve(total);
+        size_t body_chars = 0;
+        for (const JournalEntry* e : valid) {
+            std::string line = format_journal_entry_line(*e, kMaxUnconsolidatedEntryChars);
+            body_chars += line.size();
+            all_lines.push_back(std::move(line));
+        }
+        if (header.size() + body_chars + footer.size() <= max_chars) {
+            std::ostringstream out;
+            out << header;
+            for (const auto& line : all_lines) {
+                out << line;
+            }
+            out << footer;
+            return out.str();
+        }
+    }
+
+    auto format_overflow = [](size_t omitted_count) -> std::string {
+        return "... (" + std::to_string(omitted_count) + " older " +
+               (omitted_count == 1 ? "entry" : "entries") +
+               " omitted; use memory_read to search)\n";
+    };
+
+    const size_t candidate_start = total > max_entries ? total - max_entries : 0;
+    std::vector<std::string> selected_rev;
+    size_t selected_chars = 0;
+    size_t first_kept_idx = total;
+
+    for (size_t i = total; i > candidate_start; --i) {
+        const size_t idx = i - 1;
+        const std::string overflow = idx > 0 ? format_overflow(idx) : std::string();
+        const size_t fixed_chars = header.size() + overflow.size() + footer.size();
+        if (fixed_chars >= max_chars) {
+            break;
+        }
+        const size_t avail = max_chars - fixed_chars - selected_chars;
+        std::string line = format_journal_entry_line(*valid[idx], kMaxUnconsolidatedEntryChars);
+        if (line.size() > avail) {
+            if (!selected_rev.empty() || avail <= 2) {
+                break;
+            }
+            line = format_journal_entry_line(*valid[idx], avail);
+            if (line.size() > avail) {
+                line = truncate_utf8_with_marker(
+                    std::string_view(line).substr(0, line.size() - 1),
+                    avail - 1,
+                    "..."
+                ) + "\n";
+            }
+        }
+        selected_chars += line.size();
+        selected_rev.push_back(std::move(line));
+        first_kept_idx = idx;
+    }
+
+    if (selected_rev.empty()) {
+        return {};
+    }
+
+    std::ostringstream out;
+    out << header;
+    if (first_kept_idx > 0) {
+        out << format_overflow(first_kept_idx);
+    }
+    for (auto it = selected_rev.rbegin(); it != selected_rev.rend(); ++it) {
+        out << *it;
+    }
+    out << footer;
+    return out.str();
+}
+
 std::string Agent::build_session_system_prompt(
     const std::string& model_name,
     const std::string& env_info,
     bool memory_reachable,
     const std::string& memory_markdown,
-    const UserProfile& owner_profile
+    const UserProfile& owner_profile,
+    const std::vector<JournalEntry>& unconsolidated_memories
 ) {
     auto has_non_ws = [](const std::string& s) {
         return s.find_first_not_of(" \t\r\n") != std::string::npos;
@@ -715,6 +878,7 @@ std::string Agent::build_session_system_prompt(
 
     append_section(body, format_owner_profile_section(owner_profile));
     append_section(body, env_info);
+    append_section(body, format_unconsolidated_memories_section(unconsolidated_memories));
     return body;
 }
 
@@ -734,14 +898,17 @@ void Agent::reload_session_memory() {
     MemoryStatus status = memory_.get_status();
     std::string mem_md;
     std::vector<std::string> topics;
+    std::vector<JournalEntry> unconsolidated;
     if (status.reachable) {
         mem_md = memory_.read_memory();
         topics = memory_.list_topics();
+        unconsolidated = memory_.get_active_journal();
     }
     std::lock_guard<std::mutex> lock(state_mutex_);
     mem_status_ = std::move(status);
     memory_markdown_ = std::move(mem_md);
     memory_topics_ = std::move(topics);
+    unconsolidated_memories_ = std::move(unconsolidated);
 }
 
 void Agent::refresh_system_prompt() {
@@ -750,6 +917,7 @@ void Agent::refresh_system_prompt() {
     std::string user_profile_path;
     bool mem_reachable = false;
     std::string mem_md;
+    std::vector<JournalEntry> unconsolidated;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         model_name = active_model_;
@@ -757,6 +925,7 @@ void Agent::refresh_system_prompt() {
         user_profile_path = config_.user_profile_path;
         mem_reachable = mem_status_.reachable;
         mem_md = memory_markdown_;
+        unconsolidated = unconsolidated_memories_;
     }
 
     UserProfile owner_profile;
@@ -767,7 +936,8 @@ void Agent::refresh_system_prompt() {
         system_environment_info(start_time),
         mem_reachable,
         mem_md,
-        owner_profile
+        owner_profile,
+        unconsolidated
     );
 
     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -2378,8 +2548,35 @@ bool Agent::run_compaction(const std::string& reason, bool clear_cancel_flag) {
         return false;
     }
 
+    std::string start_time;
+    std::string user_profile_path;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        start_time = conversation_start_time_;
+        user_profile_path = config_.user_profile_path;
+    }
+    MemoryStatus latest_mem_status = memory_.get_status();
+    std::string latest_mem_md;
+    std::vector<std::string> latest_topics;
+    std::vector<JournalEntry> latest_unconsolidated;
+    if (latest_mem_status.reachable) {
+        latest_mem_md = memory_.read_memory();
+        latest_topics = memory_.list_topics();
+        latest_unconsolidated = memory_.get_active_journal();
+    }
+    UserProfile owner_profile;
+    (void)load_user_profile(owner_profile, user_profile_path);
+    const std::string refreshed_base = build_session_system_prompt(
+        model,
+        system_environment_info(start_time),
+        latest_mem_status.reachable,
+        latest_mem_md,
+        owner_profile,
+        latest_unconsolidated
+    );
+
     // Record summary to llama-memory-server
-    memory_.record_journal(summary, "session_compaction", "normal");
+    const bool recorded_compaction = memory_.record_journal(summary, "session_compaction", "normal");
 
     int new_used = 0;
     bool checkpointed = false;
@@ -2387,6 +2584,14 @@ bool Agent::run_compaction(const std::string& reason, bool clear_cancel_flag) {
         std::lock_guard<std::mutex> lock(state_mutex_);
         // Only compact if no new messages were added while summarizing
         if (messages_.size() == snapshot.size()) {
+            mem_status_ = std::move(latest_mem_status);
+            if (recorded_compaction) {
+                mem_status_.unconsolidated_count += 1;
+            }
+            memory_markdown_ = std::move(latest_mem_md);
+            memory_topics_ = std::move(latest_topics);
+            unconsolidated_memories_ = std::move(latest_unconsolidated);
+            base_system_prompt_ = refreshed_base;
             apply_compaction_summary(
                 messages_,
                 base_system_prompt_,
