@@ -376,6 +376,7 @@ void AutoHeightProseBrowser::applyPendingContent() {
             const int target = std::max(26, h + 4);
             if (height() != target) {
                 setFixedHeight(target);
+                updateGeometry();
             }
             const double cx = m.value(QStringLiteral("cx"), -1.0).toDouble();
             const double cy = m.value(QStringLiteral("cy"), -1.0).toDouble();
@@ -398,10 +399,18 @@ void AutoHeightProseBrowser::syncHeight() {
             const int target = std::max(26, res.toInt() + 4);
             if (height() != target) {
                 setFixedHeight(target);
+                updateGeometry();
                 emit contentLayoutUpdated();
             }
         }
     );
+}
+
+void AutoHeightProseBrowser::showEvent(QShowEvent* event) {
+    QWebEngineView::showEvent(event);
+    if (page_ready_) {
+        resize_sync_timer_.start();
+    }
 }
 
 void AutoHeightProseBrowser::resizeEvent(QResizeEvent* event) {
