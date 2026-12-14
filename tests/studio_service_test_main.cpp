@@ -2,6 +2,7 @@
 #include "service/autostart_manager.hpp"
 #include "service/tray_fallback_controller.hpp"
 #include "service/watch_daemon_manager.hpp"
+#include "watch/watch_daemon.hpp"
 
 #include <QCoreApplication>
 #include <QEventLoop>
@@ -21,6 +22,7 @@
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_set>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -285,6 +287,7 @@ void test_watch_daemon_lifecycle_with_mock_runner() {
 
     ciel::studio::WatchDaemonManager::Options opts;
     opts.studio_dir_override = QString::fromStdString(studio_dir.string());
+    opts.pidfile_path_override = QString::fromStdString((tmp / "daemon.pid").string());
     opts.path_finder = [](const QString&) { return QString(); };
     opts.process_factory = [&](QObject* parent) -> std::unique_ptr<ciel::studio::IWatchProcess> {
         auto p = std::make_unique<MockWatchProcess>(&log, parent);
@@ -492,6 +495,120 @@ void test_tray_fallback_visibility_and_live_toggle() {
     assert(unavail->visibility_calls.empty());
 }
 
+void test_watch_daemon_manager_pidfile_guard() {
+    const fs::path tmp = make_temp_dir("ciel_watch_pid_guard");
+    const fs::path studio_dir = tmp / "bin";
+    const fs::path watch_bin = studio_dir / "ciel-watch";
+    const std::string pidfile = (tmp / "daemon.pid").string();
+    write_executable_stub(watch_bin);
+
+    // 1. Alive daemon + alive parent -> adopt without spawning duplicate
+    {
+        assert(ciel::watch::write_daemon_pidfile(pidfile, {4242, 4200, 1700000000}));
+        MockProcessLog log;
+        std::unordered_set<int64_t> alive{4242, 4200};
+        std::vector<int64_t> terminated_pids;
+
+        ciel::studio::WatchDaemonManager::Options opts;
+        opts.studio_dir_override = QString::fromStdString(studio_dir.string());
+        opts.pidfile_path_override = QString::fromStdString(pidfile);
+        opts.path_finder = [](const QString&) { return QString(); };
+        opts.process_factory = [&](QObject* parent) {
+            return std::make_unique<MockWatchProcess>(&log, parent);
+        };
+        opts.pid_alive_fn = [&](int64_t pid) { return alive.count(pid) > 0; };
+        opts.pid_terminate_fn = [&](int64_t pid) {
+            terminated_pids.push_back(pid);
+            alive.erase(pid);
+            return true;
+        };
+
+        ciel::studio::WatchDaemonManager mgr(opts);
+        std::vector<bool> running_events;
+        QObject::connect(&mgr, &ciel::studio::WatchDaemonManager::runningChanged,
+                         &mgr, [&](bool r) { running_events.push_back(r); });
+
+        mgr.setEnabled(true);
+        assert(log.launches.empty());
+        assert(terminated_pids.empty());
+        assert(mgr.isRunning());
+        assert(mgr.childPid() == 4242);
+        assert((running_events == std::vector<bool>{true}));
+
+        // Idempotent enable does not spawn duplicate
+        mgr.setEnabled(true);
+        assert(log.launches.empty());
+        assert(mgr.childPid() == 4242);
+
+        // Detaches without killing another parent's daemon
+        mgr.stop();
+        assert(terminated_pids.empty());
+        assert(!mgr.isRunning());
+        assert(mgr.childPid() == 0);
+        assert((running_events == std::vector<bool>{true, false}));
+        assert(fs::exists(pidfile));
+    }
+
+    // 2. Alive daemon + dead parent (orphan) -> terminate orphan and spawn fresh
+    {
+        assert(ciel::watch::write_daemon_pidfile(pidfile, {5151, 5100, 1700000000}));
+        MockProcessLog log;
+        std::unordered_set<int64_t> alive{5151};
+        std::vector<int64_t> terminated_pids;
+
+        ciel::studio::WatchDaemonManager::Options opts;
+        opts.studio_dir_override = QString::fromStdString(studio_dir.string());
+        opts.pidfile_path_override = QString::fromStdString(pidfile);
+        opts.path_finder = [](const QString&) { return QString(); };
+        opts.process_factory = [&](QObject* parent) {
+            return std::make_unique<MockWatchProcess>(&log, parent);
+        };
+        opts.pid_alive_fn = [&](int64_t pid) { return alive.count(pid) > 0; };
+        opts.pid_terminate_fn = [&](int64_t pid) {
+            terminated_pids.push_back(pid);
+            alive.erase(pid);
+            return true;
+        };
+
+        ciel::studio::WatchDaemonManager mgr(opts);
+        mgr.setEnabled(true);
+        assert((terminated_pids == std::vector<int64_t>{5151}));
+        assert(!fs::exists(pidfile));
+        assert(log.launches.size() == 1);
+        assert(mgr.isRunning());
+        mgr.stop();
+    }
+
+    // 3. Dead daemon pid in pidfile -> spawn fresh without termination
+    {
+        assert(ciel::watch::write_daemon_pidfile(pidfile, {6161, 6100, 1700000000}));
+        MockProcessLog log;
+        std::vector<int64_t> terminated_pids;
+
+        ciel::studio::WatchDaemonManager::Options opts;
+        opts.studio_dir_override = QString::fromStdString(studio_dir.string());
+        opts.pidfile_path_override = QString::fromStdString(pidfile);
+        opts.path_finder = [](const QString&) { return QString(); };
+        opts.process_factory = [&](QObject* parent) {
+            return std::make_unique<MockWatchProcess>(&log, parent);
+        };
+        opts.pid_alive_fn = [](int64_t) { return false; };
+        opts.pid_terminate_fn = [&](int64_t pid) {
+            terminated_pids.push_back(pid);
+            return true;
+        };
+
+        ciel::studio::WatchDaemonManager mgr(opts);
+        mgr.setEnabled(true);
+        assert(terminated_pids.empty());
+        assert(log.launches.size() == 1);
+        assert(mgr.isRunning());
+        mgr.stop();
+    }
+
+    fs::remove_all(tmp);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -502,6 +619,7 @@ int main(int argc, char** argv) {
     test_watch_daemon_lifecycle_with_mock_runner();
     test_config_run_watch_daemon_persistence();
     test_tray_fallback_visibility_and_live_toggle();
+    test_watch_daemon_manager_pidfile_guard();
 
     std::cout << "All ciel_studio_service tests passed!\n";
     return 0;

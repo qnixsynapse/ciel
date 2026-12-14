@@ -38,6 +38,19 @@ struct WatchEvent {
 void to_json(nlohmann::json& j, const WatchEvent& ev);
 void from_json(const nlohmann::json& j, WatchEvent& ev);
 
+/// Exclusive cross-process advisory lock on a sidecar ".lock" file.
+/// Degrades gracefully to a no-op if the lock cannot be acquired.
+class FileLock {
+public:
+    explicit FileLock(std::string path);
+    ~FileLock();
+    FileLock(const FileLock&) = delete;
+    FileLock& operator=(const FileLock&) = delete;
+
+private:
+    int fd_ = -1;
+};
+
 /// Persistent, thread-safe event queue with adapter-level debounce/coalescing.
 class DebouncedEventQueue {
 public:

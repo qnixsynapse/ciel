@@ -76,42 +76,33 @@ bool write_json_atomic(const std::string& path, const nlohmann::json& doc) {
     }
 }
 
-/// Exclusive cross-process advisory lock on a sidecar ".lock" file.
-/// Degrades gracefully to a no-op if the lock cannot be acquired.
-class FileLock {
-public:
-    explicit FileLock(std::string path) {
-        if (path.empty()) return;
-        try {
-            const fs::path p(path);
-            if (p.has_parent_path()) {
-                std::error_code ec;
-                fs::create_directories(p.parent_path(), ec);
-            }
-            fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-            if (fd_ < 0) return;
-            if (::flock(fd_, LOCK_EX) != 0) {
-                ::close(fd_);
-                fd_ = -1;
-            }
-        } catch (...) {
+} // namespace
+
+FileLock::FileLock(std::string path) {
+    if (path.empty()) return;
+    try {
+        const fs::path p(path);
+        if (p.has_parent_path()) {
+            std::error_code ec;
+            fs::create_directories(p.parent_path(), ec);
+        }
+        fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        if (fd_ < 0) return;
+        if (::flock(fd_, LOCK_EX) != 0) {
+            ::close(fd_);
             fd_ = -1;
         }
+    } catch (...) {
+        fd_ = -1;
     }
-    ~FileLock() {
-        if (fd_ >= 0) {
-            ::flock(fd_, LOCK_UN);
-            ::close(fd_);
-        }
+}
+
+FileLock::~FileLock() {
+    if (fd_ >= 0) {
+        ::flock(fd_, LOCK_UN);
+        ::close(fd_);
     }
-    FileLock(const FileLock&) = delete;
-    FileLock& operator=(const FileLock&) = delete;
-
-private:
-    int fd_ = -1;
-};
-
-} // namespace
+}
 
 const char* severity_to_string(SeverityHint sev) noexcept {
     switch (sev) {

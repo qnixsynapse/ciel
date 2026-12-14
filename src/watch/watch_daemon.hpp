@@ -14,10 +14,47 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ciel::watch {
+
+struct DaemonPidInfo {
+    int64_t pid = 0;
+    int64_t parent_pid = 0;
+    int64_t start_time = 0;
+};
+
+enum class DaemonSpawnAction {
+    SpawnFresh,
+    AdoptExisting,
+    KillOrphanAndSpawn
+};
+
+struct DaemonSpawnDecision {
+    DaemonSpawnAction action = DaemonSpawnAction::SpawnFresh;
+    int64_t existing_pid = 0;
+    int64_t recorded_parent_pid = 0;
+};
+
+using PidAliveFn = std::function<bool(int64_t pid)>;
+
+[[nodiscard]] std::string daemon_pidfile_path(const WatchConfig& cfg);
+[[nodiscard]] std::string default_daemon_pidfile_path();
+[[nodiscard]] std::optional<DaemonPidInfo> parse_daemon_pidfile(std::string_view content);
+[[nodiscard]] std::optional<DaemonPidInfo> read_daemon_pidfile(const std::string& path);
+bool write_daemon_pidfile(const std::string& path, const DaemonPidInfo& info);
+bool remove_daemon_pidfile_if_owned(const std::string& path, int64_t expected_pid);
+[[nodiscard]] bool is_process_alive(int64_t pid);
+bool terminate_process_with_escalation(int64_t pid, int sigterm_wait_ms = 2000, int sigkill_wait_ms = 500);
+
+[[nodiscard]] DaemonSpawnDecision decide_daemon_spawn(
+    const std::optional<DaemonPidInfo>& pid_info,
+    int64_t self_pid,
+    const PidAliveFn& is_alive = {}
+);
 
 struct WatchStepReport {
     size_t polled_events = 0;
@@ -52,8 +89,8 @@ public:
     /// Runs one poll -> debounce -> triage -> deliver -> digest-check cycle.
     WatchStepReport run_once(int64_t now_epoch = 0);
 
-    /// Runs the resident daemon loop until `stop_flag` becomes true.
-    void run_loop(std::atomic<bool>& stop_flag, StatusNotifierTray* tray = nullptr);
+    /// Runs the resident daemon loop until `stop_flag` becomes true or parent process exits.
+    void run_loop(std::atomic<bool>& stop_flag, StatusNotifierTray* tray = nullptr, int64_t expected_ppid = 0);
 
     /// Injects an external event directly into the debounced queue.
     bool submit_event(WatchEvent ev);

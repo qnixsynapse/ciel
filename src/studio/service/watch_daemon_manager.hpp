@@ -7,8 +7,10 @@
 #include <QTimer>
 
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 
 namespace ciel::studio {
 
@@ -64,10 +66,14 @@ public:
         QString studio_dir_override;
         PathFinder path_finder;
         ProcessFactory process_factory;
+        QString pidfile_path_override;
+        std::function<bool(int64_t pid)> pid_alive_fn;
+        std::function<bool(int64_t pid)> pid_terminate_fn;
         int initial_backoff_ms = 1000;
         int max_backoff_ms = 30000;
         int stable_run_ms = 30000;
         int shutdown_timeout_ms = 3000;
+        int orphan_shutdown_timeout_ms = 2000;
     };
 
     explicit WatchDaemonManager(QObject* parent = nullptr);
@@ -105,12 +111,16 @@ private:
     void scheduleRestart();
     void releaseChildDeferred();
     [[nodiscard]] int computeBackoffMs() const noexcept;
+    [[nodiscard]] std::string resolvedPidfilePath() const;
+    [[nodiscard]] bool checkPidAlive(int64_t pid) const;
+    bool terminateOrphan(int64_t pid);
 
     Options opts_;
     bool enabled_ = false;
     bool stopping_ = false;
     bool child_running_ = false;
     int restart_attempt_ = 0;
+    int64_t adopted_pid_ = 0;
     std::chrono::steady_clock::time_point last_start_tp_{};
     QTimer* restart_timer_ = nullptr;
     std::unique_ptr<IWatchProcess> proc_;

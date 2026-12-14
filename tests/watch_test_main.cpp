@@ -17,6 +17,7 @@
 #include <cassert>
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -26,8 +27,10 @@
 #include <nlohmann/json.hpp>
 #include <string>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_set>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -1112,6 +1115,135 @@ void test_watch_real_backend_with_mock_llama_server() {
     fs::remove_all(tmp);
 }
 
+void test_daemon_pidfile_and_spawn_decision_and_escalation() {
+    using namespace ciel::watch;
+
+    // 1. Pidfile parsing validation
+    assert(!parse_daemon_pidfile("").has_value());
+    assert(!parse_daemon_pidfile("not json").has_value());
+    assert(!parse_daemon_pidfile("[]").has_value());
+    assert(!parse_daemon_pidfile("{\"parent_pid\": 10}").has_value());
+    assert(!parse_daemon_pidfile("{\"pid\": 0, \"parent_pid\": 10}").has_value());
+    assert(!parse_daemon_pidfile("{\"pid\": -5, \"parent_pid\": 10}").has_value());
+
+    const auto parsed = parse_daemon_pidfile("{\"pid\": 1234, \"parent_pid\": 1000, \"start_time\": 1700000123}");
+    assert(parsed.has_value());
+    assert(parsed->pid == 1234);
+    assert(parsed->parent_pid == 1000);
+    assert(parsed->start_time == 1700000123);
+
+    // 2. Atomic write/read and ownership-checked removal
+    const fs::path tmp = make_temp_dir("ciel_watch_pidfile");
+    const std::string pidfile = (tmp / "daemon.pid").string();
+    assert(!read_daemon_pidfile(pidfile).has_value());
+
+    const DaemonPidInfo written{2222, 1111, 1700000500};
+    assert(write_daemon_pidfile(pidfile, written));
+    const auto read_back = read_daemon_pidfile(pidfile);
+    assert(read_back.has_value());
+    assert(read_back->pid == 2222);
+    assert(read_back->parent_pid == 1111);
+    assert(read_back->start_time == 1700000500);
+
+    size_t file_count = 0;
+    for (const auto& entry : fs::directory_iterator(tmp)) {
+        (void)entry;
+        ++file_count;
+    }
+    assert(file_count == 1);
+
+    assert(!remove_daemon_pidfile_if_owned(pidfile, 9999));
+    assert(fs::exists(pidfile));
+    assert(remove_daemon_pidfile_if_owned(pidfile, 2222));
+    assert(!fs::exists(pidfile));
+
+    // 3. Pure spawn decision logic
+    auto check_decision = [](const std::optional<DaemonPidInfo>& info,
+                             const std::unordered_set<int64_t>& alive_set) {
+        return decide_daemon_spawn(info, 9000, [&](int64_t pid) {
+            return alive_set.count(pid) > 0;
+        });
+    };
+
+    assert(check_decision(std::nullopt, {}).action == DaemonSpawnAction::SpawnFresh);
+    assert(check_decision(DaemonPidInfo{200, 100, 1}, {}).action == DaemonSpawnAction::SpawnFresh);
+    assert(check_decision(DaemonPidInfo{200, 100, 1}, {100}).action == DaemonSpawnAction::SpawnFresh);
+    assert(check_decision(DaemonPidInfo{9000, 100, 1}, {9000, 100}).action == DaemonSpawnAction::SpawnFresh);
+
+    const auto adopt = check_decision(DaemonPidInfo{200, 100, 1}, {200, 100});
+    assert(adopt.action == DaemonSpawnAction::AdoptExisting);
+    assert(adopt.existing_pid == 200);
+    assert(adopt.recorded_parent_pid == 100);
+
+    const auto orphan_dead_parent = check_decision(DaemonPidInfo{200, 100, 1}, {200});
+    assert(orphan_dead_parent.action == DaemonSpawnAction::KillOrphanAndSpawn);
+    assert(orphan_dead_parent.existing_pid == 200);
+
+    const auto orphan_no_parent = check_decision(DaemonPidInfo{200, 0, 1}, {200});
+    assert(orphan_no_parent.action == DaemonSpawnAction::KillOrphanAndSpawn);
+
+    // 4. WatchDaemon::run_loop writes pidfile on startup and removes on clean exit
+    {
+        WatchConfig cfg;
+        cfg.data_dir = tmp.string();
+        cfg.memory_dir = (tmp / "mem").string();
+        cfg.poll_interval_ms = 200;
+        WatchDaemon daemon(cfg, std::make_unique<RecordingNotifySink>(), nullptr, {}, false);
+
+        std::atomic<bool> stop_flag{false};
+        std::thread loop_thread([&]() {
+            daemon.run_loop(stop_flag, nullptr);
+        });
+
+        const std::string loop_pidfile = daemon_pidfile_path(cfg);
+        bool saw_pidfile = false;
+        for (int i = 0; i < 100; ++i) {
+            const auto info = read_daemon_pidfile(loop_pidfile);
+            if (info.has_value()) {
+                assert(info->pid == static_cast<int64_t>(::getpid()));
+                assert(info->parent_pid == static_cast<int64_t>(::getppid()));
+                assert(info->start_time > 0);
+                saw_pidfile = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        assert(saw_pidfile);
+        stop_flag.store(true);
+        loop_thread.join();
+        assert(!fs::exists(loop_pidfile));
+    }
+
+    // 5. Real process termination: SIGTERM path and SIGKILL escalation path
+    {
+        const pid_t term_child = ::fork();
+        assert(term_child >= 0);
+        if (term_child == 0) {
+            std::signal(SIGTERM, SIG_DFL);
+            for (;;) ::pause();
+            ::_exit(0);
+        }
+        assert(is_process_alive(static_cast<int64_t>(term_child)));
+        assert(terminate_process_with_escalation(static_cast<int64_t>(term_child), 1000, 300));
+        assert(!is_process_alive(static_cast<int64_t>(term_child)));
+    }
+
+    {
+        const pid_t kill_child = ::fork();
+        assert(kill_child >= 0);
+        if (kill_child == 0) {
+            std::signal(SIGTERM, SIG_IGN);
+            for (;;) ::pause();
+            ::_exit(0);
+        }
+        assert(is_process_alive(static_cast<int64_t>(kill_child)));
+        assert(terminate_process_with_escalation(static_cast<int64_t>(kill_child), 80, 500));
+        assert(!is_process_alive(static_cast<int64_t>(kill_child)));
+    }
+
+    fs::remove_all(tmp);
+}
+
 } // namespace
 
 int main() {
@@ -1125,6 +1257,7 @@ int main() {
     test_sources_and_outbox_and_sni_pixmap();
     test_watch_agent_delivery_active_and_autonomous();
     test_watch_real_backend_with_mock_llama_server();
+    test_daemon_pidfile_and_spawn_decision_and_escalation();
 
     std::cout << "All ciel_watch tests passed!\n";
     return 0;
