@@ -331,6 +331,7 @@ void test_simulated_log_triage_instant_vs_digest_and_quiet_hours() {
         cfg.engine_health_enabled = false;
         cfg.jobs_enabled = false;
         cfg.interrupt_mode = ciel::watch::InterruptMode::Instant;
+        cfg.event_toast_enabled = true;
         cfg.custom_log_files.push_back({"simlog", sim_log.string(), "ERROR", "error", 30});
 
         auto sink = std::make_unique<RecordingNotifySink>();
@@ -365,6 +366,7 @@ void test_simulated_log_triage_instant_vs_digest_and_quiet_hours() {
         cfg.engine_health_enabled = false;
         cfg.jobs_enabled = false;
         cfg.interrupt_mode = ciel::watch::InterruptMode::Digest;
+        cfg.event_toast_enabled = true;
         cfg.custom_log_files.push_back({"simlog", sim_log.string(), "ERROR", "error", 30});
 
         auto sink = std::make_unique<RecordingNotifySink>();
@@ -742,6 +744,7 @@ void test_watch_agent_delivery_active_and_autonomous() {
         ciel::watch::WatchConfig cfg;
         cfg.data_dir = (tmp / "active_data").string();
         cfg.memory_dir = (tmp / "active_mem").string();
+        cfg.event_toast_enabled = true;
         cfg.reminders_enabled = false;
         cfg.journal_enabled = false;
         cfg.systemd_units_enabled = false;
@@ -807,6 +810,7 @@ void test_watch_agent_delivery_active_and_autonomous() {
         ciel::watch::WatchConfig cfg;
         cfg.data_dir = (tmp / "auto_data").string();
         cfg.memory_dir = (tmp / "auto_mem").string();
+        cfg.event_toast_enabled = true;
         cfg.reminders_enabled = false;
         cfg.journal_enabled = false;
         cfg.systemd_units_enabled = false;
@@ -920,6 +924,7 @@ void test_watch_agent_delivery_active_and_autonomous() {
         ciel::watch::WatchConfig cfg;
         cfg.data_dir = (tmp / "bound_data").string();
         cfg.memory_dir = (tmp / "bound_mem").string();
+        cfg.event_toast_enabled = true;
         cfg.reminders_enabled = false;
         cfg.journal_enabled = false;
         cfg.systemd_units_enabled = false;
@@ -1112,6 +1117,142 @@ void test_watch_real_backend_with_mock_llama_server() {
     fs::remove_all(tmp);
 }
 
+void test_event_toast_restriction_routes_to_agent_only() {
+    const fs::path tmp = make_temp_dir("ciel_watch_toast_restrict");
+
+    // Config round-trip preserves the flag
+    {
+        ciel::watch::WatchConfig cfg;
+        cfg.event_toast_enabled = true;
+        const std::string cpath = (tmp / "watch_toast.json").string();
+        assert(ciel::watch::save_watch_config(cfg, cpath));
+        ciel::watch::WatchConfig loaded;
+        assert(ciel::watch::load_watch_config(loaded, cpath));
+        assert(loaded.event_toast_enabled);
+        loaded.event_toast_enabled = false;
+        assert(ciel::watch::save_watch_config(loaded, cpath));
+        ciel::watch::WatchConfig loaded2;
+        assert(ciel::watch::load_watch_config(loaded2, cpath));
+        assert(!loaded2.event_toast_enabled);
+    }
+
+    // Flag off (default): reminders still toast; event toasts are suppressed and
+    // the events route to the agent/outbox instead.
+    {
+        ciel::watch::WatchConfig cfg;
+        cfg.data_dir = (tmp / "r_data").string();
+        cfg.memory_dir = (tmp / "r_mem").string();
+        cfg.reminders_enabled = false;
+        cfg.journal_enabled = false;
+        cfg.systemd_units_enabled = false;
+        cfg.engine_health_enabled = false;
+        cfg.jobs_enabled = false;
+        cfg.default_debounce_sec = 0;
+
+        auto sink = std::make_unique<RecordingNotifySink>();
+        auto* sink_ptr = sink.get();
+        auto backend = std::make_unique<StubAgentDeliveryBackend>();
+        backend->session_to_return.active = true;
+        backend->session_to_return.thread_id = "toast_t1";
+        backend->session_to_return.client = "cli";
+        auto* backend_ptr = backend.get();
+
+        ciel::watch::WatchDaemon daemon(cfg, std::move(sink), nullptr, {}, false, std::move(backend));
+
+        ciel::watch::WatchEvent rem;
+        rem.source = "reminders";
+        rem.severity_hint = ciel::watch::SeverityHint::Warn;
+        rem.text = "Standup in 5m";
+        rem.metadata = {{"title", "Standup"}, {"body", "Team sync in 5 minutes"}};
+        rem.ts = 1700000100;
+        assert(daemon.submit_event(rem));
+
+        ciel::watch::WatchEvent crit;
+        crit.source = "journal";
+        crit.severity_hint = ciel::watch::SeverityHint::Critical;
+        crit.text = "kernel: hardware error on nvme0";
+        crit.dedup_key = "hw-err-1";
+        crit.ts = 1700000101;
+        assert(daemon.submit_event(crit));
+
+        ciel::watch::WatchEvent job;
+        job.source = "jobs";
+        job.severity_hint = ciel::watch::SeverityHint::Error;
+        job.text = "Background job #9 failed";
+        job.dedup_key = "job-9-fail";
+        job.metadata = {{"ok", false}, {"harness_pid", 999999L}};
+        job.ts = 1700000102;
+        assert(daemon.submit_event(job));
+
+        const auto rep = daemon.run_once(1700000103);
+        assert(rep.triaged_events == 3);
+        assert(rep.agent_dispatched_count == 2);
+        assert(daemon.wait_for_agent_delivery(3000));
+
+        assert(sink_ptr->sent.size() == 1); // reminder toast only
+        assert(sink_ptr->sent[0].title == "Standup");
+        assert(backend_ptr->appended_threads.size() == 2);
+        assert(backend_ptr->appended_threads[0] == "toast_t1");
+        assert(backend_ptr->appended_threads[1] == "toast_t1");
+
+        const auto recs = ciel::watch::SystemEventOutbox::poll_unseen(
+            cfg.outbox_events_path(), (tmp / "r_cursor.json").string());
+        assert(recs.size() == 1); // Act event only
+        assert(recs[0].source == "jobs");
+    }
+
+    // Digest flush with flag off: no toast, batched digest routes to the agent.
+    {
+        ciel::watch::WatchConfig cfg;
+        cfg.data_dir = (tmp / "d_data").string();
+        cfg.memory_dir = (tmp / "d_mem").string();
+        cfg.reminders_enabled = false;
+        cfg.journal_enabled = false;
+        cfg.systemd_units_enabled = false;
+        cfg.engine_health_enabled = false;
+        cfg.jobs_enabled = false;
+        cfg.default_debounce_sec = 0;
+        cfg.interrupt_mode = ciel::watch::InterruptMode::Digest;
+
+        auto sink = std::make_unique<RecordingNotifySink>();
+        auto* sink_ptr = sink.get();
+        auto backend = std::make_unique<StubAgentDeliveryBackend>();
+        backend->session_to_return.active = true;
+        backend->session_to_return.thread_id = "digest_t1";
+        backend->session_to_return.client = "cli";
+        auto* backend_ptr = backend.get();
+
+        ciel::watch::WatchDaemon daemon(cfg, std::move(sink), nullptr, {}, false, std::move(backend));
+
+        ciel::watch::WatchEvent ev;
+        ev.source = "journal";
+        ev.severity_hint = ciel::watch::SeverityHint::Error;
+        ev.text = "system thrashing swap exhausted";
+        ev.dedup_key = "swap-exhaust";
+        ev.ts = 1700000190;
+        assert(daemon.submit_event(ev));
+
+        const auto rep = daemon.run_once(1700000195);
+        assert(rep.deferred_count == 1);
+        assert(daemon.digest_batcher().pending_count() == 1);
+        assert(sink_ptr->sent.empty());
+
+        assert(daemon.flush_digest_now(1700000200));
+        assert(daemon.digest_batcher().pending_count() == 0);
+        assert(sink_ptr->sent.empty()); // no digest toast when flag off
+        assert(daemon.wait_for_agent_delivery(3000));
+        assert(backend_ptr->appended_threads.size() == 1);
+        assert(backend_ptr->appended_threads[0] == "digest_t1");
+
+        const auto recs = ciel::watch::SystemEventOutbox::poll_unseen(
+            cfg.outbox_events_path(), (tmp / "d_cursor.json").string());
+        assert(recs.size() == 1);
+        assert(recs[0].source == "digest");
+    }
+
+    fs::remove_all(tmp);
+}
+
 } // namespace
 
 int main() {
@@ -1125,6 +1266,7 @@ int main() {
     test_sources_and_outbox_and_sni_pixmap();
     test_watch_agent_delivery_active_and_autonomous();
     test_watch_real_backend_with_mock_llama_server();
+    test_event_toast_restriction_routes_to_agent_only();
 
     std::cout << "All ciel_watch tests passed!\n";
     return 0;

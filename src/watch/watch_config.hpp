@@ -54,6 +54,10 @@ struct WatchConfig {
     int agent_delivery_dedup_sec = 60;
     int agent_max_tool_iterations = 16;
 
+    // When false, triaged events route only to the agent/outbox without desktop
+    // toasts. Reminder toasts always fire regardless of this flag.
+    bool event_toast_enabled = false;
+
     // Source adapter configuration
     bool reminders_enabled = true;
     std::string reminders_path; // empty = $XDG_DATA_HOME/ciel/reminders.json

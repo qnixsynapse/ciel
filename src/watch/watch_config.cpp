@@ -208,6 +208,9 @@ bool load_watch_config(WatchConfig& cfg, const std::string& path) {
         if (j.contains("agent_max_tool_iterations") && j["agent_max_tool_iterations"].is_number_integer()) {
             cfg.agent_max_tool_iterations = std::max(1, j["agent_max_tool_iterations"].get<int>());
         }
+        if (j.contains("event_toast_enabled") && j["event_toast_enabled"].is_boolean()) {
+            cfg.event_toast_enabled = j["event_toast_enabled"].get<bool>();
+        }
         if (j.contains("reminders_enabled") && j["reminders_enabled"].is_boolean()) {
             cfg.reminders_enabled = j["reminders_enabled"].get<bool>();
         }
@@ -331,6 +334,7 @@ bool save_watch_config(const WatchConfig& cfg, const std::string& path) {
             {"max_concurrent_agent_threads", cfg.max_concurrent_agent_threads},
             {"agent_delivery_dedup_sec", cfg.agent_delivery_dedup_sec},
             {"agent_max_tool_iterations", cfg.agent_max_tool_iterations},
+            {"event_toast_enabled", cfg.event_toast_enabled},
             {"reminders_enabled", cfg.reminders_enabled},
             {"reminders_path", cfg.reminders_path},
             {"journal_enabled", cfg.journal_enabled},

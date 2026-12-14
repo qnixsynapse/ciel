@@ -149,6 +149,7 @@ public:
 
 private:
     [[nodiscard]] NotificationPayload build_toast_payload(const TriagedEvent& item) const;
+    [[nodiscard]] bool should_toast_event(const TriagedEvent& item) const;
 
     WatchConfig cfg_;
     std::unique_ptr<INotifySink> sink_;

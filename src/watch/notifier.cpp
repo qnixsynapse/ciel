@@ -617,6 +617,10 @@ NotificationPayload Notifier::build_toast_payload(const TriagedEvent& item) cons
     return p;
 }
 
+bool Notifier::should_toast_event(const TriagedEvent& item) const {
+    return cfg_.event_toast_enabled || item.event.source == "reminders";
+}
+
 void Notifier::deliver(const TriagedEvent& item, int64_t now_epoch) {
     switch (item.decision.action) {
         case TriageAction::Ignore:
@@ -628,7 +632,7 @@ void Notifier::deliver(const TriagedEvent& item, int64_t now_epoch) {
             return;
         case TriageAction::InterruptNow: {
             const NotificationPayload payload = build_toast_payload(item);
-            if (sink_) {
+            if (should_toast_event(item) && sink_) {
                 (void)sink_->send(payload, [this](const std::string& act, const NotificationPayload& p) {
                     handle_notification_action(act, p);
                 });
@@ -644,7 +648,7 @@ void Notifier::deliver(const TriagedEvent& item, int64_t now_epoch) {
                 (void)outbox_->publish(item.event, item.decision, &outbox_id);
             }
             const NotificationPayload payload = build_toast_payload(item);
-            if (sink_) {
+            if (should_toast_event(item) && sink_) {
                 (void)sink_->send(payload, [this](const std::string& act, const NotificationPayload& p) {
                     handle_notification_action(act, p);
                 });
@@ -664,10 +668,34 @@ bool Notifier::flush_digest_if_due(int64_t now_epoch, bool force) {
     }
     auto payload = digest_batcher_->flush_digest(now_epoch, cfg_.digest_times);
     if (!payload.has_value()) return false;
-    if (sink_) {
-        (void)sink_->send(*payload, [this](const std::string& act, const NotificationPayload& p) {
-            handle_notification_action(act, p);
-        });
+    if (cfg_.event_toast_enabled) {
+        if (sink_) {
+            (void)sink_->send(*payload, [this](const std::string& act, const NotificationPayload& p) {
+                handle_notification_action(act, p);
+            });
+        }
+    } else {
+        // Toasts disabled: route the digest to the agent as a batched system event.
+        WatchEvent ev;
+        ev.source = "digest";
+        ev.ts = now_epoch;
+        ev.text = payload->title + "\n" + payload->body;
+        TriageDecision decision;
+        decision.action = TriageAction::Act;
+        decision.classifier = "policy";
+        decision.reason = "digest flush routed to agent (event_toast_enabled=false)";
+        decision.summary = payload->title;
+        std::string outbox_id;
+        if (outbox_) {
+            (void)outbox_->publish(ev, decision, &outbox_id);
+        }
+        if (agent_dispatcher_) {
+            TriagedEvent item;
+            item.event = std::move(ev);
+            item.raw_action = decision.action;
+            item.decision = std::move(decision);
+            (void)agent_dispatcher_->submit(item, std::move(outbox_id), now_epoch);
+        }
     }
     if (daemon_log_) {
         daemon_log_->append_line("Flushed digest notification: " + payload->title);
