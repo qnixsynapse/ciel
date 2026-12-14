@@ -83,6 +83,15 @@ struct ChatStreamResult {
     size_t malformed_chunks = 0;
 };
 
+struct ServerSlotProbe {
+    bool reachable = false;
+    bool healthy = false;
+    bool any_busy = false;
+    std::optional<int> idle_slot_id;
+    int total_slots = 0;
+    std::string model_id;
+};
+
 class Provider {
 public:
     explicit Provider(std::string base_url);
@@ -109,6 +118,11 @@ public:
         int timeout_ms = 3000
     ) const;
 
+    virtual ServerSlotProbe probe_server_slots(
+        HttpClient& http,
+        const std::string& model_name = "",
+        int timeout_ms = 1500
+    ) const;
     virtual bool is_model_busy(HttpClient& http, const std::string& model_name) const;
     virtual std::optional<int> find_idle_slot(HttpClient& http, const std::string& model_name) const;
     virtual bool save_slot(HttpClient& http, const std::string& model_name, int slot_id, const std::string& filename) const;

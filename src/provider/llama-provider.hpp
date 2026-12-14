@@ -25,6 +25,11 @@ public:
         int timeout_ms = 3000
     ) const override;
 
+    ServerSlotProbe probe_server_slots(
+        HttpClient& http,
+        const std::string& model_name = "",
+        int timeout_ms = 1500
+    ) const override;
     bool is_model_busy(HttpClient& http, const std::string& model_name) const override;
     std::optional<int> find_idle_slot(HttpClient& http, const std::string& model_name) const override;
     bool save_slot(HttpClient& http, const std::string& model_name, int slot_id, const std::string& filename) const override;

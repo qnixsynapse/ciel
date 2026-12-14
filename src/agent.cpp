@@ -1425,17 +1425,34 @@ void Agent::enqueue_system_event(const std::string& event_text) {
 }
 
 bool Agent::has_pending_system_events() const {
-    std::lock_guard<std::mutex> lock(system_event_mutex_);
-    return !system_event_queue_.empty();
+    {
+        std::lock_guard<std::mutex> lock(system_event_mutex_);
+        if (!system_event_queue_.empty()) {
+            return true;
+        }
+    }
+    const std::string tid = current_thread_id();
+    return !tid.empty() && memory_.store().has_thread_system_events(tid);
 }
 
 std::string Agent::drain_system_events_combined() {
     std::vector<std::string> items;
     {
         std::lock_guard<std::mutex> lock(system_event_mutex_);
-        if (system_event_queue_.empty()) return {};
         items.swap(system_event_queue_);
     }
+    const std::string tid = current_thread_id();
+    if (!tid.empty()) {
+        auto thread_items = memory_.store().drain_thread_system_events(tid);
+        for (auto& ti : thread_items) {
+            if (ti.empty()) continue;
+            std::string stamped = (ti.rfind("[Event @ ", 0) == 0)
+                ? std::move(ti)
+                : ("[Event @ " + format_current_time() + "]\n" + std::move(ti));
+            items.push_back(std::move(stamped));
+        }
+    }
+    if (items.empty()) return {};
     std::string combined;
     for (const auto& item : items) {
         if (item.empty()) continue;
@@ -1446,8 +1463,29 @@ std::string Agent::drain_system_events_combined() {
 }
 
 void Agent::clear_system_events() {
-    std::lock_guard<std::mutex> lock(system_event_mutex_);
-    system_event_queue_.clear();
+    {
+        std::lock_guard<std::mutex> lock(system_event_mutex_);
+        system_event_queue_.clear();
+    }
+    const std::string tid = current_thread_id();
+    if (!tid.empty()) {
+        (void)memory_.store().drain_thread_system_events(tid);
+    }
+}
+
+void Agent::register_session(const std::string& client_id, bool busy, bool outbox_capable) {
+    ActiveSessionInfo info;
+    info.pid = static_cast<long>(::getpid());
+    info.client = client_id;
+    info.thread_id = current_thread_id();
+    info.busy = busy;
+    info.outbox_capable = outbox_capable;
+    info.updated_at = static_cast<int64_t>(std::time(nullptr));
+    memory_.store().register_active_session(info);
+}
+
+void Agent::unregister_session(const std::string& client_id) {
+    memory_.store().unregister_active_session(static_cast<long>(::getpid()), client_id);
 }
 
 std::string Agent::active_model() const {

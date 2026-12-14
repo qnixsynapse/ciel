@@ -42,6 +42,7 @@ add_library(ciel_core STATIC
     src/watch/triage.cpp
     src/watch/notifier.cpp
     src/watch/tray_sni.cpp
+    src/watch/agent_delivery.cpp
     src/watch/watch_daemon.cpp
 )
 

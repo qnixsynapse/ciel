@@ -122,6 +122,10 @@ std::string WatchConfig::outbox_events_path() const {
     return (fs::path(resolved_data_dir()) / "system_events_outbox.jsonl").string();
 }
 
+std::string WatchConfig::handled_events_path() const {
+    return (fs::path(state_dir()) / "handled_outbox_events.json").string();
+}
+
 std::string WatchConfig::state_dir() const {
     return (fs::path(resolved_data_dir()) / "state").string();
 }
@@ -185,6 +189,24 @@ bool load_watch_config(WatchConfig& cfg, const std::string& path) {
         }
         if (j.contains("triage_timeout_ms") && j["triage_timeout_ms"].is_number_integer()) {
             cfg.triage_timeout_ms = std::max(500, j["triage_timeout_ms"].get<int>());
+        }
+        if (j.contains("agent_delivery_enabled") && j["agent_delivery_enabled"].is_boolean()) {
+            cfg.agent_delivery_enabled = j["agent_delivery_enabled"].get<bool>();
+        }
+        if (j.contains("agent_llama_url") && j["agent_llama_url"].is_string()) {
+            cfg.agent_llama_url = j["agent_llama_url"].get<std::string>();
+        }
+        if (j.contains("agent_model") && j["agent_model"].is_string()) {
+            cfg.agent_model = j["agent_model"].get<std::string>();
+        }
+        if (j.contains("max_concurrent_agent_threads") && j["max_concurrent_agent_threads"].is_number_integer()) {
+            cfg.max_concurrent_agent_threads = std::max(1, j["max_concurrent_agent_threads"].get<int>());
+        }
+        if (j.contains("agent_delivery_dedup_sec") && j["agent_delivery_dedup_sec"].is_number_integer()) {
+            cfg.agent_delivery_dedup_sec = std::max(0, j["agent_delivery_dedup_sec"].get<int>());
+        }
+        if (j.contains("agent_max_tool_iterations") && j["agent_max_tool_iterations"].is_number_integer()) {
+            cfg.agent_max_tool_iterations = std::max(1, j["agent_max_tool_iterations"].get<int>());
         }
         if (j.contains("reminders_enabled") && j["reminders_enabled"].is_boolean()) {
             cfg.reminders_enabled = j["reminders_enabled"].get<bool>();
@@ -303,6 +325,12 @@ bool save_watch_config(const WatchConfig& cfg, const std::string& path) {
             {"triage_llama_url", cfg.triage_llama_url},
             {"triage_model", cfg.triage_model},
             {"triage_timeout_ms", cfg.triage_timeout_ms},
+            {"agent_delivery_enabled", cfg.agent_delivery_enabled},
+            {"agent_llama_url", cfg.agent_llama_url},
+            {"agent_model", cfg.agent_model},
+            {"max_concurrent_agent_threads", cfg.max_concurrent_agent_threads},
+            {"agent_delivery_dedup_sec", cfg.agent_delivery_dedup_sec},
+            {"agent_max_tool_iterations", cfg.agent_max_tool_iterations},
             {"reminders_enabled", cfg.reminders_enabled},
             {"reminders_path", cfg.reminders_path},
             {"journal_enabled", cfg.journal_enabled},

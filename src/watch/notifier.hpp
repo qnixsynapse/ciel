@@ -11,10 +11,13 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace ciel::watch {
+
+class AgentEventDispatcher;
 
 struct NotificationAction {
     std::string id;    // e.g. "open", "mute", "dismiss", "approve", "retry"
@@ -96,14 +99,25 @@ class SystemEventOutbox {
 public:
     explicit SystemEventOutbox(std::string path, size_t max_bytes = 512 * 1024, int max_rotations = 2);
 
-    bool publish(const WatchEvent& ev, const TriageDecision& decision);
-    bool publish_raw(std::string source, std::string action, std::string text, std::string thread_id = "");
+    [[nodiscard]] static std::string format_event_text(const WatchEvent& ev, const TriageDecision& decision);
+
+    bool publish(const WatchEvent& ev, const TriageDecision& decision, std::string* out_id = nullptr);
+    bool publish_raw(
+        std::string source,
+        std::string action,
+        std::string text,
+        std::string thread_id = "",
+        std::string* out_id = nullptr
+    );
 
     /// Reads unseen outbox records starting after persisted byte offset in `cursor_path`.
     [[nodiscard]] static std::vector<OutboxEventRecord> poll_unseen(
         const std::string& outbox_path,
         const std::string& cursor_path
     );
+
+    static bool mark_handled(const std::string& state_path, const std::string& event_id);
+    [[nodiscard]] static std::unordered_set<std::string> load_handled_ids(const std::string& state_path);
 
 private:
     RotatingLog log_;
@@ -125,6 +139,8 @@ public:
     );
 
     void update_config(const WatchConfig& cfg);
+    void set_agent_dispatcher(AgentEventDispatcher* dispatcher) noexcept { agent_dispatcher_ = dispatcher; }
+    [[nodiscard]] INotifySink* sink() noexcept { return sink_.get(); }
     void deliver(const TriagedEvent& item, int64_t now_epoch = 0);
     bool flush_digest_if_due(int64_t now_epoch, bool force = false);
     void handle_notification_action(const std::string& action_id, const NotificationPayload& payload);
@@ -140,6 +156,7 @@ private:
     SystemEventOutbox* outbox_ = nullptr;
     FeedbackManager* feedback_ = nullptr;
     RotatingLog* daemon_log_ = nullptr;
+    AgentEventDispatcher* agent_dispatcher_ = nullptr;
 };
 
 } // namespace ciel::watch

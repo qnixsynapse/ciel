@@ -172,6 +172,10 @@ ModelInputModalities Provider::query_model_input_modalities(
     return out;
 }
 
+ServerSlotProbe Provider::probe_server_slots(HttpClient& /*http*/, const std::string& /*model_name*/, int /*timeout_ms*/) const {
+    return ServerSlotProbe{};
+}
+
 bool Provider::is_model_busy(HttpClient& /*http*/, const std::string& /*model_name*/) const {
     return false;
 }
