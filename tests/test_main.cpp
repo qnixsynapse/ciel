@@ -5782,6 +5782,106 @@ int main() {
         }
     }
 
+    {
+        // Cgroup v2 JobSandbox isolation & OOM notification tests
+        ciel::BgJobSnapshot oom_snap;
+        oom_snap.id = 42;
+        oom_snap.task_description = "Memory-heavy tensor job";
+        oom_snap.status = "killed";
+        oom_snap.oom_killed = true;
+        oom_snap.termination_reason = "cgroup OOM: memory limit exceeded (32 MiB)";
+        oom_snap.elapsed_seconds = 3.0;
+        oom_snap.bg_seconds = 2.0;
+        const std::string ev = ciel::format_bg_job_completion_event(oom_snap);
+        assert(ev.find("status=killed [cgroup OOM: memory limit exceeded (32 MiB)]") != std::string::npos);
+
+        // Probe whether systemd --user cgroup v2 scopes are available in this environment.
+        bool sandbox_supported = false;
+        {
+            pid_t probe_pid = fork();
+            if (probe_pid == 0) {
+                setpgid(0, 0);
+                pause();
+                _exit(0);
+            }
+            if (probe_pid > 0) {
+                ciel::JobSandbox probe_box;
+                ciel::JobResourceLimits lim;
+                lim.memory_max_bytes = 64ULL * 1024ULL * 1024ULL;
+                sandbox_supported = probe_box.attach_pid(probe_pid, lim, "probe");
+                probe_box.terminate_tree(probe_pid);
+            }
+        }
+
+        if (sandbox_supported) {
+            namespace fs = std::filesystem;
+            const fs::path tmp_venv = fs::temp_directory_path() / ("ciel_oom_test_venv_" + std::to_string(::getpid()));
+            fs::remove_all(tmp_venv);
+
+            ciel::PythonShell shell(tmp_venv.string());
+            ciel::JobResourceLimits lim;
+            lim.memory_max_bytes = 32ULL * 1024ULL * 1024ULL;
+            lim.memory_swap_max_bytes = 0;
+            lim.tasks_max = 32;
+            shell.set_resource_limits(lim);
+            assert(shell.initialize().empty());
+
+            // 1. Foreground OOM: worker dies in its own cgroup, app survives, ShellResult reports oom_killed.
+            auto fg_res = shell.execute(
+                "b = bytearray(128 * 1024 * 1024)\n"
+                "for i in range(0, len(b), 4096):\n"
+                "    b[i] = 1\n",
+                nullptr,
+                nullptr,
+                30.0,
+                "fg oom test"
+            );
+            assert(!fg_res.ok);
+            assert(fg_res.oom_killed);
+            assert(fg_res.error.find("cgroup OOM") != std::string::npos);
+
+            // 2. Background OOM: re-initialize spawns a fresh worker in a fresh cgroup;
+            //    detach it and verify on_job_done receives oom_killed + notification text.
+            std::mutex done_mu;
+            std::condition_variable done_cv;
+            bool got_done = false;
+            ciel::BgJobSnapshot done_snap;
+            shell.set_bg_callbacks(
+                [&](const ciel::BgJobSnapshot& job) {
+                    std::lock_guard<std::mutex> lk(done_mu);
+                    done_snap = job;
+                    got_done = true;
+                    done_cv.notify_all();
+                }
+            );
+            assert(shell.initialize().empty());
+            auto bg_res = shell.execute(
+                "import time\n"
+                "time.sleep(0.15)\n"
+                "b = bytearray(128 * 1024 * 1024)\n"
+                "for i in range(0, len(b), 4096):\n"
+                "    b[i] = 1\n",
+                nullptr,
+                nullptr,
+                0.0,
+                "bg oom test"
+            );
+            assert(bg_res.ok && bg_res.backgrounded);
+            {
+                std::unique_lock<std::mutex> lk(done_mu);
+                assert(done_cv.wait_for(lk, std::chrono::seconds(15), [&]() { return got_done; }));
+            }
+            assert(done_snap.status == "killed");
+            assert(done_snap.oom_killed);
+            assert(done_snap.termination_reason.find("cgroup OOM") != std::string::npos);
+            const std::string bg_ev = ciel::format_bg_job_completion_event(done_snap);
+            assert(bg_ev.find("cgroup OOM") != std::string::npos);
+
+            shell.shutdown();
+            fs::remove_all(tmp_venv);
+        }
+    }
+
     std::cout << "All ciel tests passed!\n";
     return 0;
 }

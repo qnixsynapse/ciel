@@ -383,11 +383,14 @@ void AgentBridge::createAgent() {
     agent_->set_bg_callbacks(
         [this](const ciel::BgJobSnapshot& job) {
             dispatchSystemEvent(ciel::format_bg_job_completion_event(job));
-            const QString notice = QStringLiteral("Background job #%1 (%2) %3 in %4s.")
+            QString notice = QStringLiteral("Background job #%1 (%2) %3 in %4s.")
                 .arg(job.id)
                 .arg(QString::fromStdString(job.task_description.empty() ? "python" : job.task_description))
                 .arg(QString::fromStdString(job.status))
                 .arg(static_cast<int>(job.elapsed_seconds));
+            if (!job.termination_reason.empty()) {
+                notice += QStringLiteral(" (%1)").arg(QString::fromStdString(job.termination_reason));
+            }
             auto jobs = snapshotJobs();
             QMetaObject::invokeMethod(this, [this, jobs = std::move(jobs), notice]() {
                 emit jobsUpdated(jobs);

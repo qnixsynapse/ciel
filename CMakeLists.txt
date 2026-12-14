@@ -26,6 +26,7 @@ FetchContent_MakeAvailable(nlohmann_json)
 add_library(ciel_core STATIC
     src/config.cpp
     src/http_client.cpp
+    src/job_sandbox.cpp
     src/markdown.cpp
     src/memory.cpp
     src/path_security.cpp

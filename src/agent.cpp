@@ -174,6 +174,18 @@ Agent::Agent(Config config, AgentCallbacks callbacks)
     provider_->set_base_url(config_.llama_url);
     memory_.set_llama_url(config_.llama_url);
     shell_.set_watchdog_limits(config_.bg_job_stall_min, config_.bg_job_max_runtime_sec, config_.bg_job_auto_kill);
+    {
+        JobResourceLimits job_limits;
+        if (config_.python_job_memory_mb < 0) {
+            job_limits.memory_max_bytes = kJobMemoryUnlimited;
+        } else if (config_.python_job_memory_mb > 0) {
+            job_limits.memory_max_bytes = static_cast<uint64_t>(config_.python_job_memory_mb) * 1024ULL * 1024ULL;
+        }
+        job_limits.tasks_max = config_.python_job_tasks_max > 0
+            ? static_cast<uint64_t>(config_.python_job_tasks_max)
+            : 0ULL;
+        shell_.set_resource_limits(job_limits);
+    }
     if (!config_.jobs_registry_dir.empty()) {
         shell_.set_jobs_registry_dir(config_.jobs_registry_dir);
     }

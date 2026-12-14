@@ -10,6 +10,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "job_sandbox.hpp"
+
 namespace ciel {
 
 struct FileDiff {
@@ -26,6 +28,7 @@ struct FileDiff {
 struct ShellResult {
     bool ok = false;
     bool backgrounded = false;
+    bool oom_killed = false;
     int bg_job_id = 0;
     int bg_pid = -1;
     std::string bg_log_path;
@@ -43,6 +46,8 @@ struct BgJobSnapshot {
     std::string command;
     std::string status; // "running", "done", "error", "killed"
     bool ok = false;
+    bool oom_killed = false;
+    std::string termination_reason;
     double elapsed_seconds = 0.0; // total wall time from submission (foreground + background)
     double bg_seconds = 0.0;      // time spent backgrounded only (from detach)
     int64_t submitted_epoch = 0;
@@ -109,6 +114,10 @@ public:
     // max_runtime_sec: notify once (and optionally auto-kill if auto_kill) after this much background time (0 = off).
     void set_watchdog_limits(int stall_min, int max_runtime_sec, bool auto_kill);
 
+    // Per-worker cgroup/OS resource limits (applied to newly started Python workers).
+    void set_resource_limits(const JobResourceLimits& limits);
+    [[nodiscard]] JobResourceLimits resource_limits() const;
+
     // Directory holding per-harness job registry JSON files. Defaults to
     // $XDG_DATA_HOME/ciel/jobs (or ~/.local/share/ciel/jobs). Must be set before initialize().
     void set_jobs_registry_dir(std::string dir);
@@ -163,6 +172,8 @@ private:
     int stdin_fd_ = -1;
     int out_fd_ = -1;
     int ctrl_fd_ = -1;
+    JobResourceLimits resource_limits_{};
+    JobSandbox worker_sandbox_{};
 
     mutable std::mutex jobs_mutex_;
     std::vector<std::unique_ptr<BgJob>> jobs_;

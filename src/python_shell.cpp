@@ -868,6 +868,8 @@ struct PythonShell::BgJob {
     std::string command;
     std::string status = "running"; // "running", "done", "error", "killed"
     bool ok = false;
+    bool oom_killed = false;
+    std::string termination_reason;
     std::chrono::steady_clock::time_point submitted_tp;
     std::chrono::steady_clock::time_point started_at; // detach time
     std::chrono::steady_clock::time_point ended_at;
@@ -877,6 +879,7 @@ struct PythonShell::BgJob {
     int out_fd = -1;
     int ctrl_fd = -1;
     std::string ctrl_buf;
+    JobSandbox sandbox;
 
     std::deque<std::string> line_ring;
     std::string partial_line;
@@ -946,6 +949,8 @@ struct PythonShell::BgJob {
         snap.command = command;
         snap.status = status;
         snap.ok = ok;
+        snap.oom_killed = oom_killed;
+        snap.termination_reason = termination_reason;
         auto end_tp = finished ? ended_at : std::chrono::steady_clock::now();
         snap.elapsed_seconds = std::chrono::duration<double>(end_tp - submitted_tp).count();
         snap.bg_seconds = std::chrono::duration<double>(end_tp - started_at).count();
@@ -966,8 +971,13 @@ std::string format_bg_job_completion_event(const BgJobSnapshot& job) {
     int fg_sec = static_cast<int>(job.elapsed_seconds) - static_cast<int>(job.bg_seconds);
     if (fg_sec < 0) fg_sec = 0;
     std::string ev = "Background Python job #" + std::to_string(job.id) +
-        " (" + job.task_description + ") finished with status=" + job.status +
-        " in " + std::to_string(static_cast<int>(job.elapsed_seconds)) + "s total (" +
+        " (" + job.task_description + ") finished with status=" + job.status;
+    if (!job.termination_reason.empty()) {
+        ev += " [" + job.termination_reason + "]";
+    } else if (job.oom_killed) {
+        ev += " [cgroup OOM: memory limit exceeded]";
+    }
+    ev += " in " + std::to_string(static_cast<int>(job.elapsed_seconds)) + "s total (" +
         std::to_string(fg_sec) + "s foreground, " +
         std::to_string(static_cast<int>(job.bg_seconds)) + "s backgrounded, " +
         std::to_string(job.total_lines) + " lines).";
@@ -1207,10 +1217,11 @@ bool PythonShell::start_worker(std::string& err) {
     int in_pipe[2]{-1, -1};
     int out_pipe[2]{-1, -1};
     int ctrl_pipe[2]{-1, -1};
+    int sync_pipe[2]{-1, -1};
 
-    if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0 || pipe(ctrl_pipe) != 0) {
+    if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0 || pipe(ctrl_pipe) != 0 || pipe(sync_pipe) != 0) {
         err = "pipe() failed";
-        for (int fd : {in_pipe[0], in_pipe[1], out_pipe[0], out_pipe[1], ctrl_pipe[0], ctrl_pipe[1]}) {
+        for (int fd : {in_pipe[0], in_pipe[1], out_pipe[0], out_pipe[1], ctrl_pipe[0], ctrl_pipe[1], sync_pipe[0], sync_pipe[1]}) {
             if (fd >= 0) close(fd);
         }
         return false;
@@ -1227,7 +1238,7 @@ bool PythonShell::start_worker(std::string& err) {
     pid_t pid = fork();
     if (pid < 0) {
         err = "fork() failed starting Python worker";
-        for (int fd : {in_pipe[0], in_pipe[1], out_pipe[0], out_pipe[1], ctrl_pipe[0], ctrl_pipe[1]}) {
+        for (int fd : {in_pipe[0], in_pipe[1], out_pipe[0], out_pipe[1], ctrl_pipe[0], ctrl_pipe[1], sync_pipe[0], sync_pipe[1]}) {
             close(fd);
         }
         return false;
@@ -1235,6 +1246,12 @@ bool PythonShell::start_worker(std::string& err) {
 
     if (pid == 0) {
         setpgid(0, 0);
+        // Wait until parent finishes attaching this PID to its isolated cgroup scope
+        // (or closes sync_pipe[1] on fallback) before exec'ing Python.
+        close(sync_pipe[1]);
+        char sync_byte = 0;
+        while (read(sync_pipe[0], &sync_byte, 1) < 0 && errno == EINTR) {}
+        close(sync_pipe[0]);
         // Move source fds above 3 so dup2 onto 0..3 never clobbers another source fd,
         // and only close fds > 3 afterwards so fd 3 (ctrl_fd) stays open.
         auto move_above_3 = [](int fd) {
@@ -1294,6 +1311,15 @@ bool PythonShell::start_worker(std::string& err) {
         _exit(127);
     }
 
+    close(sync_pipe[0]);
+    JobResourceLimits limits_copy;
+    {
+        std::lock_guard<std::mutex> lock(jobs_mutex_);
+        limits_copy = resource_limits_;
+    }
+    (void)worker_sandbox_.attach_pid(pid, limits_copy, "python_shell worker");
+    close(sync_pipe[1]);
+
     close(in_pipe[0]);
     close(out_pipe[1]);
     close(ctrl_pipe[1]);
@@ -1316,17 +1342,20 @@ void PythonShell::stop_worker() {
     if (out_fd_ >= 0) { close(out_fd_); out_fd_ = -1; }
     if (ctrl_fd_ >= 0) { close(ctrl_fd_); ctrl_fd_ = -1; }
     if (pid_ > 0) {
-        kill(-pid_, SIGTERM);
-        int status = 0;
-        if (waitpid(pid_, &status, WNOHANG) == 0) {
-            usleep(50000);
-            if (waitpid(pid_, &status, WNOHANG) == 0) {
-                kill(-pid_, SIGKILL);
-                waitpid(pid_, &status, 0);
-            }
-        }
+        worker_sandbox_.terminate_tree(pid_);
         pid_ = -1;
     }
+    worker_sandbox_.reset();
+}
+
+void PythonShell::set_resource_limits(const JobResourceLimits& limits) {
+    std::lock_guard<std::mutex> lock(jobs_mutex_);
+    resource_limits_ = limits;
+}
+
+JobResourceLimits PythonShell::resource_limits() const {
+    std::lock_guard<std::mutex> lock(jobs_mutex_);
+    return resource_limits_;
 }
 
 std::string PythonShell::workspace_dir() const {
@@ -1482,17 +1511,10 @@ bool PythonShell::kill_job(int job_id) {
         for (auto& job : jobs_) {
             if (job->id == job_id && !job->finished) {
                 if (job->pid > 0) {
-                    kill(-job->pid, SIGTERM);
-                    int st = 0;
-                    if (waitpid(job->pid, &st, WNOHANG) == 0) {
-                        usleep(30000);
-                        if (waitpid(job->pid, &st, WNOHANG) == 0) {
-                            kill(-job->pid, SIGKILL);
-                            waitpid(job->pid, &st, 0);
-                        }
-                    }
+                    job->sandbox.terminate_tree(job->pid);
                     job->pid = -1;
                 }
+                job->sandbox.reset();
                 if (job->out_fd >= 0) { close(job->out_fd); job->out_fd = -1; }
                 if (job->ctrl_fd >= 0) { close(job->ctrl_fd); job->ctrl_fd = -1; }
                 if (job->log_fd >= 0) { close(job->log_fd); job->log_fd = -1; }
@@ -1714,6 +1736,7 @@ int PythonShell::detach_current_worker_as_job(
         job->pid = pid_;
         job->out_fd = out_fd_;
         job->ctrl_fd = ctrl_fd_;
+        job->sandbox = std::move(worker_sandbox_);
         job->append_output(initial_output);
         if (out_pid) *out_pid = job->pid;
         if (out_log_path) *out_log_path = job->log_path;
@@ -1876,7 +1899,8 @@ void PythonShell::watcher_loop() {
                         if (job->out_fd >= 0) { close(job->out_fd); job->out_fd = -1; }
                         if (job->ctrl_fd >= 0) { close(job->ctrl_fd); job->ctrl_fd = -1; }
                         if (job->log_fd >= 0) { close(job->log_fd); job->log_fd = -1; }
-                        bool signaled_kill = false;
+                        bool oom_killed = job->sandbox.check_oom_killed();
+                        bool signaled_kill = oom_killed;
                         if (job->pid > 0) {
                             int st = 0;
                             pid_t wp = waitpid(job->pid, &st, WNOHANG);
@@ -1888,12 +1912,27 @@ void PythonShell::watcher_loop() {
                             }
                             if (wp > 0 && WIFSIGNALED(st)) {
                                 int sig = WTERMSIG(st);
-                                if (sig == SIGTERM || sig == SIGKILL) signaled_kill = true;
+                                if (sig == SIGTERM || sig == SIGKILL) {
+                                    signaled_kill = true;
+                                    if (sig == SIGKILL && !oom_killed) {
+                                        oom_killed = job->sandbox.check_oom_killed();
+                                    }
+                                }
                             }
                             if (wp > 0 || (wp < 0 && errno == ECHILD)) {
                                 job->pid = -1;
                             }
                         }
+                        if (oom_killed) {
+                            job->oom_killed = true;
+                            const uint64_t lim = job->sandbox.memory_max_bytes();
+                            job->termination_reason = "cgroup OOM: memory limit exceeded";
+                            if (lim > 0 && lim != kJobMemoryUnlimited) {
+                                job->termination_reason += " (" + format_bytes_human(lim) + ")";
+                            }
+                            signaled_kill = true;
+                        }
+                        job->sandbox.reset();
                         job->finished = true;
                         if (signaled_kill) job->ok = false;
                         job->status = signaled_kill ? "killed" : (job->ok ? "done" : "error");
@@ -1963,17 +2002,9 @@ void PythonShell::watcher_loop() {
                         if (bg_sec >= static_cast<double>(bg_job_max_runtime_sec_)) {
                             ws.runtime_notified = true;
                             if (bg_job_auto_kill_) {
-                                kill(-job->pid, SIGTERM);
-                                int st2 = 0;
-                                if (waitpid(job->pid, &st2, WNOHANG) == 0) {
-                                    usleep(30000);
-                                    if (waitpid(job->pid, &st2, WNOHANG) == 0) {
-                                        kill(-job->pid, SIGKILL);
-                                        waitpid(job->pid, &st2, 0);
-                                    }
-                                }
-                                bool sig_kill = WIFSIGNALED(st2) &&
-                                    (WTERMSIG(st2) == SIGTERM || WTERMSIG(st2) == SIGKILL);
+                                job->sandbox.terminate_tree(job->pid);
+                                job->sandbox.reset();
+                                bool sig_kill = true;
                                 if (job->out_fd >= 0) { close(job->out_fd); job->out_fd = -1; }
                                 if (job->ctrl_fd >= 0) { close(job->ctrl_fd); job->ctrl_fd = -1; }
                                 if (job->log_fd >= 0) { close(job->log_fd); job->log_fd = -1; }
@@ -2225,7 +2256,17 @@ ShellResult PythonShell::execute(
         if ((fds[1].revents & POLLHUP) && !done) {
             drain_out();
             result.ok = false;
-            result.error = "Python worker exited unexpectedly";
+            if (worker_sandbox_.check_oom_killed()) {
+                result.oom_killed = true;
+                const uint64_t lim = worker_sandbox_.memory_max_bytes();
+                result.error = "Python worker killed by cgroup OOM (memory limit exceeded";
+                if (lim > 0 && lim != kJobMemoryUnlimited) {
+                    result.error += ": " + format_bytes_human(lim);
+                }
+                result.error += ")";
+            } else {
+                result.error = "Python worker exited unexpectedly";
+            }
             stop_worker();
             break;
         }
