@@ -1,9 +1,18 @@
 #include "watch/watch_daemon.hpp"
 
+#include <cerrno>
 #include <chrono>
+#include <csignal>
+#include <filesystem>
+#include <fstream>
+#include <nlohmann/json.hpp>
+#include <sys/wait.h>
 #include <thread>
+#include <unistd.h>
 
 namespace ciel::watch {
+
+namespace fs = std::filesystem;
 
 namespace {
 
@@ -12,7 +21,180 @@ int64_t current_epoch_sec() {
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
+struct PidfileCleanupGuard {
+    std::string path;
+    int64_t owner_pid = 0;
+
+    ~PidfileCleanupGuard() {
+        if (path.empty() || owner_pid <= 0) return;
+        const FileLock lock(path + ".lock");
+        (void)remove_daemon_pidfile_if_owned(path, owner_pid);
+    }
+};
+
 } // namespace
+
+std::string daemon_pidfile_path(const WatchConfig& cfg) {
+    return (fs::path(cfg.resolved_data_dir()) / "daemon.pid").string();
+}
+
+std::string default_daemon_pidfile_path() {
+    WatchConfig cfg;
+    (void)load_watch_config(cfg);
+    return daemon_pidfile_path(cfg);
+}
+
+std::optional<DaemonPidInfo> parse_daemon_pidfile(std::string_view content) {
+    if (content.empty()) return std::nullopt;
+    try {
+        const nlohmann::json j = nlohmann::json::parse(content);
+        if (!j.is_object()) return std::nullopt;
+        DaemonPidInfo info;
+        if (!j.contains("pid") || !j["pid"].is_number_integer()) return std::nullopt;
+        info.pid = j["pid"].get<int64_t>();
+        if (info.pid <= 0) return std::nullopt;
+        if (j.contains("parent_pid") && j["parent_pid"].is_number_integer()) {
+            info.parent_pid = j["parent_pid"].get<int64_t>();
+        }
+        if (j.contains("start_time") && j["start_time"].is_number_integer()) {
+            info.start_time = j["start_time"].get<int64_t>();
+        }
+        return info;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::optional<DaemonPidInfo> read_daemon_pidfile(const std::string& path) {
+    if (path.empty()) return std::nullopt;
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) return std::nullopt;
+    const std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    return parse_daemon_pidfile(content);
+}
+
+bool write_daemon_pidfile(const std::string& path, const DaemonPidInfo& info) {
+    if (path.empty() || info.pid <= 0) return false;
+    try {
+        const fs::path p(path);
+        if (p.has_parent_path()) {
+            std::error_code ec;
+            fs::create_directories(p.parent_path(), ec);
+        }
+        const nlohmann::json j = {
+            {"pid", info.pid},
+            {"parent_pid", info.parent_pid},
+            {"start_time", info.start_time}
+        };
+        const std::string tmp = path + ".tmp." + std::to_string(static_cast<int64_t>(::getpid()));
+        {
+            std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+            if (!ofs.is_open()) return false;
+            ofs << j.dump() << "\n";
+            ofs.flush();
+            if (!ofs.good()) return false;
+        }
+        std::error_code ec;
+        fs::rename(tmp, p, ec);
+        if (ec) {
+            fs::remove(tmp, ec);
+            return false;
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool remove_daemon_pidfile_if_owned(const std::string& path, int64_t expected_pid) {
+    if (path.empty() || expected_pid <= 0) return false;
+    const auto info = read_daemon_pidfile(path);
+    if (!info.has_value() || info->pid != expected_pid) {
+        return false;
+    }
+    std::error_code ec;
+    return fs::remove(path, ec);
+}
+
+bool is_process_alive(int64_t pid) {
+    if (pid <= 0) return false;
+    const pid_t p = static_cast<pid_t>(pid);
+    if (static_cast<int64_t>(p) != pid) return false;
+    if (::kill(p, 0) != 0 && errno != EPERM) {
+        return false;
+    }
+    const std::string stat_path = "/proc/" + std::to_string(pid) + "/stat";
+    errno = 0;
+    std::ifstream ifs(stat_path);
+    if (ifs.is_open()) {
+        std::string line;
+        if (std::getline(ifs, line)) {
+            const size_t rparen = line.rfind(')');
+            if (rparen != std::string::npos && rparen + 2 < line.size()) {
+                const char state = line[rparen + 2];
+                if (state == 'Z' || state == 'X') {
+                    return false;
+                }
+            }
+        }
+    } else if (errno == ENOENT) {
+        std::error_code ec;
+        if (fs::exists("/proc/self", ec)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool terminate_process_with_escalation(int64_t pid, int sigterm_wait_ms, int sigkill_wait_ms) {
+    if (!is_process_alive(pid)) return true;
+    const pid_t p = static_cast<pid_t>(pid);
+    if (::kill(p, SIGTERM) != 0) {
+        return errno == ESRCH;
+    }
+
+    auto wait_until_dead = [p](int wait_ms) -> bool {
+        const auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(std::max(0, wait_ms));
+        for (;;) {
+            int status = 0;
+            (void)::waitpid(p, &status, WNOHANG);
+            if (!is_process_alive(static_cast<int64_t>(p))) {
+                return true;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+    };
+
+    if (wait_until_dead(sigterm_wait_ms)) {
+        return true;
+    }
+    if (::kill(p, SIGKILL) != 0) {
+        return errno == ESRCH;
+    }
+    return wait_until_dead(sigkill_wait_ms);
+}
+
+DaemonSpawnDecision decide_daemon_spawn(
+    const std::optional<DaemonPidInfo>& pid_info,
+    int64_t self_pid,
+    const PidAliveFn& is_alive
+) {
+    if (!pid_info.has_value() || pid_info->pid <= 0 || pid_info->pid == self_pid) {
+        return {};
+    }
+    const auto alive_fn = is_alive ? is_alive : PidAliveFn(is_process_alive);
+    if (!alive_fn(pid_info->pid)) {
+        return {DaemonSpawnAction::SpawnFresh, pid_info->pid, pid_info->parent_pid};
+    }
+    if (pid_info->parent_pid > 0 && alive_fn(pid_info->parent_pid)) {
+        return {DaemonSpawnAction::AdoptExisting, pid_info->pid, pid_info->parent_pid};
+    }
+    return {DaemonSpawnAction::KillOrphanAndSpawn, pid_info->pid, pid_info->parent_pid};
+}
 
 WatchDaemon::WatchDaemon(
     WatchConfig cfg,
@@ -161,7 +343,30 @@ WatchStepReport WatchDaemon::run_once(int64_t now_epoch) {
     return report;
 }
 
-void WatchDaemon::run_loop(std::atomic<bool>& stop_flag, StatusNotifierTray* tray) {
+void WatchDaemon::run_loop(
+    std::atomic<bool>& stop_flag,
+    StatusNotifierTray* tray,
+    int64_t expected_ppid
+) {
+    const int64_t self_pid = static_cast<int64_t>(::getpid());
+    const int64_t initial_ppid = (expected_ppid > 0)
+        ? expected_ppid
+        : static_cast<int64_t>(::getppid());
+    auto parent_died = [initial_ppid]() {
+        return static_cast<int64_t>(::getppid()) != initial_ppid;
+    };
+
+    if (stop_flag.load() || parent_died()) {
+        return;
+    }
+
+    const std::string pidfile = daemon_pidfile_path(cfg_);
+    {
+        const FileLock lock(pidfile + ".lock");
+        (void)write_daemon_pidfile(pidfile, DaemonPidInfo{self_pid, initial_ppid, current_epoch_sec()});
+    }
+    const PidfileCleanupGuard pidfile_guard{pidfile, self_pid};
+
     daemon_log_.append_line("[" + format_epoch_iso(current_epoch_sec()) + "] ciel-watch daemon started");
     if (tray) {
         set_state_observer([tray](TrayState st, const std::string& detail) {
@@ -169,16 +374,17 @@ void WatchDaemon::run_loop(std::atomic<bool>& stop_flag, StatusNotifierTray* tra
         });
     }
 
-    while (!stop_flag.load()) {
+    while (!stop_flag.load() && !parent_died()) {
         (void)run_once(current_epoch_sec());
         const int sleep_ms = std::max(200, cfg_.poll_interval_ms);
         const int step_ms = 200;
-        for (int waited = 0; waited < sleep_ms && !stop_flag.load(); waited += step_ms) {
+        for (int waited = 0; waited < sleep_ms && !stop_flag.load() && !parent_died(); waited += step_ms) {
             std::this_thread::sleep_for(std::chrono::milliseconds(std::min(step_ms, sleep_ms - waited)));
         }
     }
 
-    daemon_log_.append_line("[" + format_epoch_iso(current_epoch_sec()) + "] ciel-watch daemon stopping");
+    const std::string reason = parent_died() ? " (parent exited)" : "";
+    daemon_log_.append_line("[" + format_epoch_iso(current_epoch_sec()) + "] ciel-watch daemon stopping" + reason);
 }
 
 } // namespace ciel::watch

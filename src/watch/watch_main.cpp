@@ -11,6 +11,8 @@
 #include <iostream>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <sys/prctl.h>
+#include <unistd.h>
 
 namespace {
 
@@ -49,6 +51,7 @@ void print_usage(const char* prog) {
 } // namespace
 
 int main(int argc, char** argv) {
+    const pid_t startup_ppid = ::getppid();
     std::string command = "run";
     std::string config_path;
     bool once = false;
@@ -225,6 +228,15 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (!once) {
+        std::signal(SIGINT, handle_signal);
+        std::signal(SIGTERM, handle_signal);
+        (void)::prctl(PR_SET_PDEATHSIG, SIGTERM);
+        if (::getppid() != startup_ppid || g_stop_requested.load()) {
+            return 0;
+        }
+    }
+
     ciel::watch::WatchDaemon daemon(cfg);
     if (once) {
         const auto rep = daemon.run_once();
@@ -234,9 +246,6 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    std::signal(SIGINT, handle_signal);
-    std::signal(SIGTERM, handle_signal);
-
     ciel::watch::StatusNotifierTray tray([&cfg]() {
         ciel::watch::Notifier::launch_studio(cfg.studio_command);
     });
@@ -244,7 +253,7 @@ int main(int argc, char** argv) {
         (void)tray.start();
     }
 
-    daemon.run_loop(g_stop_requested, no_tray ? nullptr : &tray);
+    daemon.run_loop(g_stop_requested, no_tray ? nullptr : &tray, static_cast<int64_t>(startup_ppid));
     tray.stop();
     return 0;
 }

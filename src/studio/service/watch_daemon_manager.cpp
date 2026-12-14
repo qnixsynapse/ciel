@@ -1,11 +1,15 @@
 #include "service/watch_daemon_manager.hpp"
 
+#include "watch/watch_daemon.hpp"
+#include "watch/watch_event.hpp"
+
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
 #include <QStandardPaths>
 
 #include <algorithm>
+#include <unistd.h>
 
 namespace ciel::studio {
 
@@ -98,7 +102,10 @@ void WatchDaemonManager::stop() {
 }
 
 bool WatchDaemonManager::isRunning() const {
-    return proc_ && proc_->isRunning();
+    if (proc_ && proc_->isRunning()) {
+        return true;
+    }
+    return adopted_pid_ > 0 && checkPidAlive(adopted_pid_);
 }
 
 bool WatchDaemonManager::isRestartScheduled() const {
@@ -106,7 +113,34 @@ bool WatchDaemonManager::isRestartScheduled() const {
 }
 
 qint64 WatchDaemonManager::childPid() const {
-    return proc_ ? proc_->processId() : 0;
+    if (proc_) {
+        return proc_->processId();
+    }
+    return static_cast<qint64>(adopted_pid_);
+}
+
+std::string WatchDaemonManager::resolvedPidfilePath() const {
+    if (!opts_.pidfile_path_override.isEmpty()) {
+        return opts_.pidfile_path_override.toStdString();
+    }
+    return ciel::watch::default_daemon_pidfile_path();
+}
+
+bool WatchDaemonManager::checkPidAlive(int64_t pid) const {
+    if (opts_.pid_alive_fn) {
+        return opts_.pid_alive_fn(pid);
+    }
+    return ciel::watch::is_process_alive(pid);
+}
+
+bool WatchDaemonManager::terminateOrphan(int64_t pid) {
+    if (opts_.pid_terminate_fn) {
+        return opts_.pid_terminate_fn(pid);
+    }
+    return ciel::watch::terminate_process_with_escalation(
+        pid,
+        std::max(0, opts_.orphan_shutdown_timeout_ms)
+    );
 }
 
 void WatchDaemonManager::startProcess() {
@@ -116,24 +150,77 @@ void WatchDaemonManager::startProcess() {
     if (proc_ && proc_->isRunning()) {
         return;
     }
+    if (adopted_pid_ > 0) {
+        if (checkPidAlive(adopted_pid_)) {
+            return;
+        }
+        adopted_pid_ = 0;
+        if (child_running_) {
+            child_running_ = false;
+            emit runningChanged(false);
+        }
+    }
 
-    const QString bin = resolveBinary(opts_.studio_dir_override, opts_.path_finder);
-    if (bin.isEmpty()) {
-        emit errorOccurred(QStringLiteral(
-            "Unable to start ciel-watch: executable not found next to Ciel Studio or in PATH."));
+    const std::string pidfile = resolvedPidfilePath();
+    const std::string lockfile = pidfile.empty() ? std::string() : (pidfile + ".lock");
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        std::unique_ptr<ciel::watch::FileLock> lock;
+        if (!lockfile.empty()) {
+            lock = std::make_unique<ciel::watch::FileLock>(lockfile);
+        }
+
+        const auto pid_info = pidfile.empty()
+            ? std::nullopt
+            : ciel::watch::read_daemon_pidfile(pidfile);
+        const auto decision = ciel::watch::decide_daemon_spawn(
+            pid_info,
+            static_cast<int64_t>(::getpid()),
+            [this](int64_t pid) { return checkPidAlive(pid); }
+        );
+
+        if (decision.action == ciel::watch::DaemonSpawnAction::AdoptExisting) {
+            adopted_pid_ = decision.existing_pid;
+            if (!child_running_) {
+                child_running_ = true;
+                emit runningChanged(true);
+            }
+            return;
+        }
+
+        if (decision.action == ciel::watch::DaemonSpawnAction::KillOrphanAndSpawn) {
+            const int64_t orphan_pid = decision.existing_pid;
+            lock.reset();
+            (void)terminateOrphan(orphan_pid);
+            if (!pidfile.empty()) {
+                const ciel::watch::FileLock cleanup_lock(lockfile);
+                (void)ciel::watch::remove_daemon_pidfile_if_owned(pidfile, orphan_pid);
+            }
+            continue;
+        }
+
+        const QString bin = resolveBinary(opts_.studio_dir_override, opts_.path_finder);
+        if (bin.isEmpty()) {
+            emit errorOccurred(QStringLiteral(
+                "Unable to start ciel-watch: executable not found next to Ciel Studio or in PATH."));
+            return;
+        }
+
+        adopted_pid_ = 0;
+        proc_ = opts_.process_factory
+            ? opts_.process_factory(this)
+            : std::make_unique<QtWatchProcess>(this);
+
+        connect(proc_.get(), &IWatchProcess::started, this, &WatchDaemonManager::onChildStarted);
+        connect(proc_.get(), &IWatchProcess::finished, this, &WatchDaemonManager::onChildFinished);
+        connect(proc_.get(), &IWatchProcess::errorOccurred, this, &WatchDaemonManager::onChildError);
+
+        last_start_tp_ = std::chrono::steady_clock::now();
+        proc_->start(bin, {QStringLiteral("run")});
         return;
     }
 
-    proc_ = opts_.process_factory
-        ? opts_.process_factory(this)
-        : std::make_unique<QtWatchProcess>(this);
-
-    connect(proc_.get(), &IWatchProcess::started, this, &WatchDaemonManager::onChildStarted);
-    connect(proc_.get(), &IWatchProcess::finished, this, &WatchDaemonManager::onChildFinished);
-    connect(proc_.get(), &IWatchProcess::errorOccurred, this, &WatchDaemonManager::onChildError);
-
-    last_start_tp_ = std::chrono::steady_clock::now();
-    proc_->start(bin, {QStringLiteral("run")});
+    emit errorOccurred(QStringLiteral("Failed to terminate orphaned ciel-watch daemon."));
 }
 
 void WatchDaemonManager::stopProcess() {
@@ -142,6 +229,7 @@ void WatchDaemonManager::stopProcess() {
         restart_timer_->stop();
     }
 
+    adopted_pid_ = 0;
     if (proc_) {
         proc_->disconnect(this);
         if (proc_->isRunning()) {
