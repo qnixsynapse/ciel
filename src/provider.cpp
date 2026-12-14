@@ -192,6 +192,34 @@ bool Provider::restore_slot(HttpClient& /*http*/, const std::string& /*model_nam
     return false;
 }
 
+SlotActionResult Provider::save_slot_ex(
+    HttpClient& /*http*/,
+    const std::string& /*model_name*/,
+    int /*slot_id*/,
+    const std::string& /*filename*/,
+    int /*timeout_ms*/,
+    const std::function<bool()>& /*should_cancel*/
+) const {
+    SlotActionResult res;
+    res.not_supported = true;
+    res.error = "Slot save is not supported by this provider";
+    return res;
+}
+
+SlotActionResult Provider::restore_slot_ex(
+    HttpClient& /*http*/,
+    const std::string& /*model_name*/,
+    int /*slot_id*/,
+    const std::string& /*filename*/,
+    int /*timeout_ms*/,
+    const std::function<bool()>& /*should_cancel*/
+) const {
+    SlotActionResult res;
+    res.not_supported = true;
+    res.error = "Slot restore is not supported by this provider";
+    return res;
+}
+
 bool Provider::load_model(HttpClient& /*http*/, const std::string& /*model_name*/, std::string* out_error) const {
     if (out_error) {
         *out_error = "Model loading is not supported by this provider";

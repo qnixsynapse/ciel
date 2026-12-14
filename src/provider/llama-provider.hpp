@@ -34,6 +34,22 @@ public:
     std::optional<int> find_idle_slot(HttpClient& http, const std::string& model_name) const override;
     bool save_slot(HttpClient& http, const std::string& model_name, int slot_id, const std::string& filename) const override;
     bool restore_slot(HttpClient& http, const std::string& model_name, int slot_id, const std::string& filename) const override;
+    SlotActionResult save_slot_ex(
+        HttpClient& http,
+        const std::string& model_name,
+        int slot_id,
+        const std::string& filename,
+        int timeout_ms = 15000,
+        const std::function<bool()>& should_cancel = nullptr
+    ) const override;
+    SlotActionResult restore_slot_ex(
+        HttpClient& http,
+        const std::string& model_name,
+        int slot_id,
+        const std::string& filename,
+        int timeout_ms = 15000,
+        const std::function<bool()>& should_cancel = nullptr
+    ) const override;
     bool load_model(HttpClient& http, const std::string& model_name, std::string* out_error = nullptr) const override;
     bool unload_model(HttpClient& http, const std::string& model_name, std::string* out_error = nullptr) const override;
 

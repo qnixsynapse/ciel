@@ -1,4 +1,5 @@
 #include "memory.hpp"
+#include "slot_state.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1044,7 +1045,8 @@ std::string MemoryStore::save_thread(
     const std::vector<nlohmann::json>& messages,
     const std::string& model,
     const std::string& workspace_dir,
-    const nlohmann::json& compaction
+    const nlohmann::json& compaction,
+    const std::string& session_start_time
 ) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (messages.empty()) return "";
@@ -1072,6 +1074,9 @@ std::string MemoryStore::save_thread(
     };
     if (!workspace_dir.empty()) {
         doc["workspace_dir"] = workspace_dir;
+    }
+    if (!session_start_time.empty()) {
+        doc["session_start_time"] = session_start_time;
     }
     if (compaction.is_object() && compaction.contains("summary") &&
         compaction["summary"].is_string() && !compaction["summary"].get<std::string>().empty()) {
@@ -2926,6 +2931,8 @@ DreamResult MemoryManager::trigger_dream(
             }
         }
     }
+    SlotStateStore(store_.memory_dir()).claim_slot_owner(
+        llama_url_, model_name, "__dream__", "dream", dream_slot_id.value_or(0));
 
     auto save_failure_checkpoint = [&](const std::string& status_str, const std::string& err_str) {
         json cp = {

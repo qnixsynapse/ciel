@@ -144,6 +144,15 @@ bool load_settings(Config& cfg, const std::string& path) {
         if (j.contains("bg_job_auto_kill") && j["bg_job_auto_kill"].is_boolean()) {
             cfg.bg_job_auto_kill = j["bg_job_auto_kill"].get<bool>();
         }
+        if (j.contains("slot_save_enabled") && j["slot_save_enabled"].is_boolean()) {
+            cfg.slot_save_enabled = j["slot_save_enabled"].get<bool>();
+        }
+        if (j.contains("slot_save_path") && j["slot_save_path"].is_string()) {
+            cfg.slot_save_path = trim_ws(j["slot_save_path"].get<std::string>());
+        }
+        if (j.contains("slot_save_min_tokens") && j["slot_save_min_tokens"].is_number_integer()) {
+            cfg.slot_save_min_tokens = std::max(0, j["slot_save_min_tokens"].get<int>());
+        }
         if (j.contains("dream_times") && j["dream_times"].is_array()) {
             std::vector<std::string> times;
             for (const auto& item : j["dream_times"]) {
@@ -190,6 +199,9 @@ bool save_settings(const Config& cfg, const std::string& path) {
         j["bg_job_stall_min"] = cfg.bg_job_stall_min;
         j["bg_job_max_runtime_sec"] = cfg.bg_job_max_runtime_sec;
         j["bg_job_auto_kill"] = cfg.bg_job_auto_kill;
+        j["slot_save_enabled"] = cfg.slot_save_enabled;
+        j["slot_save_path"] = cfg.slot_save_path;
+        j["slot_save_min_tokens"] = cfg.slot_save_min_tokens;
 
         return write_json_atomic(p, j);
     } catch (...) {

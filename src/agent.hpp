@@ -5,13 +5,17 @@
 #include "memory.hpp"
 #include "provider.hpp"
 #include "python_shell.hpp"
+#include "slot_state.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace ciel {
@@ -59,6 +63,7 @@ struct ContextStats {
 class Agent {
 public:
     Agent(Config config, AgentCallbacks callbacks);
+    ~Agent();
 
     // Initializes Python venv, queries llama-server models/context, and loads in-house memory.
     void initialize();
@@ -120,6 +125,10 @@ public:
     bool should_auto_dream();
     bool is_selected_model_loaded();
     std::string trigger_dream(bool force = true, DreamResult* out_result = nullptr);
+    void schedule_idle_slot_save();
+    bool wait_for_idle_slot_save(int timeout_ms = 5000);
+    void update_slot_save_config(bool enabled, std::string slot_save_path, int min_tokens);
+    [[nodiscard]] bool has_saved_slot_for_current_thread() const;
     const std::string& venv_dir() const { return shell_.venv_dir(); }
     std::vector<BgJobSnapshot> list_jobs() const { return shell_.list_jobs(); }
     bool kill_job(int job_id) { return shell_.kill_job(job_id); }
@@ -237,12 +246,33 @@ private:
     void record_thread_message_locked(const nlohmann::json& msg);
     void persist_thread();
 
+    struct SlotSaveSnapshot {
+        std::string thread_id;
+        std::string model;
+        std::string provider_name;
+        std::string base_url;
+        std::string reasoning_effort;
+        std::vector<nlohmann::json> messages;
+        int used_tokens = 0;
+        int preferred_slot_id = -1;
+        std::string prefix_hash;
+    };
+    void slot_save_worker_loop();
+    void cancel_and_wait_idle_slot_save();
+    void invalidate_current_thread_slot_state();
+    std::optional<int> maybe_restore_slot_before_inference();
+    bool execute_idle_slot_save(const SlotSaveSnapshot& snap);
+    [[nodiscard]] bool is_slot_save_unsupported_locked(const std::string& prov, const std::string& url) const;
+    void mark_slot_save_unsupported(const std::string& prov, const std::string& url);
+
     Config config_;
     AgentCallbacks callbacks_;
     HttpClient http_;
+    HttpClient slot_http_;
     std::unique_ptr<Provider> provider_;
     MemoryManager memory_;
     PythonShell shell_;
+    SlotStateStore slot_store_;
 
     mutable std::mutex state_mutex_;
     std::vector<nlohmann::json> messages_;
@@ -282,6 +312,23 @@ private:
     std::vector<SteeringItem> steering_queue_;
     mutable std::mutex system_event_mutex_;
     std::vector<std::string> system_event_queue_;
+
+    mutable std::mutex slot_mu_;
+    std::condition_variable slot_cv_;
+    std::thread slot_save_thread_;
+    bool slot_worker_stopping_ = false;
+    bool slot_save_pending_ = false;
+    bool slot_save_in_flight_ = false;
+    std::atomic<bool> slot_save_cancel_{false};
+    std::optional<SlotSaveSnapshot> pending_slot_snapshot_;
+
+    bool slot_evaluated_on_server_ = false;
+    bool resumed_from_disk_ = false;
+    int last_used_slot_id_ = -1;
+    std::string last_saved_prefix_hash_;
+    bool slot_save_unsupported_ = false;
+    std::string slot_support_checked_provider_;
+    std::string slot_support_checked_url_;
 };
 
 } // namespace ciel

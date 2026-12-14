@@ -83,13 +83,34 @@ struct ChatStreamResult {
     size_t malformed_chunks = 0;
 };
 
+struct ServerSlotDetail {
+    int id = -1;
+    bool is_processing = false;
+    bool has_prompt_tokens = false;
+    int n_prompt_tokens = 0;
+    int n_prompt_tokens_cache = 0;
+    long long id_task = -1;
+};
+
+struct SlotActionResult {
+    bool ok = false;
+    bool not_supported = false;
+    long http_status = 0;
+    int id_slot = -1;
+    int n_tokens = 0;
+    size_t n_bytes = 0;
+    std::string error;
+};
+
 struct ServerSlotProbe {
     bool reachable = false;
     bool healthy = false;
     bool any_busy = false;
+    bool slots_endpoint_supported = true;
     std::optional<int> idle_slot_id;
     int total_slots = 0;
     std::string model_id;
+    std::vector<ServerSlotDetail> slot_details;
 };
 
 class Provider {
@@ -127,6 +148,22 @@ public:
     virtual std::optional<int> find_idle_slot(HttpClient& http, const std::string& model_name) const;
     virtual bool save_slot(HttpClient& http, const std::string& model_name, int slot_id, const std::string& filename) const;
     virtual bool restore_slot(HttpClient& http, const std::string& model_name, int slot_id, const std::string& filename) const;
+    virtual SlotActionResult save_slot_ex(
+        HttpClient& http,
+        const std::string& model_name,
+        int slot_id,
+        const std::string& filename,
+        int timeout_ms = 15000,
+        const std::function<bool()>& should_cancel = nullptr
+    ) const;
+    virtual SlotActionResult restore_slot_ex(
+        HttpClient& http,
+        const std::string& model_name,
+        int slot_id,
+        const std::string& filename,
+        int timeout_ms = 15000,
+        const std::function<bool()>& should_cancel = nullptr
+    ) const;
     virtual bool load_model(HttpClient& http, const std::string& model_name, std::string* out_error = nullptr) const;
     virtual bool unload_model(HttpClient& http, const std::string& model_name, std::string* out_error = nullptr) const;
 

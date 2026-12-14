@@ -39,6 +39,9 @@ void print_usage(const char* prog) {
               << "  --ctx-size <tokens>        Override context size (default: auto-detect)\n"
               << "  --idle-compact-sec <sec>   Idle seconds before >50% compaction (default: 120)\n"
               << "  --idle-event-sec <sec>     Idle seconds before proactive system event (default: 0 = off)\n"
+              << "  --no-slot-save             Disable idle KV slot save/restore\n"
+              << "  --slot-save-path <dir>     Optional local path matching llama-server --slot-save-path\n"
+              << "  --slot-save-min-tokens <n> Minimum tokens before saving slot on idle (default: 2048)\n"
               << "  -h, --help                 Show this help\n";
 }
 
@@ -124,6 +127,10 @@ int run_non_interactive(
     } else {
         agent.register_session("cli", true, false);
         agent.run_user_turn(prompt);
+    }
+    if (!had_error.load() && !agent.is_cancelled()) {
+        agent.schedule_idle_slot_save();
+        (void)agent.wait_for_idle_slot_save(3000);
     }
     agent.unregister_session("cli");
     auto bg_jobs = agent.list_jobs();
@@ -344,6 +351,12 @@ int main(int argc, char** argv) {
             cfg.idle_compact_sec = std::stoi(argv[++i]);
         } else if (arg == "--idle-event-sec" && i + 1 < argc) {
             cfg.idle_event_sec = std::stoi(argv[++i]);
+        } else if (arg == "--no-slot-save") {
+            cfg.slot_save_enabled = false;
+        } else if (arg == "--slot-save-path" && i + 1 < argc) {
+            cfg.slot_save_path = argv[++i];
+        } else if (arg == "--slot-save-min-tokens" && i + 1 < argc) {
+            cfg.slot_save_min_tokens = std::max(0, std::stoi(argv[++i]));
         } else {
             std::cerr << "Unknown argument: " << arg << "\n";
             print_usage(argv[0]);
@@ -631,6 +644,11 @@ int main(int argc, char** argv) {
         cfg.bg_job_stall_min = disk_cfg.bg_job_stall_min;
         cfg.bg_job_max_runtime_sec = disk_cfg.bg_job_max_runtime_sec;
         cfg.bg_job_auto_kill = disk_cfg.bg_job_auto_kill;
+        cfg.slot_save_enabled = disk_cfg.slot_save_enabled;
+        cfg.slot_save_path = disk_cfg.slot_save_path;
+        cfg.slot_save_min_tokens = disk_cfg.slot_save_min_tokens;
+        agent.update_slot_save_config(
+            cfg.slot_save_enabled, cfg.slot_save_path, cfg.slot_save_min_tokens);
     };
 
     struct Task {
@@ -859,15 +877,21 @@ int main(int argc, char** argv) {
                 }
             }
 
+            bool went_idle = false;
             {
                 std::lock_guard<std::mutex> lock(q_mutex);
                 if (task_queue.empty()) {
                     busy.store(false);
+                    went_idle = true;
                 }
             }
             agent.register_session("cli", busy.load(), true);
             if (t.type == Task::UserPrompt) {
                 agent.touch_activity("cli");
+            }
+            if (went_idle && !agent.is_cancelled() &&
+                (t.type == Task::UserPrompt || t.type == Task::SystemEvent)) {
+                agent.schedule_idle_slot_save();
             }
             {
                 std::lock_guard<std::mutex> lock(status_mutex);

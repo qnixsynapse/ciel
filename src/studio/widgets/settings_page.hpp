@@ -52,6 +52,9 @@ private:
     QLineEdit* model_edit_ = nullptr;
     QComboBox* effort_combo_ = nullptr;
     QSpinBox* ctx_spin_ = nullptr;
+    QCheckBox* slot_save_enabled_check_ = nullptr;
+    QLineEdit* slot_save_path_edit_ = nullptr;
+    QSpinBox* slot_save_min_tokens_spin_ = nullptr;
 
     QLineEdit* memory_dir_edit_ = nullptr;
     QCheckBox* auto_dream_check_ = nullptr;

@@ -5,6 +5,7 @@
 #include "memory.hpp"
 #include "path_security.hpp"
 #include "python_shell.hpp"
+#include "slot_state.hpp"
 #include "tui.hpp"
 
 #include <arpa/inet.h>
@@ -941,6 +942,9 @@ void test_settings_persistence() {
     cfg_save.auto_dream_enabled = false;
     cfg_save.dream_times = {"04:30", "16:45"};
     cfg_save.run_watch_daemon = true;
+    cfg_save.slot_save_enabled = false;
+    cfg_save.slot_save_path = "/tmp/ciel-slots";
+    cfg_save.slot_save_min_tokens = 4096;
     assert(ciel::save_settings(cfg_save));
 
     // Atomic save must not leave behind temporary files.
@@ -955,6 +959,9 @@ void test_settings_persistence() {
     assert(cfg_loaded.reasoning_effort == "high");
     assert(cfg_loaded.auto_dream_enabled == false);
     assert(cfg_loaded.run_watch_daemon == true);
+    assert(cfg_loaded.slot_save_enabled == false);
+    assert(cfg_loaded.slot_save_path == "/tmp/ciel-slots");
+    assert(cfg_loaded.slot_save_min_tokens == 4096);
     assert(cfg_loaded.dream_times.size() == 2);
     assert(cfg_loaded.dream_times[0] == "04:30");
     assert(cfg_loaded.dream_times[1] == "16:45");
@@ -4419,10 +4426,415 @@ void test_provider_slots_and_thread_inbox() {
     fs::remove_all(tmp_dir);
 }
 
+void test_slot_state_save_restore_and_noop() {
+    fs::path tmp_dir = fs::temp_directory_path() / (
+        "ciel_test_slot_state_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+    );
+    fs::remove_all(tmp_dir);
+    fs::create_directories(tmp_dir);
+
+    // 1. SlotStateStore unit tests: metadata, prefix hash, local file check, and slot ledger
+    {
+        fs::path mem_dir = tmp_dir / "store_mem";
+        fs::path slot_dir = tmp_dir / "slot_files";
+        fs::create_directories(slot_dir);
+
+        ciel::SlotStateStore store(mem_dir.string(), slot_dir.string());
+        const std::vector<nlohmann::json> msgs = {
+            {{"role", "system"}, {"content", "System prompt"}},
+            {{"role", "user"}, {"content", "Hello"}},
+            {{"role", "assistant"}, {"content", "Hi there"}}
+        };
+
+        ciel::ThreadSlotMetadata meta;
+        meta.thread_id = "thread_abc";
+        meta.filename = ciel::SlotStateStore::slot_filename_for_thread("thread_abc");
+        meta.model = "slot-model";
+        meta.provider = "llama";
+        meta.base_url = "http://127.0.0.1:8912";
+        meta.reasoning_effort = "medium";
+        meta.message_count = msgs.size();
+        meta.prefix_hash = ciel::SlotStateStore::compute_prefix_hash(msgs, msgs.size());
+        meta.n_saved_tokens = 3000;
+        meta.slot_id = 0;
+        meta.id_task = 42;
+        meta.server_reports_slot_tokens = true;
+        meta.local_file_verified = true;
+        meta.saved_at = 1700000000;
+
+        {
+            std::ofstream ofs(slot_dir / meta.filename, std::ios::binary);
+            ofs << "kv-blob";
+        }
+        assert(store.save_metadata(meta));
+
+        auto loaded = store.load_metadata("thread_abc");
+        assert(loaded.has_value());
+        assert(loaded->filename == meta.filename);
+        assert(loaded->n_saved_tokens == 3000);
+
+        std::vector<nlohmann::json> extended = msgs;
+        extended.push_back({{"role", "user"}, {"content", "Follow up"}});
+        assert(store.is_metadata_valid_for(
+            *loaded, "thread_abc", "slot-model", "llama", "http://127.0.0.1:8912", "medium", extended));
+
+        // Mismatched model/effort/prefix/missing local file must invalidate
+        assert(!store.is_metadata_valid_for(
+            *loaded, "thread_abc", "other-model", "llama", "http://127.0.0.1:8912", "medium", extended));
+        assert(!store.is_metadata_valid_for(
+            *loaded, "thread_abc", "slot-model", "llama", "http://127.0.0.1:8912", "high", extended));
+        std::vector<nlohmann::json> altered = extended;
+        altered[1]["content"] = "Changed";
+        assert(!store.is_metadata_valid_for(
+            *loaded, "thread_abc", "slot-model", "llama", "http://127.0.0.1:8912", "medium", altered));
+
+        fs::remove(slot_dir / meta.filename);
+        assert(!store.is_metadata_valid_for(
+            *loaded, "thread_abc", "slot-model", "llama", "http://127.0.0.1:8912", "medium", extended));
+
+        store.invalidate_thread("thread_abc");
+        assert(!store.load_metadata("thread_abc").has_value());
+
+        uint64_t seq1 = store.claim_slot_owner("http://127.0.0.1:8912/", "slot-model", "thread_abc", "agent", 0);
+        uint64_t seq2 = store.claim_slot_owner("http://127.0.0.1:8912", "slot-model", "__dream__", "dream", 0);
+        assert(seq1 == 1 && seq2 == 2);
+        auto owner = store.current_slot_owner("http://127.0.0.1:8912", "slot-model");
+        assert(owner.has_value());
+        assert(owner->owner_id == "__dream__");
+        assert(owner->owner_kind == "dream");
+        assert(owner->seq == 2);
+    }
+
+    // 2. Agent save-on-idle, eviction restore, resume restore, and no-op feature detection
+    int srv_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(srv_fd >= 0);
+    int opt = 1;
+    setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    assert(::bind(srv_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    assert(::listen(srv_fd, 8) == 0);
+    socklen_t len = sizeof(addr);
+    assert(::getsockname(srv_fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+    const int port = ntohs(addr.sin_port);
+
+    enum class ServerSlotMode {
+        Supported = 0,
+        MissingSlotSavePath = 1,
+        NoSlotsEndpoint = 2
+    };
+
+    std::atomic<bool> stop_srv{false};
+    std::atomic<int> mode{static_cast<int>(ServerSlotMode::Supported)};
+    std::atomic<int> slot_prompt_tokens{4096};
+    std::atomic<long long> slot_task_id{100};
+    std::atomic<int> save_calls{0};
+    std::atomic<int> restore_calls{0};
+    std::atomic<int> slots_get_calls{0};
+    std::atomic<int> last_chat_id_slot{-1};
+    std::mutex srv_mu;
+    std::vector<std::string> call_order;
+    std::string last_saved_filename;
+    std::string last_restored_filename;
+
+    std::thread srv_thread([&]() {
+        while (!stop_srv.load()) {
+            pollfd pfd{srv_fd, POLLIN, 0};
+            if (::poll(&pfd, 1, 50) <= 0) continue;
+            int cli = ::accept(srv_fd, nullptr, nullptr);
+            if (cli < 0) continue;
+            std::string req;
+            char buf[4096];
+            while (true) {
+                ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                req.append(buf, static_cast<size_t>(n));
+                size_t hdr_end = req.find("\r\n\r\n");
+                if (hdr_end != std::string::npos) {
+                    size_t cl_pos = req.find("Content-Length:");
+                    size_t cl = 0;
+                    if (cl_pos != std::string::npos && cl_pos < hdr_end) {
+                        cl = static_cast<size_t>(std::stoul(req.substr(cl_pos + 15)));
+                    }
+                    if (req.size() >= hdr_end + 4 + cl) break;
+                }
+            }
+
+            auto send_json = [&](int status, const std::string& status_text, const std::string& body) {
+                std::string resp = "HTTP/1.1 " + std::to_string(status) + " " + status_text +
+                                   "\r\nContent-Type: application/json\r\nContent-Length: " +
+                                   std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                ::send(cli, resp.data(), resp.size(), 0);
+            };
+
+            if (req.find("GET /health ") == 0) {
+                send_json(200, "OK", R"({"status":"ok"})");
+            } else if (req.find("GET /v1/models ") == 0) {
+                send_json(200, "OK", R"({"data":[{"id":"slot-test-model","status":{"value":"loaded"}}]})");
+            } else if (req.find("GET /props ") == 0) {
+                send_json(200, "OK", R"({"default_generation_settings":{"n_ctx":32768},"total_slots":1})");
+            } else if (req.find("GET /slots") == 0) {
+                slots_get_calls.fetch_add(1);
+                if (mode.load() == static_cast<int>(ServerSlotMode::NoSlotsEndpoint)) {
+                    send_json(501, "Not Implemented",
+                        R"({"error":{"code":501,"message":"This server does not support slots","type":"not_supported_error"}})");
+                } else {
+                    nlohmann::json arr = nlohmann::json::array({{
+                        {"id", 0},
+                        {"is_processing", false},
+                        {"n_prompt_tokens", slot_prompt_tokens.load()},
+                        {"n_prompt_tokens_cache", slot_prompt_tokens.load()},
+                        {"id_task", slot_task_id.load()}
+                    }});
+                    send_json(200, "OK", arr.dump());
+                }
+            } else if (req.find("POST /slots/0?action=save ") == 0) {
+                save_calls.fetch_add(1);
+                size_t hdr_end = req.find("\r\n\r\n");
+                auto body_j = nlohmann::json::parse(req.substr(hdr_end + 4));
+                {
+                    std::lock_guard<std::mutex> lk(srv_mu);
+                    last_saved_filename = body_j.value("filename", "");
+                    call_order.push_back("save");
+                }
+                if (mode.load() == static_cast<int>(ServerSlotMode::MissingSlotSavePath)) {
+                    send_json(500, "Internal Server Error",
+                        R"({"error":{"code":500,"message":"Slot save path is not set","type":"server_error"}})");
+                } else {
+                    send_json(200, "OK", R"({"id_slot":0,"n_saved":4096,"n_written":123456})");
+                }
+            } else if (req.find("POST /slots/0?action=restore ") == 0) {
+                restore_calls.fetch_add(1);
+                size_t hdr_end = req.find("\r\n\r\n");
+                auto body_j = nlohmann::json::parse(req.substr(hdr_end + 4));
+                {
+                    std::lock_guard<std::mutex> lk(srv_mu);
+                    last_restored_filename = body_j.value("filename", "");
+                    call_order.push_back("restore");
+                }
+                slot_prompt_tokens.store(4096);
+                send_json(200, "OK", R"({"id_slot":0,"n_restored":4096,"n_read":123456})");
+            } else if (req.find("POST /v1/chat/completions ") == 0) {
+                size_t hdr_end = req.find("\r\n\r\n");
+                auto body_j = nlohmann::json::parse(req.substr(hdr_end + 4));
+                last_chat_id_slot.store(body_j.value("id_slot", -1));
+                {
+                    std::lock_guard<std::mutex> lk(srv_mu);
+                    call_order.push_back("chat");
+                }
+                std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                ::send(cli, hdr.data(), hdr.size(), 0);
+                std::string sse =
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Ack\"},\"finish_reason\":null}]}\n\n"
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+                    "data: [DONE]\n\n";
+                ::send(cli, sse.data(), sse.size(), 0);
+            }
+            ::close(cli);
+        }
+    });
+
+    const std::string base_url = "http://127.0.0.1:" + std::to_string(port);
+
+    // 2a. Save on idle, evict via dream ledger/server tokens, restore before next turn & on resume
+    {
+        ciel::Config cfg;
+        cfg.llama_url = base_url;
+        cfg.provider = "llama";
+        cfg.memory_dir = (tmp_dir / "mem_supported").string();
+        cfg.venv_dir = (tmp_dir / "venv").string();
+        cfg.slot_save_enabled = true;
+        cfg.slot_save_min_tokens = 0;
+
+        int error_count = 0;
+        ciel::AgentCallbacks cbs;
+        cbs.on_error = [&](const std::string&) { ++error_count; };
+
+        std::string saved_tid;
+        {
+            ciel::Agent agent(cfg, cbs);
+            agent.initialize();
+            saved_tid = agent.current_thread_id();
+            agent.run_user_turn("Turn 1 prompt");
+            agent.schedule_idle_slot_save();
+            assert(agent.wait_for_idle_slot_save(5000));
+            assert(save_calls.load() == 1);
+            assert(restore_calls.load() == 0);
+            assert(agent.has_saved_slot_for_current_thread());
+
+            // Simulate external eviction by dream + server resetting slot tokens
+            ciel::SlotStateStore(cfg.memory_dir).claim_slot_owner(
+                base_url, "slot-test-model", "__dream__", "dream", 0);
+            slot_prompt_tokens.store(0);
+            slot_task_id.store(200);
+
+            {
+                std::lock_guard<std::mutex> lk(srv_mu);
+                call_order.clear();
+            }
+            agent.run_user_turn("Turn 2 after eviction");
+            assert(restore_calls.load() == 1);
+            assert(last_chat_id_slot.load() == 0);
+            {
+                std::lock_guard<std::mutex> lk(srv_mu);
+                assert(call_order.size() == 2);
+                assert(call_order[0] == "restore");
+                assert(call_order[1] == "chat");
+                assert(last_restored_filename == last_saved_filename);
+            }
+
+            agent.schedule_idle_slot_save();
+            assert(agent.wait_for_idle_slot_save(5000));
+            assert(save_calls.load() == 2);
+            assert(error_count == 0);
+        }
+
+        // Resume in a fresh Agent after eviction -> restores slot before inference
+        slot_prompt_tokens.store(0);
+        slot_task_id.store(300);
+        ciel::SlotStateStore(cfg.memory_dir).claim_slot_owner(
+            base_url, "slot-test-model", "other-thread", "watch", 0);
+        {
+            ciel::Agent resumed_agent(cfg, cbs);
+            resumed_agent.initialize();
+            std::string err;
+            assert(resumed_agent.resume_thread(saved_tid, &err));
+            resumed_agent.run_user_turn("Turn 3 resumed");
+            assert(restore_calls.load() == 2);
+            assert(last_chat_id_slot.load() == 0);
+            assert(error_count == 0);
+        }
+    }
+
+    // 2b. Disabled via config (--no-slot-save) or below min_tokens threshold -> never calls save/restore
+    {
+        const int prev_saves = save_calls.load();
+        const int prev_restores = restore_calls.load();
+
+        ciel::Config cfg_off;
+        cfg_off.llama_url = base_url;
+        cfg_off.provider = "llama";
+        cfg_off.memory_dir = (tmp_dir / "mem_off").string();
+        cfg_off.venv_dir = (tmp_dir / "venv").string();
+        cfg_off.slot_save_enabled = false;
+        cfg_off.slot_save_min_tokens = 0;
+
+        ciel::Agent agent_off(cfg_off, {});
+        agent_off.initialize();
+        agent_off.run_user_turn("No slot save");
+        agent_off.schedule_idle_slot_save();
+        assert(agent_off.wait_for_idle_slot_save(5000));
+        assert(save_calls.load() == prev_saves);
+        assert(restore_calls.load() == prev_restores);
+
+        ciel::Config cfg_min;
+        cfg_min.llama_url = base_url;
+        cfg_min.provider = "llama";
+        cfg_min.memory_dir = (tmp_dir / "mem_min").string();
+        cfg_min.venv_dir = (tmp_dir / "venv").string();
+        cfg_min.slot_save_enabled = true;
+        cfg_min.slot_save_min_tokens = 100000;
+
+        ciel::Agent agent_min(cfg_min, {});
+        agent_min.initialize();
+        agent_min.run_user_turn("Small turn");
+        agent_min.schedule_idle_slot_save();
+        assert(agent_min.wait_for_idle_slot_save(5000));
+        assert(save_calls.load() == prev_saves);
+    }
+
+    // 2c. Production llama-server lacking --slot-save-path -> silent no-op and cached unsupported
+    {
+        mode.store(static_cast<int>(ServerSlotMode::MissingSlotSavePath));
+        save_calls.store(0);
+        restore_calls.store(0);
+
+        ciel::Config cfg;
+        cfg.llama_url = base_url;
+        cfg.provider = "llama";
+        cfg.memory_dir = (tmp_dir / "mem_noop").string();
+        cfg.venv_dir = (tmp_dir / "venv").string();
+        cfg.slot_save_enabled = true;
+        cfg.slot_save_min_tokens = 0;
+
+        int error_count = 0;
+        ciel::AgentCallbacks cbs;
+        cbs.on_error = [&](const std::string&) { ++error_count; };
+
+        ciel::Agent agent(cfg, cbs);
+        agent.initialize();
+
+        agent.run_user_turn("Turn 1 without --slot-save-path");
+        agent.schedule_idle_slot_save();
+        assert(agent.wait_for_idle_slot_save(5000));
+        assert(save_calls.load() == 1);
+        assert(!agent.has_saved_slot_for_current_thread());
+        assert(error_count == 0);
+
+        // Turn 2 must skip save without hitting POST /slots/0?action=save again
+        agent.run_user_turn("Turn 2 cached unsupported");
+        agent.schedule_idle_slot_save();
+        assert(agent.wait_for_idle_slot_save(5000));
+        assert(save_calls.load() == 1);
+        assert(error_count == 0);
+    }
+
+    // 2d. Server with /slots disabled (HTTP 501) -> probe detects & slot save is a silent no-op
+    {
+        mode.store(static_cast<int>(ServerSlotMode::NoSlotsEndpoint));
+        save_calls.store(0);
+        slots_get_calls.store(0);
+
+        ciel::HttpClient http;
+        ciel::LlamaProvider provider(base_url);
+        const auto sp = provider.probe_server_slots(http, "slot-test-model", 1500);
+        assert(sp.reachable && sp.healthy && !sp.slots_endpoint_supported);
+
+        ciel::Config cfg;
+        cfg.llama_url = base_url;
+        cfg.provider = "llama";
+        cfg.memory_dir = (tmp_dir / "mem_noslots").string();
+        cfg.venv_dir = (tmp_dir / "venv").string();
+        cfg.slot_save_enabled = true;
+        cfg.slot_save_min_tokens = 0;
+
+        int error_count = 0;
+        ciel::AgentCallbacks cbs;
+        cbs.on_error = [&](const std::string&) { ++error_count; };
+
+        ciel::Agent agent(cfg, cbs);
+        agent.initialize();
+        slots_get_calls.store(0);
+
+        agent.run_user_turn("Turn 1 with 501 /slots");
+        agent.schedule_idle_slot_save();
+        assert(agent.wait_for_idle_slot_save(5000));
+        assert(slots_get_calls.load() == 1);
+        assert(save_calls.load() == 0);
+        assert(error_count == 0);
+
+        // Second turn must not even re-probe /slots for slot save
+        agent.run_user_turn("Turn 2 with cached 501 /slots");
+        agent.schedule_idle_slot_save();
+        assert(agent.wait_for_idle_slot_save(5000));
+        assert(slots_get_calls.load() == 1);
+        assert(save_calls.load() == 0);
+        assert(error_count == 0);
+    }
+
+    stop_srv.store(true);
+    srv_thread.join();
+    ::close(srv_fd);
+    fs::remove_all(tmp_dir);
+}
+
 int main() {
     test_tool_schema();
     test_summarize_preserves_prefix();
     test_provider_slots_and_thread_inbox();
+    test_slot_state_save_restore_and_noop();
     test_tui_markers_and_truncation();
     test_tui_expanded_python_code_formatting();
     test_server_error_reflection();

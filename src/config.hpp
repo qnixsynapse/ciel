@@ -33,6 +33,10 @@ struct Config {
     int bg_job_stall_min = 10;      // notify once when a bg job stays in D state this many minutes (0 = off)
     int bg_job_max_runtime_sec = 0; // notify once when a bg job exceeds this background runtime (0 = off)
     bool bg_job_auto_kill = false;  // auto-kill jobs exceeding bg_job_max_runtime_sec instead of notifying
+    // Slot KV save/restore on idle/resume. Requires llama-server started with `--slot-save-path DIR`.
+    bool slot_save_enabled = true;
+    std::string slot_save_path = ""; // optional local path override matching server --slot-save-path DIR
+    int slot_save_min_tokens = 2048; // minimum context tokens before saving slot state on idle (0 = always save)
 };
 
 struct UserProfile {

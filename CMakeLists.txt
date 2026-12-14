@@ -32,6 +32,7 @@ add_library(ciel_core STATIC
     src/python_shell.cpp
     src/provider.cpp
     src/provider/llama-provider.cpp
+    src/slot_state.cpp
     src/agent.cpp
     src/tui.cpp
     src/watch/rotating_log.cpp
