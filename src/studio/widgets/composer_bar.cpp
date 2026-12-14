@@ -568,8 +568,10 @@ void ComposerBar::dispatchComposerPayload(bool as_steering) {
     }
 }
 
-void ComposerBar::setModels(const QVector<ModelItem>& models) {
+void ComposerBar::setModels(const QVector<ModelItem>& models, const QString& error) {
     models_ = models;
+    model_list_error_ = error.trimmed();
+    is_refreshing_models_ = false;
     for (const auto& m : models_) {
         const QString pending = pending_model_actions_.value(m.id);
         if (pending == QStringLiteral("load") && m.isLoaded) {
@@ -579,7 +581,15 @@ void ComposerBar::setModels(const QVector<ModelItem>& models) {
         }
     }
     if (active_model_.isEmpty() && !models_.isEmpty()) {
-        active_model_ = models_.front().id;
+        for (const auto& m : models_) {
+            if (m.isLoaded) {
+                active_model_ = m.id;
+                break;
+            }
+        }
+        if (active_model_.isEmpty()) {
+            active_model_ = models_.front().id;
+        }
     }
     setActiveModel(active_model_);
     if (model_popover_ && model_popover_->isVisible()) {
@@ -753,6 +763,7 @@ void ComposerBar::toggleModelPopover() {
         model_popover_->hide();
         return;
     }
+    is_refreshing_models_ = true;
     emit refreshModelsRequested();
     rebuildModelPopover();
     positionPopover(model_popover_, model_btn_, true);
@@ -782,7 +793,18 @@ void ComposerBar::rebuildModelPopover() {
     layout->addWidget(m_hdr);
 
     if (models_.isEmpty()) {
-        auto* none_lbl = new QLabel(active_model_.isEmpty() ? QStringLiteral("Connecting to server...") : active_model_, model_popover_);
+        QString empty_msg;
+        if (is_refreshing_models_) {
+            empty_msg = QStringLiteral("Refreshing models...");
+        } else if (!model_list_error_.isEmpty()) {
+            empty_msg = model_list_error_;
+        } else if (!active_model_.isEmpty()) {
+            empty_msg = active_model_;
+        } else {
+            empty_msg = QStringLiteral("No models available");
+        }
+        auto* none_lbl = new QLabel(empty_msg, model_popover_);
+        none_lbl->setWordWrap(true);
         none_lbl->setStyleSheet(QStringLiteral("font-size: 12px; padding: 4px 6px; color: %1;").arg(pal.textSecondary.name()));
         layout->addWidget(none_lbl);
     } else {

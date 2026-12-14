@@ -17,18 +17,52 @@
 #include <QStandardPaths>
 #include <QSystemTrayIcon>
 #include <QVBoxLayout>
+#include <algorithm>
+#ifdef __linux__
+#include <malloc.h>
+#endif
 
 namespace ciel::studio {
 
-namespace {
-
 class QtTrayFallbackBackend final : public ITrayFallbackBackend {
 public:
-    explicit QtTrayFallbackBackend(QObject* parent = nullptr)
-        : ITrayFallbackBackend(parent) {}
+    explicit QtTrayFallbackBackend(ThemeManager* theme, QObject* parent = nullptr)
+        : ITrayFallbackBackend(parent)
+        , theme_(theme)
+        , orb_(new TransformerOrbWidget(theme, nullptr))
+        , anim_timer_(new QTimer(this)) {
+        orb_->setHeadlessMode(true);
+        orb_->setCustomRadius(27.5);
+        orb_->setState(OrbState::Resting);
+        orb_->stepFrame(0.05);
+
+        anim_timer_->setInterval(90);
+        connect(anim_timer_, &QTimer::timeout, this, [this]() {
+            if (!tray_ || !tray_->isVisible()) {
+                anim_timer_->stop();
+                return;
+            }
+            orb_->stepFrame(0.09);
+            refreshIcon();
+            if (current_state_ == OrbState::Resting) {
+                ++resting_settle_ticks_;
+                if (resting_settle_ticks_ >= 8) {
+                    anim_timer_->stop();
+                }
+            }
+        });
+
+        if (theme_) {
+            connect(theme_, &ThemeManager::themeChanged, this, [this]() {
+                refreshIcon();
+            });
+        }
+    }
 
     ~QtTrayFallbackBackend() override {
         teardown(false);
+        delete orb_;
+        orb_ = nullptr;
     }
 
     [[nodiscard]] bool isAvailable() const override {
@@ -38,14 +72,12 @@ public:
     void setVisible(bool visible) override {
         if (visible) {
             if (!tray_) {
-                QIcon icon = QApplication::windowIcon();
-                if (icon.isNull()) {
-                    icon.addFile(QStringLiteral(":/icons/ciel-studio-64.png"));
-                }
-                tray_ = new QSystemTrayIcon(icon, this);
-                tray_->setToolTip(QStringLiteral("Ciel Studio"));
+                tray_ = new QSystemTrayIcon(currentOrbIcon(), this);
 
                 menu_ = new QMenu();
+                status_action_ = menu_->addAction(formatStatusText());
+                status_action_->setEnabled(false);
+                menu_->addSeparator();
                 QAction* show_action = menu_->addAction(QStringLiteral("Show Ciel Studio"));
                 connect(show_action, &QAction::triggered, this, &ITrayFallbackBackend::raiseRequested);
                 menu_->addSeparator();
@@ -60,8 +92,13 @@ public:
                         emit raiseRequested();
                     }
                 });
+                updateTooltipAndMenu();
             }
             tray_->show();
+            refreshIcon();
+            if (current_state_ != OrbState::Resting && !anim_timer_->isActive()) {
+                anim_timer_->start();
+            }
             return;
         }
         teardown(true);
@@ -71,8 +108,99 @@ public:
         return tray_ && tray_->isVisible();
     }
 
+    void setActivity(OrbState state, const QString& label, const QString& detail = QString()) {
+        const bool state_changed = (current_state_ != state);
+        current_state_ = state;
+        activity_label_ = label.trimmed().isEmpty() ? QStringLiteral("Idle") : label.trimmed();
+        activity_detail_ = detail.trimmed();
+
+        if (state_changed) {
+            orb_->setState(state == OrbState::Vanished ? OrbState::Resting : state);
+            orb_->stepFrame(0.05);
+            resting_settle_ticks_ = 0;
+        }
+        updateTooltipAndMenu();
+        refreshIcon();
+
+        if (tray_ && tray_->isVisible()) {
+            if (state != OrbState::Resting && state != OrbState::Vanished) {
+                if (!anim_timer_->isActive()) {
+                    anim_timer_->start();
+                }
+            } else if (state_changed) {
+                if (!anim_timer_->isActive()) {
+                    anim_timer_->start();
+                }
+            }
+        }
+    }
+
+    void onTokenChunk() {
+        if (orb_) {
+            orb_->onTokenChunk();
+        }
+    }
+
+    void onPrefillProgress(int processed, int total, int cache) {
+        if (orb_) {
+            orb_->onPrefillProgress(processed, total, cache);
+        }
+    }
+
 private:
+    [[nodiscard]] QIcon currentOrbIcon() const {
+        if (orb_) {
+            QIcon icon;
+            for (const int sz : {22, 32, 48, 64, 128}) {
+                const QPixmap pm = orb_->renderPixmap(sz);
+                if (!pm.isNull()) {
+                    icon.addPixmap(pm);
+                }
+            }
+            if (!icon.isNull()) {
+                return icon;
+            }
+        }
+        QIcon icon = QApplication::windowIcon();
+        if (icon.isNull()) {
+            icon.addFile(QStringLiteral(":/icons/ciel-studio-64.png"));
+        }
+        return icon;
+    }
+
+    [[nodiscard]] QString formatStatusText() const {
+        if (activity_detail_.isEmpty()) {
+            return QStringLiteral("Status: %1").arg(activity_label_);
+        }
+        return QStringLiteral("Status: %1 (%2)").arg(activity_label_, activity_detail_);
+    }
+
+    [[nodiscard]] QString formatTooltipText() const {
+        if (activity_detail_.isEmpty()) {
+            return QStringLiteral("Ciel Studio — %1").arg(activity_label_);
+        }
+        return QStringLiteral("Ciel Studio — %1: %2").arg(activity_label_, activity_detail_);
+    }
+
+    void updateTooltipAndMenu() {
+        if (tray_) {
+            tray_->setToolTip(formatTooltipText());
+        }
+        if (status_action_) {
+            status_action_->setText(formatStatusText());
+        }
+    }
+
+    void refreshIcon() {
+        if (tray_ && tray_->isVisible()) {
+            tray_->setIcon(currentOrbIcon());
+        }
+    }
+
     void teardown(bool deferred) {
+        if (anim_timer_) {
+            anim_timer_->stop();
+        }
         if (tray_) {
             tray_->hide();
             tray_->setContextMenu(nullptr);
@@ -83,6 +211,7 @@ private:
             }
             tray_ = nullptr;
         }
+        status_action_ = nullptr;
         if (menu_) {
             if (deferred) {
                 menu_->deleteLater();
@@ -93,18 +222,28 @@ private:
         }
     }
 
+    ThemeManager* theme_ = nullptr;
+    TransformerOrbWidget* orb_ = nullptr;
+    QTimer* anim_timer_ = nullptr;
     QSystemTrayIcon* tray_ = nullptr;
     QMenu* menu_ = nullptr;
+    QAction* status_action_ = nullptr;
+    OrbState current_state_ = OrbState::Resting;
+    QString activity_label_ = QStringLiteral("Idle");
+    QString activity_detail_;
+    int resting_settle_ticks_ = 0;
 };
-
-} // namespace
 
 MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
     : QMainWindow(parent)
     , theme_(theme)
     , bridge_(new AgentBridge(this))
-    , watch_daemon_mgr_(new WatchDaemonManager(this))
-    , tray_fallback_ctrl_(new TrayFallbackController(std::make_unique<QtTrayFallbackBackend>(), this)) {
+    , watch_service_(new WatchService(this)) {
+    auto backend = std::make_unique<QtTrayFallbackBackend>(theme_);
+    tray_backend_ = backend.get();
+    tray_fallback_ctrl_ = new TrayFallbackController(std::move(backend), this);
+    tray_fallback_ctrl_->setWatchDaemonEnabled(false);
+    tray_fallback_ctrl_->setModelLoaded(false);
     setWindowTitle(QStringLiteral("Ciel Studio"));
     resize(1120, 760);
     setMinimumSize(520, 480);
@@ -261,9 +400,29 @@ void MainWindow::wireSignals() {
     connect(sidebar_, &SidebarWidget::themeToggleRequested, theme_, &ThemeManager::toggleMode);
     connect(sidebar_, &SidebarWidget::quitRequested, this, &MainWindow::handleQuitRequested);
 
-    // Watch daemon manager & fallback tray
-    connect(watch_daemon_mgr_, &WatchDaemonManager::errorOccurred, this, [this](const QString& err) {
+    // In-app watch service & unified tray
+    connect(watch_service_, &WatchService::errorOccurred, this, [this](const QString& err) {
         showToast(err, 4500);
+    });
+    connect(watch_service_, &WatchService::stateChanged, this,
+            [this](ciel::watch::TrayState st, const QString& detail) {
+        if (tray_turn_active_ || bridge_->isDreaming() || tray_state_ == OrbState::Compacting) {
+            return;
+        }
+        switch (st) {
+            case ciel::watch::TrayState::Idle:
+                updateTrayActivity(OrbState::Resting, QStringLiteral("Watching · Idle"), detail);
+                break;
+            case ciel::watch::TrayState::Listening:
+                updateTrayActivity(OrbState::Prefill, QStringLiteral("Watching · Listening"), detail);
+                break;
+            case ciel::watch::TrayState::Thinking:
+                updateTrayActivity(OrbState::Reasoning, QStringLiteral("Watching · Thinking"), detail);
+                break;
+            case ciel::watch::TrayState::Alert:
+                updateTrayActivity(OrbState::ToolCalling, QStringLiteral("Watching · Alert"), detail);
+                break;
+        }
     });
     connect(bridge_, &AgentBridge::watchDaemonSettingChanged,
             this, &MainWindow::applyWatchDaemonSetting);
@@ -271,6 +430,15 @@ void MainWindow::wireSignals() {
             this, &MainWindow::raiseAndActivate);
     connect(tray_fallback_ctrl_, &TrayFallbackController::quitRequested,
             this, &MainWindow::handleQuitRequested);
+
+    model_poll_timer_ = new QTimer(this);
+    model_poll_timer_->setInterval(20000);
+    connect(model_poll_timer_, &QTimer::timeout, this, [this]() {
+        if (bridge_ && !bridge_->isBusy()) {
+            bridge_->refreshModels();
+        }
+    });
+    model_poll_timer_->start();
 
     // Settings actions
     connect(settings_page_, &SettingsPage::backRequested, this, &MainWindow::handleBackFromSettings);
@@ -343,11 +511,13 @@ void MainWindow::wireSignals() {
     // Bridge -> UI
     connect(bridge_, &AgentBridge::initialized, this,
             [this](const QString& model, const QString& effort, int used, int max_tok, double /*tps*/) {
+        active_model_ = model;
         chat_view_->composer()->setActiveModel(model);
         chat_view_->composer()->setReasoningEffort(effort);
         chat_view_->composer()->setContextStats(used, max_tok);
         sidebar_->setModel(model);
         sidebar_->setContextStats(used, max_tok);
+        recomputeSelectedModelLoaded();
     });
 
     connect(bridge_, &AgentBridge::threadsRefreshed, this, [this](const QVector<ThreadSummary>& threads) {
@@ -362,8 +532,13 @@ void MainWindow::wireSignals() {
     });
 
     connect(bridge_, &AgentBridge::modelsRefreshed, this,
-            [this](const QVector<ModelItem>& models, const QString& /*err*/) {
-        chat_view_->composer()->setModels(models);
+            [this](const QVector<ModelItem>& models, const QString& err) {
+        last_models_ = models;
+        if (active_model_.isEmpty() && bridge_) {
+            active_model_ = bridge_->activeModel();
+        }
+        chat_view_->composer()->setModels(models, err);
+        recomputeSelectedModelLoaded();
     });
 
     connect(bridge_, &AgentBridge::jobsUpdated, this, [this](const QVector<JobSummary>& jobs) {
@@ -384,8 +559,12 @@ void MainWindow::wireSignals() {
             }
         }
     });
-    connect(bridge_, &AgentBridge::modelChanged, chat_view_->composer(), &ComposerBar::setActiveModel);
-    connect(bridge_, &AgentBridge::modelChanged, sidebar_, &SidebarWidget::setModel);
+    connect(bridge_, &AgentBridge::modelChanged, this, [this](const QString& model) {
+        active_model_ = model;
+        chat_view_->composer()->setActiveModel(model);
+        sidebar_->setModel(model);
+        recomputeSelectedModelLoaded();
+    });
     connect(bridge_, &AgentBridge::activeModalitiesChanged,
             chat_view_->composer(), &ComposerBar::setInputModalities);
     connect(bridge_, &AgentBridge::effortChanged, chat_view_->composer(), &ComposerBar::setReasoningEffort);
@@ -411,10 +590,29 @@ void MainWindow::wireSignals() {
 
     connect(bridge_, &AgentBridge::promptProgress, this, [this](int processed, int total, int cache) {
         chat_view_->onPromptProgress(processed, total, cache);
+        if (tray_backend_) {
+            tray_backend_->onPrefillProgress(processed, total, cache);
+        }
+        updateTrayActivity(OrbState::Prefill, QStringLiteral("Prefilling"));
     });
-    connect(bridge_, &AgentBridge::compactStarted, chat_view_, &ChatView::onCompactStart);
-    connect(bridge_, &AgentBridge::compactToken, chat_view_, &ChatView::onCompactToken);
-    connect(bridge_, &AgentBridge::compactEnded, chat_view_, &ChatView::onCompactEnd);
+    connect(bridge_, &AgentBridge::compactStarted, this, [this](const QString& reason) {
+        chat_view_->onCompactStart(reason);
+        updateTrayActivity(OrbState::Compacting, QStringLiteral("Compacting"), reason);
+    });
+    connect(bridge_, &AgentBridge::compactToken, this, [this]() {
+        chat_view_->onCompactToken();
+        if (tray_backend_) {
+            tray_backend_->onTokenChunk();
+        }
+    });
+    connect(bridge_, &AgentBridge::compactEnded, this, [this]() {
+        chat_view_->onCompactEnd();
+        if (tray_turn_active_) {
+            updateTrayActivity(OrbState::Prefill, QStringLiteral("Prefilling"));
+        } else {
+            updateTrayActivity(OrbState::Resting, QStringLiteral("Idle"));
+        }
+    });
     connect(bridge_, &AgentBridge::steeringApplied, chat_view_, &ChatView::onSteeringApplied);
     connect(bridge_, &AgentBridge::dreamStarted, this, [this]() {
         chat_view_->onDreamStart();
@@ -422,11 +620,15 @@ void MainWindow::wireSignals() {
             dream_view_->setDreamingActive(true);
             dream_view_->setStatusText(QStringLiteral("Consolidating episodic memories..."));
         }
+        updateTrayActivity(OrbState::Dreaming, QStringLiteral("Dreaming"));
     });
     connect(bridge_, &AgentBridge::dreamStatus, this, [this](const QString& status) {
         chat_view_->onDreamStatus(status);
         if (dream_view_) {
             dream_view_->setStatusText(status);
+        }
+        if (tray_state_ == OrbState::Dreaming) {
+            updateTrayActivity(OrbState::Dreaming, QStringLiteral("Dreaming"), status);
         }
     });
     connect(bridge_, &AgentBridge::dreamToken, this, [this]() {
@@ -434,32 +636,65 @@ void MainWindow::wireSignals() {
         if (dream_view_) {
             dream_view_->pulseDreamToken();
         }
+        if (tray_backend_) {
+            tray_backend_->onTokenChunk();
+        }
     });
     connect(bridge_, &AgentBridge::dreamEnded, this, [this]() {
         chat_view_->onDreamEnd();
         if (dream_view_) {
             dream_view_->setDreamingActive(false);
         }
+        if (tray_turn_active_) {
+            updateTrayActivity(OrbState::Prefill, QStringLiteral("Prefilling"));
+        } else {
+            updateTrayActivity(OrbState::Resting, QStringLiteral("Idle"));
+        }
     });
     connect(bridge_, &AgentBridge::dreamViewReady, this, &MainWindow::enterDreamView);
-    connect(bridge_, &AgentBridge::reasoningDelta, chat_view_, &ChatView::onReasoningDelta);
+    connect(bridge_, &AgentBridge::reasoningDelta, this, [this](const QString& delta) {
+        chat_view_->onReasoningDelta(delta);
+        if (tray_backend_) {
+            tray_backend_->onTokenChunk();
+        }
+        updateTrayActivity(OrbState::Reasoning, QStringLiteral("Thinking"));
+    });
     connect(bridge_, &AgentBridge::reasoningCleared, chat_view_, &ChatView::onReasoningCleared);
-    connect(bridge_, &AgentBridge::toolStarted, chat_view_, &ChatView::onToolStart);
+    connect(bridge_, &AgentBridge::toolStarted, this,
+            [this](qulonglong call_idx, const QString& description, const QString& command) {
+        chat_view_->onToolStart(call_idx, description, command);
+        updateTrayActivity(OrbState::ToolCalling, QStringLiteral("Tool calling"), description);
+    });
     connect(bridge_, &AgentBridge::toolUpdated, chat_view_, &ChatView::onToolUpdate);
     connect(bridge_, &AgentBridge::toolOutput, chat_view_, &ChatView::onToolOutput);
     connect(bridge_, &AgentBridge::toolDiffs, chat_view_, &ChatView::onToolDiffs);
     connect(bridge_, &AgentBridge::toolEnded, chat_view_, &ChatView::onToolEnd);
-    connect(bridge_, &AgentBridge::proseStarted, chat_view_, &ChatView::onProseStart);
-    connect(bridge_, &AgentBridge::proseDelta, chat_view_, &ChatView::onProseDelta);
+    connect(bridge_, &AgentBridge::proseStarted, this, [this]() {
+        chat_view_->onProseStart();
+        updateTrayActivity(OrbState::Streaming, QStringLiteral("Generating"));
+    });
+    connect(bridge_, &AgentBridge::proseDelta, this, [this](const QString& delta) {
+        chat_view_->onProseDelta(delta);
+        if (tray_backend_) {
+            tray_backend_->onTokenChunk();
+        }
+        if (tray_state_ != OrbState::Streaming) {
+            updateTrayActivity(OrbState::Streaming, QStringLiteral("Generating"));
+        }
+    });
     connect(bridge_, &AgentBridge::proseEnded, chat_view_, &ChatView::onProseEnd);
 
     connect(bridge_, &AgentBridge::turnStarted, this, [this]() {
+        tray_turn_active_ = true;
         chat_view_->beginSystemEventTurn();
         chat_view_->composer()->setGenerating(true);
+        updateTrayActivity(OrbState::Prefill, QStringLiteral("Prefilling"));
     });
     connect(bridge_, &AgentBridge::turnFinished, this, [this](double tps) {
+        tray_turn_active_ = false;
         chat_view_->onTurnFinished(tps);
         chat_view_->composer()->setGenerating(false);
+        updateTrayActivity(OrbState::Resting, QStringLiteral("Idle"));
     });
     connect(bridge_, &AgentBridge::turnNotificationRequested, this, [this](const QString& body) {
         QApplication::beep();
@@ -471,8 +706,26 @@ void MainWindow::wireSignals() {
                     ? QStringLiteral("Response ready")
                     : title_label_->text();
                 const QString summary = !body.isEmpty() ? body : fallback;
-                QProcess::startDetached(notify_bin, {
+                const QString tid = bridge_ ? bridge_->currentThreadId() : QString();
+                auto* proc = new QProcess(this);
+                connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+                        this, [this, proc, tid](int, QProcess::ExitStatus) {
+                    const QString chosen = QString::fromUtf8(proc->readAllStandardOutput()).trimmed();
+                    if (chosen == QLatin1String("open")) {
+                        if (!tid.isEmpty()) {
+                            openThreadById(tid);
+                        } else {
+                            raiseAndActivate();
+                        }
+                    }
+                    proc->deleteLater();
+                });
+                proc->start(notify_bin, {
                     QStringLiteral("-a"), QStringLiteral("Ciel Studio"),
+                    QStringLiteral("-i"), QStringLiteral("ciel-studio"),
+                    QStringLiteral("-h"), QStringLiteral("string:desktop-entry:ciel-studio"),
+                    QStringLiteral("-A"), QStringLiteral("open=Open in Ciel"),
+                    QStringLiteral("-A"), QStringLiteral("dismiss=Dismiss"),
                     QStringLiteral("Ciel Studio"),
                     summary
                 });
@@ -496,6 +749,13 @@ void MainWindow::wireSignals() {
         chat_view_->composer()->setContextStats(used, max_tok);
         sidebar_->setContextStats(used, max_tok);
     });
+}
+
+void MainWindow::updateTrayActivity(OrbState state, const QString& label, const QString& detail) {
+    tray_state_ = state;
+    if (tray_backend_) {
+        tray_backend_->setActivity(state, label, detail);
+    }
 }
 
 void MainWindow::handleNewChat() {
@@ -557,12 +817,57 @@ void MainWindow::handleConfigApplied(const ciel::Config& cfg) {
     applyWatchDaemonSetting(cfg.run_watch_daemon);
 }
 
+void MainWindow::recomputeSelectedModelLoaded() {
+    if (last_models_.isEmpty()) {
+        updateModelLoadedState(false);
+        return;
+    }
+    const bool has_status = std::any_of(last_models_.begin(), last_models_.end(),
+        [](const ModelItem& m) { return m.hasStatus; });
+    if (!has_status) {
+        updateModelLoadedState(!active_model_.isEmpty() || !last_models_.isEmpty());
+        return;
+    }
+    const QString selected = !active_model_.isEmpty()
+        ? active_model_
+        : (bridge_ ? bridge_->activeModel() : QString());
+    if (selected.isEmpty()) {
+        updateModelLoadedState(false);
+        return;
+    }
+    bool selected_loaded = false;
+    for (const auto& m : last_models_) {
+        if (m.id == selected) {
+            selected_loaded = m.isLoaded;
+            break;
+        }
+    }
+    updateModelLoadedState(selected_loaded);
+}
+
+void MainWindow::updateModelLoadedState(bool loaded) {
+    model_loaded_ = loaded;
+    if (tray_fallback_ctrl_) {
+        tray_fallback_ctrl_->setModelLoaded(loaded);
+    }
+    if (watch_service_) {
+        watch_service_->setEnabled(watch_daemon_enabled_ && model_loaded_);
+    }
+    if (!loaded && !isVisible() && !force_quit_) {
+        raiseAndActivate();
+    }
+}
+
 void MainWindow::applyWatchDaemonSetting(bool enabled) {
-    if (watch_daemon_mgr_) {
-        watch_daemon_mgr_->setEnabled(enabled);
+    watch_daemon_enabled_ = enabled;
+    if (watch_service_) {
+        watch_service_->setEnabled(watch_daemon_enabled_ && model_loaded_);
     }
     if (tray_fallback_ctrl_) {
-        tray_fallback_ctrl_->setWatchDaemonEnabled(enabled);
+        // WatchDaemon now runs in-process inside Ciel Studio, so Studio's unified
+        // Disney-orb tray icon handles both agent and watcher status.
+        tray_fallback_ctrl_->setWatchDaemonEnabled(false);
+        tray_fallback_ctrl_->setModelLoaded(model_loaded_);
     }
 }
 
@@ -571,11 +876,14 @@ MainWindow::~MainWindow() {
 }
 
 void MainWindow::shutdownBeforeQuit() {
+    if (model_poll_timer_) {
+        model_poll_timer_->stop();
+    }
     if (tray_fallback_ctrl_) {
         tray_fallback_ctrl_->setShuttingDown(true);
     }
-    if (watch_daemon_mgr_) {
-        watch_daemon_mgr_->stop();
+    if (watch_service_) {
+        watch_service_->stop();
     }
     if (bridge_) {
         bridge_->waitForIdleSlotSave(1500);
@@ -667,6 +975,9 @@ void MainWindow::closeEvent(QCloseEvent* event) {
     }
     event->ignore();
     hide();
+#ifdef __linux__
+    ::malloc_trim(0);
+#endif
 }
 
 void MainWindow::resizeEvent(QResizeEvent* event) {

@@ -909,7 +909,7 @@ void test_studio_settings_page_watch_daemon_navigation_persistence(const fs::pat
 
     QCheckBox* watch_check = nullptr;
     for (auto* cb : page.findChildren<QCheckBox*>()) {
-        if (cb->text().contains(QStringLiteral("Run watch daemon"))) {
+        if (cb->text().contains(QStringLiteral("Run proactive watcher service"))) {
             watch_check = cb;
             break;
         }

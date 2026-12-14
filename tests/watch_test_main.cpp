@@ -285,10 +285,10 @@ void test_reminder_fires_toast_and_zero_inference_when_empty() {
     assert(rep1.polled_events == 1);
     assert(rep1.triaged_events == 1);
     assert(rep1.interrupt_count == 1);
-    assert(sink_ptr->sent.size() == 1);
-    assert(sink_ptr->sent[0].title == "Standup");
-    assert(sink_ptr->sent[0].body == "Team sync in 5 minutes");
-    // Reminder rule pre-filtered deterministically -> zero inference calls!
+    assert(rep1.agent_dispatched_count == 1);
+    // Raw notification goes to the agent first, not directly to desktop toast.
+    assert(sink_ptr->sent.empty());
+    // Reminder rule pre-filtered deterministically -> zero triage inference calls!
     assert(backend_ptr->calls.load() == 0);
 
     // Verify reminders.json was updated to fired
@@ -303,6 +303,7 @@ void test_reminder_fires_toast_and_zero_inference_when_empty() {
     assert(rep2.polled_events == 0);
     assert(rep2.triaged_events == 0);
     assert(rep2.model_calls == 0);
+    (void)daemon.wait_for_agent_delivery(2000);
     assert(backend_ptr->calls.load() == 0);
 
     // Audit log must contain the decision with reason
@@ -346,9 +347,10 @@ void test_simulated_log_triage_instant_vs_digest_and_quiet_hours() {
         const auto rep = daemon.run_once(1700000000);
         assert(rep.triaged_events == 1);
         assert(rep.interrupt_count == 1);
+        assert(rep.agent_dispatched_count == 1);
         assert(backend_ptr->calls.load() == 1);
-        assert(sink_ptr->sent.size() == 1);
-        assert(sink_ptr->sent[0].body.find("worker pool exhausted") != std::string::npos);
+        assert(sink_ptr->sent.empty());
+        (void)daemon.wait_for_agent_delivery(2000);
 
         const auto audit_lines = daemon.audit_log().tail_lines(10);
         assert(audit_lines.size() == 1);
@@ -742,7 +744,7 @@ public:
 void test_watch_agent_delivery_active_and_autonomous() {
     const fs::path tmp = make_temp_dir("ciel_watch_agent_delivery");
 
-    // 1. Active session: Act and Critical InterruptNow append to active thread; non-critical InterruptNow stays toast-only.
+    // 1. Active session: all InterruptNow and Act events go to the agent first (no raw desktop toasts).
     {
         ciel::watch::WatchConfig cfg;
         cfg.data_dir = (tmp / "active_data").string();
@@ -754,6 +756,7 @@ void test_watch_agent_delivery_active_and_autonomous() {
         cfg.engine_health_enabled = false;
         cfg.jobs_enabled = false;
         cfg.default_debounce_sec = 0;
+        cfg.max_concurrent_agent_threads = 4;
 
         auto sink = std::make_unique<RecordingNotifySink>();
         auto* sink_ptr = sink.get();
@@ -766,7 +769,7 @@ void test_watch_agent_delivery_active_and_autonomous() {
 
         ciel::watch::WatchDaemon daemon(cfg, std::move(sink), nullptr, {}, false, std::move(backend));
 
-        // Reminder (Warn, InterruptNow) -> toast only, no agent delivery
+        // Reminder (Warn, InterruptNow) -> delivered to active thread (no raw toast)
         ciel::watch::WatchEvent rem;
         rem.source = "reminders";
         rem.severity_hint = ciel::watch::SeverityHint::Warn;
@@ -797,15 +800,16 @@ void test_watch_agent_delivery_active_and_autonomous() {
         assert(rep.triaged_events == 3);
         assert(rep.interrupt_count == 2);
         assert(rep.act_count == 1);
-        assert(rep.agent_dispatched_count == 2);
+        assert(rep.agent_dispatched_count == 3);
         assert(daemon.wait_for_agent_delivery(3000));
 
-        assert(sink_ptr->sent.size() == 3);
-        assert(backend_ptr->appended_threads.size() == 2);
+        assert(sink_ptr->sent.empty());
+        assert(backend_ptr->appended_threads.size() == 3);
         assert(backend_ptr->appended_threads[0] == "active_t1");
         assert(backend_ptr->appended_threads[1] == "active_t1");
+        assert(backend_ptr->appended_threads[2] == "active_t1");
         assert(backend_ptr->new_thread_events.empty());
-        assert(daemon.agent_dispatcher().active_thread_deliveries() == 2);
+        assert(daemon.agent_dispatcher().active_thread_deliveries() == 3);
     }
 
     // 2. No active thread -> starts NEW autonomous thread, non-blocking poll loop
@@ -820,6 +824,7 @@ void test_watch_agent_delivery_active_and_autonomous() {
         cfg.engine_health_enabled = false;
         cfg.jobs_enabled = false;
         cfg.default_debounce_sec = 0;
+        cfg.max_concurrent_agent_threads = 4;
 
         auto sink = std::make_unique<RecordingNotifySink>();
         auto* sink_ptr = sink.get();
@@ -858,8 +863,10 @@ void test_watch_agent_delivery_active_and_autonomous() {
 
         assert(daemon.wait_for_agent_delivery(3000));
         assert(daemon.agent_dispatcher().autonomous_thread_launches() == 1);
-        assert(sink_ptr->sent.size() == 2); // initial critical toast + autonomous completion toast
-        assert(sink_ptr->sent[1].thread_id == "new_auto_t1");
+        assert(sink_ptr->sent.size() == 1); // only autonomous agent final prose toast (no raw toast)
+        assert(sink_ptr->sent[0].thread_id == "new_auto_t1");
+        assert(sink_ptr->sent[0].body == "Killed runaway process");
+        assert(!sink_ptr->sent[0].actions.empty() && sink_ptr->sent[0].actions[0].id == "open");
     }
 
     // 3. Feedback-loop guard + delivery dedup
@@ -873,6 +880,7 @@ void test_watch_agent_delivery_active_and_autonomous() {
         cfg.engine_health_enabled = false;
         cfg.jobs_enabled = false;
         cfg.default_debounce_sec = 0;
+        cfg.max_concurrent_agent_threads = 4;
         cfg.agent_delivery_dedup_sec = 60;
 
         auto sink = std::make_unique<RecordingNotifySink>();
@@ -971,9 +979,9 @@ void test_watch_agent_delivery_active_and_autonomous() {
         }
 
         assert(daemon.wait_for_agent_delivery(3000));
-        // All 4 failed or were concurrency-limited -> all 4 degraded to outbox + toasts
+        // All 4 failed or were concurrency-limited -> all 4 degraded to outbox (no raw toasts)
         assert(daemon.agent_dispatcher().fallback_count() == 4);
-        assert(sink_ptr->sent.size() == 4);
+        assert(sink_ptr->sent.empty());
         const auto recs = ciel::watch::SystemEventOutbox::poll_unseen(
             cfg.outbox_events_path(), (tmp / "bound_cursor.json").string());
         assert(recs.size() == 4);
@@ -1280,6 +1288,7 @@ void test_event_toast_restriction_routes_to_agent_only() {
         cfg.engine_health_enabled = false;
         cfg.jobs_enabled = false;
         cfg.default_debounce_sec = 0;
+        cfg.max_concurrent_agent_threads = 4;
 
         auto sink = std::make_unique<RecordingNotifySink>();
         auto* sink_ptr = sink.get();
@@ -1318,14 +1327,14 @@ void test_event_toast_restriction_routes_to_agent_only() {
 
         const auto rep = daemon.run_once(1700000103);
         assert(rep.triaged_events == 3);
-        assert(rep.agent_dispatched_count == 2);
+        assert(rep.agent_dispatched_count == 3);
         assert(daemon.wait_for_agent_delivery(3000));
 
-        assert(sink_ptr->sent.size() == 1); // reminder toast only
-        assert(sink_ptr->sent[0].title == "Standup");
-        assert(backend_ptr->appended_threads.size() == 2);
+        assert(sink_ptr->sent.empty()); // all raw events go to the agent first
+        assert(backend_ptr->appended_threads.size() == 3);
         assert(backend_ptr->appended_threads[0] == "toast_t1");
         assert(backend_ptr->appended_threads[1] == "toast_t1");
+        assert(backend_ptr->appended_threads[2] == "toast_t1");
 
         const auto recs = ciel::watch::SystemEventOutbox::poll_unseen(
             cfg.outbox_events_path(), (tmp / "r_cursor.json").string());
@@ -1344,6 +1353,7 @@ void test_event_toast_restriction_routes_to_agent_only() {
         cfg.engine_health_enabled = false;
         cfg.jobs_enabled = false;
         cfg.default_debounce_sec = 0;
+        cfg.max_concurrent_agent_threads = 4;
         cfg.interrupt_mode = ciel::watch::InterruptMode::Digest;
 
         auto sink = std::make_unique<RecordingNotifySink>();

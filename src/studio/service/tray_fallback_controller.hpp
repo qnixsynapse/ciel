@@ -34,10 +34,12 @@ public:
     ~TrayFallbackController() override = default;
 
     void setWatchDaemonEnabled(bool enabled);
+    void setModelLoaded(bool loaded);
     void setShuttingDown(bool shutting_down);
     void sync();
 
     [[nodiscard]] bool isWatchDaemonEnabled() const noexcept { return watch_daemon_enabled_; }
+    [[nodiscard]] bool isModelLoaded() const noexcept { return model_loaded_; }
     [[nodiscard]] bool isShuttingDown() const noexcept { return shutting_down_; }
     [[nodiscard]] bool shouldShowFallbackTray() const noexcept;
     [[nodiscard]] bool isFallbackTrayVisible() const;
@@ -50,6 +52,7 @@ signals:
 private:
     std::unique_ptr<ITrayFallbackBackend> backend_;
     bool watch_daemon_enabled_ = false;
+    bool model_loaded_ = true;
     bool shutting_down_ = false;
 };
 

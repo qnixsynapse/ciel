@@ -477,11 +477,19 @@ void test_tray_fallback_visibility_and_live_toggle() {
     assert(raise_count == 1);
     assert(quit_count == 1);
 
+    // Model unloaded suppresses tray icon even when watch daemon is OFF
+    ctrl.setModelLoaded(false);
+    assert(!ctrl.shouldShowFallbackTray());
+    assert(!ctrl.isFallbackTrayVisible());
+    ctrl.setModelLoaded(true);
+    assert(ctrl.shouldShowFallbackTray());
+    assert(ctrl.isFallbackTrayVisible());
+
     // Shutdown suppresses fallback tray even when watch daemon is OFF
     ctrl.setShuttingDown(true);
     assert(!ctrl.shouldShowFallbackTray());
     assert(!ctrl.isFallbackTrayVisible());
-    assert((backend->visibility_calls == std::vector<bool>{true, false, true, false}));
+    assert((backend->visibility_calls == std::vector<bool>{true, false, true, false, true, false}));
     ctrl.setWatchDaemonEnabled(false);
     assert(!ctrl.isFallbackTrayVisible());
 

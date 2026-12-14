@@ -11,6 +11,7 @@
 #include <QJsonObject>
 #include <QMetaMethod>
 #include <QMetaObject>
+#include <QPointer>
 #include <QStandardPaths>
 #include <QTimeZone>
 #include <filesystem>
@@ -113,6 +114,12 @@ void AgentBridge::initBridge(bool load_from_settings) {
         compacted_this_idle_ = true;
         enqueueTask([this]() {
             if (busy_.load() || !agent_) return;
+            if (!agent_->is_selected_model_loaded()) {
+                QMetaObject::invokeMethod(this, [this]() {
+                    compacted_this_idle_ = false;
+                }, Qt::QueuedConnection);
+                return;
+            }
             busy_.store(true);
             agent_->compact_if_needed(false, "idle efficiency (>50% context)");
             busy_.store(false);
@@ -1226,10 +1233,10 @@ void AgentBridge::refreshThreads() {
     });
 }
 
-static QVector<ModelItem> fetchModelItems(Agent* agent, QString* out_err) {
-    std::string err;
-    const auto infos = agent->available_model_infos(&err);
-    const bool can_manage = agent->provider().capabilities().supports_model_management;
+static QVector<ModelItem> toModelItems(
+    const std::vector<ProviderModelInfo>& infos,
+    bool can_manage
+) {
     QVector<ModelItem> models;
     models.reserve(static_cast<qsizetype>(infos.size()));
     for (const auto& m : infos) {
@@ -1249,11 +1256,45 @@ static QVector<ModelItem> fetchModelItems(Agent* agent, QString* out_err) {
             QString::fromStdString(m.input_modalities.unavailable_reason)
         });
     }
-    if (out_err) *out_err = QString::fromStdString(err);
     return models;
 }
 
+static QVector<ModelItem> fetchModelItems(Agent* agent, QString* out_err) {
+    std::string err;
+    const auto infos = agent->available_model_infos(&err);
+    const bool can_manage = agent->provider().capabilities().supports_model_management;
+    if (out_err) *out_err = QString::fromStdString(err);
+    return toModelItems(infos, can_manage);
+}
+
 void AgentBridge::refreshModels() {
+    if (busy_.load()) {
+        // Worker thread is busy with generation/compaction/dreaming; query /v1/models
+        // out-of-band with an isolated HttpClient so the composer selector refreshes immediately.
+        std::string url;
+        std::string prov_name;
+        {
+            std::lock_guard<std::mutex> lock(config_mutex_);
+            url = config_.llama_url;
+            prov_name = config_.provider;
+        }
+        QPointer<AgentBridge> guard(this);
+        std::thread([guard, url = std::move(url), prov_name = std::move(prov_name)]() {
+            auto prov = Provider::create(url, prov_name);
+            HttpClient local_http;
+            std::string err;
+            const auto infos = prov->list_models(local_http, 3000, &err);
+            const bool can_manage = prov->capabilities().supports_model_management;
+            QVector<ModelItem> models = toModelItems(infos, can_manage);
+            QString qerr = QString::fromStdString(err);
+            if (!guard) return;
+            QMetaObject::invokeMethod(guard, [guard, models = std::move(models), qerr]() {
+                if (!guard) return;
+                emit guard->modelsRefreshed(models, qerr);
+            }, Qt::QueuedConnection);
+        }).detach();
+        return;
+    }
     enqueueTask([this]() {
         QString qerr;
         QVector<ModelItem> models = fetchModelItems(agent_.get(), &qerr);
@@ -1345,18 +1386,41 @@ void AgentBridge::pollModelTransition(const QString& model, bool expect_loaded, 
         const QString active = QString::fromStdString(agent_->active_model());
         const auto mods = agent_->active_model_modalities();
         bool done = true;
+        bool succeeded = true;
+        QString fail_reason;
         for (const auto& item : models) {
             if (item.id == model) {
-                done = expect_loaded ? (item.isLoaded || item.status != QStringLiteral("loading"))
-                                     : !item.isLoaded;
+                if (expect_loaded) {
+                    const bool failed_status = (item.status == QStringLiteral("failed")) ||
+                        (!item.isLoaded && item.status != QStringLiteral("loading") && attempts_left <= 28);
+                    done = item.isLoaded || failed_status;
+                    succeeded = item.isLoaded;
+                    if (!succeeded && done) {
+                        fail_reason = QStringLiteral("Model '%1' failed to load (%2).")
+                            .arg(model, item.status.isEmpty() ? QStringLiteral("unloaded") : item.status);
+                    }
+                } else {
+                    done = !item.isLoaded;
+                    succeeded = !item.isLoaded;
+                }
                 break;
             }
         }
-        QMetaObject::invokeMethod(this, [this, model, expect_loaded, attempts_left, done, models = std::move(models), list_err, active, mods]() {
+        QMetaObject::invokeMethod(this, [this, model, expect_loaded, attempts_left, done, succeeded, fail_reason, models = std::move(models), list_err, active, mods]() {
             if (done || attempts_left <= 1) {
+                const bool final_ok = done && succeeded;
+                QString final_err = fail_reason;
+                if (!final_ok && final_err.isEmpty()) {
+                    final_err = expect_loaded
+                        ? QStringLiteral("Timed out waiting for model '%1' to load.").arg(model)
+                        : QStringLiteral("Timed out waiting for model '%1' to unload.").arg(model);
+                }
                 emit modelsRefreshed(models, list_err);
                 emit activeModalitiesChanged(mods, active);
-                emit modelActionFinished(model, expect_loaded, true, QString());
+                emit modelActionFinished(model, expect_loaded, final_ok, final_err);
+                if (!final_ok && !final_err.isEmpty()) {
+                    emit errorMessage(final_err);
+                }
             } else {
                 const int delay_ms = expect_loaded ? 1000 : 350;
                 QTimer::singleShot(delay_ms, this, [this, model, expect_loaded, attempts_left]() {
@@ -1594,6 +1658,12 @@ void AgentBridge::triggerCompact() {
     touchActivity();
     enqueueTask([this]() {
         if (!agent_ || busy_.load()) return;
+        if (!agent_->is_selected_model_loaded()) {
+            QMetaObject::invokeMethod(this, [this]() {
+                emit noticeMessage(QStringLiteral("Cannot compact: selected model is not loaded."));
+            }, Qt::QueuedConnection);
+            return;
+        }
         busy_.store(true);
         agent_->compact_if_needed(true, "manual compact");
         busy_.store(false);

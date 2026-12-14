@@ -402,6 +402,41 @@ bool LlamaProvider::restore_slot(HttpClient& http, const std::string& model_name
     return restore_slot_ex(http, model_name, slot_id, filename, 15000, nullptr).ok;
 }
 
+namespace {
+
+bool check_model_action_body(const std::string& body, std::string* out_error, const char* fallback_action) {
+    if (!body.empty()) {
+        try {
+            auto j = nlohmann::json::parse(body);
+            if (j.is_object()) {
+                if (j.contains("error")) {
+                    if (out_error) {
+                        if (j["error"].is_string()) {
+                            *out_error = j["error"].get<std::string>();
+                        } else if (j["error"].is_object() && j["error"].contains("message") && j["error"]["message"].is_string()) {
+                            *out_error = j["error"]["message"].get<std::string>();
+                        } else {
+                            *out_error = std::string("Server failed to ") + fallback_action + " model";
+                        }
+                    }
+                    return false;
+                }
+                if (j.contains("success") && j["success"].is_boolean() && !j["success"].get<bool>()) {
+                    if (out_error) {
+                        *out_error = j.value("message", std::string("Server failed to ") + fallback_action + " model");
+                    }
+                    return false;
+                }
+            }
+        } catch (...) {
+            // Non-JSON 2xx response is treated as success.
+        }
+    }
+    return true;
+}
+
+} // namespace
+
 bool LlamaProvider::load_model(HttpClient& http, const std::string& model_name, std::string* out_error) const {
     if (base_url_.empty() || model_name.empty()) {
         if (out_error) *out_error = "Invalid server URL or model name";
@@ -415,7 +450,7 @@ bool LlamaProvider::load_model(HttpClient& http, const std::string& model_name, 
         }
         return false;
     }
-    return true;
+    return check_model_action_body(resp.body, out_error, "load");
 }
 
 bool LlamaProvider::unload_model(HttpClient& http, const std::string& model_name, std::string* out_error) const {
@@ -431,7 +466,7 @@ bool LlamaProvider::unload_model(HttpClient& http, const std::string& model_name
         }
         return false;
     }
-    return true;
+    return check_model_action_body(resp.body, out_error, "unload");
 }
 
 nlohmann::json LlamaProvider::build_chat_request(

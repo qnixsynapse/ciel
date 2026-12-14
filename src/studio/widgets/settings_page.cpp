@@ -211,7 +211,7 @@ SettingsPage::SettingsPage(ThemeManager* theme, QWidget* parent)
     // 4. Background Service & Startup
     auto* bg_form = makeSection(QStringLiteral("Background & Startup"));
     run_watch_daemon_check_ = new QCheckBox(
-        QStringLiteral("Run watch daemon (ciel-watch) while Studio runs"), col);
+        QStringLiteral("Run proactive watcher service while a model is loaded"), col);
     connect(run_watch_daemon_check_, &QCheckBox::toggled, this, [this](bool checked) {
         current_cfg_.run_watch_daemon = checked;
         emit configSaved(current_cfg_);
@@ -219,12 +219,12 @@ SettingsPage::SettingsPage(ThemeManager* theme, QWidget* parent)
     start_at_login_check_ = new QCheckBox(
         QStringLiteral("Start Ciel Studio at login (XDG autostart)"), col);
     auto* bg_hint = new QLabel(
-        QStringLiteral("Closing the window minimizes Studio to the background. Use Quit (Ctrl+Q) to stop both Studio and the watch daemon."),
+        QStringLiteral("Closing the window hides Studio to the system tray (when a model is loaded). Use Quit (Ctrl+Q) to exit Studio and stop the watcher service."),
         col);
     bg_hint->setWordWrap(true);
     bg_hint->setObjectName(QStringLiteral("settingsHint"));
 
-    bg_form->addRow(QStringLiteral("Watch Daemon"), run_watch_daemon_check_);
+    bg_form->addRow(QStringLiteral("Background Watcher"), run_watch_daemon_check_);
     bg_form->addRow(QStringLiteral("Start at Login"), start_at_login_check_);
     bg_form->addRow(QString(), bg_hint);
 

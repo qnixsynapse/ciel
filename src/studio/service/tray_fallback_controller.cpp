@@ -19,13 +19,18 @@ void TrayFallbackController::setWatchDaemonEnabled(bool enabled) {
     sync();
 }
 
+void TrayFallbackController::setModelLoaded(bool loaded) {
+    model_loaded_ = loaded;
+    sync();
+}
+
 void TrayFallbackController::setShuttingDown(bool shutting_down) {
     shutting_down_ = shutting_down;
     sync();
 }
 
 bool TrayFallbackController::shouldShowFallbackTray() const noexcept {
-    return !watch_daemon_enabled_ && !shutting_down_;
+    return !watch_daemon_enabled_ && !shutting_down_ && model_loaded_;
 }
 
 bool TrayFallbackController::isFallbackTrayVisible() const {

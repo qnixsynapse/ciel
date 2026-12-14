@@ -631,14 +631,15 @@ void Notifier::deliver(const TriagedEvent& item, int64_t now_epoch) {
             }
             return;
         case TriageAction::InterruptNow: {
-            const NotificationPayload payload = build_toast_payload(item);
+            if (agent_dispatcher_ && should_deliver_to_agent(item)) {
+                (void)agent_dispatcher_->submit(item, "", now_epoch);
+                return;
+            }
             if (should_toast_event(item) && sink_) {
+                const NotificationPayload payload = build_toast_payload(item);
                 (void)sink_->send(payload, [this](const std::string& act, const NotificationPayload& p) {
                     handle_notification_action(act, p);
                 });
-            }
-            if (agent_dispatcher_ && should_deliver_to_agent(item)) {
-                (void)agent_dispatcher_->submit(item, "", now_epoch);
             }
             return;
         }
@@ -647,14 +648,15 @@ void Notifier::deliver(const TriagedEvent& item, int64_t now_epoch) {
             if (outbox_) {
                 (void)outbox_->publish(item.event, item.decision, &outbox_id);
             }
-            const NotificationPayload payload = build_toast_payload(item);
+            if (agent_dispatcher_) {
+                (void)agent_dispatcher_->submit(item, std::move(outbox_id), now_epoch);
+                return;
+            }
             if (should_toast_event(item) && sink_) {
+                const NotificationPayload payload = build_toast_payload(item);
                 (void)sink_->send(payload, [this](const std::string& act, const NotificationPayload& p) {
                     handle_notification_action(act, p);
                 });
-            }
-            if (agent_dispatcher_) {
-                (void)agent_dispatcher_->submit(item, std::move(outbox_id), now_epoch);
             }
             return;
         }

@@ -69,14 +69,8 @@ std::string truncate_summary(std::string s, size_t max_chars = 240) {
 } // namespace
 
 bool should_deliver_to_agent(const TriagedEvent& item) noexcept {
-    if (item.decision.action == TriageAction::Act) {
-        return true;
-    }
-    if (item.decision.action == TriageAction::InterruptNow &&
-        static_cast<int>(item.event.severity_hint) >= static_cast<int>(SeverityHint::Critical)) {
-        return true;
-    }
-    return false;
+    return item.decision.action == TriageAction::Act ||
+           item.decision.action == TriageAction::InterruptNow;
 }
 
 bool is_self_generated_event(
@@ -545,11 +539,14 @@ void AgentEventDispatcher::execute_delivery(
                     res.thread_id + " handled event"
                 );
             }
-            if (notify_sink_ && !res.response_summary.empty()) {
+            if (notify_sink_) {
+                const std::string src = item.event.source.empty() ? std::string("System") : item.event.source;
                 NotificationPayload p;
-                p.title = "Ciel Acted: " + (item.event.source.empty() ? std::string("System") : item.event.source);
-                p.body = res.response_summary;
-                p.urgency = "normal";
+                p.title = "Ciel: " + src;
+                p.body = res.response_summary.empty()
+                    ? ("Completed background check for " + src)
+                    : res.response_summary;
+                p.urgency = (item.event.severity_hint == SeverityHint::Critical) ? "critical" : "normal";
                 p.source = item.event.source;
                 p.thread_id = res.thread_id;
                 p.event_text = item.event.text;

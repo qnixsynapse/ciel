@@ -3,6 +3,7 @@
 #include "ui/theme_manager.hpp"
 
 #include <QElapsedTimer>
+#include <QPixmap>
 #include <QPointF>
 #include <QTimer>
 #include <QWidget>
@@ -123,8 +124,11 @@ public:
     [[nodiscard]] double liveTps() const noexcept { return throughput_.tpsEma(); }
 
     void setState(OrbState state);
+    void setHeadlessMode(bool headless);
     void setCustomRadius(std::optional<double> radius);
     void setTargetPosition(const QPointF& pos, bool snap = false);
+    void stepFrame(double dt_sec);
+    [[nodiscard]] QPixmap renderPixmap(int size_px = 64) const;
     void onTokenChunk();
     void onPrefillProgress(int processed, int total, int cache);
 
@@ -144,6 +148,8 @@ private:
 
     void ensureTimerRunning();
     void syncOverlayBounds();
+    void advanceAnimation(double dt);
+    void paintOrb(QPainter& p, const QPointF& center) const;
     [[nodiscard]] QColor blendedStateColor() const;
     [[nodiscard]] double approach(double curr, double target, double rate, double dt) const noexcept;
     [[nodiscard]] double rand01() noexcept;
@@ -152,6 +158,7 @@ private:
     QTimer timer_;
     QElapsedTimer frame_clock_;
     qint64 last_tick_ns_ = 0;
+    bool headless_ = false;
 
     OrbState state_ = OrbState::Resting;
     ThroughputTracker throughput_;

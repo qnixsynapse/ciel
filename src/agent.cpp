@@ -2598,6 +2598,14 @@ bool Agent::run_compaction(const std::string& reason, bool clear_cancel_flag) {
         model = active_model_;
     }
 
+    if (provider_ && provider_->capabilities().supports_model_management && !is_selected_model_loaded()) {
+        if (callbacks_.on_notice &&
+            (reason.find("manual") != std::string::npos || reason.find("compact") != std::string::npos)) {
+            callbacks_.on_notice("Cannot compact: selected model is not loaded.");
+        }
+        return false;
+    }
+
     // Build summarize request WITHOUT changing the prefix history (preserves llama-server KV cache!).
     // Do NOT pre-trim based on estimate_tokens() heuristics (which overestimate images and break KV prefix);
     // only trim oldest non-system messages if the server actually rejects with context-exceeded.

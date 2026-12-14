@@ -45,7 +45,7 @@ class ComposerBar final : public QWidget {
 public:
     explicit ComposerBar(ThemeManager* theme, QWidget* parent = nullptr);
 
-    void setModels(const QVector<ModelItem>& models);
+    void setModels(const QVector<ModelItem>& models, const QString& error = QString());
     void setActiveModel(const QString& model);
     void setInputModalities(const ciel::ModelInputModalities& modalities, const QString& model = QString());
     void onModelActionFinished(const QString& model, bool is_load, bool ok, const QString& error);
@@ -120,6 +120,8 @@ private:
 
     QVector<ModelItem> models_;
     QHash<QString, QString> pending_model_actions_; // model_id -> "load" | "unload"
+    QString model_list_error_;
+    bool is_refreshing_models_ = false;
     QVector<ToolDiffItem> session_diffs_;
     QString active_model_;
     QString effort_ = QStringLiteral("Auto");

@@ -29,6 +29,8 @@ add_executable(ciel-studio
     service/tray_fallback_controller.cpp
     service/watch_daemon_manager.hpp
     service/watch_daemon_manager.cpp
+    service/watch_service.hpp
+    service/watch_service.cpp
     widgets/transformer_orb_widget.hpp
     widgets/transformer_orb_widget.cpp
     widgets/sidebar_widget.hpp
@@ -120,6 +122,8 @@ add_executable(ciel_studio_service_tests
     service/tray_fallback_controller.cpp
     service/watch_daemon_manager.hpp
     service/watch_daemon_manager.cpp
+    service/watch_service.hpp
+    service/watch_service.cpp
 )
 set_target_properties(ciel_studio_service_tests PROPERTIES
     AUTOMOC ON

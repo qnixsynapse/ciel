@@ -2,7 +2,7 @@
 
 #include "bridge/agent_bridge.hpp"
 #include "service/tray_fallback_controller.hpp"
-#include "service/watch_daemon_manager.hpp"
+#include "service/watch_service.hpp"
 #include "ui/theme_manager.hpp"
 #include "widgets/chat_view.hpp"
 #include "widgets/diff_sidebar_widget.hpp"
@@ -22,6 +22,8 @@
 #include <chrono>
 
 namespace ciel::studio {
+
+class QtTrayFallbackBackend;
 
 class MainWindow final : public QMainWindow {
     Q_OBJECT
@@ -55,6 +57,9 @@ private slots:
 
 private:
     void wireSignals();
+    void updateTrayActivity(OrbState state, const QString& label, const QString& detail = QString());
+    void updateModelLoadedState(bool loaded);
+    void recomputeSelectedModelLoaded();
     void runFirstLaunchOnboardingIfNeeded();
     void showToast(const QString& text, int duration_ms = 3500);
     void repositionToast();
@@ -62,8 +67,16 @@ private:
 
     ThemeManager* theme_ = nullptr;
     AgentBridge* bridge_ = nullptr;
-    WatchDaemonManager* watch_daemon_mgr_ = nullptr;
+    WatchService* watch_service_ = nullptr;
+    QtTrayFallbackBackend* tray_backend_ = nullptr;
     TrayFallbackController* tray_fallback_ctrl_ = nullptr;
+    bool watch_daemon_enabled_ = false;
+    bool model_loaded_ = false;
+    QString active_model_;
+    QVector<ModelItem> last_models_;
+    bool tray_turn_active_ = false;
+    OrbState tray_state_ = OrbState::Resting;
+    QTimer* model_poll_timer_ = nullptr;
 
     SidebarWidget* sidebar_ = nullptr;
     SessionDiffSidebarWidget* diff_sidebar_ = nullptr;

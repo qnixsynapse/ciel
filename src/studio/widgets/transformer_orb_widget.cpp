@@ -68,9 +68,18 @@ TransformerOrbWidget::TransformerOrbWidget(ThemeManager* theme, QWidget* parent)
 }
 
 void TransformerOrbWidget::ensureTimerRunning() {
+    if (headless_) return;
     if (!timer_.isActive()) {
         last_tick_ns_ = frame_clock_.nsecsElapsed();
         timer_.start();
+    }
+}
+
+void TransformerOrbWidget::setHeadlessMode(bool headless) {
+    headless_ = headless;
+    if (headless_) {
+        timer_.stop();
+        hide();
     }
 }
 
@@ -89,9 +98,11 @@ void TransformerOrbWidget::setState(OrbState state) {
         target_radius_ = custom_radius_.value_or(23.0); // ~46px diameter
         throughput_.reset();
         timer_.setInterval(16); // ~60 Hz gentle hover
-        show();
-        raise();
-        ensureTimerRunning();
+        if (!headless_) {
+            show();
+            raise();
+            ensureTimerRunning();
+        }
         break;
     case OrbState::Prefill:
         throughput_.resetPrefill();
@@ -103,28 +114,34 @@ void TransformerOrbWidget::setState(OrbState state) {
         target_opacity_ = 1.0;
         target_radius_ = custom_radius_.value_or(11.5);
         timer_.setInterval(8); // ~120 Hz
-        show();
-        raise();
-        ensureTimerRunning();
+        if (!headless_) {
+            show();
+            raise();
+            ensureTimerRunning();
+        }
         break;
     case OrbState::Streaming:
         target_opacity_ = 1.0;
         target_radius_ = custom_radius_.value_or(7.0); // ~14px true cursor height matching 15px prose
         timer_.setInterval(8); // ~120 Hz
-        show();
-        raise();
-        ensureTimerRunning();
+        if (!headless_) {
+            show();
+            raise();
+            ensureTimerRunning();
+        }
         break;
     case OrbState::Vanished:
         target_opacity_ = 0.0;
         target_radius_ = 4.0;
-        ensureTimerRunning();
+        if (!headless_) {
+            ensureTimerRunning();
+        }
         break;
     }
 }
 
 void TransformerOrbWidget::syncOverlayBounds() {
-    if (!has_pos_) return;
+    if (headless_ || !has_pos_) return;
     const double max_r = std::max({radius_, target_radius_, 8.0});
     const int half = static_cast<int>(std::ceil(max_r * 2.0)) + 4;
     const QRect target_rect(
@@ -205,13 +222,41 @@ void TransformerOrbWidget::tick() {
     last_tick_ns_ = now_ns;
     const double dt = std::clamp(raw_dt, 0.001, 0.033);
 
+    advanceAnimation(dt);
+    syncOverlayBounds();
+    update();
+}
+
+void TransformerOrbWidget::stepFrame(double dt_sec) {
+    const double dt = std::clamp(dt_sec, 0.001, 0.1);
+    advanceAnimation(dt);
+}
+
+QPixmap TransformerOrbWidget::renderPixmap(int size_px) const {
+    const int sz = std::clamp(size_px, 16, 256);
+    QPixmap pm(sz, sz);
+    pm.fill(Qt::transparent);
+    if (opacity_ <= 0.01) return pm;
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    const double base_r = custom_radius_.value_or(radius_);
+    const double scale = (base_r > 0.1) ? ((static_cast<double>(sz) * 0.43) / base_r) : 1.0;
+    p.translate(sz * 0.5, sz * 0.5);
+    p.scale(scale, scale);
+    paintOrb(p, QPointF(0.0, 0.0));
+    return pm;
+}
+
+void TransformerOrbWidget::advanceAnimation(double dt) {
     opacity_ = approach(opacity_, target_opacity_, target_opacity_ < opacity_ ? 9.0 : 14.0, dt);
     radius_ = approach(radius_, target_radius_, 12.0, dt);
 
     if (state_ == OrbState::Vanished && opacity_ < 0.01) {
         opacity_ = 0.0;
-        timer_.stop();
-        hide();
+        if (!headless_) {
+            timer_.stop();
+            hide();
+        }
         return;
     }
 
@@ -377,9 +422,6 @@ void TransformerOrbWidget::tick() {
         : std::clamp(saccade_y_, -0.75, 0.75);
     gaze_x_ = approach(gaze_x_, desired_gaze_x, 14.0, dt);
     gaze_y_ = approach(gaze_y_, desired_gaze_y, 14.0, dt);
-
-    syncOverlayBounds();
-    update();
 }
 
 void TransformerOrbWidget::paintEvent(QPaintEvent* /*event*/) {
@@ -387,28 +429,31 @@ void TransformerOrbWidget::paintEvent(QPaintEvent* /*event*/) {
 
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, true);
+    paintOrb(p, QPointF(x_ - static_cast<double>(x()), y_ - static_cast<double>(y())));
+}
+
+void TransformerOrbWidget::paintOrb(QPainter& p, const QPointF& center) const {
 
     const bool is_dark = theme_->isDark();
     const QColor accent = blendedStateColor();
     const QColor bright = accent.lighter(145);
 
     const double w_wait = std::min(1.0, w_prefill_ + w_reasoning_ + w_tool_);
-    const double breathe_pulse = 1.0 + w_wait * (0.04 + 0.14 * std::sin(phase_ * 2.2));
-    const double resting_hover = (state_ == OrbState::Resting) ? std::sin(phase_ * 1.8) * 3.0 : 0.0;
-    const double dream_bob = w_dreaming_ * std::sin(phase_ * 1.1) * std::max(1.4, radius_ * 0.08);
-    const double R = radius_ * breathe_pulse + 2.2 * token_pulse_;
+    const double breathe_pulse = headless_ ? 1.0 : (1.0 + w_wait * (0.04 + 0.14 * std::sin(phase_ * 2.2)));
+    const double resting_hover = (!headless_ && state_ == OrbState::Resting) ? std::sin(phase_ * 1.8) * 3.0 : 0.0;
+    const double dream_bob = headless_ ? 0.0 : (w_dreaming_ * std::sin(phase_ * 1.1) * std::max(1.4, radius_ * 0.08));
+    const double bounce_offset = headless_ ? 0.0 : bounce_y_;
+    const double R = radius_ * breathe_pulse + (headless_ ? 0.0 : 2.2 * token_pulse_);
 
     // Compacting: rhythmic effortful squeeze + micro-tremor at peak compression
     const double strain = std::max(0.0, std::sin(phase_ * 2.4));
-    const double tremor_x = w_compacting_ * strain * std::sin(phase_ * 28.0) * 0.65;
-    const double squeeze_sx = 1.0 - w_compacting_ * 0.24 * strain;
-    const double squeeze_sy = 1.0 + w_compacting_ * 0.14 * strain;
+    const double tremor_x = headless_ ? 0.0 : (w_compacting_ * strain * std::sin(phase_ * 28.0) * 0.65);
+    const double squeeze_sx = 1.0 - w_compacting_ * (headless_ ? 0.14 : 0.24) * strain;
+    const double squeeze_sy = 1.0 + w_compacting_ * (headless_ ? 0.08 : 0.14) * strain;
 
     p.save();
     p.setOpacity(opacity_);
-    const double local_x = x_ - static_cast<double>(x());
-    const double local_y = y_ - static_cast<double>(y());
-    p.translate(local_x + tremor_x, local_y + bounce_y_ + resting_hover + dream_bob);
+    p.translate(center.x() + tremor_x, center.y() + bounce_offset + resting_hover + dream_bob);
     p.scale(squeeze_sx, squeeze_sy);
 
     const double vel_tilt_rad = std::clamp(vx_ * 0.0003, -0.2, 0.2);
@@ -646,7 +691,7 @@ void TransformerOrbWidget::paintEvent(QPaintEvent* /*event*/) {
     // Dreaming: Floating upright "Zzz" drifting from the sleeping orb
     if (w_dreaming_ > 0.05) {
         p.save();
-        p.translate(x_, y_ + bounce_y_ + dream_bob);
+        p.translate(center.x(), center.y() + bounce_y_ + dream_bob);
         QFont zfont = p.font();
         zfont.setBold(true);
         for (int i = 0; i < 3; ++i) {

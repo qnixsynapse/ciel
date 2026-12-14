@@ -1251,7 +1251,7 @@ int main(int argc, char** argv) {
             }
             if (!compacted_this_idle.load() && idle_seconds >= cfg.idle_compact_sec) {
                 auto cs = agent.context_stats();
-                if (cs.usage_ratio() > cfg.compact_threshold) {
+                if (cs.usage_ratio() > cfg.compact_threshold && agent.is_selected_model_loaded()) {
                     compacted_this_idle.store(true);
                     enqueue(Task::Compact, "auto");
                     return;
