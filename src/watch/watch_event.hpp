@@ -68,6 +68,7 @@ private:
     };
 
     [[nodiscard]] int debounce_for_locked(const std::string& source) const;
+    [[nodiscard]] std::string lock_path() const;
     [[nodiscard]] std::string effective_key_locked(const WatchEvent& ev) const;
     void load_locked();
     void save_locked() const;

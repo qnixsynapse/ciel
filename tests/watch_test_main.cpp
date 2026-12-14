@@ -152,6 +152,87 @@ void test_debounced_queue_and_restart_persistence() {
     fs::remove_all(tmp);
 }
 
+void test_debounced_queue_cross_instance_emit_not_lost() {
+    const fs::path tmp = make_temp_dir("ciel_watch_xproc");
+    const std::string qpath = (tmp / "events_queue.json").string();
+
+    // "daemon" instance mirrors WatchDaemon: constructed once, loops on drain()
+    ciel::watch::DebouncedEventQueue daemon(qpath, 30);
+
+    // "emitter" instance mirrors `ciel-watch emit`: fresh load, push, save, exit
+    {
+        ciel::watch::DebouncedEventQueue emitter(qpath, 30);
+        ciel::watch::WatchEvent e;
+        e.source = "manual-test";
+        e.severity_hint = ciel::watch::SeverityHint::Warn;
+        e.text = "event from another process";
+        e.dedup_key = "xproc-1";
+        e.ts = 1000;
+        assert(emitter.push(e));
+    }
+
+    // Regression: drain must see externally pushed events instead of clobbering them
+    auto drained = daemon.drain();
+    assert(drained.size() == 1);
+    assert(drained[0].text == "event from another process");
+
+    // Daemon-queued events survive a later external emit
+    {
+        ciel::watch::WatchEvent e;
+        e.source = "journal";
+        e.severity_hint = ciel::watch::SeverityHint::Info;
+        e.text = "queued inside daemon";
+        e.dedup_key = "self-1";
+        e.ts = 1010;
+        assert(daemon.push(e));
+    }
+    {
+        ciel::watch::DebouncedEventQueue emitter(qpath, 30);
+        ciel::watch::WatchEvent e;
+        e.source = "manual-test";
+        e.severity_hint = ciel::watch::SeverityHint::Warn;
+        e.text = "second external event";
+        e.dedup_key = "xproc-2";
+        e.ts = 1020;
+        assert(emitter.push(e));
+    }
+    auto drained2 = daemon.drain();
+    assert(drained2.size() == 2);
+
+    // Debounce cooldown syncs across instances via the persisted recent_keys
+    {
+        ciel::watch::DebouncedEventQueue emitter(qpath, 30);
+        ciel::watch::WatchEvent e;
+        e.source = "journal";
+        e.severity_hint = ciel::watch::SeverityHint::Warn;
+        e.text = "disk temperature high";
+        e.dedup_key = "disk-temp";
+        e.ts = 5000;
+        assert(emitter.push(e));
+    }
+    auto drained3 = daemon.drain();
+    assert(drained3.size() == 1);
+    {
+        ciel::watch::WatchEvent e;
+        e.source = "journal";
+        e.severity_hint = ciel::watch::SeverityHint::Warn;
+        e.text = "disk temperature high";
+        e.dedup_key = "disk-temp";
+        e.ts = 5010;
+        assert(!daemon.push(e));
+    }
+
+    // Write-amplification guard: empty drains must not create/rewrite the queue file
+    {
+        const std::string qpath2 = (tmp / "events_queue2.json").string();
+        ciel::watch::DebouncedEventQueue q(qpath2, 30);
+        assert(q.drain().empty());
+        assert(!fs::exists(qpath2));
+    }
+
+    fs::remove_all(tmp);
+}
+
 void test_reminder_fires_toast_and_zero_inference_when_empty() {
     const fs::path tmp = make_temp_dir("ciel_watch_reminders");
     const fs::path reminders_path = tmp / "reminders.json";
@@ -1037,6 +1118,7 @@ int main() {
     test_no_new_tools_and_instruction_note();
     test_rotating_log_cap();
     test_debounced_queue_and_restart_persistence();
+    test_debounced_queue_cross_instance_emit_not_lost();
     test_reminder_fires_toast_and_zero_inference_when_empty();
     test_simulated_log_triage_instant_vs_digest_and_quiet_hours();
     test_feedback_suppression_and_long_term_memory();

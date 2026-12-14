@@ -9,6 +9,10 @@
 #include <fstream>
 #include <system_error>
 
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+
 namespace ciel::watch {
 
 namespace fs = std::filesystem;
@@ -71,6 +75,41 @@ bool write_json_atomic(const std::string& path, const nlohmann::json& doc) {
         return false;
     }
 }
+
+/// Exclusive cross-process advisory lock on a sidecar ".lock" file.
+/// Degrades gracefully to a no-op if the lock cannot be acquired.
+class FileLock {
+public:
+    explicit FileLock(std::string path) {
+        if (path.empty()) return;
+        try {
+            const fs::path p(path);
+            if (p.has_parent_path()) {
+                std::error_code ec;
+                fs::create_directories(p.parent_path(), ec);
+            }
+            fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+            if (fd_ < 0) return;
+            if (::flock(fd_, LOCK_EX) != 0) {
+                ::close(fd_);
+                fd_ = -1;
+            }
+        } catch (...) {
+            fd_ = -1;
+        }
+    }
+    ~FileLock() {
+        if (fd_ >= 0) {
+            ::flock(fd_, LOCK_UN);
+            ::close(fd_);
+        }
+    }
+    FileLock(const FileLock&) = delete;
+    FileLock& operator=(const FileLock&) = delete;
+
+private:
+    int fd_ = -1;
+};
 
 } // namespace
 
@@ -196,7 +235,14 @@ void from_json(const nlohmann::json& j, WatchEvent& ev) {
 DebouncedEventQueue::DebouncedEventQueue(std::string persist_path, int default_debounce_sec)
     : persist_path_(std::move(persist_path))
     , default_debounce_sec_(std::max(0, default_debounce_sec)) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const FileLock fl(lock_path());
     load_locked();
+}
+
+std::string DebouncedEventQueue::lock_path() const {
+    if (persist_path_.empty()) return {};
+    return persist_path_ + ".lock";
 }
 
 int DebouncedEventQueue::debounce_for_locked(const std::string& source) const {
@@ -216,6 +262,9 @@ std::string DebouncedEventQueue::effective_key_locked(const WatchEvent& ev) cons
 
 bool DebouncedEventQueue::push(WatchEvent ev) {
     std::lock_guard<std::mutex> lock(mutex_);
+    const FileLock fl(lock_path());
+    // Resync with other processes (e.g. `ciel-watch emit`) before mutating.
+    load_locked();
     if (ev.ts <= 0) {
         ev.ts = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
@@ -265,18 +314,25 @@ bool DebouncedEventQueue::push(WatchEvent ev) {
 
 std::vector<WatchEvent> DebouncedEventQueue::drain() {
     std::lock_guard<std::mutex> lock(mutex_);
+    const FileLock fl(lock_path());
+    load_locked();
     std::vector<WatchEvent> out;
     out.swap(queue_);
+    bool changed = !out.empty();
     // Prune stale recent_keys_ older than 1 hour relative to the latest seen event timestamp.
     for (auto it = recent_keys_.begin(); it != recent_keys_.end();) {
         if (latest_ts_ > it->second.last_emit_ts && (latest_ts_ - it->second.last_emit_ts) > 3600) {
             it = recent_keys_.erase(it);
+            changed = true;
         } else {
-            it->second.last_queued_id.clear();
+            if (!it->second.last_queued_id.empty()) {
+                it->second.last_queued_id.clear();
+                changed = true;
+            }
             ++it;
         }
     }
-    save_locked();
+    if (changed) save_locked();
     return out;
 }
 
@@ -312,6 +368,7 @@ void DebouncedEventQueue::set_source_debounce_sec(const std::string& source, int
 
 void DebouncedEventQueue::clear() {
     std::lock_guard<std::mutex> lock(mutex_);
+    const FileLock fl(lock_path());
     queue_.clear();
     recent_keys_.clear();
     suppressed_duplicates_ = 0;
