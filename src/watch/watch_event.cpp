@@ -147,7 +147,11 @@ std::string format_epoch_iso(int64_t epoch_sec) {
         tm_local.tm_year + 1900, tm_local.tm_mon + 1, tm_local.tm_mday,
         tm_local.tm_hour, tm_local.tm_min, tm_local.tm_sec
     );
-    return std::string(buf);
+    const long off = tm_local.tm_gmtoff;
+    char off_buf[16];
+    std::snprintf(off_buf, sizeof(off_buf), "%s%02ld:%02ld", off < 0 ? "-" : "+",
+                  (off < 0 ? -off : off) / 3600, ((off < 0 ? -off : off) % 3600) / 60);
+    return std::string(buf) + off_buf;
 }
 
 int64_t parse_iso_timestamp_epoch(std::string_view iso) {
