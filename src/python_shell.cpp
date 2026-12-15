@@ -47,6 +47,7 @@ _workspace_root = os.path.realpath(os.environ.get("CIEL_WORKSPACE_ROOT") or os.g
 _pending_images = []
 _MAX_IMAGES = 8
 _MAX_IMAGE_BYTES = 10 * 1024 * 1024
+_MAX_MEDIA_BYTES = 25 * 1024 * 1024
 _MAX_DIFF_FILE_BYTES = 2 * 1024 * 1024
 _SKIP_BACKUP = object()
 _diff_tracking_active = False
@@ -315,29 +316,78 @@ def _compute_file_diffs():
         })
     return diffs
 
-def _infer_mime(data: bytes, path: str = "") -> str:
+def _infer_media_mime(data: bytes, path: str = "") -> str:
+    ext = os.path.splitext(path)[1].lower()
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
         return "image/png"
     if data.startswith(b"\xff\xd8\xff"):
         return "image/jpeg"
     if data.startswith(b"GIF87a") or data.startswith(b"GIF89a"):
         return "image/gif"
-    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+    if len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WEBP":
         return "image/webp"
-    ext = os.path.splitext(path)[1].lower()
-    if ext in (".jpg", ".jpeg"):
-        return "image/jpeg"
-    if ext == ".webp":
-        return "image/webp"
-    if ext == ".gif":
-        return "image/gif"
-    return "image/png"
+    if len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WAVE":
+        return "audio/wav"
+    if data.startswith(b"fLaC"):
+        return "audio/flac"
+    if data.startswith(b"OggS"):
+        return "audio/ogg"
+    if data.startswith(b"ID3"):
+        return "audio/mpeg"
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        if ext == ".m4a":
+            return "audio/mp4"
+        if ext == ".mov":
+            return "video/quicktime"
+        if ext == ".m4v":
+            return "video/x-m4v"
+        return "video/mp4"
+    if data.startswith(b"\x1a\x45\xdf\xa3"):
+        return "video/x-matroska" if ext == ".mkv" else "video/webm"
+    ext_map = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+        ".wav": "audio/wav",
+        ".mp3": "audio/mpeg",
+        ".flac": "audio/flac",
+        ".ogg": "audio/ogg",
+        ".m4a": "audio/mp4",
+        ".aac": "audio/aac",
+        ".opus": "audio/opus",
+        ".mp4": "video/mp4",
+        ".webm": "video/webm",
+        ".mkv": "video/x-matroska",
+        ".mov": "video/quicktime",
+        ".avi": "video/x-msvideo",
+        ".m4v": "video/x-m4v",
+    }
+    return ext_map.get(ext, "")
 
-def _append_image_bytes(data: bytes, mime: str):
-    if not data or len(data) > _MAX_IMAGE_BYTES or len(_pending_images) >= _MAX_IMAGES:
+def _infer_mime(data: bytes, path: str = "") -> str:
+    return _infer_media_mime(data, path) or "image/png"
+
+def _append_media_bytes(data: bytes, mime: str, strict: bool = False):
+    if not data:
+        if strict:
+            raise ValueError("Media data is empty.")
+        return
+    max_bytes = _MAX_IMAGE_BYTES if mime.startswith("image/") else _MAX_MEDIA_BYTES
+    if len(data) > max_bytes:
+        if strict:
+            raise ValueError(f"Media exceeds {max_bytes // (1024 * 1024)} MB attachment limit.")
+        return
+    if len(_pending_images) >= _MAX_IMAGES:
+        if strict:
+            raise ValueError(f"Maximum of {_MAX_IMAGES} media attachments per call reached.")
         return
     b64 = base64.b64encode(data).decode("ascii")
     _pending_images.append(f"data:{mime};base64,{b64}")
+
+def _append_image_bytes(data: bytes, mime: str):
+    _append_media_bytes(data, mime, strict=False)
 
 def _try_capture_repr_image(obj) -> bool:
     if obj is None:
@@ -379,6 +429,34 @@ def display_image(obj, mime: str = None):
         _append_image_bytes(buf.getvalue(), mime or "image/png")
         return
     raise TypeError(f"Unsupported image object for display_image: {type(obj).__name__}")
+
+def attach_media(obj, mime: str = None):
+    """Attach an image, audio, or video (path, bytes, PIL.Image, or _repr_png_ object) to the tool result."""
+    if isinstance(obj, (bytes, bytearray)):
+        raw = bytes(obj)
+        resolved = mime or _infer_media_mime(raw)
+        if not resolved:
+            raise ValueError("Cannot infer media MIME type from raw bytes; pass mime=...")
+        _append_media_bytes(raw, resolved, strict=True)
+        return
+    if isinstance(obj, (os.PathLike, str)):
+        path = os.fspath(obj)
+        with open(path, "rb") as f:
+            raw = f.read(_MAX_MEDIA_BYTES + 1)
+        resolved = mime or _infer_media_mime(raw, path)
+        if not resolved:
+            raise ValueError(f"Unsupported or unrecognized media format: {path}")
+        _append_media_bytes(raw, resolved, strict=True)
+        return
+    if _try_capture_repr_image(obj):
+        return
+    save_fn = getattr(obj, "save", None)
+    if callable(save_fn):
+        buf = io.BytesIO()
+        save_fn(buf, format="PNG")
+        _append_media_bytes(buf.getvalue(), mime or "image/png", strict=True)
+        return
+    raise TypeError(f"Unsupported media object for attach_media: {type(obj).__name__}")
 
 def _collect_matplotlib_figures():
     plt = sys.modules.get("matplotlib.pyplot")
@@ -520,6 +598,7 @@ jobs = _Jobs()
 
 env_globals = {
     "__name__": "__main__",
+    "attach_media": attach_media,
     "display_image": display_image,
     "jobs": jobs,
 }

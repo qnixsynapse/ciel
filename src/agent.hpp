@@ -155,7 +155,9 @@ public:
     bool continue_latest_thread(std::string* out_error = nullptr);
 
     // Exposed for unit testing SSE delta parsing and prefix preservation
-    static nlohmann::json build_tool_schema();
+    static nlohmann::json build_tool_schema(
+        const ModelInputModalities& modalities = ModelInputModalities{}
+    );
     static bool normalize_reasoning_effort(const std::string& raw, std::string& out_normalized);
     static nlohmann::json build_chat_request(
         const std::vector<nlohmann::json>& messages,

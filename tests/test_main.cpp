@@ -51,11 +51,55 @@ void test_tool_schema() {
     std::string desc = schema[0]["function"]["description"];
     assert(desc.find("REPL") != std::string::npos);
     assert(desc.find("CodeAct") != std::string::npos);
-    assert(desc.size() < 160);
+    assert(desc.find("jobs.list()") != std::string::npos);
+    assert(desc.find("ciel-watch") != std::string::npos);
 
     assert(schema.size() == 3);
     assert(schema[1]["function"]["name"] == "memory_read");
     assert(schema[2]["function"]["name"] == "memory_record");
+
+    // Dynamic python_shell description based on ModelInputModalities
+    assert(desc.find("attach_media") == std::string::npos);
+    assert(desc.find("display_image") == std::string::npos);
+
+    ciel::ModelInputModalities text_only;
+    text_only.known = true;
+    text_only.text = true;
+    std::string desc_text = ciel::Agent::build_tool_schema(text_only)[0]["function"]["description"];
+    assert(desc_text.find("not supported") != std::string::npos);
+    assert(desc_text.find("attach_media") == std::string::npos);
+
+    ciel::ModelInputModalities img_only;
+    img_only.known = true;
+    img_only.text = true;
+    img_only.image = true;
+    std::string desc_img = ciel::Agent::build_tool_schema(img_only)[0]["function"]["description"];
+    assert(desc_img.find("image") != std::string::npos);
+    assert(desc_img.find("attach_media") != std::string::npos);
+    assert(desc_img.find("display_image") != std::string::npos);
+    assert(desc_img.find("audio") == std::string::npos);
+    assert(desc_img.find("video") == std::string::npos);
+
+    ciel::ModelInputModalities av_only;
+    av_only.known = true;
+    av_only.text = true;
+    av_only.audio = true;
+    av_only.video = true;
+    std::string desc_av = ciel::Agent::build_tool_schema(av_only)[0]["function"]["description"];
+    assert(desc_av.find("audio and video") != std::string::npos);
+    assert(desc_av.find("attach_media") != std::string::npos);
+    assert(desc_av.find("display_image") == std::string::npos);
+
+    ciel::ModelInputModalities all_mods;
+    all_mods.known = true;
+    all_mods.text = true;
+    all_mods.image = true;
+    all_mods.audio = true;
+    all_mods.video = true;
+    std::string desc_all = ciel::Agent::build_tool_schema(all_mods)[0]["function"]["description"];
+    assert(desc_all.find("image, audio, and video") != std::string::npos);
+    assert(desc_all.find("attach_media") != std::string::npos);
+    assert(desc_all.find("display_image") != std::string::npos);
 }
 
 void test_summarize_preserves_prefix() {
@@ -69,6 +113,10 @@ void test_summarize_preserves_prefix() {
     for (size_t i = 0; i < prefix.size(); ++i) {
         assert(out[i] == prefix[i]);
     }
+    const std::string sum_prompt = out.back().at("content").get<std::string>();
+    assert(sum_prompt.find("last action") != std::string::npos);
+    assert(sum_prompt.find("last file") != std::string::npos);
+    assert(sum_prompt.find("what is left") != std::string::npos);
     assert(out.back()["role"] == "system");
 
     auto fallback_out = ciel::Agent::build_summarize_messages(prefix, /*use_system_role=*/false);
@@ -285,7 +333,41 @@ void test_python_shell_images_and_multimodal_tool_msg() {
     assert(m_img["content"][2]["type"] == "image_url");
     assert(m_img["content"][2]["image_url"]["url"] == r1.images[1]);
 
-    // 3. estimate_tokens does not inflate huge base64 strings as raw text tokens
+    // 3. attach_media supports image, audio, and video (files + bytes) and build_tool_message serializes them
+    auto r2 = shell.execute(
+        "with open('clip.wav', 'wb') as f:\n"
+        "    f.write(b'RIFF\\x00\\x00\\x00\\x00WAVEfmt ')\n"
+        "with open('clip.mp4', 'wb') as f:\n"
+        "    f.write(b'\\x00\\x00\\x00\\x18ftypisom')\n"
+        "try:\n"
+        "    attach_media(png_header)\n"
+        "    attach_media('clip.wav')\n"
+        "    attach_media('clip.mp4')\n"
+        "finally:\n"
+        "    import os\n"
+        "    for _p in ('clip.wav', 'clip.mp4'):\n"
+        "        if os.path.exists(_p): os.remove(_p)\n",
+        nullptr
+    );
+    assert(r2.ok);
+    assert(r2.images.size() == 3);
+    assert(r2.images[0].rfind("data:image/png;base64,", 0) == 0);
+    assert(r2.images[1].rfind("data:audio/wav;base64,", 0) == 0);
+    assert(r2.images[2].rfind("data:video/mp4;base64,", 0) == 0);
+
+    auto m_av = ciel::Agent::build_tool_message("call_av", "media done", r2.images);
+    assert(m_av["role"] == "tool");
+    assert(m_av["content"].is_array());
+    assert(m_av["content"].size() == 4);
+    assert(m_av["content"][0]["type"] == "text");
+    assert(m_av["content"][1]["type"] == "image_url");
+    assert(m_av["content"][2]["type"] == "input_audio");
+    assert(m_av["content"][2]["input_audio"]["format"] == "wav");
+    assert(m_av["content"][2]["input_audio"]["data"] == r2.images[1]);
+    assert(m_av["content"][3]["type"] == "input_video");
+    assert(m_av["content"][3]["input_video"]["url"] == r2.images[2]);
+
+    // 4. estimate_tokens does not inflate huge base64 strings as raw text tokens
     std::string big_b64(60000, 'A');
     auto m_big = ciel::Agent::build_tool_message("call_3", "ok", {"data:image/png;base64," + big_b64});
     int est = ciel::Agent::estimate_tokens({m_big});
