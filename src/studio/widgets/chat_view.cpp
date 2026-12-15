@@ -2519,18 +2519,39 @@ void ChatView::syncOrbPosition() {
         return;
     }
 
+    auto placeOrbInScrollViewport = [&](const QPoint& center, bool snap) {
+        if (!scroll_area_ || !scroll_area_->viewport()) {
+            orb_->setTargetPosition(center, snap);
+            return;
+        }
+        const QRect vp_rect(
+            scroll_area_->viewport()->mapTo(this, QPoint(0, 0)),
+            scroll_area_->viewport()->size()
+        );
+        const bool in_vp = center.y() >= vp_rect.top() && center.y() <= vp_rect.bottom();
+        if (in_vp) {
+            if (!orb_->isVisible()) {
+                orb_->show();
+                orb_->raise();
+            }
+            orb_->setTargetPosition(center, snap);
+        } else {
+            orb_->hide();
+        }
+    };
+
     const OrbState st = orb_->state();
     if (st == OrbState::Compacting) {
         if (compact_orb_anchor_ && compact_orb_anchor_->isVisible()) {
             const QPoint center = compact_orb_anchor_->mapTo(this, compact_orb_anchor_->rect().center());
-            orb_->setTargetPosition(center, false);
+            placeOrbInScrollViewport(center, false);
         }
         return;
     }
     if (st == OrbState::Dreaming) {
         if (dream_orb_anchor_ && dream_orb_anchor_->isVisible()) {
             const QPoint center = dream_orb_anchor_->mapTo(this, dream_orb_anchor_->rect().center());
-            orb_->setTargetPosition(center, false);
+            placeOrbInScrollViewport(center, false);
         }
         return;
     }
@@ -2543,7 +2564,7 @@ void ChatView::syncOrbPosition() {
             if (snap) {
                 snap_orb_on_layout_ = false;
             }
-            orb_->setTargetPosition(center, snap);
+            placeOrbInScrollViewport(center, snap);
         }
     } else if (st == OrbState::Streaming && !prose_streaming_active_) {
         if (active_turn_.prose->hasCursorPos()) {
@@ -2551,7 +2572,7 @@ void ChatView::syncOrbPosition() {
             const QPoint cursor_center = active_turn_.prose->mapTo(
                 this, QPoint(qRound(cp.x()) + 10, qRound(cp.y()))
             );
-            orb_->setTargetPosition(cursor_center, false);
+            placeOrbInScrollViewport(cursor_center, false);
         }
     }
 }
@@ -2614,6 +2635,9 @@ void ChatView::relayoutAfterWindowChange() {
     }
     if (composer_) {
         composer_->updateGeometry();
+    }
+    if (!is_empty_mode_ && auto_scroll_enabled_) {
+        scrollToBottom(false);
     }
     scheduleOrbSync(true);
 }

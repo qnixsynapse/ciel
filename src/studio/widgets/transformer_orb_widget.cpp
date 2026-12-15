@@ -544,8 +544,7 @@ void TransformerOrbWidget::paintOrb(QPainter& p, const QPointF& center) const {
         for (int col = 0; col <= row; ++col) {
             const double pulse = attn_pulses_[a_idx % attn_pulses_.size()];
             const bool prefill_sweeping = (w_prefill_ > 0.2 && throughput_.prefillScale() > 0.05);
-            const bool tool_sweeping = (w_tool_ > 0.2 && throughput_.tpsEma() > 1.0);
-            const bool is_sweep = (col == sweep_col) && (w_reasoning_ > 0.2 || w_streaming_ > 0.2 || prefill_sweeping || w_dreaming_ > 0.2 || w_compacting_ > 0.2 || tool_sweeping);
+            const bool is_sweep = (col == sweep_col) && (w_reasoning_ > 0.2 || w_streaming_ > 0.2 || prefill_sweeping || w_dreaming_ > 0.2 || w_compacting_ > 0.2 || w_tool_ > 0.2);
             const double alpha = std::min(0.95, (row == col ? 0.28 : 0.14) + pulse * 0.65 + (is_sweep ? 0.35 : 0.0));
             const QColor cell_col = (is_sweep || pulse > 0.35) ? bright : accent;
             p.setBrush(ThemeManager::withAlpha(cell_col, alpha));

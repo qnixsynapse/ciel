@@ -663,10 +663,34 @@ void MainWindow::wireSignals() {
     connect(bridge_, &AgentBridge::toolStarted, this,
             [this](qulonglong call_idx, const QString& description, const QString& command) {
         chat_view_->onToolStart(call_idx, description, command);
-        updateTrayActivity(OrbState::ToolCalling, QStringLiteral("Tool calling"), description);
+        if (tray_backend_) {
+            tray_backend_->onTokenChunk();
+        }
+        if (bridge_->isDreaming() || (!tray_turn_active_ && tray_state_ == OrbState::Dreaming)) {
+            updateTrayActivity(OrbState::Dreaming, QStringLiteral("Dreaming"), description);
+        } else {
+            updateTrayActivity(OrbState::ToolCalling, QStringLiteral("Tool calling"), description);
+        }
     });
-    connect(bridge_, &AgentBridge::toolUpdated, chat_view_, &ChatView::onToolUpdate);
-    connect(bridge_, &AgentBridge::toolOutput, chat_view_, &ChatView::onToolOutput);
+    connect(bridge_, &AgentBridge::toolUpdated, this,
+            [this](qulonglong call_idx, const QString& description, const QString& command) {
+        chat_view_->onToolUpdate(call_idx, description, command);
+        if (tray_backend_) {
+            tray_backend_->onTokenChunk();
+        }
+        if (bridge_->isDreaming() && tray_state_ == OrbState::Dreaming) {
+            updateTrayActivity(OrbState::Dreaming, QStringLiteral("Dreaming"), description);
+        } else if (tray_state_ == OrbState::ToolCalling) {
+            updateTrayActivity(OrbState::ToolCalling, QStringLiteral("Tool calling"), description);
+        }
+    });
+    connect(bridge_, &AgentBridge::toolOutput, this,
+            [this](qulonglong call_idx, const QString& chunk) {
+        chat_view_->onToolOutput(call_idx, chunk);
+        if (tray_backend_) {
+            tray_backend_->onTokenChunk();
+        }
+    });
     connect(bridge_, &AgentBridge::toolDiffs, chat_view_, &ChatView::onToolDiffs);
     connect(bridge_, &AgentBridge::toolEnded, chat_view_, &ChatView::onToolEnd);
     connect(bridge_, &AgentBridge::proseStarted, this, [this]() {
