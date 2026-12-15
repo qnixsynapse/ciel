@@ -526,6 +526,98 @@ void test_sources_and_outbox_and_sni_pixmap() {
         assert(evs2[0].text.find("new kernel io error") != std::string::npos);
     }
 
+    // 1b. JournalSystemdSource boot-id validation (stale cursor, current cursor, __BOOT_ID defense)
+    {
+        const std::string real_boot = ciel::watch::JournalSystemdSource::current_boot_id();
+        assert(real_boot.size() == 32);
+        std::string stale_boot = real_boot;
+        stale_boot[0] = (stale_boot[0] == 'a') ? 'b' : 'a';
+
+        auto make_entry = [](const std::string& cursor, const std::string& boot,
+                             const std::string& msg, const std::string& prio) {
+            return nlohmann::json{
+                {"__CURSOR", cursor},
+                {"__BOOT_ID", boot},
+                {"MESSAGE", msg},
+                {"PRIORITY", prio},
+                {"_SYSTEMD_USER_UNIT", "x.service"}
+            }.dump();
+        };
+
+        auto write_state = [](const fs::path& p, const std::string& cursor) {
+            std::ofstream ofs(p);
+            ofs << nlohmann::json{
+                {"journal_cursor", cursor},
+                {"last_failed_units", nlohmann::json::array()},
+                {"last_unit_states", nlohmann::json::object()}
+            }.dump(2) << "\n";
+        };
+
+        auto read_saved_cursor = [](const fs::path& p) {
+            std::ifstream ifs(p);
+            return nlohmann::json::parse(ifs).at("journal_cursor").get<std::string>();
+        };
+
+        // Test A: stale cursor (different b=) triggers silent re-baseline without emitting events
+        {
+            const fs::path state_path = tmp / "jstate_stale.json";
+            write_state(state_path, "s=1111;i=1;b=" + stale_boot + ";m=1;t=1;x=1");
+            const std::string c_last = "s=2222;i=11;b=" + real_boot + ";m=11;t=11;x=11";
+            bool saw_after_cursor = false;
+            auto runner = [&](const std::string& cmd, std::string& out) -> bool {
+                if (cmd.find("--after-cursor") != std::string::npos) {
+                    saw_after_cursor = true;
+                }
+                out = make_entry("s=2222;i=10;b=" + real_boot + ";m=10;t=10;x=10", real_boot, "old1", "3") + "\n" +
+                      make_entry(c_last, real_boot, "old2", "2") + "\n";
+                return true;
+            };
+            ciel::watch::JournalSystemdSource src(true, false, {}, {}, state_path.string(), runner);
+            std::vector<ciel::watch::WatchEvent> evs;
+            src.poll(2000, evs);
+            assert(!saw_after_cursor);
+            assert(evs.empty());
+            assert(read_saved_cursor(state_path) == c_last);
+        }
+
+        // Test B: current-boot cursor emits entries and advances cursor
+        {
+            const fs::path state_path = tmp / "jstate_current.json";
+            write_state(state_path, "s=2222;i=9;b=" + real_boot + ";m=9;t=9;x=9");
+            const std::string c_last = "s=2222;i=11;b=" + real_boot + ";m=11;t=11;x=11";
+            auto runner = [&](const std::string&, std::string& out) -> bool {
+                out = make_entry("s=2222;i=10;b=" + real_boot + ";m=10;t=10;x=10", real_boot, "err 1", "3") + "\n" +
+                      make_entry(c_last, real_boot, "err 2", "2") + "\n";
+                return true;
+            };
+            ciel::watch::JournalSystemdSource src(true, false, {}, {}, state_path.string(), runner);
+            std::vector<ciel::watch::WatchEvent> evs;
+            src.poll(2010, evs);
+            assert(evs.size() == 2);
+            assert(evs[0].text.find("err 1") != std::string::npos);
+            assert(evs[1].severity_hint == ciel::watch::SeverityHint::Critical);
+            assert(read_saved_cursor(state_path) == c_last);
+        }
+
+        // Test C: entry with mismatched __BOOT_ID is skipped even when cursor matches
+        {
+            const fs::path state_path = tmp / "jstate_entry_boot.json";
+            write_state(state_path, "s=2222;i=11;b=" + real_boot + ";m=11;t=11;x=11");
+            const std::string c_last = "s=2222;i=13;b=" + real_boot + ";m=13;t=13;x=13";
+            auto runner = [&](const std::string&, std::string& out) -> bool {
+                out = make_entry("s=2222;i=12;b=" + stale_boot + ";m=12;t=12;x=12", stale_boot, "phantom", "2") + "\n" +
+                      make_entry(c_last, real_boot, "real err", "3") + "\n";
+                return true;
+            };
+            ciel::watch::JournalSystemdSource src(true, false, {}, {}, state_path.string(), runner);
+            std::vector<ciel::watch::WatchEvent> evs;
+            src.poll(2020, evs);
+            assert(evs.size() == 1);
+            assert(evs[0].text.find("real err") != std::string::npos);
+            assert(read_saved_cursor(state_path) == c_last);
+        }
+    }
+
     // 2. EngineHealthSource state transition without inference
     {
         bool up = false;

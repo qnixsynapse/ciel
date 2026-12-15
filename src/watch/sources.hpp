@@ -75,6 +75,7 @@ public:
 
     [[nodiscard]] std::string name() const override { return "journal_systemd"; }
     void poll(int64_t now_epoch, std::vector<WatchEvent>& out_events) override;
+    [[nodiscard]] static std::string current_boot_id();
 
 private:
     void load_state();

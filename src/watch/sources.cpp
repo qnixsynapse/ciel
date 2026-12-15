@@ -81,6 +81,33 @@ std::string sanitize_key_filename(std::string_view s) {
     return out.empty() ? "log" : out;
 }
 
+std::string normalize_boot_id(std::string_view sv) {
+    std::string out;
+    out.reserve(32);
+    for (char ch : sv) {
+        const unsigned char uc = static_cast<unsigned char>(ch);
+        if (ch == '-' || std::isspace(uc)) continue;
+        out.push_back(static_cast<char>(std::tolower(uc)));
+    }
+    return out;
+}
+
+std::string extract_cursor_boot_id(std::string_view cursor) {
+    size_t pos = 0;
+    while (pos < cursor.size()) {
+        const size_t semi = cursor.find(';', pos);
+        const std::string_view token = (semi == std::string_view::npos)
+            ? cursor.substr(pos)
+            : cursor.substr(pos, semi - pos);
+        if (token.size() > 2 && token[0] == 'b' && token[1] == '=') {
+            return normalize_boot_id(token.substr(2));
+        }
+        if (semi == std::string_view::npos) break;
+        pos = semi + 1;
+    }
+    return {};
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -351,6 +378,14 @@ JournalSystemdSource::JournalSystemdSource(
     load_state();
 }
 
+std::string JournalSystemdSource::current_boot_id() {
+    std::ifstream ifs("/proc/sys/kernel/random/boot_id");
+    if (!ifs.is_open()) return {};
+    std::string line;
+    std::getline(ifs, line);
+    return normalize_boot_id(line);
+}
+
 void JournalSystemdSource::load_state() {
     if (state_path_.empty()) return;
     std::ifstream ifs(state_path_);
@@ -359,6 +394,15 @@ void JournalSystemdSource::load_state() {
         nlohmann::json j = nlohmann::json::parse(ifs);
         if (!j.is_object()) return;
         journal_cursor_ = j.value("journal_cursor", "");
+        if (!journal_cursor_.empty()) {
+            const std::string boot_id = current_boot_id();
+            if (!boot_id.empty()) {
+                const std::string cursor_boot = extract_cursor_boot_id(journal_cursor_);
+                if (cursor_boot.empty() || cursor_boot != boot_id) {
+                    journal_cursor_.clear();
+                }
+            }
+        }
         if (j.contains("last_failed_units") && j["last_failed_units"].is_array()) {
             last_failed_units_.clear();
             for (const auto& u : j["last_failed_units"]) {
@@ -491,6 +535,7 @@ void JournalSystemdSource::poll(int64_t now_epoch, std::vector<WatchEvent>& out_
         std::string j_out;
         if (runner_(cmd.str(), j_out) && !j_out.empty()) {
             const bool is_baseline = journal_cursor_.empty();
+            const std::string boot_id = is_baseline ? std::string{} : current_boot_id();
             std::istringstream iss(j_out);
             std::string line;
             std::string latest_cursor = journal_cursor_;
@@ -507,6 +552,17 @@ void JournalSystemdSource::poll(int64_t now_epoch, std::vector<WatchEvent>& out_
                     if (is_baseline) {
                         // On first run without a cursor, establish baseline at current tail.
                         continue;
+                    }
+                    if (!boot_id.empty()) {
+                        // journalctl -o json emits _BOOT_ID; also honor __BOOT_ID.
+                        auto boot_mismatch = [&](const char* key) {
+                            if (!j.contains(key) || !j[key].is_string()) return false;
+                            const std::string eb = normalize_boot_id(j[key].get<std::string>());
+                            return !eb.empty() && eb != boot_id;
+                        };
+                        if (boot_mismatch("_BOOT_ID") || boot_mismatch("__BOOT_ID")) {
+                            continue;
+                        }
                     }
                     const std::string unit = j.value("_SYSTEMD_USER_UNIT", j.value("SYSLOG_IDENTIFIER", "journal"));
                     const std::string msg = j.value("MESSAGE", "");
