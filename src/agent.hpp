@@ -212,7 +212,6 @@ public:
         const std::string& reason
     );
     [[nodiscard]] static std::string build_bootstrap_system_prompt(
-        const std::string& model_name,
         bool memory_reachable = true
     );
     static constexpr size_t kMaxUnconsolidatedPromptEntries = 32;
@@ -226,7 +225,6 @@ public:
         size_t max_chars = kMaxUnconsolidatedPromptChars
     );
     [[nodiscard]] static std::string build_session_system_prompt(
-        const std::string& model_name,
         const std::string& env_info,
         bool memory_reachable,
         const std::string& memory_markdown,

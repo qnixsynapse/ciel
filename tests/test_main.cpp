@@ -425,26 +425,27 @@ void test_agent_steering_queue() {
 }
 
 void test_separated_identity_system_prompt() {
-    const std::string boot_named = ciel::Agent::build_bootstrap_system_prompt("qwen3-32b", true);
-    assert(boot_named.find("You are qwen3-32b.") != std::string::npos);
-    assert(boot_named.find("Ciel is your harness") != std::string::npos);
-    assert(boot_named.find("Memory Bootstrap") != std::string::npos);
+    const std::string boot_reach_mem = ciel::Agent::build_bootstrap_system_prompt(true);
+    assert(boot_reach_mem.find("# Onboarding") == 0);
+    assert(boot_reach_mem.find("Ciel is your harness") != std::string::npos);
+    assert(boot_reach_mem.find("[NO_OP]") != std::string::npos);
+    assert(boot_reach_mem.find("Memory Bootstrap") != std::string::npos);
 
-    const std::string boot_empty = ciel::Agent::build_bootstrap_system_prompt("", false);
-    assert(boot_empty.find("You are an AI assistant.") != std::string::npos);
-    assert(boot_empty.find("Memory Bootstrap") == std::string::npos);
+    const std::string boot_no_mem = ciel::Agent::build_bootstrap_system_prompt(false);
+    assert(boot_no_mem.find("# Onboarding") == 0);
+    assert(boot_no_mem.find("[NO_OP]") != std::string::npos);
+    assert(boot_no_mem.find("Memory Bootstrap") == std::string::npos);
 
-    const std::string fallback_prompt = ciel::Agent::build_session_system_prompt("qwen3-32b", "ENV", true, "   \n");
-    assert(fallback_prompt.find("You are qwen3-32b.") != std::string::npos);
+    const std::string fallback_prompt = ciel::Agent::build_session_system_prompt("ENV", true, "   \n");
     assert(fallback_prompt.find("Memory Bootstrap") != std::string::npos);
     assert(fallback_prompt.find("ENV") != std::string::npos);
 
     const std::string custom_prompt = ciel::Agent::build_session_system_prompt(
-        "qwen3-32b", "ENV", true, "# Custom System Prompt\n- Always be concise.\n"
+        "ENV", true, "# Custom System Prompt\n- Always be concise.\n"
     );
     assert(custom_prompt.find("# Custom System Prompt") == 0);
     assert(custom_prompt.find("Memory Bootstrap") == std::string::npos);
-    assert(custom_prompt.find("Identity & Onboarding") == std::string::npos);
+    assert(custom_prompt.find("# Onboarding") == std::string::npos);
     assert(custom_prompt.find("ENV") != std::string::npos);
 
     fs::path tmp_dir = fs::temp_directory_path() / (
@@ -463,7 +464,7 @@ void test_separated_identity_system_prompt() {
         ciel::Agent agent(cfg, cbs);
         agent.set_model("updated-model");
         const std::string boot_full = agent.system_prompt();
-        assert(boot_full.find("You are updated-model.") != std::string::npos);
+        assert(boot_full.find("# Onboarding") == 0);
         assert(boot_full.find("Memory Bootstrap") != std::string::npos);
 
         agent.set_model("model-with-mem");
@@ -538,22 +539,22 @@ void test_onboarding_and_owner_profile() {
         assert(loaded.extra_info == "Uses Arch Linux\nPrefers concise answers");
     }
 
-    // 4. Bootstrap privacy notice + memory.md dream note + About your owner rendering
+    // 4. Bootstrap onboarding content + memory.md dream note + About your owner rendering
     {
-        const std::string boot = ciel::Agent::build_bootstrap_system_prompt("qwen3-32b", true);
-        assert(boot.find("Privacy:") != std::string::npos);
-        assert(boot.find("local model") != std::string::npos);
+        const std::string boot = ciel::Agent::build_bootstrap_system_prompt(true);
+        assert(boot.find("# Onboarding") == 0);
+        assert(boot.find("memory_record") != std::string::npos);
         assert(boot.find("After dream consolidation creates your `memory.md`, it replaces this bootstrap prompt") != std::string::npos);
 
         // Empty profile omits section
-        const std::string no_owner = ciel::Agent::build_session_system_prompt("qwen3-32b", "ENV", true, "");
+        const std::string no_owner = ciel::Agent::build_session_system_prompt("ENV", true, "");
         assert(no_owner.find("About your owner") == std::string::npos);
 
         // Partial profile renders only non-empty fields
         ciel::UserProfile partial;
         partial.name = "Alice";
         partial.interests = "systems";
-        const std::string partial_boot = ciel::Agent::build_session_system_prompt("qwen3-32b", "ENV", true, "", partial);
+        const std::string partial_boot = ciel::Agent::build_session_system_prompt("ENV", true, "", partial);
         assert(partial_boot.find("## About your owner") != std::string::npos);
         assert(partial_boot.find("- Name: Alice") != std::string::npos);
         assert(partial_boot.find("- Interests: systems") != std::string::npos);
@@ -564,7 +565,7 @@ void test_onboarding_and_owner_profile() {
         ciel::UserProfile full;
         assert(ciel::load_user_profile(full, profile_path.string()));
         const std::string with_mem = ciel::Agent::build_session_system_prompt(
-            "qwen3-32b", "ENV", true, "# Model Memory\n- Prefers terse diffs.\n", full
+            "ENV", true, "# Model Memory\n- Prefers terse diffs.\n", full
         );
         assert(with_mem.find("# Model Memory") == 0);
         assert(with_mem.find("## About your owner") != std::string::npos);
@@ -588,7 +589,7 @@ void test_onboarding_and_owner_profile() {
         ciel::Agent agent(cfg, cbs);
         agent.set_model("model-a");
         const std::string prompt_a = agent.system_prompt();
-        assert(prompt_a.find("Identity & Onboarding") != std::string::npos);
+        assert(prompt_a.find("# Onboarding") != std::string::npos);
         assert(prompt_a.find("## About your owner") != std::string::npos);
         assert(prompt_a.find("- Name: Alice") != std::string::npos);
 
@@ -3923,7 +3924,7 @@ void test_per_model_memory_lifecycle_and_bootstrap() {
         // 1. Fresh model starts with bootstrap prompt (no memory.md on disk yet)
         assert(!fs::exists(tmp_dir / "models" / "model-alpha" / "memory.md"));
         const std::string initial_prompt = agent.system_prompt();
-        assert(initial_prompt.find("You are model-alpha.") != std::string::npos);
+        assert(initial_prompt.find("# Onboarding") == 0);
         assert(initial_prompt.find("Memory Bootstrap") != std::string::npos);
 
         // 2. Turn 1 records episodic memory, but system prompt does not mutate mid-session
@@ -3952,7 +3953,7 @@ void test_per_model_memory_lifecycle_and_bootstrap() {
         // 5. Starting a new session on model-beta loads model-beta's bootstrap prompt
         agent.reset_conversation();
         const std::string beta_prompt = agent.system_prompt();
-        assert(beta_prompt.find("You are model-beta.") != std::string::npos);
+        assert(beta_prompt.find("# Onboarding") == 0);
         assert(beta_prompt.find("Memory Bootstrap") != std::string::npos);
         assert(beta_prompt.find("# Alpha System Prompt") == std::string::npos);
 
@@ -3972,7 +3973,7 @@ void test_per_model_memory_lifecycle_and_bootstrap() {
         // 7. Missing/empty memory.md falls back to bootstrap
         fs::remove(tmp_dir / "models" / "model-alpha" / "memory.md");
         agent.reset_conversation();
-        assert(agent.system_prompt().find("You are model-alpha.") != std::string::npos);
+        assert(agent.system_prompt().find("# Onboarding") == 0);
         assert(agent.system_prompt().find("Memory Bootstrap") != std::string::npos);
     }
 
@@ -3997,7 +3998,7 @@ void test_unconsolidated_memories_in_system_prompt() {
         assert(ciel::Agent::format_unconsolidated_memories_section({blank}).empty());
 
         const std::string prompt = ciel::Agent::build_session_system_prompt(
-            "qwen3-32b", "ENV", true, "# Core Memory\n- Rule 1\n", {}, {blank}
+            "ENV", true, "# Core Memory\n- Rule 1\n", {}, {blank}
         );
         assert(prompt.find("Unconsolidated Episodic Memories") == std::string::npos);
     }
@@ -4027,7 +4028,7 @@ void test_unconsolidated_memories_in_system_prompt() {
         assert(section.find("omitted") == std::string::npos);
 
         const std::string prompt = ciel::Agent::build_session_system_prompt(
-            "qwen3-32b", "ENV", true, "# Core Memory\n- Rule 1\n", {}, {e1, e2}
+            "ENV", true, "# Core Memory\n- Rule 1\n", {}, {e1, e2}
         );
         assert(prompt.find("# Core Memory") == 0);
         assert(prompt.find("ENV") != std::string::npos);
@@ -4116,7 +4117,7 @@ void test_unconsolidated_memories_in_system_prompt() {
             many.push_back(std::move(e));
         }
         const std::string many_prompt = ciel::Agent::build_session_system_prompt(
-            "qwen3-32b", "ENV", true, "# Mem\n", {}, many
+            "ENV", true, "# Mem\n", {}, many
         );
         assert(many_prompt.find("5 older entries omitted; use memory_read to search") != std::string::npos);
         assert(many_prompt.find("bulk_entry_token_0_end") == std::string::npos);
@@ -5951,7 +5952,11 @@ int main() {
             assert(bg_res.ok && bg_res.backgrounded);
             {
                 std::unique_lock<std::mutex> lk(done_mu);
-                assert(done_cv.wait_for(lk, std::chrono::seconds(15), [&]() { return got_done; }));
+                // MemoryHigh (85% of MemoryMax) throttles the worker past ~27 MB; under
+                // host memory pressure the crawl to memory.max can take tens of seconds,
+                // so allow a generous window. The kill must still happen on its own and
+                // be reported through on_job_done.
+                assert(done_cv.wait_for(lk, std::chrono::seconds(60), [&]() { return got_done; }));
             }
             assert(done_snap.status == "killed");
             assert(done_snap.oom_killed);

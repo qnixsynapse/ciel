@@ -81,7 +81,7 @@ void test_no_new_tools_and_instruction_note() {
     const std::string py_desc = schema[0]["function"]["description"].get<std::string>();
     assert(py_desc.find("ciel-watch") != std::string::npos);
     assert(py_desc.find("ephemeral watches") != std::string::npos);
-    const std::string prompt = ciel::Agent::build_bootstrap_system_prompt("test-model", true);
+    const std::string prompt = ciel::Agent::build_bootstrap_system_prompt(true);
     assert(prompt.find("## Harness Tools") == std::string::npos);
 
     assert(ciel::parse_ciel_thread_uri("ciel://thread/abc-123") == "abc-123");
