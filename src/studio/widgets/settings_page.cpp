@@ -26,7 +26,7 @@ SettingsPage::SettingsPage(ThemeManager* theme, QWidget* parent)
     auto* hdr_bar = new QWidget(this);
     auto* hdr_outer = new QHBoxLayout(hdr_bar);
     hdr_outer->setContentsMargins(24, 18, 24, 12);
-    hdr_outer->addStretch(1);
+    hdr_outer->addStretch(0);
 
     auto* hdr_col = new QWidget(hdr_bar);
     hdr_col->setMaximumWidth(640);
@@ -49,8 +49,8 @@ SettingsPage::SettingsPage(ThemeManager* theme, QWidget* parent)
     hdr_row->addSpacing(12);
     hdr_row->addWidget(title, 1);
     hdr_row->addWidget(save_btn_);
-    hdr_outer->addWidget(hdr_col, 10);
-    hdr_outer->addStretch(1);
+    hdr_outer->addWidget(hdr_col, 1);
+    hdr_outer->addStretch(0);
     root->addWidget(hdr_bar);
 
     auto* scroll = new QScrollArea(this);
@@ -61,7 +61,7 @@ SettingsPage::SettingsPage(ThemeManager* theme, QWidget* parent)
     auto* content = new QWidget(scroll);
     auto* center_h = new QHBoxLayout(content);
     center_h->setContentsMargins(24, 6, 24, 32);
-    center_h->addStretch(1);
+    center_h->addStretch(0);
 
     auto* col = new QWidget(content);
     col->setMaximumWidth(640);
@@ -230,8 +230,8 @@ SettingsPage::SettingsPage(ThemeManager* theme, QWidget* parent)
 
     col_lay->addStretch(1);
 
-    center_h->addWidget(col, 10);
-    center_h->addStretch(1);
+    center_h->addWidget(col, 1);
+    center_h->addStretch(0);
     scroll->setWidget(content);
     root->addWidget(scroll, 1);
 

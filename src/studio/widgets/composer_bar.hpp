@@ -72,6 +72,9 @@ signals:
     void sessionDiffsClicked();
     void attachmentRejected(const QString& reason);
 
+protected:
+    void resizeEvent(QResizeEvent* event) override;
+
 private slots:
     void adjustInputHeight();
     void showAttachMenu();

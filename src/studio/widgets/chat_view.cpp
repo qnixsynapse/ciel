@@ -539,6 +539,21 @@ void ToolCallCard::syncDetailHeight() {
     detail_edit_->setFixedHeight(h);
 }
 
+void ToolCallCard::showEvent(QShowEvent* event) {
+    QFrame::showEvent(event);
+    if (expanded_ && body_widget_ && body_widget_->isVisible()) {
+        syncDetailHeight();
+    }
+}
+
+void ToolCallCard::resizeEvent(QResizeEvent* event) {
+    QFrame::resizeEvent(event);
+    if (expanded_ && body_widget_ && body_widget_->isVisible() &&
+        event && event->size().width() != event->oldSize().width()) {
+        syncDetailHeight();
+    }
+}
+
 void ToolCallCard::updateMeta(const QString& description, const QString& command) {
     const QString clean_desc = description.trimmed();
     const QString clean_cmd = command.trimmed();
@@ -1059,6 +1074,16 @@ ChatView::ChatView(ThemeManager* theme, QWidget* parent)
     render_throttle_.setSingleShot(true);
     connect(&render_throttle_, &QTimer::timeout, this, &ChatView::flushMarkdownRender);
 
+    orb_sync_timer_.setSingleShot(true);
+    orb_sync_timer_.setInterval(0);
+    connect(&orb_sync_timer_, &QTimer::timeout, this, [this]() {
+        if (orb_sync_snap_) {
+            snap_orb_on_layout_ = true;
+            orb_sync_snap_ = false;
+        }
+        syncOrbPosition();
+    });
+
     smooth_scroll_timer_.setInterval(16); // ~60 Hz smooth autoscroll
     connect(&smooth_scroll_timer_, &QTimer::timeout, this, &ChatView::tickSmoothScroll);
 
@@ -1094,9 +1119,9 @@ ChatView::ChatView(ThemeManager* theme, QWidget* parent)
     hero_lay->addLayout(empty_composer_slot_);
 
     auto* hero_wrap = new QHBoxLayout();
-    hero_wrap->addStretch(1);
-    hero_wrap->addWidget(hero_col, 10);
-    hero_wrap->addStretch(1);
+    hero_wrap->addStretch(0);
+    hero_wrap->addWidget(hero_col, 1);
+    hero_wrap->addStretch(0);
     empty_outer->addLayout(hero_wrap);
     empty_outer->addStretch(3);
 
@@ -1112,7 +1137,7 @@ ChatView::ChatView(ThemeManager* theme, QWidget* parent)
     auto* scroll_content = new QWidget(scroll_area_);
     auto* scroll_h = new QHBoxLayout(scroll_content);
     scroll_h->setContentsMargins(24, 16, 24, 24);
-    scroll_h->addStretch(1);
+    scroll_h->addStretch(0);
 
     thread_container_ = new QWidget(scroll_content);
     thread_container_->setMaximumWidth(760);
@@ -1122,8 +1147,8 @@ ChatView::ChatView(ThemeManager* theme, QWidget* parent)
     thread_layout_->setSpacing(18);
     thread_layout_->addStretch(1);
 
-    scroll_h->addWidget(thread_container_, 10);
-    scroll_h->addStretch(1);
+    scroll_h->addWidget(thread_container_, 1);
+    scroll_h->addStretch(0);
     scroll_area_->setWidget(scroll_content);
 
     root->addWidget(scroll_area_, 1);
@@ -1132,7 +1157,7 @@ ChatView::ChatView(ThemeManager* theme, QWidget* parent)
     bottom_dock_ = new QWidget(this);
     auto* dock_h = new QHBoxLayout(bottom_dock_);
     dock_h->setContentsMargins(24, 6, 24, 16);
-    dock_h->addStretch(1);
+    dock_h->addStretch(0);
 
     auto* dock_inner = new QWidget(bottom_dock_);
     dock_inner->setMaximumWidth(760);
@@ -1166,8 +1191,8 @@ ChatView::ChatView(ThemeManager* theme, QWidget* parent)
     bottom_composer_slot_ = new QVBoxLayout();
     bottom_composer_slot_->setContentsMargins(0, 0, 0, 0);
     dock_inner_v->addLayout(bottom_composer_slot_);
-    dock_h->addWidget(dock_inner, 10);
-    dock_h->addStretch(1);
+    dock_h->addWidget(dock_inner, 1);
+    dock_h->addStretch(0);
 
     root->addWidget(bottom_dock_);
 
@@ -2569,9 +2594,38 @@ void ChatView::tickSmoothScroll() {
     programmatic_scroll_ = false;
 }
 
+void ChatView::scheduleOrbSync(bool snap) {
+    if (snap) {
+        orb_sync_snap_ = true;
+    }
+    if (!orb_sync_timer_.isActive()) {
+        orb_sync_timer_.start();
+    }
+}
+
+void ChatView::relayoutAfterWindowChange() {
+    if (thread_container_) {
+        const auto browsers = thread_container_->findChildren<AutoHeightProseBrowser*>();
+        for (AutoHeightProseBrowser* browser : browsers) {
+            if (browser && browser->isVisible()) {
+                browser->syncHeight();
+            }
+        }
+    }
+    if (composer_) {
+        composer_->updateGeometry();
+    }
+    scheduleOrbSync(true);
+}
+
+void ChatView::showEvent(QShowEvent* event) {
+    QWidget::showEvent(event);
+    scheduleOrbSync(true);
+}
+
 void ChatView::resizeEvent(QResizeEvent* event) {
     QWidget::resizeEvent(event);
-    syncOrbPosition();
+    scheduleOrbSync(false);
 }
 
 void ChatView::keyPressEvent(QKeyEvent* event) {
@@ -2587,7 +2641,7 @@ void ChatView::keyPressEvent(QKeyEvent* event) {
 
 bool ChatView::eventFilter(QObject* watched, QEvent* event) {
     if (watched == scroll_area_->viewport() && event->type() == QEvent::Resize) {
-        syncOrbPosition();
+        scheduleOrbSync(false);
     }
     return QWidget::eventFilter(watched, event);
 }

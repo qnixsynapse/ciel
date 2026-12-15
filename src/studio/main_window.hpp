@@ -40,6 +40,8 @@ public slots:
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
+    void showEvent(QShowEvent* event) override;
+    void changeEvent(QEvent* event) override;
     void closeEvent(QCloseEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
 
@@ -64,6 +66,7 @@ private:
     void showToast(const QString& text, int duration_ms = 3500);
     void repositionToast();
     void dismissToast(QFrame* card);
+    void syncWindowLayoutForSize(int width);
 
     ThemeManager* theme_ = nullptr;
     AgentBridge* bridge_ = nullptr;

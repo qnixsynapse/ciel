@@ -980,19 +980,47 @@ void MainWindow::closeEvent(QCloseEvent* event) {
 #endif
 }
 
-void MainWindow::resizeEvent(QResizeEvent* event) {
-    QMainWindow::resizeEvent(event);
-    const int w = event->size().width();
+void MainWindow::syncWindowLayoutForSize(int w) {
     if (w < 760) {
-        if (sidebar_->isVisible()) {
+        if (sidebar_ && sidebar_->isVisible()) {
             auto_collapsed_ = true;
             sidebar_->setVisible(false);
         }
     } else if (auto_collapsed_ && !user_collapsed_sidebar_) {
         auto_collapsed_ = false;
-        sidebar_->setVisible(true);
+        if (sidebar_) {
+            sidebar_->setVisible(true);
+        }
     }
     repositionToast();
+}
+
+void MainWindow::resizeEvent(QResizeEvent* event) {
+    QMainWindow::resizeEvent(event);
+    syncWindowLayoutForSize(event->size().width());
+}
+
+void MainWindow::showEvent(QShowEvent* event) {
+    QMainWindow::showEvent(event);
+    syncWindowLayoutForSize(width());
+    QTimer::singleShot(0, this, [this]() {
+        syncWindowLayoutForSize(width());
+        if (chat_view_) {
+            chat_view_->relayoutAfterWindowChange();
+        }
+    });
+}
+
+void MainWindow::changeEvent(QEvent* event) {
+    QMainWindow::changeEvent(event);
+    if (event && event->type() == QEvent::WindowStateChange) {
+        QTimer::singleShot(0, this, [this]() {
+            syncWindowLayoutForSize(width());
+            if (chat_view_) {
+                chat_view_->relayoutAfterWindowChange();
+            }
+        });
+    }
 }
 
 void MainWindow::showToast(const QString& text, int duration_ms) {

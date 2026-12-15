@@ -13,8 +13,10 @@
 #include <QMimeData>
 #include <QPainter>
 #include <QPixmap>
+#include <QResizeEvent>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <algorithm>
@@ -268,6 +270,13 @@ void ComposerBar::adjustInputHeight() {
         updateGeometry();
     }
     updateSendButtonState();
+}
+
+void ComposerBar::resizeEvent(QResizeEvent* event) {
+    QWidget::resizeEvent(event);
+    if (event && event->size().width() != event->oldSize().width()) {
+        QTimer::singleShot(0, this, &ComposerBar::adjustInputHeight);
+    }
 }
 
 void ComposerBar::showAttachMenu() {

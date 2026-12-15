@@ -67,6 +67,10 @@ public:
     void setDiffs(const QVector<ToolDiffItem>& diffs);
     void setFinished(bool ok);
 
+protected:
+    void showEvent(QShowEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
+
 private slots:
     void toggleExpanded();
     void applyTheme();
@@ -195,6 +199,7 @@ public:
     void onDreamToken();
     void onDreamEnd();
     void onErrorNotice(const QString& text);
+    void relayoutAfterWindowChange();
 
 signals:
     void editUserTurnRequested(size_t user_turn_idx, const QString& new_text, const QStringList& image_data_uris);
@@ -203,6 +208,7 @@ signals:
     void outsideWorkspaceConfirmResolved(quint64 request_id, bool approved, bool allow_in_thread);
 
 protected:
+    void showEvent(QShowEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -253,6 +259,7 @@ private:
     void beginAssistantTurnOnly(size_t user_turn_idx, const QString& user_text, const QStringList& user_images);
     QLabel* appendThoughtTimelineNode(QWidget* drawer, QVBoxLayout* timeline_layout, const QString& title, const QString& text);
     void populateMarkdownSegments(QVBoxLayout* target_layout, QWidget* parent, const QString& markdown);
+    void scheduleOrbSync(bool snap = false);
     void setLayoutEmptyMode(bool empty);
     void scrollToBottom(bool smooth = true);
     void tickSmoothScroll();
@@ -289,6 +296,8 @@ private:
     bool reasoning_segment_ended_ = false;
     QTimer render_throttle_;
     bool render_dirty_ = false;
+    QTimer orb_sync_timer_;
+    bool orb_sync_snap_ = false;
     QTimer smooth_scroll_timer_;
     double scroll_pos_ = 0.0;
     bool auto_scroll_enabled_ = true;

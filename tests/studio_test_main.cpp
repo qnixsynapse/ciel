@@ -1017,6 +1017,28 @@ void test_studio_settings_page_watch_daemon_navigation_persistence(const fs::pat
     assert(slot_min_spin->value() == 4096);
 }
 
+void test_studio_responsive_layout_no_extra_padding() {
+    ciel::studio::ThemeManager theme;
+    ciel::studio::SettingsPage page(&theme);
+    page.resize(480, 600);
+    page.show();
+    QCoreApplication::processEvents();
+
+    auto* back_btn = page.findChild<QPushButton*>();
+    assert(back_btn != nullptr);
+    QWidget* hdr_col = back_btn->parentWidget();
+    assert(hdr_col != nullptr);
+    // Narrow viewport (480px): 24px left/right margins -> 432px content, zero extra stretch padding.
+    assert(hdr_col->width() == 432);
+    assert(hdr_col->x() == 24);
+
+    // Wide viewport (1000px): capped at 640px and centered.
+    page.resize(1000, 600);
+    QCoreApplication::processEvents();
+    assert(hdr_col->width() == 640);
+    assert(hdr_col->x() == 180);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1045,6 +1067,7 @@ int main(int argc, char** argv) {
     test_studio_outside_workspace_confirm(base_tmp, prev_cwd);
     test_studio_settings_persistence_and_sync(base_tmp);
     test_studio_settings_page_watch_daemon_navigation_persistence(base_tmp);
+    test_studio_responsive_layout_no_extra_padding();
 
     fs::current_path(prev_cwd);
     fs::remove_all(base_tmp);
