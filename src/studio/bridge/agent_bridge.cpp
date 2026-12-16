@@ -1,4 +1,5 @@
 #include "bridge/agent_bridge.hpp"
+#include "tts.hpp"
 #include "watch/notifier.hpp"
 #include "watch/watch_config.hpp"
 
@@ -159,6 +160,8 @@ void AgentBridge::initBridge(bool load_from_settings) {
 }
 
 AgentBridge::~AgentBridge() {
+    cancelTtsSynthesis(0);
+    cancelSttTranscription(0);
     if (agent_) {
         agent_->request_cancel();
     }
@@ -1262,12 +1265,254 @@ static QVector<ModelItem> toModelItems(
     return models;
 }
 
-static QVector<ModelItem> fetchModelItems(Agent* agent, QString* out_err) {
+static QVector<ModelItem> fetchModelItems(Agent* agent, QString* out_err, std::vector<ProviderModelInfo>* out_infos = nullptr) {
     std::string err;
     const auto infos = agent->available_model_infos(&err);
     const bool can_manage = agent->provider().capabilities().supports_model_management;
     if (out_err) *out_err = QString::fromStdString(err);
-    return toModelItems(infos, can_manage);
+    auto items = toModelItems(infos, can_manage);
+    if (out_infos) *out_infos = infos;
+    return items;
+}
+
+void AgentBridge::updateTtsAvailability(const std::vector<ciel::ProviderModelInfo>& infos) {
+    const std::string model_id = ciel::select_tts_model_id(infos);
+    const bool supported = !model_id.empty();
+    const QString q_model_id = QString::fromStdString(model_id);
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(tts_mutex_);
+        if (tts_supported_ != supported || tts_model_id_ != q_model_id) {
+            tts_supported_ = supported;
+            tts_model_id_ = q_model_id;
+            changed = true;
+        }
+    }
+    if (changed) {
+        QPointer<AgentBridge> guard(this);
+        QMetaObject::invokeMethod(this, [guard, supported, q_model_id]() {
+            if (!guard) return;
+            emit guard->ttsAvailabilityChanged(supported, q_model_id);
+        }, Qt::QueuedConnection);
+    }
+}
+
+bool AgentBridge::ttsSupported() const {
+    std::lock_guard<std::mutex> lock(tts_mutex_);
+    return tts_supported_;
+}
+
+QString AgentBridge::ttsModelId() const {
+    std::lock_guard<std::mutex> lock(tts_mutex_);
+    return tts_model_id_;
+}
+
+void AgentBridge::requestTtsSynthesis(quint64 request_id, const QString& markdown_text) {
+    std::string prose = ciel::extract_tts_prose(markdown_text.toStdString());
+    if (prose.empty()) {
+        emit ttsSynthesisFailed(request_id, QStringLiteral("No spoken prose in this message."));
+        return;
+    }
+
+    std::string url;
+    std::string prov_name;
+    std::string api_key;
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        url = config_.llama_url;
+        prov_name = config_.provider;
+        api_key = config_.api_key;
+    }
+
+    bool supported = false;
+    std::string model_id;
+    auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
+    {
+        std::lock_guard<std::mutex> lock(tts_mutex_);
+        supported = tts_supported_;
+        model_id = tts_model_id_.toStdString();
+        if (active_tts_cancel_) {
+            active_tts_cancel_->store(true);
+        }
+        active_tts_request_id_ = request_id;
+        active_tts_cancel_ = cancel_flag;
+    }
+
+    if (!supported || model_id.empty()) {
+        emit ttsSynthesisFailed(request_id, QStringLiteral("TTS is not supported by the current server."));
+        return;
+    }
+
+    QPointer<AgentBridge> guard(this);
+    std::thread([guard,
+                 request_id,
+                 prose = std::move(prose),
+                 url = std::move(url),
+                 prov_name = std::move(prov_name),
+                 api_key = std::move(api_key),
+                 model_id = std::move(model_id),
+                 cancel_flag = std::move(cancel_flag)]() {
+        auto prov = Provider::create(url, prov_name);
+        HttpClient local_http;
+        if (!api_key.empty()) {
+            local_http.set_bearer_token(api_key);
+        }
+        TtsRequest req;
+        req.model = model_id;
+        req.input = prose;
+        req.response_format = "wav";
+        if (ciel::contains_japanese(prose)) {
+            req.lang = "ja";
+        }
+        TtsResult res = prov->synthesize_speech(
+            local_http,
+            req,
+            120000,
+            [cancel_flag]() { return cancel_flag->load(); });
+        if (cancel_flag->load() || !guard) {
+            return;
+        }
+        QByteArray wav;
+        if (res.ok) {
+            wav = QByteArray(res.audio_bytes.data(), static_cast<qsizetype>(res.audio_bytes.size()));
+        }
+        QString err = QString::fromStdString(res.error);
+        QMetaObject::invokeMethod(guard, [guard, request_id, ok = res.ok, wav = std::move(wav), err = std::move(err)]() {
+            if (!guard) return;
+            if (ok) {
+                emit guard->ttsSynthesisReady(request_id, wav);
+            } else {
+                emit guard->ttsSynthesisFailed(request_id, err);
+            }
+        }, Qt::QueuedConnection);
+    }).detach();
+}
+
+void AgentBridge::cancelTtsSynthesis(quint64 request_id) {
+    std::lock_guard<std::mutex> lock(tts_mutex_);
+    if (active_tts_cancel_ && (request_id == 0 || active_tts_request_id_ == request_id)) {
+        active_tts_cancel_->store(true);
+    }
+}
+
+void AgentBridge::updateSttAvailability(const std::vector<ciel::ProviderModelInfo>& infos) {
+    std::string preferred;
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        preferred = config_.model;
+    }
+    const std::string model_id = ciel::select_stt_model_id(infos, preferred);
+    const bool supported = !model_id.empty();
+    const QString q_model_id = QString::fromStdString(model_id);
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(stt_mutex_);
+        if (stt_supported_ != supported || stt_model_id_ != q_model_id) {
+            stt_supported_ = supported;
+            stt_model_id_ = q_model_id;
+            changed = true;
+        }
+    }
+    if (changed) {
+        QPointer<AgentBridge> guard(this);
+        QMetaObject::invokeMethod(this, [guard, supported, q_model_id]() {
+            if (!guard) return;
+            emit guard->sttAvailabilityChanged(supported, q_model_id);
+        }, Qt::QueuedConnection);
+    }
+}
+
+bool AgentBridge::sttSupported() const {
+    std::lock_guard<std::mutex> lock(stt_mutex_);
+    return stt_supported_;
+}
+
+QString AgentBridge::sttModelId() const {
+    std::lock_guard<std::mutex> lock(stt_mutex_);
+    return stt_model_id_;
+}
+
+void AgentBridge::requestSttTranscription(quint64 request_id, const QByteArray& wav_data) {
+    if (wav_data.isEmpty()) {
+        emit sttTranscriptionFailed(request_id, QStringLiteral("No audio recorded."));
+        return;
+    }
+
+    std::string url;
+    std::string prov_name;
+    std::string api_key;
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        url = config_.llama_url;
+        prov_name = config_.provider;
+        api_key = config_.api_key;
+    }
+
+    bool supported = false;
+    std::string model_id;
+    auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
+    {
+        std::lock_guard<std::mutex> lock(stt_mutex_);
+        supported = stt_supported_;
+        model_id = stt_model_id_.toStdString();
+        if (active_stt_cancel_) {
+            active_stt_cancel_->store(true);
+        }
+        active_stt_request_id_ = request_id;
+        active_stt_cancel_ = cancel_flag;
+    }
+
+    if (!supported || model_id.empty()) {
+        emit sttTranscriptionFailed(request_id, QStringLiteral("STT is not supported by the current server."));
+        return;
+    }
+
+    std::string audio_bytes(wav_data.constData(), static_cast<size_t>(wav_data.size()));
+    QPointer<AgentBridge> guard(this);
+    std::thread([guard,
+                 request_id,
+                 audio_bytes = std::move(audio_bytes),
+                 url = std::move(url),
+                 prov_name = std::move(prov_name),
+                 api_key = std::move(api_key),
+                 model_id = std::move(model_id),
+                 cancel_flag = std::move(cancel_flag)]() {
+        auto prov = Provider::create(url, prov_name);
+        HttpClient local_http;
+        if (!api_key.empty()) {
+            local_http.set_bearer_token(api_key);
+        }
+        SttRequest req;
+        req.model = model_id;
+        req.audio_bytes = audio_bytes;
+        req.filename = "dictation.wav";
+        req.mime_type = "audio/wav";
+        SttResult res = prov->transcribe_audio(
+            local_http,
+            req,
+            120000,
+            [cancel_flag]() { return cancel_flag->load(); });
+        if (cancel_flag->load() || !guard) {
+            return;
+        }
+        QString text = QString::fromStdString(res.text).trimmed();
+        QString err = QString::fromStdString(res.error);
+        QMetaObject::invokeMethod(guard, [guard, request_id, ok = res.ok, text = std::move(text), err = std::move(err)]() {
+            if (!guard) return;
+            if (ok) {
+                emit guard->sttTranscriptionReady(request_id, text);
+            } else {
+                emit guard->sttTranscriptionFailed(request_id, err);
+            }
+        }, Qt::QueuedConnection);
+    }).detach();
+}
+
+void AgentBridge::cancelSttTranscription(quint64 request_id) {
+    std::lock_guard<std::mutex> lock(stt_mutex_);
+    if (active_stt_cancel_ && (request_id == 0 || active_stt_request_id_ == request_id)) {
+        active_stt_cancel_->store(true);
+    }
 }
 
 void AgentBridge::refreshModels() {
@@ -1291,6 +1536,8 @@ void AgentBridge::refreshModels() {
             QVector<ModelItem> models = toModelItems(infos, can_manage);
             QString qerr = QString::fromStdString(err);
             if (!guard) return;
+            guard->updateTtsAvailability(infos);
+            guard->updateSttAvailability(infos);
             QMetaObject::invokeMethod(guard, [guard, models = std::move(models), qerr]() {
                 if (!guard) return;
                 emit guard->modelsRefreshed(models, qerr);
@@ -1300,7 +1547,10 @@ void AgentBridge::refreshModels() {
     }
     enqueueTask([this]() {
         QString qerr;
-        QVector<ModelItem> models = fetchModelItems(agent_.get(), &qerr);
+        std::vector<ProviderModelInfo> infos;
+        QVector<ModelItem> models = fetchModelItems(agent_.get(), &qerr, &infos);
+        updateTtsAvailability(infos);
+        updateSttAvailability(infos);
         const QString active = QString::fromStdString(agent_->active_model());
         const auto mods = agent_->active_model_modalities();
         QMetaObject::invokeMethod(this, [this, models = std::move(models), qerr, active, mods]() {

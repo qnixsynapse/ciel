@@ -574,6 +574,25 @@ void MainWindow::wireSignals() {
     });
     connect(bridge_, &AgentBridge::activeModalitiesChanged,
             chat_view_->composer(), &ComposerBar::setInputModalities);
+    connect(bridge_, &AgentBridge::ttsAvailabilityChanged, this,
+            [this](bool supported, const QString&) {
+        chat_view_->setTtsSupported(supported);
+    });
+    connect(chat_view_, &ChatView::ttsRequested, bridge_, &AgentBridge::requestTtsSynthesis);
+    connect(chat_view_, &ChatView::cancelTtsRequested, bridge_, &AgentBridge::cancelTtsSynthesis);
+    connect(bridge_, &AgentBridge::ttsSynthesisReady, chat_view_, &ChatView::onTtsAudioReady);
+    connect(bridge_, &AgentBridge::ttsSynthesisFailed, chat_view_, &ChatView::onTtsFailed);
+    chat_view_->setTtsSupported(bridge_->ttsSupported());
+
+    connect(bridge_, &AgentBridge::sttAvailabilityChanged, this,
+            [this](bool supported, const QString&) {
+        chat_view_->composer()->setSttSupported(supported);
+    });
+    connect(chat_view_->composer(), &ComposerBar::sttRequested, bridge_, &AgentBridge::requestSttTranscription);
+    connect(chat_view_->composer(), &ComposerBar::cancelSttRequested, bridge_, &AgentBridge::cancelSttTranscription);
+    connect(bridge_, &AgentBridge::sttTranscriptionReady, chat_view_->composer(), &ComposerBar::onSttTranscriptionReady);
+    connect(bridge_, &AgentBridge::sttTranscriptionFailed, chat_view_->composer(), &ComposerBar::onSttTranscriptionFailed);
+    chat_view_->composer()->setSttSupported(bridge_->sttSupported());
     connect(bridge_, &AgentBridge::effortChanged, chat_view_->composer(), &ComposerBar::setReasoningEffort);
     connect(bridge_, &AgentBridge::workingDirectoryUpdated, chat_view_->composer(), &ComposerBar::setWorkingDirectory);
 

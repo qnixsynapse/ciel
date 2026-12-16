@@ -276,6 +276,87 @@ HttpResponse HttpClient::post_json(
     return resp;
 }
 
+HttpResponse HttpClient::post_multipart(
+    const std::string& url,
+    const std::vector<MultipartField>& fields,
+    const std::vector<MultipartFile>& files,
+    long timeout_ms,
+    const std::function<bool()>& should_cancel
+) {
+    HttpResponse resp;
+    if (should_cancel && should_cancel()) {
+        resp.error = "Cancelled";
+        return resp;
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    CURL* curl = static_cast<CURL*>(ensure_curl_handle());
+    if (!curl) {
+        resp.error = "Failed to initialize CURL";
+        return resp;
+    }
+
+    HeaderContext hctx;
+    struct curl_slist* headers = build_headers(/*is_post=*/false, /*is_sse=*/false);
+    curl_mime* mime = curl_mime_init(curl);
+    if (!mime) {
+        if (headers) curl_slist_free_all(headers);
+        resp.error = "Failed to initialize CURL MIME";
+        return resp;
+    }
+
+    for (const auto& f : fields) {
+        curl_mimepart* part = curl_mime_addpart(mime);
+        curl_mime_name(part, f.name.c_str());
+        curl_mime_data(part, f.value.data(), f.value.size());
+    }
+    for (const auto& file : files) {
+        curl_mimepart* part = curl_mime_addpart(mime);
+        curl_mime_name(part, file.field_name.c_str());
+        curl_mime_data(part, file.data.data(), file.data.size());
+        if (!file.filename.empty()) {
+            curl_mime_filename(part, file.filename.c_str());
+        }
+        if (!file.mime_type.empty()) {
+            curl_mime_type(part, file.mime_type.c_str());
+        }
+    }
+
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    if (headers) {
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    }
+    curl_easy_setopt(curl, CURLOPT_MIMEPOST, mime);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_string_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp.body);
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &hctx);
+    if (should_cancel) {
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, xfer_info_cb);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &should_cancel);
+    }
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, timeout_ms);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 3000L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+
+    CURLcode res = curl_easy_perform(curl);
+    if (res != CURLE_OK) {
+        if (should_cancel && should_cancel()) {
+            resp.error = "Cancelled";
+        } else {
+            resp.error = curl_easy_strerror(res);
+        }
+    } else {
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &resp.status);
+    }
+    resp.retry_after_seconds = hctx.retry_after_seconds;
+    curl_mime_free(mime);
+    if (headers) {
+        curl_slist_free_all(headers);
+    }
+    return resp;
+}
+
 HttpResponse HttpClient::post_sse(
     const std::string& url,
     const std::string& json_body,

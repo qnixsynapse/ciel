@@ -6,6 +6,7 @@
 #include "path_security.hpp"
 #include "python_shell.hpp"
 #include "slot_state.hpp"
+#include "tts.hpp"
 #include "tui.hpp"
 
 #include <arpa/inet.h>
@@ -5979,6 +5980,81 @@ int main() {
             shell.shutdown();
             fs::remove_all(tmp_venv);
         }
+    }
+
+    // 1. Markdown prose extraction for TTS
+    {
+        const std::string md =
+            "# Summary\n"
+            "\n"
+            "Here is **important** prose with a [link](https://example.com) and `enabled` flag.\n"
+            "\n"
+            "```cpp\n"
+            "int main() { return 0; }\n"
+            "```\n"
+            "\n"
+            "| Col A | Col B |\n"
+            "| --- | --- |\n"
+            "| 1 | 2 |\n"
+            "\n"
+            "$$\n"
+            "\\int_0^1 x^2 dx\n"
+            "$$\n"
+            "\n"
+            "And a path `/home/user/src/main.cpp` plus a bare URL https://example.org/test.\n"
+            "\n"
+            "![diagram](https://example.org/img.png)\n"
+            "\n"
+            "- First item\n"
+            "- Second item\n";
+
+        const std::string prose = ciel::extract_tts_prose(md);
+        assert(prose.find("Summary") != std::string::npos);
+        assert(prose.find("Here is important prose with a link and enabled flag.") != std::string::npos);
+        assert(prose.find("int main()") == std::string::npos);
+        assert(prose.find("Col A") == std::string::npos);
+        assert(prose.find("\\int_0^1") == std::string::npos);
+        assert(prose.find("https://") == std::string::npos);
+        assert(prose.find("/home/user/src/main.cpp") == std::string::npos);
+        assert(prose.find("diagram") == std::string::npos);
+        assert(prose.find("First item") != std::string::npos);
+        assert(prose.find("Second item") != std::string::npos);
+
+        // Code-only / table-only messages yield empty prose
+        assert(ciel::extract_tts_prose("```python\nprint(1)\n```").empty());
+        assert(ciel::extract_tts_prose("| A | B |\n|---|---|\n| 1 | 2 |").empty());
+
+        // Japanese detection
+        assert(!ciel::contains_japanese("Hello world"));
+        assert(ciel::contains_japanese("こんにちは"));
+
+        // Output modalities TTS detection & selection
+        assert(ciel::Provider::parse_output_modalities_tts(nlohmann::json::array({"text", "audio"})));
+        assert(!ciel::Provider::parse_output_modalities_tts(nlohmann::json::array({"text"})));
+
+        std::vector<ciel::ProviderModelInfo> models;
+        ciel::ProviderModelInfo m1;
+        m1.id = "Inkling-2-Mini";
+        m1.is_loaded = true;
+        m1.supports_tts = false;
+        ciel::ProviderModelInfo m2;
+        m2.id = "LFM3-Audio-2B";
+        m2.is_loaded = false;
+        m2.supports_tts = true;
+        models.push_back(m1);
+        models.push_back(m2);
+        assert(ciel::select_tts_model_id(models) == "LFM3-Audio-2B");
+
+        // STT model selection: prefers loaded audio-input model, else dedicated TTS+STT audio model
+        models[1].supports_stt = true;
+        assert(ciel::select_stt_model_id(models, "Inkling-2-Mini") == "LFM3-Audio-2B");
+
+        ciel::ProviderModelInfo m3;
+        m3.id = "Gemma-4-12B";
+        m3.is_loaded = true;
+        m3.supports_stt = true;
+        models.push_back(m3);
+        assert(ciel::select_stt_model_id(models, "Gemma-4-12B") == "Gemma-4-12B");
     }
 
     std::cout << "All ciel tests passed!\n";

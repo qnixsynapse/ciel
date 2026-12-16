@@ -56,7 +56,37 @@ struct ProviderModelInfo {
     bool has_status = false;
     std::string status;
     bool is_embedding = false;
+    bool supports_tts = false;
+    bool supports_stt = false;
     ModelInputModalities input_modalities;
+};
+
+struct TtsRequest {
+    std::string model;
+    std::string input;
+    std::string voice;
+    std::string lang;
+    std::string response_format = "wav";
+};
+
+struct TtsResult {
+    bool ok = false;
+    std::string audio_bytes;
+    std::string error;
+};
+
+struct SttRequest {
+    std::string model;
+    std::string audio_bytes;
+    std::string filename = "audio.wav";
+    std::string mime_type = "audio/wav";
+    std::string language;
+};
+
+struct SttResult {
+    bool ok = false;
+    std::string text;
+    std::string error;
 };
 
 struct ProviderStreamCallbacks {
@@ -167,6 +197,20 @@ public:
     virtual bool load_model(HttpClient& http, const std::string& model_name, std::string* out_error = nullptr) const;
     virtual bool unload_model(HttpClient& http, const std::string& model_name, std::string* out_error = nullptr) const;
 
+    virtual TtsResult synthesize_speech(
+        HttpClient& http,
+        const TtsRequest& req,
+        long timeout_ms = 120000,
+        const std::function<bool()>& should_cancel = nullptr
+    ) const;
+
+    virtual SttResult transcribe_audio(
+        HttpClient& http,
+        const SttRequest& req,
+        long timeout_ms = 120000,
+        const std::function<bool()>& should_cancel = nullptr
+    ) const;
+
     virtual nlohmann::json build_chat_request(
         const std::vector<nlohmann::json>& messages,
         const nlohmann::json& tools,
@@ -202,6 +246,7 @@ public:
     );
     static bool is_embedding_model_json(const nlohmann::json& model_obj);
     static bool parse_input_modalities_array(const nlohmann::json& arr, ModelInputModalities& out);
+    static bool parse_output_modalities_tts(const nlohmann::json& arr);
     static const char* modality_label(AttachmentModality modality);
 
     static std::unique_ptr<Provider> create(

@@ -18,6 +18,10 @@
 #include <QVector>
 #include <QWebEngineView>
 #include <QWidget>
+#include <memory>
+
+class QAudioSink;
+class QBuffer;
 
 namespace ciel::studio {
 
@@ -167,6 +171,7 @@ class ChatView final : public QWidget {
 
 public:
     explicit ChatView(ThemeManager* theme, QWidget* parent = nullptr);
+    ~ChatView() override;
 
     [[nodiscard]] ComposerBar* composer() const noexcept { return composer_; }
     [[nodiscard]] TransformerOrbWidget* orb() const noexcept { return orb_; }
@@ -206,12 +211,17 @@ public:
     void onDreamEnd();
     void onErrorNotice(const QString& text);
     void relayoutAfterWindowChange();
+    void setTtsSupported(bool supported);
+    void onTtsAudioReady(quint64 request_id, const QByteArray& wav_data);
+    void onTtsFailed(quint64 request_id, const QString& error);
 
 signals:
     void editUserTurnRequested(size_t user_turn_idx, const QString& new_text, const QStringList& image_data_uris);
     void retryAssistantTurnRequested(size_t user_turn_idx, const QString& user_text, const QStringList& image_data_uris);
     void cancelQueuedSteeringRequested();
     void outsideWorkspaceConfirmResolved(quint64 request_id, bool approved, bool allow_in_thread);
+    void ttsRequested(quint64 request_id, const QString& markdown_text);
+    void cancelTtsRequested(quint64 request_id);
 
 protected:
     void showEvent(QShowEvent* event) override;
@@ -243,6 +253,7 @@ private:
         QWidget* action_bar = nullptr;
         QPushButton* copy_btn = nullptr;
         QPushButton* retry_btn = nullptr;
+        QPushButton* tts_btn = nullptr;
         QLabel* speed_label = nullptr;
         QString raw_text;
         size_t user_turn_idx = 0;
@@ -333,6 +344,19 @@ private:
     QPointer<QLabel> dream_time_;
     QElapsedTimer dream_timer_;
     bool is_dreaming_ = false;
+
+    enum class TtsPlaybackState { Idle, Loading, Playing };
+    void stopActiveTts(bool cancel_remote = true);
+    void updateTtsButtonVisual(QPushButton* btn, TtsPlaybackState state);
+
+    bool tts_supported_ = false;
+    QVector<QPointer<QPushButton>> tts_buttons_;
+    quint64 next_tts_request_id_ = 0;
+    quint64 active_tts_request_id_ = 0;
+    QPointer<QPushButton> active_tts_btn_;
+    TtsPlaybackState tts_state_ = TtsPlaybackState::Idle;
+    std::unique_ptr<QAudioSink> tts_audio_sink_;
+    std::unique_ptr<QBuffer> tts_audio_buffer_;
 };
 
 } // namespace ciel::studio

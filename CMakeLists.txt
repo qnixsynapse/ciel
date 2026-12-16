@@ -34,6 +34,7 @@ add_library(ciel_core STATIC
     src/provider.cpp
     src/provider/llama-provider.cpp
     src/slot_state.cpp
+    src/tts.cpp
     src/agent.cpp
     src/tui.cpp
     src/watch/rotating_log.cpp

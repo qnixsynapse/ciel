@@ -139,6 +139,18 @@ std::vector<ProviderModelInfo> LlamaProvider::list_models(
             } else if (m.contains("context_length") && m["context_length"].is_number_integer()) {
                 info.context_length = m["context_length"].get<int>();
             }
+            if (m.contains("architecture") && m["architecture"].is_object()) {
+                const auto& arch = m["architecture"];
+                if (arch.contains("output_modalities")) {
+                    info.supports_tts = parse_output_modalities_tts(arch["output_modalities"]);
+                }
+                if (arch.contains("input_modalities")) {
+                    ModelInputModalities in_mods;
+                    if (parse_input_modalities_array(arch["input_modalities"], in_mods)) {
+                        info.supports_stt = in_mods.audio;
+                    }
+                }
+            }
             if (info.has_status && !info.is_loaded) {
                 info.input_modalities.known = false;
                 info.input_modalities.unavailable_reason =

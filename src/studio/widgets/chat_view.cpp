@@ -2,8 +2,12 @@
 #include "widgets/code_block_widget.hpp"
 #include "ui/markdown_renderer.hpp"
 
+#include <QAudioFormat>
+#include <QAudioSink>
+#include <QBuffer>
 #include <QClipboard>
 #include <QCoreApplication>
+#include <QMediaDevices>
 #include <QKeyEvent>
 #include <QDateTime>
 #include <QDesktopServices>
@@ -29,7 +33,7 @@ namespace ciel::studio {
 
 namespace {
 
-enum class ActionIcon { Copy, Check, Edit, Retry };
+enum class ActionIcon { Copy, Check, Edit, Retry, Play, Stop };
 
 QIcon makeActionIcon(ActionIcon kind, const QColor& color) {
     constexpr int size = 16;
@@ -78,8 +82,87 @@ QIcon makeActionIcon(ActionIcon kind, const QColor& color) {
         p.drawLine(QPointF(12.5, 6.2), QPointF(9.6, 5.9));
         break;
     }
+    case ActionIcon::Play: {
+        QPainterPath tri;
+        tri.moveTo(4.6, 3.2);
+        tri.lineTo(12.6, 8.0);
+        tri.lineTo(4.6, 12.8);
+        tri.closeSubpath();
+        p.drawPath(tri);
+        break;
+    }
+    case ActionIcon::Stop:
+        p.drawRoundedRect(QRectF(4.2, 4.2, 7.6, 7.6), 1.4, 1.4);
+        break;
     }
     return QIcon(pm);
+}
+
+bool parseWavPcm(const QByteArray& wav, QAudioFormat& out_fmt, int& out_data_offset, int& out_data_size) {
+    if (wav.size() < 44) return false;
+    if (wav.mid(0, 4) != "RIFF" || wav.mid(8, 4) != "WAVE") return false;
+
+    auto readU16 = [&](int off) -> quint16 {
+        if (off < 0 || off + 2 > wav.size()) return 0;
+        const auto* d = reinterpret_cast<const unsigned char*>(wav.constData() + off);
+        return static_cast<quint16>(d[0]) | (static_cast<quint16>(d[1]) << 8);
+    };
+    auto readU32 = [&](int off) -> quint32 {
+        if (off < 0 || off + 4 > wav.size()) return 0;
+        const auto* d = reinterpret_cast<const unsigned char*>(wav.constData() + off);
+        return static_cast<quint32>(d[0]) |
+               (static_cast<quint32>(d[1]) << 8) |
+               (static_cast<quint32>(d[2]) << 16) |
+               (static_cast<quint32>(d[3]) << 24);
+    };
+
+    bool has_fmt = false;
+    bool has_data = false;
+    quint16 audio_format = 0;
+    quint16 channels = 0;
+    quint32 sample_rate = 0;
+    quint16 bits_per_sample = 0;
+
+    int pos = 12;
+    while (pos + 8 <= wav.size()) {
+        const QByteArray chunk_id = wav.mid(pos, 4);
+        const quint32 chunk_size = readU32(pos + 4);
+        const int payload_off = pos + 8;
+        if (chunk_id == "fmt " && chunk_size >= 16 && payload_off + 16 <= wav.size()) {
+            audio_format = readU16(payload_off);
+            channels = readU16(payload_off + 2);
+            sample_rate = readU32(payload_off + 4);
+            bits_per_sample = readU16(payload_off + 14);
+            has_fmt = true;
+        } else if (chunk_id == "data") {
+            out_data_offset = payload_off;
+            const int avail = wav.size() - payload_off;
+            if (chunk_size == 0xFFFFFFFFu || static_cast<qint64>(chunk_size) > avail) {
+                out_data_size = avail;
+            } else {
+                out_data_size = static_cast<int>(chunk_size);
+            }
+            has_data = out_data_size > 0;
+            break;
+        }
+        const qint64 next_pos = static_cast<qint64>(payload_off) + chunk_size + (chunk_size & 1u);
+        if (next_pos <= pos || next_pos > wav.size()) break;
+        pos = static_cast<int>(next_pos);
+    }
+
+    if (!has_fmt || !has_data || channels == 0 || sample_rate == 0) return false;
+    out_fmt.setChannelCount(channels);
+    out_fmt.setSampleRate(static_cast<int>(sample_rate));
+    if (audio_format == 1 && bits_per_sample == 16) {
+        out_fmt.setSampleFormat(QAudioFormat::Int16);
+    } else if (audio_format == 1 && bits_per_sample == 8) {
+        out_fmt.setSampleFormat(QAudioFormat::UInt8);
+    } else if (audio_format == 3 && bits_per_sample == 32) {
+        out_fmt.setSampleFormat(QAudioFormat::Float);
+    } else {
+        return false;
+    }
+    return true;
 }
 
 void copyTextWithFeedback(const QString& text, QPushButton* btn, ThemeManager* theme) {
@@ -1501,6 +1584,8 @@ void ChatView::denyPendingConfirmCards() {
 }
 
 void ChatView::clearThread() {
+    stopActiveTts(true);
+    tts_buttons_.clear();
     denyPendingConfirmCards();
     render_throttle_.stop();
     render_dirty_ = false;
@@ -1833,6 +1918,11 @@ ChatView::AssistantTurnWidgets ChatView::appendAssistantBlock(const QString& sum
     auto* retry_btn = new QPushButton(action_bar);
     configureIconActionButton(retry_btn, ActionIcon::Retry, QStringLiteral("Retry"), pal);
 
+    auto* tts_btn = new QPushButton(action_bar);
+    configureIconActionButton(tts_btn, ActionIcon::Play, QStringLiteral("Read aloud"), pal);
+    tts_btn->setVisible(tts_supported_);
+    tts_buttons_.push_back(tts_btn);
+
     auto* speed_label = new QLabel(QStringLiteral("-- t/s"), action_bar);
     speed_label->setStyleSheet(QStringLiteral(
         "background: transparent; font-family: monospace; font-size: 11px; color: %1; padding-left: 4px;"
@@ -1840,18 +1930,22 @@ ChatView::AssistantTurnWidgets ChatView::appendAssistantBlock(const QString& sum
 
     action_lay->addWidget(copy_btn);
     action_lay->addWidget(retry_btn);
+    action_lay->addWidget(tts_btn);
     action_lay->addWidget(speed_label);
     action_lay->addStretch(1);
     action_bar->hide();
     lay->addWidget(action_bar);
 
-    connect(theme_, &ThemeManager::themeChanged, container, [this, copy_btn, retry_btn, speed_label]() {
+    connect(theme_, &ThemeManager::themeChanged, container, [this, copy_btn, retry_btn, tts_btn, speed_label]() {
         const auto& p = theme_->palette();
         const QString css = actionButtonCss(p);
         copy_btn->setStyleSheet(css);
         copy_btn->setIcon(makeActionIcon(ActionIcon::Copy, p.textMuted));
         retry_btn->setStyleSheet(css);
         retry_btn->setIcon(makeActionIcon(ActionIcon::Retry, p.textMuted));
+        tts_btn->setStyleSheet(css);
+        const TtsPlaybackState st = (active_tts_btn_ == tts_btn) ? tts_state_ : TtsPlaybackState::Idle;
+        updateTtsButtonVisual(tts_btn, st);
         speed_label->setStyleSheet(QStringLiteral(
             "background: transparent; font-family: monospace; font-size: 11px; color: %1; padding-left: 4px;"
         ).arg(p.textMuted.name()));
@@ -1869,12 +1963,30 @@ ChatView::AssistantTurnWidgets ChatView::appendAssistantBlock(const QString& sum
         emit retryAssistantTurnRequested(user_turn_idx, user_text, user_images);
     });
 
+    connect(tts_btn, &QPushButton::clicked, container, [this, container, tts_btn]() {
+        if (active_tts_btn_ == tts_btn && tts_state_ != TtsPlaybackState::Idle) {
+            stopActiveTts(true);
+            return;
+        }
+        stopActiveTts(true);
+        const QString raw = container->property("raw_text").toString();
+        if (raw.trimmed().isEmpty()) {
+            return;
+        }
+        active_tts_request_id_ = ++next_tts_request_id_;
+        active_tts_btn_ = tts_btn;
+        tts_state_ = TtsPlaybackState::Loading;
+        updateTtsButtonVisual(tts_btn, TtsPlaybackState::Loading);
+        emit ttsRequested(active_tts_request_id_, raw);
+    });
+
     AssistantTurnWidgets w;
     w.container = container;
     w.segments_layout = segments_layout;
     w.action_bar = action_bar;
     w.copy_btn = copy_btn;
     w.retry_btn = retry_btn;
+    w.tts_btn = tts_btn;
     w.speed_label = speed_label;
     w.user_turn_idx = user_turn_idx;
     w.user_text = user_text;
@@ -2820,6 +2932,116 @@ void ChatView::applyTheme() {
             "#queuedSteeringBanner QPushButton:hover { background-color: %4; color: %5; }"
         ).arg(pal.surfaceBg.name(), pal.borderSubtle.name(), pal.textSecondary.name(),
               pal.hoverBg.name(), pal.textPrimary.name()));
+    }
+}
+
+ChatView::~ChatView() {
+    stopActiveTts(true);
+}
+
+void ChatView::setTtsSupported(bool supported) {
+    tts_supported_ = supported;
+    if (!supported) {
+        stopActiveTts(true);
+    }
+    for (int i = tts_buttons_.size() - 1; i >= 0; --i) {
+        if (auto* btn = tts_buttons_[i].data()) {
+            btn->setVisible(supported);
+        } else {
+            tts_buttons_.removeAt(i);
+        }
+    }
+}
+
+void ChatView::updateTtsButtonVisual(QPushButton* btn, TtsPlaybackState state) {
+    if (!btn || !theme_) return;
+    const auto& pal = theme_->palette();
+    switch (state) {
+    case TtsPlaybackState::Idle:
+        btn->setIcon(makeActionIcon(ActionIcon::Play, pal.textMuted));
+        btn->setToolTip(QStringLiteral("Read aloud"));
+        break;
+    case TtsPlaybackState::Loading:
+        btn->setIcon(makeActionIcon(ActionIcon::Stop, pal.accentFg));
+        btn->setToolTip(QStringLiteral("Synthesizing speech… (click to cancel)"));
+        break;
+    case TtsPlaybackState::Playing:
+        btn->setIcon(makeActionIcon(ActionIcon::Stop, pal.accentFg));
+        btn->setToolTip(QStringLiteral("Stop playback"));
+        break;
+    }
+}
+
+void ChatView::stopActiveTts(bool cancel_remote) {
+    if (cancel_remote && active_tts_request_id_ != 0 && tts_state_ == TtsPlaybackState::Loading) {
+        emit cancelTtsRequested(active_tts_request_id_);
+    }
+    if (tts_audio_sink_) {
+        tts_audio_sink_->stop();
+        tts_audio_sink_.reset();
+    }
+    if (tts_audio_buffer_) {
+        tts_audio_buffer_->close();
+        tts_audio_buffer_.reset();
+    }
+    if (active_tts_btn_) {
+        updateTtsButtonVisual(active_tts_btn_, TtsPlaybackState::Idle);
+    }
+    active_tts_btn_.clear();
+    active_tts_request_id_ = 0;
+    tts_state_ = TtsPlaybackState::Idle;
+}
+
+void ChatView::onTtsAudioReady(quint64 request_id, const QByteArray& wav_data) {
+    if (request_id != active_tts_request_id_ || !active_tts_btn_) {
+        return;
+    }
+
+    QAudioFormat fmt;
+    int data_offset = 0;
+    int data_size = 0;
+    if (!parseWavPcm(wav_data, fmt, data_offset, data_size)) {
+        onTtsFailed(request_id, QStringLiteral("Unsupported or invalid WAV audio from server."));
+        return;
+    }
+
+    const QByteArray pcm_data = wav_data.mid(data_offset, data_size);
+    tts_audio_buffer_ = std::make_unique<QBuffer>();
+    tts_audio_buffer_->setData(pcm_data);
+    tts_audio_buffer_->open(QIODevice::ReadOnly);
+
+    const QAudioDevice dev = QMediaDevices::defaultAudioOutput();
+    if (dev.isNull()) {
+        onTtsFailed(request_id, QStringLiteral("No audio output device available."));
+        return;
+    }
+
+    tts_audio_sink_ = std::make_unique<QAudioSink>(dev, fmt);
+    connect(tts_audio_sink_.get(), &QAudioSink::stateChanged, this, [this, request_id](QAudio::State state) {
+        if (request_id != active_tts_request_id_) return;
+        if (state == QAudio::IdleState || state == QAudio::StoppedState) {
+            stopActiveTts(false);
+        }
+    });
+
+    tts_state_ = TtsPlaybackState::Playing;
+    updateTtsButtonVisual(active_tts_btn_, TtsPlaybackState::Playing);
+    tts_audio_sink_->start(tts_audio_buffer_.get());
+}
+
+void ChatView::onTtsFailed(quint64 request_id, const QString& error) {
+    if (request_id != active_tts_request_id_) {
+        return;
+    }
+    QPointer<QPushButton> btn = active_tts_btn_;
+    stopActiveTts(false);
+    if (btn && !error.isEmpty()) {
+        btn->setToolTip(error);
+        QTimer::singleShot(3000, btn, [this, btn]() {
+            if (btn && active_tts_btn_ != btn) {
+                btn->setToolTip(QStringLiteral("Read aloud"));
+            }
+        });
     }
 }
 

@@ -14,6 +14,10 @@
 #include <QTimer>
 #include <QVector>
 #include <QWidget>
+#include <memory>
+
+class QAudioSource;
+class QBuffer;
 
 namespace ciel::studio {
 
@@ -44,6 +48,7 @@ class ComposerBar final : public QWidget {
 
 public:
     explicit ComposerBar(ThemeManager* theme, QWidget* parent = nullptr);
+    ~ComposerBar() override;
 
     void setModels(const QVector<ModelItem>& models, const QString& error = QString());
     void setActiveModel(const QString& model);
@@ -54,6 +59,9 @@ public:
     void setContextStats(int used_tokens, int max_tokens);
     void setWorkingDirectory(const QString& dir);
     void setGenerating(bool generating);
+    void setSttSupported(bool supported);
+    void onSttTranscriptionReady(quint64 request_id, const QString& text);
+    void onSttTranscriptionFailed(quint64 request_id, const QString& error);
     void focusInput();
     void forwardKeyPress(QKeyEvent* event);
 
@@ -71,6 +79,8 @@ signals:
     void compactRequested();
     void sessionDiffsClicked();
     void attachmentRejected(const QString& reason);
+    void sttRequested(quint64 request_id, const QByteArray& wav_data);
+    void cancelSttRequested(quint64 request_id);
 
 protected:
     void resizeEvent(QResizeEvent* event) override;
@@ -104,6 +114,7 @@ private:
     QPushButton* attach_btn_ = nullptr;
     ComposerTextEdit* input_ = nullptr;
     QPushButton* model_btn_ = nullptr;
+    QPushButton* mic_btn_ = nullptr;
     QPushButton* send_btn_ = nullptr;
     QWidget* dir_chip_slot_ = nullptr;
     QHBoxLayout* dir_chip_layout_ = nullptr;
@@ -123,6 +134,20 @@ private:
 
     QVector<ModelItem> models_;
     QHash<QString, QString> pending_model_actions_; // model_id -> "load" | "unload"
+
+    enum class SttState { Idle, Recording, Transcribing };
+    void handleMicClicked();
+    void stopSttRecordingAndReset(bool cancel_remote = true);
+    void updateMicButtonVisual();
+
+    bool stt_supported_ = false;
+    SttState stt_state_ = SttState::Idle;
+    quint64 next_stt_request_id_ = 0;
+    quint64 active_stt_request_id_ = 0;
+    std::unique_ptr<QAudioSource> stt_audio_source_;
+    std::unique_ptr<QBuffer> stt_audio_buffer_;
+    quint32 stt_sample_rate_ = 16000;
+    quint16 stt_channels_ = 1;
     QString model_list_error_;
     bool is_refreshing_models_ = false;
     QVector<ToolDiffItem> session_diffs_;

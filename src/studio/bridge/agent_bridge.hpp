@@ -100,6 +100,10 @@ public:
     [[nodiscard]] bool autoDreamRanThisIdle() const noexcept;
     [[nodiscard]] QString activeModel() const;
     [[nodiscard]] ciel::ModelInputModalities activeModelModalities() const;
+    [[nodiscard]] bool ttsSupported() const;
+    [[nodiscard]] QString ttsModelId() const;
+    [[nodiscard]] bool sttSupported() const;
+    [[nodiscard]] QString sttModelId() const;
     [[nodiscard]] QString reasoningEffort() const;
     [[nodiscard]] QString currentThreadId() const;
 
@@ -130,6 +134,10 @@ public:
     void triggerCompact();
     void noteUiActivity();
     bool waitForIdleSlotSave(int timeout_ms = 5000);
+    void requestTtsSynthesis(quint64 request_id, const QString& markdown_text);
+    void cancelTtsSynthesis(quint64 request_id = 0);
+    void requestSttTranscription(quint64 request_id, const QByteArray& wav_data);
+    void cancelSttTranscription(quint64 request_id = 0);
 
 signals:
     void initialized(const QString& active_model, const QString& effort, int used_tokens, int max_tokens, double tps);
@@ -179,6 +187,12 @@ signals:
     void workingDirectoryUpdated(const QString& dir);
     void configApplied(const ciel::Config& cfg);
     void watchDaemonSettingChanged(bool enabled);
+    void ttsAvailabilityChanged(bool supported, const QString& model_id);
+    void ttsSynthesisReady(quint64 request_id, const QByteArray& wav_data);
+    void ttsSynthesisFailed(quint64 request_id, const QString& error);
+    void sttAvailabilityChanged(bool supported, const QString& model_id);
+    void sttTranscriptionReady(quint64 request_id, const QString& text);
+    void sttTranscriptionFailed(quint64 request_id, const QString& error);
 
 private:
     void enqueueTask(std::function<void()> fn);
@@ -259,6 +273,20 @@ private:
     std::mutex pending_confirms_mutex_;
     std::unordered_map<quint64, std::shared_ptr<PendingConfirmState>> pending_confirms_;
     quint64 next_confirm_id_ = 0;
+
+    mutable std::mutex tts_mutex_;
+    bool tts_supported_ = false;
+    QString tts_model_id_;
+    quint64 active_tts_request_id_ = 0;
+    std::shared_ptr<std::atomic<bool>> active_tts_cancel_;
+    void updateTtsAvailability(const std::vector<ciel::ProviderModelInfo>& infos);
+
+    mutable std::mutex stt_mutex_;
+    bool stt_supported_ = false;
+    QString stt_model_id_;
+    quint64 active_stt_request_id_ = 0;
+    std::shared_ptr<std::atomic<bool>> active_stt_cancel_;
+    void updateSttAvailability(const std::vector<ciel::ProviderModelInfo>& infos);
 
     void touchActivity();
 };

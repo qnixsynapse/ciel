@@ -2,6 +2,8 @@
 #include "tui.hpp"
 
 #include <QAbstractTextDocumentLayout>
+#include <QAudioFormat>
+#include <QAudioSource>
 #include <QBuffer>
 #include <QFile>
 #include <QFileDialog>
@@ -9,6 +11,7 @@
 #include <QIcon>
 #include <QImage>
 #include <QKeyEvent>
+#include <QMediaDevices>
 #include <QMenu>
 #include <QMimeData>
 #include <QPainter>
@@ -25,6 +28,66 @@
 namespace ciel::studio {
 
 namespace {
+
+QIcon makeMicIcon(const QColor& color, bool recording_stop) {
+    constexpr int size = 16;
+    constexpr qreal dpr = 2.0;
+    QPixmap pm(static_cast<int>(size * dpr), static_cast<int>(size * dpr));
+    pm.setDevicePixelRatio(dpr);
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    if (recording_stop) {
+        p.setPen(Qt::NoPen);
+        p.setBrush(color);
+        p.drawRoundedRect(QRectF(4.2, 4.2, 7.6, 7.6), 1.6, 1.6);
+        return QIcon(pm);
+    }
+    QPen pen(color, 1.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+    p.setPen(pen);
+    p.setBrush(Qt::NoBrush);
+    p.drawRoundedRect(QRectF(5.8, 2.2, 4.4, 7.0), 2.2, 2.2);
+    p.drawArc(QRectF(3.8, 4.8, 8.4, 6.6), 180 * 16, 180 * 16);
+    p.drawLine(QPointF(8.0, 11.4), QPointF(8.0, 13.8));
+    p.drawLine(QPointF(5.6, 13.8), QPointF(10.4, 13.8));
+    return QIcon(pm);
+}
+
+QByteArray buildWavFromPcm16(const QByteArray& pcm, quint32 sample_rate, quint16 channels) {
+    const quint32 data_size = static_cast<quint32>(pcm.size());
+    const quint32 byte_rate = sample_rate * channels * 2;
+    const quint16 block_align = channels * 2;
+    const quint32 riff_size = 36 + data_size;
+
+    QByteArray wav;
+    wav.reserve(44 + pcm.size());
+    auto appendU16 = [&](quint16 v) {
+        wav.append(static_cast<char>(v & 0xFF));
+        wav.append(static_cast<char>((v >> 8) & 0xFF));
+    };
+    auto appendU32 = [&](quint32 v) {
+        wav.append(static_cast<char>(v & 0xFF));
+        wav.append(static_cast<char>((v >> 8) & 0xFF));
+        wav.append(static_cast<char>((v >> 16) & 0xFF));
+        wav.append(static_cast<char>((v >> 24) & 0xFF));
+    };
+
+    wav.append("RIFF", 4);
+    appendU32(riff_size);
+    wav.append("WAVE", 4);
+    wav.append("fmt ", 4);
+    appendU32(16);
+    appendU16(1);
+    appendU16(channels);
+    appendU32(sample_rate);
+    appendU32(byte_rate);
+    appendU16(block_align);
+    appendU16(16);
+    wav.append("data", 4);
+    appendU32(data_size);
+    wav.append(pcm);
+    return wav;
+}
 
 QIcon makeStatusDotIcon(const QColor& fill, const QColor& stroke = QColor()) {
     constexpr int kSize = 10;
@@ -204,6 +267,13 @@ ComposerBar::ComposerBar(ThemeManager* theme, QWidget* parent)
     model_btn_->setFixedHeight(28);
     connect(model_btn_, &QPushButton::clicked, this, &ComposerBar::toggleModelPopover);
 
+    mic_btn_ = new QPushButton(shell_);
+    mic_btn_->setCursor(Qt::PointingHandCursor);
+    mic_btn_->setFixedSize(28, 28);
+    mic_btn_->setIconSize(QSize(16, 16));
+    mic_btn_->setVisible(false);
+    connect(mic_btn_, &QPushButton::clicked, this, &ComposerBar::handleMicClicked);
+
     send_btn_ = new QPushButton(QStringLiteral("↑"), shell_);
     send_btn_->setCursor(Qt::PointingHandCursor);
     send_btn_->setFixedSize(28, 28);
@@ -213,6 +283,7 @@ ComposerBar::ComposerBar(ThemeManager* theme, QWidget* parent)
     row->addWidget(attach_btn_, 0, Qt::AlignBottom);
     row->addWidget(input_, 1, Qt::AlignVCenter);
     row->addWidget(model_btn_, 0, Qt::AlignBottom);
+    row->addWidget(mic_btn_, 0, Qt::AlignBottom);
     row->addWidget(send_btn_, 0, Qt::AlignBottom);
     shell_v->addLayout(row);
 
@@ -270,6 +341,7 @@ void ComposerBar::adjustInputHeight() {
         updateGeometry();
     }
     updateSendButtonState();
+    updateMicButtonVisual();
 }
 
 void ComposerBar::resizeEvent(QResizeEvent* event) {
@@ -518,6 +590,7 @@ void ComposerBar::rebuildAttachmentChips() {
 
     chips_bar_->setVisible(chips_layout_->count() > 1);
     updateSendButtonState();
+    updateMicButtonVisual();
 }
 
 bool ComposerBar::hasPendingPayload() const {
@@ -695,6 +768,179 @@ void ComposerBar::setReasoningEffort(const QString& effort) {
 void ComposerBar::setSessionDiffs(const QVector<ToolDiffItem>& diffs) {
     session_diffs_ = diffs;
     updateChangedFilesBadge();
+    updateMicButtonVisual();
+}
+
+ComposerBar::~ComposerBar() {
+    stopSttRecordingAndReset(true);
+}
+
+void ComposerBar::setSttSupported(bool supported) {
+    stt_supported_ = supported;
+    if (!supported) {
+        stopSttRecordingAndReset(true);
+    }
+    if (mic_btn_) {
+        mic_btn_->setVisible(supported);
+        updateMicButtonVisual();
+    }
+}
+
+void ComposerBar::stopSttRecordingAndReset(bool cancel_remote) {
+    if (cancel_remote && active_stt_request_id_ != 0 && stt_state_ == SttState::Transcribing) {
+        emit cancelSttRequested(active_stt_request_id_);
+    }
+    if (stt_audio_source_) {
+        stt_audio_source_->stop();
+        stt_audio_source_.reset();
+    }
+    if (stt_audio_buffer_) {
+        stt_audio_buffer_->close();
+        stt_audio_buffer_.reset();
+    }
+    active_stt_request_id_ = 0;
+    stt_state_ = SttState::Idle;
+    updateMicButtonVisual();
+}
+
+void ComposerBar::updateMicButtonVisual() {
+    if (!mic_btn_ || !theme_) return;
+    const auto& pal = theme_->palette();
+    switch (stt_state_) {
+    case SttState::Idle:
+        mic_btn_->setEnabled(true);
+        mic_btn_->setIcon(makeMicIcon(pal.textSecondary, false));
+        mic_btn_->setToolTip(QStringLiteral("Dictate message (STT)"));
+        mic_btn_->setStyleSheet(QStringLiteral(R"(
+            QPushButton {
+                background-color: transparent;
+                border: none;
+                border-radius: 14px;
+            }
+            QPushButton:hover {
+                background-color: %1;
+            }
+        )").arg(pal.hoverBg.name()));
+        break;
+    case SttState::Recording:
+        mic_btn_->setEnabled(true);
+        mic_btn_->setIcon(makeMicIcon(pal.accentText, true));
+        mic_btn_->setToolTip(QStringLiteral("Recording… click to stop & transcribe"));
+        mic_btn_->setStyleSheet(QStringLiteral(R"(
+            QPushButton {
+                background-color: %1;
+                border: none;
+                border-radius: 14px;
+            }
+            QPushButton:hover {
+                background-color: %2;
+            }
+        )").arg(pal.accent.name(), pal.accentHover.name()));
+        break;
+    case SttState::Transcribing:
+        mic_btn_->setEnabled(true);
+        mic_btn_->setIcon(makeMicIcon(pal.accentFg, true));
+        mic_btn_->setToolTip(QStringLiteral("Transcribing… (click to cancel)"));
+        mic_btn_->setStyleSheet(QStringLiteral(R"(
+            QPushButton {
+                background-color: %1;
+                border: none;
+                border-radius: 14px;
+            }
+            QPushButton:hover {
+                background-color: %2;
+            }
+        )").arg(pal.hoverBg.name(), pal.border.name()));
+        break;
+    }
+}
+
+void ComposerBar::handleMicClicked() {
+    if (!stt_supported_) return;
+    if (stt_state_ == SttState::Transcribing) {
+        stopSttRecordingAndReset(true);
+        return;
+    }
+    if (stt_state_ == SttState::Recording) {
+        QByteArray pcm;
+        if (stt_audio_source_) {
+            stt_audio_source_->stop();
+            stt_audio_source_.reset();
+        }
+        if (stt_audio_buffer_) {
+            stt_audio_buffer_->close();
+            pcm = stt_audio_buffer_->data();
+            stt_audio_buffer_.reset();
+        }
+        if (pcm.isEmpty()) {
+            stt_state_ = SttState::Idle;
+            updateMicButtonVisual();
+            return;
+        }
+        const QByteArray wav = buildWavFromPcm16(pcm, stt_sample_rate_, stt_channels_);
+        active_stt_request_id_ = ++next_stt_request_id_;
+        stt_state_ = SttState::Transcribing;
+        updateMicButtonVisual();
+        emit sttRequested(active_stt_request_id_, wav);
+        return;
+    }
+
+    const QAudioDevice dev = QMediaDevices::defaultAudioInput();
+    if (dev.isNull()) {
+        emit attachmentRejected(QStringLiteral("No microphone input device available."));
+        return;
+    }
+
+    QAudioFormat fmt;
+    fmt.setSampleRate(16000);
+    fmt.setChannelCount(1);
+    fmt.setSampleFormat(QAudioFormat::Int16);
+    if (!dev.isFormatSupported(fmt)) {
+        fmt = dev.preferredFormat();
+    }
+    if (fmt.sampleFormat() != QAudioFormat::Int16) {
+        fmt.setSampleFormat(QAudioFormat::Int16);
+    }
+    stt_sample_rate_ = static_cast<quint32>(std::max(1, fmt.sampleRate()));
+    stt_channels_ = static_cast<quint16>(std::max(1, fmt.channelCount()));
+
+    stt_audio_buffer_ = std::make_unique<QBuffer>();
+    stt_audio_buffer_->open(QIODevice::WriteOnly);
+    stt_audio_source_ = std::make_unique<QAudioSource>(dev, fmt);
+    stt_audio_source_->start(stt_audio_buffer_.get());
+    if (stt_audio_source_->error() != QAudio::NoError) {
+        stopSttRecordingAndReset(false);
+        emit attachmentRejected(QStringLiteral("Failed to start microphone recording."));
+        return;
+    }
+    stt_state_ = SttState::Recording;
+    updateMicButtonVisual();
+}
+
+void ComposerBar::onSttTranscriptionReady(quint64 request_id, const QString& text) {
+    if (request_id != active_stt_request_id_) return;
+    stopSttRecordingAndReset(false);
+    const QString cleaned = text.trimmed();
+    if (cleaned.isEmpty()) return;
+
+    QTextCursor cur = input_->textCursor();
+    const int pos = cur.position();
+    const QString existing = input_->toPlainText();
+    QString to_insert = cleaned;
+    if (pos > 0 && pos <= existing.size() && !existing[pos - 1].isSpace()) {
+        to_insert.prepend(QLatin1Char(' '));
+    }
+    cur.insertText(to_insert);
+    input_->setTextCursor(cur);
+    input_->setFocus();
+}
+
+void ComposerBar::onSttTranscriptionFailed(quint64 request_id, const QString& error) {
+    if (request_id != active_stt_request_id_) return;
+    stopSttRecordingAndReset(false);
+    if (!error.isEmpty()) {
+        emit attachmentRejected(error);
+    }
 }
 
 void ComposerBar::updateChangedFilesBadge() {
@@ -732,6 +978,7 @@ void ComposerBar::setGenerating(bool generating) {
         ? QStringLiteral("Type to steer...")
         : QStringLiteral("Write a message..."));
     updateSendButtonState();
+    updateMicButtonVisual();
     applyTheme();
 }
 

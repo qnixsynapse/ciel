@@ -64,6 +64,21 @@ std::string Provider::format_prefill_status(int /*processed*/, int /*total*/, in
     return "";
 }
 
+bool Provider::parse_output_modalities_tts(const nlohmann::json& arr) {
+    if (!arr.is_array()) return false;
+    for (const auto& item : arr) {
+        if (!item.is_string()) continue;
+        std::string mod = item.get<std::string>();
+        for (char& ch : mod) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        if (mod == "audio") {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool Provider::parse_input_modalities_array(const nlohmann::json& arr, ModelInputModalities& out) {
     if (!arr.is_array()) return false;
     ModelInputModalities parsed;
@@ -132,6 +147,18 @@ std::vector<ProviderModelInfo> Provider::list_models(
                 info.has_status = true;
                 info.status = m["status"].value("value", "");
                 info.is_loaded = (info.status == "loaded");
+            }
+            if (m.contains("architecture") && m["architecture"].is_object()) {
+                const auto& arch = m["architecture"];
+                if (arch.contains("output_modalities")) {
+                    info.supports_tts = parse_output_modalities_tts(arch["output_modalities"]);
+                }
+                if (arch.contains("input_modalities")) {
+                    ModelInputModalities in_mods;
+                    if (parse_input_modalities_array(arch["input_modalities"], in_mods)) {
+                        info.supports_stt = in_mods.audio;
+                    }
+                }
             }
             if (info.has_status && !info.is_loaded) {
                 info.input_modalities.known = false;
@@ -232,6 +259,105 @@ bool Provider::unload_model(HttpClient& /*http*/, const std::string& /*model_nam
         *out_error = "Model unloading is not supported by this provider";
     }
     return false;
+}
+
+TtsResult Provider::synthesize_speech(
+    HttpClient& http,
+    const TtsRequest& req,
+    long timeout_ms,
+    const std::function<bool()>& should_cancel
+) const {
+    TtsResult out;
+    if (base_url_.empty()) {
+        out.error = "Server URL is not configured.";
+        return out;
+    }
+    if (req.input.empty()) {
+        out.error = "TTS input text is empty.";
+        return out;
+    }
+    nlohmann::json body = {
+        {"input", req.input},
+        {"response_format", req.response_format.empty() ? "wav" : req.response_format}
+    };
+    if (!req.model.empty()) {
+        body["model"] = req.model;
+    }
+    if (!req.voice.empty()) {
+        body["voice"] = req.voice;
+    }
+    if (!req.lang.empty()) {
+        body["lang"] = req.lang;
+    }
+    auto resp = http.post_json(base_url_ + "/v1/audio/speech", body.dump(), timeout_ms, should_cancel);
+    if (!resp.ok()) {
+        out.error = format_server_error(resp.status, resp.error, resp.body);
+        return out;
+    }
+    if (resp.body.empty()) {
+        out.error = "TTS server returned an empty audio response.";
+        return out;
+    }
+    out.ok = true;
+    out.audio_bytes = std::move(resp.body);
+    return out;
+}
+
+SttResult Provider::transcribe_audio(
+    HttpClient& http,
+    const SttRequest& req,
+    long timeout_ms,
+    const std::function<bool()>& should_cancel
+) const {
+    SttResult out;
+    if (base_url_.empty()) {
+        out.error = "Server URL is not configured.";
+        return out;
+    }
+    if (req.audio_bytes.empty()) {
+        out.error = "Audio input is empty.";
+        return out;
+    }
+    std::vector<MultipartField> fields;
+    if (!req.model.empty()) {
+        fields.push_back({"model", req.model});
+    }
+    if (!req.language.empty()) {
+        fields.push_back({"language", req.language});
+    }
+    fields.push_back({"response_format", "json"});
+
+    std::vector<MultipartFile> files = {
+        {
+            "file",
+            req.filename.empty() ? "audio.wav" : req.filename,
+            req.mime_type.empty() ? "audio/wav" : req.mime_type,
+            req.audio_bytes
+        }
+    };
+
+    auto resp = http.post_multipart(base_url_ + "/v1/audio/transcriptions", fields, files, timeout_ms, should_cancel);
+    if (!resp.ok()) {
+        out.error = format_server_error(resp.status, resp.error, resp.body);
+        return out;
+    }
+    try {
+        auto j = nlohmann::json::parse(resp.body);
+        if (j.is_object() && j.contains("text") && j["text"].is_string()) {
+            out.text = j["text"].get<std::string>();
+            out.ok = true;
+            return out;
+        }
+    } catch (...) {
+        // Fallback if server returned plain text
+        if (!resp.body.empty()) {
+            out.text = resp.body;
+            out.ok = true;
+            return out;
+        }
+    }
+    out.error = "STT server returned an unexpected response.";
+    return out;
 }
 
 nlohmann::json Provider::build_chat_request(

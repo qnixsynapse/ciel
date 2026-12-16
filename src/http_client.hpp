@@ -18,6 +18,18 @@ struct HttpResponse {
     [[nodiscard]] bool ok() const { return error.empty() && status >= 200 && status < 300; }
 };
 
+struct MultipartFile {
+    std::string field_name;
+    std::string filename;
+    std::string mime_type;
+    std::string data;
+};
+
+struct MultipartField {
+    std::string name;
+    std::string value;
+};
+
 class HttpClient {
 public:
     HttpClient();
@@ -34,6 +46,13 @@ public:
         const std::string& url,
         const std::string& json_body,
         long timeout_ms = 60000,
+        const std::function<bool()>& should_cancel = nullptr
+    );
+    HttpResponse post_multipart(
+        const std::string& url,
+        const std::vector<MultipartField>& fields,
+        const std::vector<MultipartFile>& files,
+        long timeout_ms = 120000,
         const std::function<bool()>& should_cancel = nullptr
     );
 
