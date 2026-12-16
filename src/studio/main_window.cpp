@@ -36,13 +36,13 @@ public:
         orb_->setState(OrbState::Resting);
         orb_->stepFrame(0.05);
 
-        anim_timer_->setInterval(90);
+        anim_timer_->setInterval(140);
         connect(anim_timer_, &QTimer::timeout, this, [this]() {
             if (!tray_ || !tray_->isVisible()) {
                 anim_timer_->stop();
                 return;
             }
-            orb_->stepFrame(0.09);
+            orb_->stepFrame(0.14);
             refreshIcon();
             if (current_state_ == OrbState::Resting) {
                 ++resting_settle_ticks_;
@@ -151,7 +151,7 @@ private:
     [[nodiscard]] QIcon currentOrbIcon() const {
         if (orb_) {
             QIcon icon;
-            for (const int sz : {22, 32, 48, 64, 128}) {
+            for (const int sz : {32, 64}) {
                 const QPixmap pm = orb_->renderPixmap(sz);
                 if (!pm.isNull()) {
                     icon.addPixmap(pm);

@@ -260,6 +260,10 @@ void CodeBlockWidget::syncHeight() {
     if (syncing_height_ || !editor_ || !editor_->document()) {
         return;
     }
+    if (editor_->width() <= 32) {
+        scheduleSyncHeight();
+        return;
+    }
     auto* doc_layout = editor_->document()->documentLayout();
     if (!doc_layout) {
         return;
@@ -324,7 +328,7 @@ void CodeBlockWidget::showEvent(QShowEvent* event) {
 
 void CodeBlockWidget::resizeEvent(QResizeEvent* event) {
     QFrame::resizeEvent(event);
-    syncHeight();
+    scheduleSyncHeight();
 }
 
 void CodeBlockWidget::applyTheme() {

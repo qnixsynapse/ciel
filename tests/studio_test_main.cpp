@@ -159,7 +159,8 @@ void test_studio_idle_wakeup(const fs::path& base_tmp) {
                 ::send(cli, line.data(), line.size(), 0);
             } else if (step == 1) {
                 if (dump_msgs.find("END YOUR TURN") != std::string::npos &&
-                    dump_msgs.find("jobs.wait()") != std::string::npos) {
+                    dump_msgs.find("jobs.wait()") == std::string::npos &&
+                    dump_msgs.find("system event") != std::string::npos) {
                     saw_detach_note.store(true);
                 }
                 nlohmann::json chunk = {{"choices", nlohmann::json::array({{{"index", 0}, {"delta", {{"content", "Detached; ending turn."}}}}})}};

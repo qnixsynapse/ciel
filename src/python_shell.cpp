@@ -489,7 +489,7 @@ def _proc_state(pid):
         return None
 
 class _Jobs:
-    """Handle for background Python jobs: jobs.list(), jobs.get(id), jobs.kill(id, escalate=False), jobs.wait(id, timeout=120), jobs.tail(id, n=50)."""
+    """Handle for background Python jobs: jobs.list(), jobs.get(id), jobs.kill(id, escalate=False), jobs.tail(id, n=50)."""
 
     @staticmethod
     def _load():
@@ -558,20 +558,6 @@ class _Jobs:
             while time.time() < deadline and _alive():
                 time.sleep(0.1)
         return not _alive()
-
-    @classmethod
-    def wait(cls, job_id, timeout=120.0):
-        deadline = time.time() + timeout
-        while True:
-            rec = cls.get(job_id)
-            if rec is None:
-                return None
-            if rec.get("status") != "running":
-                return rec
-            if time.time() >= deadline:
-                return rec
-            # If the process is gone the harness registry update is imminent; poll faster.
-            time.sleep(0.25 if rec.get("live", False) else 0.05)
 
     @classmethod
     def tail(cls, job_id, n=50):

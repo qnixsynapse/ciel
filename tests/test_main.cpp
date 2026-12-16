@@ -2916,24 +2916,27 @@ void test_python_shell_jobs_registry_and_helper() {
     assert(r_list.output.find("N= 1") != std::string::npos);
     assert(r_list.output.find("STATUS= running") != std::string::npos);
 
-    // jobs.wait blocks until completion; jobs.tail shows output
-    auto r_wait = shell.execute(
-        "rec = jobs.wait(1, timeout=15)\n"
-        "print('WSTATUS=', rec['status'] if rec else 'none')\n"
-        "print('WOK=', rec['ok'] if rec else '')\n"
-        "print('TAIL=', jobs.tail(1, 5))",
-        nullptr, nullptr, 20.0);
-    assert(r_wait.ok);
-    assert(r_wait.output.find("WSTATUS= done") != std::string::npos);
-    assert(r_wait.output.find("WOK= True") != std::string::npos);
-    assert(r_wait.output.find("done1") != std::string::npos);
+    // jobs.wait is removed; wait via completion callback and verify jobs.get/jobs.tail
+    auto r_has_wait = shell.execute("print('HAS_WAIT=', hasattr(jobs, 'wait'))", nullptr, nullptr, 5.0);
+    assert(r_has_wait.ok);
+    assert(r_has_wait.output.find("HAS_WAIT= False") != std::string::npos);
 
     // Completion callback: elapsed_seconds is TOTAL and includes the foreground phase
     {
         std::unique_lock<std::mutex> lk(cb_mu);
-        bool ok_wait = cb_cv.wait_for(lk, std::chrono::seconds(10), [&]() { return completed.size() == 1; });
+        bool ok_wait = cb_cv.wait_for(lk, std::chrono::seconds(15), [&]() { return completed.size() == 1; });
         assert(ok_wait);
     }
+    auto r_done = shell.execute(
+        "rec = jobs.get(1)\n"
+        "print('WSTATUS=', rec['status'] if rec else 'none')\n"
+        "print('WOK=', rec['ok'] if rec else '')\n"
+        "print('TAIL=', jobs.tail(1, 5))",
+        nullptr, nullptr, 10.0);
+    assert(r_done.ok);
+    assert(r_done.output.find("WSTATUS= done") != std::string::npos);
+    assert(r_done.output.find("WOK= True") != std::string::npos);
+    assert(r_done.output.find("done1") != std::string::npos);
     auto snap = completed[0];
     assert(snap.status == "done");
     assert(snap.log_path.empty());
@@ -2964,13 +2967,21 @@ void test_python_shell_jobs_registry_and_helper() {
     assert(r2.bg_job_id == 2);
     auto r_kill = shell.execute(
         "res = jobs.kill(2)\n"
-        "print('KILLED=', res)\n"
-        "rec = jobs.wait(2, timeout=10)\n"
-        "print('KSTATUS=', rec['status'] if rec else 'none')",
+        "print('KILLED=', res)",
         nullptr, nullptr, 15.0);
     assert(r_kill.ok);
     assert(r_kill.output.find("KILLED= True") != std::string::npos);
-    assert(r_kill.output.find("KSTATUS= killed") != std::string::npos);
+    {
+        std::unique_lock<std::mutex> lk(cb_mu);
+        bool ok_kill_wait = cb_cv.wait_for(lk, std::chrono::seconds(10), [&]() { return completed.size() == 2; });
+        assert(ok_kill_wait);
+    }
+    auto r_kstatus = shell.execute(
+        "rec = jobs.get(2)\n"
+        "print('KSTATUS=', rec['status'] if rec else 'none')",
+        nullptr, nullptr, 10.0);
+    assert(r_kstatus.ok);
+    assert(r_kstatus.output.find("KSTATUS= killed") != std::string::npos);
 
     shell.shutdown();
     fs::remove_all(tmp);
@@ -3279,7 +3290,8 @@ void test_bg_detach_note_and_idle_wakeup() {
                     ::send(cli, line.data(), line.size(), 0);
                 } else if (step == 1) {
                     if (dump_msgs.find("END YOUR TURN") != std::string::npos &&
-                        dump_msgs.find("jobs.wait()") != std::string::npos &&
+                        dump_msgs.find("jobs.wait()") == std::string::npos &&
+                        dump_msgs.find("jobs.list()") != std::string::npos &&
                         dump_msgs.find("system event") != std::string::npos &&
                         dump_msgs.find("1000") != std::string::npos &&
                         dump_msgs.find("output piped to") == std::string::npos) {

@@ -44,6 +44,7 @@ class CodeBlockWidget final : public QFrame {
 
 public:
     CodeBlockWidget(const QString& language, const QString& code, ThemeManager* theme, QWidget* parent = nullptr);
+    void syncHeight();
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -53,7 +54,6 @@ protected:
 private slots:
     void copyCode();
     void applyTheme();
-    void syncHeight();
 
 private:
     void scheduleSyncHeight();

@@ -68,10 +68,24 @@ TransformerOrbWidget::TransformerOrbWidget(ThemeManager* theme, QWidget* parent)
 }
 
 void TransformerOrbWidget::ensureTimerRunning() {
-    if (headless_) return;
+    if (headless_ || !isVisible()) return;
     if (!timer_.isActive()) {
         last_tick_ns_ = frame_clock_.nsecsElapsed();
         timer_.start();
+    }
+}
+
+void TransformerOrbWidget::showEvent(QShowEvent* event) {
+    QWidget::showEvent(event);
+    if (!headless_ && state_ != OrbState::Vanished) {
+        ensureTimerRunning();
+    }
+}
+
+void TransformerOrbWidget::hideEvent(QHideEvent* event) {
+    QWidget::hideEvent(event);
+    if (timer_.isActive()) {
+        timer_.stop();
     }
 }
 

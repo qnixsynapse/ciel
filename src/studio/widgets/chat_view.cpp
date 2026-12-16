@@ -19,6 +19,7 @@
 #include <QPointer>
 #include <QScrollBar>
 #include <QWebEnginePage>
+#include <QWebEngineProfile>
 #include <QWebEngineSettings>
 #include <QWheelEvent>
 #include <algorithm>
@@ -121,7 +122,9 @@ public:
         shimmer_active_ = active;
         if (active) {
             shimmer_phase_ = -0.35;
-            shimmer_timer_.start();
+            if (isVisible()) {
+                shimmer_timer_.start();
+            }
         } else {
             shimmer_timer_.stop();
         }
@@ -129,6 +132,20 @@ public:
     }
 
 protected:
+    void showEvent(QShowEvent* event) override {
+        QPushButton::showEvent(event);
+        if (shimmer_active_ && !shimmer_timer_.isActive()) {
+            shimmer_timer_.start();
+        }
+    }
+
+    void hideEvent(QHideEvent* event) override {
+        QPushButton::hideEvent(event);
+        if (shimmer_timer_.isActive()) {
+            shimmer_timer_.stop();
+        }
+    }
+
     void paintEvent(QPaintEvent* event) override {
         if (!shimmer_active_ || text().isEmpty() || !theme_) {
             QPushButton::paintEvent(event);
@@ -307,6 +324,16 @@ protected:
 
 AutoHeightProseBrowser::AutoHeightProseBrowser(QWidget* parent)
     : QWebEngineView(parent) {
+    static bool profile_configured = false;
+    if (!profile_configured) {
+        profile_configured = true;
+        if (auto* prof = QWebEngineProfile::defaultProfile()) {
+            prof->setHttpCacheType(QWebEngineProfile::MemoryHttpCache);
+            prof->setHttpCacheMaximumSize(8 * 1024 * 1024);
+            prof->setPersistentCookiesPolicy(QWebEngineProfile::NoPersistentCookies);
+        }
+    }
+
     auto* pg = new ExternalLinkWebPage(this);
     setPage(pg);
     pg->setBackgroundColor(Qt::transparent);
@@ -320,14 +347,19 @@ AutoHeightProseBrowser::AutoHeightProseBrowser(QWidget* parent)
     installEventFilter(this);
 
     resize_sync_timer_.setSingleShot(true);
-    resize_sync_timer_.setInterval(35);
+    resize_sync_timer_.setInterval(45);
     connect(&resize_sync_timer_, &QTimer::timeout, this, &AutoHeightProseBrowser::syncHeight);
 
-    connect(pg, &QWebEnginePage::loadFinished, this, [this](bool ok) {
-        if (!ok) return;
-        page_ready_ = true;
-        if (has_pending_) {
-            applyPendingContent();
+    QPointer<AutoHeightProseBrowser> self(this);
+    connect(pg, &QWebEnginePage::loadFinished, this, [self](bool ok) {
+        if (!self || !ok) return;
+        self->page_ready_ = true;
+        if (self->suspended_ && self->page()) {
+            self->page()->setLifecycleState(QWebEnginePage::LifecycleState::Frozen);
+            return;
+        }
+        if (self->has_pending_) {
+            self->applyPendingContent();
         }
     });
 }
@@ -364,43 +396,90 @@ void AutoHeightProseBrowser::setMarkdownContent(const QString& markdown, const T
     }
 }
 
+void AutoHeightProseBrowser::setSuspended(bool suspended) {
+    if (suspended_ == suspended) return;
+    suspended_ = suspended;
+    if (suspended) {
+        resize_sync_timer_.stop();
+        if (page_ready_ && page()) {
+            page()->setLifecycleState(QWebEnginePage::LifecycleState::Frozen);
+        }
+    } else {
+        if (page_ready_ && page()) {
+            page()->setLifecycleState(QWebEnginePage::LifecycleState::Active);
+            if (has_pending_) {
+                applyPendingContent();
+            } else if (needsHeightSync()) {
+                resize_sync_timer_.start();
+            }
+        }
+    }
+}
+
 void AutoHeightProseBrowser::applyPendingContent() {
-    if (!has_pending_ || !page_ready_) return;
+    if (!has_pending_ || !page_ready_ || suspended_) return;
     const QString frag = MarkdownRenderer::toHtmlFragment(pending_markdown_, pending_streaming_);
     const QString js_arg = QString::fromUtf8(QJsonDocument(QJsonArray{frag}).toJson(QJsonDocument::Compact));
+    QPointer<AutoHeightProseBrowser> self(this);
     page()->runJavaScript(
-        QStringLiteral("window.renderCielContent(%1[0]);").arg(js_arg),
-        [this](const QVariant& res) {
+        QStringLiteral("(function(){ var r = window.renderCielContent(%1[0]); if (!r) return null; r.vw = document.documentElement.clientWidth; return r; })();").arg(js_arg),
+        [self](const QVariant& res) {
+            if (!self) return;
             const QVariantMap m = res.toMap();
-            const int h = m.value(QStringLiteral("h"), 26).toInt();
-            const int target = std::max(26, h + 4);
-            if (height() != target) {
-                setFixedHeight(target);
-                updateGeometry();
+            const int vw = m.value(QStringLiteral("vw"), 0).toInt();
+            const int w = self->width();
+            if (w <= 32 || vw <= 32 || std::abs(vw - w) > 48) {
+                if (self->sync_retry_count_ < 6) {
+                    ++self->sync_retry_count_;
+                    self->resize_sync_timer_.start();
+                }
+            } else {
+                self->sync_retry_count_ = 0;
+                self->last_synced_width_ = w;
+                const int h = m.value(QStringLiteral("h"), 26).toInt();
+                const int target = std::max(26, h + 4);
+                if (self->height() != target) {
+                    self->setFixedHeight(target);
+                    self->updateGeometry();
+                }
             }
             const double cx = m.value(QStringLiteral("cx"), -1.0).toDouble();
             const double cy = m.value(QStringLiteral("cy"), -1.0).toDouble();
             if (cx >= 0.0 && cy >= 0.0) {
-                last_cursor_pos_ = QPointF(cx, cy);
-                has_cursor_pos_ = true;
+                self->last_cursor_pos_ = QPointF(cx, cy);
+                self->has_cursor_pos_ = true;
             } else {
-                has_cursor_pos_ = false;
+                self->has_cursor_pos_ = false;
             }
-            emit contentLayoutUpdated();
+            emit self->contentLayoutUpdated();
         }
     );
 }
 
 void AutoHeightProseBrowser::syncHeight() {
-    if (!page_ready_) return;
+    if (!page_ready_ || suspended_ || !isVisible() || width() <= 32) return;
+    QPointer<AutoHeightProseBrowser> self(this);
     page()->runJavaScript(
-        QStringLiteral("(function(){ var el = document.getElementById('content'); return el ? Math.ceil(el.getBoundingClientRect().height) : 26; })();"),
-        [this](const QVariant& res) {
-            const int target = std::max(26, res.toInt() + 4);
-            if (height() != target) {
-                setFixedHeight(target);
-                updateGeometry();
-                emit contentLayoutUpdated();
+        QStringLiteral("(function(){ var el = document.getElementById('content'); return { h: el ? Math.ceil(el.getBoundingClientRect().height) : 26, vw: document.documentElement.clientWidth }; })();"),
+        [self](const QVariant& res) {
+            if (!self || self->suspended_ || !self->isVisible()) return;
+            const QVariantMap m = res.toMap();
+            const int vw = m.value(QStringLiteral("vw"), 0).toInt();
+            const int w = self->width();
+            if (w <= 32 || vw <= 32 || std::abs(vw - w) > 48) {
+                if (self->sync_retry_count_ < 6) {
+                    ++self->sync_retry_count_;
+                    self->resize_sync_timer_.start();
+                }
+                return;
+            }
+            self->sync_retry_count_ = 0;
+            self->last_synced_width_ = w;
+            const int target = std::max(26, m.value(QStringLiteral("h"), 26).toInt() + 4);
+            if (self->height() != target) {
+                self->setFixedHeight(target);
+                self->updateGeometry();
+                emit self->contentLayoutUpdated();
             }
         }
     );
@@ -408,14 +487,16 @@ void AutoHeightProseBrowser::syncHeight() {
 
 void AutoHeightProseBrowser::showEvent(QShowEvent* event) {
     QWebEngineView::showEvent(event);
-    if (page_ready_) {
+    if (page_ready_ && !suspended_ && needsHeightSync()) {
         resize_sync_timer_.start();
     }
 }
 
 void AutoHeightProseBrowser::resizeEvent(QResizeEvent* event) {
     QWebEngineView::resizeEvent(event);
-    if (page_ready_ && event->size().width() != event->oldSize().width()) {
+    if (page_ready_ && !suspended_ && event && event->size().width() > 32 &&
+        event->size().width() != last_synced_width_) {
+        sync_retry_count_ = 0;
         resize_sync_timer_.start();
     }
 }
@@ -502,6 +583,7 @@ ToolCallCard::ToolCallCard(ThemeManager* theme, const QString& description, cons
     detail_edit_->setReadOnly(true);
     detail_edit_->setFrameShape(QFrame::NoFrame);
     detail_edit_->setFixedHeight(34);
+    detail_edit_->installEventFilter(this);
     command_text_ = command.trimmed();
     refreshDetailText();
     body_layout_->addWidget(detail_edit_);
@@ -531,27 +613,37 @@ void ToolCallCard::refreshDetailText() {
 }
 
 void ToolCallCard::syncDetailHeight() {
+    if (!detail_edit_ || !detail_edit_->document() || detail_edit_->width() <= 32) {
+        return;
+    }
     // QPlainTextDocumentLayout::documentSize().height() is in visual lines, not pixels.
     const qreal visual_lines = std::max<qreal>(1.0, detail_edit_->document()->documentLayout()->documentSize().height());
     const int line_h = std::max(16, detail_edit_->fontMetrics().lineSpacing());
     const int content_h = static_cast<int>(std::ceil(visual_lines * line_h)) + 18;
     const int h = std::clamp(content_h, 40, 320);
-    detail_edit_->setFixedHeight(h);
+    if (detail_edit_->height() != h) {
+        detail_edit_->setFixedHeight(h);
+    }
 }
 
 void ToolCallCard::showEvent(QShowEvent* event) {
     QFrame::showEvent(event);
     if (expanded_ && body_widget_ && body_widget_->isVisible()) {
-        syncDetailHeight();
+        QTimer::singleShot(0, this, [this]() { syncDetailHeight(); });
     }
 }
 
 void ToolCallCard::resizeEvent(QResizeEvent* event) {
     QFrame::resizeEvent(event);
-    if (expanded_ && body_widget_ && body_widget_->isVisible() &&
-        event && event->size().width() != event->oldSize().width()) {
-        syncDetailHeight();
+}
+
+bool ToolCallCard::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == detail_edit_ && event && event->type() == QEvent::Resize) {
+        if (expanded_ && body_widget_ && body_widget_->isVisible()) {
+            syncDetailHeight();
+        }
     }
+    return QFrame::eventFilter(watched, event);
 }
 
 void ToolCallCard::updateMeta(const QString& description, const QString& command) {
@@ -1086,6 +1178,36 @@ ChatView::ChatView(ThemeManager* theme, QWidget* parent)
 
     smooth_scroll_timer_.setInterval(16); // ~60 Hz smooth autoscroll
     connect(&smooth_scroll_timer_, &QTimer::timeout, this, &ChatView::tickSmoothScroll);
+
+    relayout_timer_.setSingleShot(true);
+    relayout_timer_.setInterval(50);
+    connect(&relayout_timer_, &QTimer::timeout, this, [this]() {
+        if (!isVisible()) return;
+        if (thread_container_) {
+            const auto browsers = thread_container_->findChildren<AutoHeightProseBrowser*>();
+            for (AutoHeightProseBrowser* browser : browsers) {
+                if (browser && browser->isVisible()) {
+                    browser->setSuspended(false);
+                    if (browser->needsHeightSync()) {
+                        browser->syncHeight();
+                    }
+                }
+            }
+            const auto code_blocks = thread_container_->findChildren<CodeBlockWidget*>();
+            for (CodeBlockWidget* cb : code_blocks) {
+                if (cb && cb->isVisible()) {
+                    cb->syncHeight();
+                }
+            }
+        }
+        if (composer_) {
+            composer_->updateGeometry();
+        }
+        if (!is_empty_mode_ && auto_scroll_enabled_) {
+            scrollToBottom(false);
+        }
+        scheduleOrbSync(true);
+    });
 
     auto* root = new QVBoxLayout(this);
     root->setContentsMargins(0, 0, 0, 0);
@@ -1820,6 +1942,11 @@ void ChatView::appendAssistantSegment(AssistantTurnWidgets& turn, const QString&
     content_layout->setSpacing(10);
 
     auto* prose = new AutoHeightProseBrowser(seg);
+    if (web_warmup_) {
+        web_warmup_->hide();
+        web_warmup_->deleteLater();
+        web_warmup_ = nullptr;
+    }
     connect(prose, &AutoHeightProseBrowser::contentLayoutUpdated, this, &ChatView::syncOrbPosition);
     connect(theme_, &ThemeManager::themeChanged, prose, [this, prose]() {
         prose->setThemePalette(theme_->palette());
@@ -2625,26 +2752,35 @@ void ChatView::scheduleOrbSync(bool snap) {
 }
 
 void ChatView::relayoutAfterWindowChange() {
-    if (thread_container_) {
-        const auto browsers = thread_container_->findChildren<AutoHeightProseBrowser*>();
-        for (AutoHeightProseBrowser* browser : browsers) {
-            if (browser && browser->isVisible()) {
-                browser->syncHeight();
-            }
-        }
-    }
-    if (composer_) {
-        composer_->updateGeometry();
-    }
-    if (!is_empty_mode_ && auto_scroll_enabled_) {
-        scrollToBottom(false);
-    }
-    scheduleOrbSync(true);
+    relayout_timer_.start();
 }
 
 void ChatView::showEvent(QShowEvent* event) {
     QWidget::showEvent(event);
+    if (thread_container_) {
+        const auto browsers = thread_container_->findChildren<AutoHeightProseBrowser*>();
+        for (AutoHeightProseBrowser* browser : browsers) {
+            if (browser) {
+                browser->setSuspended(false);
+            }
+        }
+    }
+    relayout_timer_.start();
     scheduleOrbSync(true);
+}
+
+void ChatView::hideEvent(QHideEvent* event) {
+    QWidget::hideEvent(event);
+    relayout_timer_.stop();
+    smooth_scroll_timer_.stop();
+    if (thread_container_) {
+        const auto browsers = thread_container_->findChildren<AutoHeightProseBrowser*>();
+        for (AutoHeightProseBrowser* browser : browsers) {
+            if (browser) {
+                browser->setSuspended(true);
+            }
+        }
+    }
 }
 
 void ChatView::resizeEvent(QResizeEvent* event) {

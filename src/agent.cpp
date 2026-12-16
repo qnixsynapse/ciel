@@ -291,7 +291,7 @@ static std::string build_python_shell_description(const ModelInputModalities& mo
         "Use it to perform calculations, inspect or edit files, run shell commands or install packages via `subprocess` (bash/pip), "
         "and launch or manage long-running work. Calls with `timeout=0` or that exceed `timeout` continue running in the background; "
         "manage them with the preloaded `jobs` helper (`jobs.list()`, `jobs.get(id)`, `jobs.kill(id, escalate=False)`, "
-        "`jobs.wait(id, timeout)`, `jobs.tail(id, n)`). Job IDs persist across context compaction—call `jobs.list()` to re-orient. "
+        "`jobs.tail(id, n)`). Job IDs persist across context compaction—call `jobs.list()` to re-orient. "
         "Standing monitors run in `ciel-watch` (injecting `[SYSTEM EVENT]` messages; inspect or configure them here), while ephemeral "
         "watches can be launched as background jobs (`timeout=0`) that tee output to a log and exit on a wake condition.";
 
@@ -2437,8 +2437,8 @@ void Agent::run_turn_with_message(json initial_message) {
                         if (!res.bg_log_path.empty()) {
                             bg_note += ", output piped to " + res.bg_log_path;
                         }
-                        bg_note += "; foreground REPL reset. Manage it with the jobs helper: jobs.list(), jobs.get(id), jobs.kill(id), jobs.wait(id), jobs.tail(id) (or os.killpg on the PID). "
-                            "You are free to END YOUR TURN now instead of waiting with a blocking tool call or jobs.wait() polling: you will be woken with a system event carrying the result when it completes "
+                        bg_note += "; foreground REPL reset. Manage it with the jobs helper: jobs.list(), jobs.get(id), jobs.kill(id), jobs.tail(id) (or os.killpg on the PID). "
+                            "You are free to END YOUR TURN now instead of waiting with a blocking tool call: you will be woken with a system event carrying the result when it completes "
                             "(full output inline in the event if <=1000 lines, otherwise a log file path plus tail). "
                             "After compaction, recover running jobs with jobs.list().]";
                         if (!tool_output.empty() && tool_output.back() != '\n') tool_output += '\n';

@@ -31,7 +31,9 @@ public:
     void pulseStreamingOrb();
     [[nodiscard]] QPointF lastCursorPos() const noexcept { return last_cursor_pos_; }
     [[nodiscard]] bool hasCursorPos() const noexcept { return has_cursor_pos_; }
+    [[nodiscard]] bool needsHeightSync() const noexcept { return page_ready_ && width() > 32 && last_synced_width_ != width(); }
     void syncHeight();
+    void setSuspended(bool suspended);
 
 signals:
     void contentLayoutUpdated();
@@ -48,6 +50,9 @@ private:
     bool page_ready_ = false;
     bool shell_loaded_ = false;
     bool has_pending_ = false;
+    bool suspended_ = false;
+    int last_synced_width_ = -1;
+    int sync_retry_count_ = 0;
     QString pending_markdown_;
     ThemePalette pending_pal_;
     bool pending_streaming_ = false;
@@ -70,6 +75,7 @@ public:
 protected:
     void showEvent(QShowEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
+    bool eventFilter(QObject* watched, QEvent* event) override;
 
 private slots:
     void toggleExpanded();
@@ -209,6 +215,7 @@ signals:
 
 protected:
     void showEvent(QShowEvent* event) override;
+    void hideEvent(QHideEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -298,6 +305,7 @@ private:
     bool render_dirty_ = false;
     QTimer orb_sync_timer_;
     bool orb_sync_snap_ = false;
+    QTimer relayout_timer_;
     QTimer smooth_scroll_timer_;
     double scroll_pos_ = 0.0;
     bool auto_scroll_enabled_ = true;
