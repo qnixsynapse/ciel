@@ -26,9 +26,12 @@ public:
     void setModel(const QString& model);
     void setContextStats(int used_tokens, int max_tokens);
     void setJobs(const QVector<JobSummary>& jobs);
+    void setTelemetryChecked(bool checked);
+    void setTelemetryVisible(bool visible);
 
 signals:
     void newChatRequested();
+    void telemetryToggled(bool checked);
     void threadSelected(const QString& thread_id);
     void threadDeleteRequested(const QString& thread_id);
     void settingsRequested();
@@ -50,6 +53,10 @@ private:
     QPushButton* new_chat_btn_ = nullptr;
     QLabel* new_chat_badge_ = nullptr;
     QLabel* new_chat_shortcut_ = nullptr;
+
+    QPushButton* telemetry_btn_ = nullptr;
+    QLabel* telemetry_badge_ = nullptr;
+    QLabel* telemetry_shortcut_ = nullptr;
 
     QLabel* model_icon_ = nullptr;
     QLabel* model_label_ = nullptr;

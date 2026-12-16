@@ -71,6 +71,10 @@ struct ModelItem {
     bool supportsAudio = false;
     bool supportsVideo = false;
     QString modalitiesUnavailableReason;
+    QString providerGroup;
+    QString localPath;
+    QString mmprojPath;
+    double loadProgress = -1.0;
 };
 
 struct JobSummary {
@@ -83,6 +87,19 @@ struct JobSummary {
     qulonglong totalLines = 0;
     QString logPath;
     QString outputTail;
+};
+
+struct TokenCandidateItem {
+    QString token;
+    double prob = 0.0;
+    double logprob = 0.0;
+};
+
+struct TokenSampleItem {
+    QString chosenToken;
+    double chosenProb = 0.0;
+    double chosenLogprob = 0.0;
+    QVector<TokenCandidateItem> candidates;
 };
 
 class AgentBridge final : public QObject {
@@ -161,6 +178,8 @@ signals:
     void outsideWorkspaceConfirmRequested(quint64 request_id, const QString& action, const QString& path, const QString& workspace);
 
     void promptProgress(int processed, int total, int cache);
+    void telemetryTimingsUpdated(int cacheTokens, int promptTokens, double promptTps, int predictedTokens, double predictedTps);
+    void tokenSampleReceived(const ciel::studio::TokenSampleItem& sample);
     void compactStarted(const QString& reason);
     void compactToken();
     void compactEnded();

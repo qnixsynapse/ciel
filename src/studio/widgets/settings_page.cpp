@@ -3,6 +3,7 @@
 #include "agent.hpp"
 #include "service/autostart_manager.hpp"
 
+#include <QFileDialog>
 #include <QFormLayout>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -142,17 +143,34 @@ SettingsPage::SettingsPage(ThemeManager* theme, QWidget* parent)
     app_form->addRow(QStringLiteral("Accent Color"), accent_row_widget);
     app_form->addRow(QString(), hide_sidebar_check_);
 
-    // 2. Inference Backend
-    auto* inf_form = makeSection(QStringLiteral("Inference Backend"));
-    provider_combo_ = new QComboBox(col);
-    provider_combo_->addItem(QStringLiteral("llama (llama.cpp)"), QStringLiteral("llama"));
-    provider_combo_->addItem(QStringLiteral("openai (Compatible)"), QStringLiteral("openai"));
-
-    url_edit_ = new QLineEdit(col);
-    url_edit_->setPlaceholderText(QStringLiteral("http://127.0.0.1:8912"));
+    // 2. Local AI Engine (Built-in Ciel Host)
+    auto* inf_form = makeSection(QStringLiteral("Local AI Engine (Built-in Ciel Host)"));
 
     model_edit_ = new QLineEdit(col);
-    model_edit_->setPlaceholderText(QStringLiteral("Auto-detect from server"));
+    model_edit_->setPlaceholderText(QStringLiteral("Auto-detect from loaded GGUF"));
+
+    auto* models_dir_row = new QWidget(col);
+    auto* models_dir_lay = new QHBoxLayout(models_dir_row);
+    models_dir_lay->setContentsMargins(0, 0, 0, 0);
+    models_dir_lay->setSpacing(6);
+    models_dir_edit_ = new QLineEdit(models_dir_row);
+    models_dir_edit_->setPlaceholderText(QString::fromStdString(ciel::default_models_dir()));
+    models_dir_browse_btn_ = new QPushButton(QStringLiteral("Browse..."), models_dir_row);
+    open_hub_btn_ = new QPushButton(QStringLiteral("Model Hub..."), models_dir_row);
+    connect(models_dir_browse_btn_, &QPushButton::clicked, this, [this]() {
+        const QString start_dir = models_dir_edit_->text().trimmed().isEmpty()
+            ? QString::fromStdString(ciel::default_models_dir())
+            : models_dir_edit_->text().trimmed();
+        const QString picked = QFileDialog::getExistingDirectory(
+            this, QStringLiteral("Select GGUF Models Folder"), start_dir);
+        if (!picked.isEmpty()) {
+            models_dir_edit_->setText(picked);
+        }
+    });
+    connect(open_hub_btn_, &QPushButton::clicked, this, &SettingsPage::modelHubRequested);
+    models_dir_lay->addWidget(models_dir_edit_, 1);
+    models_dir_lay->addWidget(models_dir_browse_btn_);
+    models_dir_lay->addWidget(open_hub_btn_);
 
     effort_combo_ = new QComboBox(col);
     effort_combo_->addItem(QStringLiteral("Server Default"), QStringLiteral(""));
@@ -167,10 +185,10 @@ SettingsPage::SettingsPage(ThemeManager* theme, QWidget* parent)
     ctx_spin_ = new QSpinBox(col);
     ctx_spin_->setRange(0, 1048576);
     ctx_spin_->setSingleStep(4096);
-    ctx_spin_->setSpecialValueText(QStringLiteral("Auto-detect"));
+    ctx_spin_->setSpecialValueText(QStringLiteral("Auto (FitPlanner)"));
 
     slot_save_enabled_check_ = new QCheckBox(
-        QStringLiteral("Save and restore llama-server KV slot state on idle/resume"), col);
+        QStringLiteral("Save and restore KV slot state on idle/resume"), col);
     slot_save_path_edit_ = new QLineEdit(col);
     slot_save_path_edit_->setPlaceholderText(QStringLiteral("Optional local dir matching --slot-save-path"));
     slot_save_min_tokens_spin_ = new QSpinBox(col);
@@ -178,20 +196,89 @@ SettingsPage::SettingsPage(ThemeManager* theme, QWidget* parent)
     slot_save_min_tokens_spin_->setSingleStep(512);
     slot_save_min_tokens_spin_->setSuffix(QStringLiteral(" tokens"));
     auto* slot_hint = new QLabel(
-        QStringLiteral("Requires llama-server started with --slot-save-path DIR (no-ops automatically if unsupported)."),
+        QStringLiteral("Runs on an isolated ephemeral loopback port secured with a per-session API key."),
         col);
     slot_hint->setWordWrap(true);
     slot_hint->setObjectName(QStringLiteral("settingsHint"));
 
-    inf_form->addRow(QStringLiteral("Provider"), provider_combo_);
-    inf_form->addRow(QStringLiteral("Server URL"), url_edit_);
-    inf_form->addRow(QStringLiteral("Model"), model_edit_);
+    inf_form->addRow(QStringLiteral("GGUF Models Folder"), models_dir_row);
+    inf_form->addRow(QStringLiteral("Active Model"), model_edit_);
     inf_form->addRow(QStringLiteral("Reasoning Effort"), effort_combo_);
     inf_form->addRow(QStringLiteral("Context Length"), ctx_spin_);
     inf_form->addRow(QStringLiteral("KV Slot Save"), slot_save_enabled_check_);
     inf_form->addRow(QStringLiteral("Slot Save Path"), slot_save_path_edit_);
     inf_form->addRow(QStringLiteral("Min Prompt Tokens"), slot_save_min_tokens_spin_);
     inf_form->addRow(QString(), slot_hint);
+
+    // 2a. External / Third-Party OpenAI-Compatible Endpoints
+    auto* ext_form = makeSection(QStringLiteral("External / Third-Party Endpoints"));
+    provider_combo_ = new QComboBox(col);
+    provider_combo_->addItem(QStringLiteral("Built-in Ciel Host (Local llama.cpp)"), QStringLiteral("llama"));
+    provider_combo_->addItem(QStringLiteral("Third-Party OpenAI-Compatible Endpoint"), QStringLiteral("openai"));
+
+    url_edit_ = new QLineEdit(col);
+    url_edit_->setPlaceholderText(QStringLiteral("https://api.openai.com/v1 or custom endpoint"));
+
+    api_key_edit_ = new QLineEdit(col);
+    api_key_edit_->setEchoMode(QLineEdit::Password);
+    api_key_edit_->setPlaceholderText(QStringLiteral("Optional Bearer API key (auto-generated for Ciel Host)"));
+
+    hf_token_edit_ = new QLineEdit(col);
+    hf_token_edit_->setEchoMode(QLineEdit::Password);
+    hf_token_edit_->setPlaceholderText(QStringLiteral("Optional Hugging Face token for gated models"));
+
+    auto updateEndpointInputs = [this]() {
+        const bool is_external = (provider_combo_->currentData().toString() == QStringLiteral("openai"));
+        url_edit_->setEnabled(is_external);
+        api_key_edit_->setEnabled(is_external);
+    };
+    connect(provider_combo_, qOverload<int>(&QComboBox::currentIndexChanged), this,
+            [updateEndpointInputs](int) { updateEndpointInputs(); });
+
+    ext_form->addRow(QStringLiteral("Backend Mode"), provider_combo_);
+    ext_form->addRow(QStringLiteral("Endpoint URL"), url_edit_);
+    ext_form->addRow(QStringLiteral("API Key"), api_key_edit_);
+    ext_form->addRow(QStringLiteral("HF Hub Token"), hf_token_edit_);
+
+    // 2b. Sampling (everything else is autonomously adjusted by Ciel FitPlanner)
+    auto* samp_form = makeSection(QStringLiteral("Sampling"));
+    sampler_temp_spin_ = new QDoubleSpinBox(col);
+    sampler_temp_spin_->setRange(0.0, 2.0);
+    sampler_temp_spin_->setSingleStep(0.05);
+    sampler_temp_spin_->setDecimals(2);
+
+    sampler_top_p_spin_ = new QDoubleSpinBox(col);
+    sampler_top_p_spin_->setRange(0.0, 1.0);
+    sampler_top_p_spin_->setSingleStep(0.05);
+    sampler_top_p_spin_->setDecimals(2);
+
+    sampler_top_k_spin_ = new QSpinBox(col);
+    sampler_top_k_spin_->setRange(0, 1000);
+    sampler_top_k_spin_->setSingleStep(5);
+    sampler_top_k_spin_->setSpecialValueText(QStringLiteral("Disabled (0)"));
+
+    sampler_min_p_spin_ = new QDoubleSpinBox(col);
+    sampler_min_p_spin_->setRange(0.0, 1.0);
+    sampler_min_p_spin_->setSingleStep(0.01);
+    sampler_min_p_spin_->setDecimals(2);
+
+    sampler_repeat_spin_ = new QDoubleSpinBox(col);
+    sampler_repeat_spin_->setRange(0.80, 2.00);
+    sampler_repeat_spin_->setSingleStep(0.05);
+    sampler_repeat_spin_->setDecimals(2);
+
+    auto* fit_hint = new QLabel(
+        QStringLiteral("GPU layer offload, MoE CPU expert cache, PLE mmap, and memory sizing are managed autonomously by Ciel FitPlanner."),
+        col);
+    fit_hint->setWordWrap(true);
+    fit_hint->setObjectName(QStringLiteral("settingsHint"));
+
+    samp_form->addRow(QStringLiteral("Temperature"), sampler_temp_spin_);
+    samp_form->addRow(QStringLiteral("Top-P"), sampler_top_p_spin_);
+    samp_form->addRow(QStringLiteral("Top-K"), sampler_top_k_spin_);
+    samp_form->addRow(QStringLiteral("Min-P"), sampler_min_p_spin_);
+    samp_form->addRow(QStringLiteral("Repeat Penalty"), sampler_repeat_spin_);
+    samp_form->addRow(QString(), fit_hint);
 
     // 3. Memory & Compaction
     auto* mem_form = makeSection(QStringLiteral("Memory & Compaction"));
@@ -258,7 +345,13 @@ void SettingsPage::loadConfig(const ciel::Config& cfg) {
     provider_combo_->setCurrentIndex(prov_idx >= 0 ? prov_idx : 0);
 
     url_edit_->setText(QString::fromStdString(cfg.llama_url));
+    api_key_edit_->setText(QString::fromStdString(cfg.api_key));
+    hf_token_edit_->setText(QString::fromStdString(cfg.hf_token));
+    const bool is_external = (cfg.provider == "openai");
+    url_edit_->setEnabled(is_external);
+    api_key_edit_->setEnabled(is_external);
     model_edit_->setText(QString::fromStdString(cfg.model));
+    models_dir_edit_->setText(QString::fromStdString(cfg.models_dir));
 
     std::string norm_effort;
     if (!ciel::Agent::normalize_reasoning_effort(cfg.reasoning_effort, norm_effort)) {
@@ -268,6 +361,11 @@ void SettingsPage::loadConfig(const ciel::Config& cfg) {
     effort_combo_->setCurrentIndex(eff_idx >= 0 ? eff_idx : 0);
 
     ctx_spin_->setValue(cfg.context_length);
+    sampler_temp_spin_->setValue(cfg.sampler_temperature);
+    sampler_top_p_spin_->setValue(cfg.sampler_top_p);
+    sampler_top_k_spin_->setValue(cfg.sampler_top_k);
+    sampler_min_p_spin_->setValue(cfg.sampler_min_p);
+    sampler_repeat_spin_->setValue(cfg.sampler_repeat_penalty);
     slot_save_enabled_check_->setChecked(cfg.slot_save_enabled);
     slot_save_path_edit_->setText(QString::fromStdString(cfg.slot_save_path));
     slot_save_min_tokens_spin_->setValue(cfg.slot_save_min_tokens);
@@ -281,8 +379,18 @@ void SettingsPage::loadConfig(const ciel::Config& cfg) {
 void SettingsPage::handleSave() {
     ciel::Config cfg = current_cfg_;
     cfg.provider = provider_combo_->currentData().toString().toStdString();
-    cfg.llama_url = url_edit_->text().trimmed().toStdString();
+    if (cfg.provider == "openai") {
+        cfg.llama_url = url_edit_->text().trimmed().toStdString();
+        cfg.api_key = api_key_edit_->text().trimmed().toStdString();
+    }
+    cfg.hf_token = hf_token_edit_->text().trimmed().toStdString();
     cfg.model = model_edit_->text().trimmed().toStdString();
+    cfg.models_dir = models_dir_edit_->text().trimmed().toStdString();
+    cfg.sampler_temperature = sampler_temp_spin_->value();
+    cfg.sampler_top_p = sampler_top_p_spin_->value();
+    cfg.sampler_top_k = sampler_top_k_spin_->value();
+    cfg.sampler_min_p = sampler_min_p_spin_->value();
+    cfg.sampler_repeat_penalty = sampler_repeat_spin_->value();
     cfg.reasoning_effort = effort_combo_->currentData().toString().toStdString();
     cfg.context_length = ctx_spin_->value();
     cfg.slot_save_enabled = slot_save_enabled_check_->isChecked();

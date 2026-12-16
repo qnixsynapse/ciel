@@ -25,6 +25,8 @@ add_executable(ciel-studio
     bridge/agent_bridge.cpp
     service/autostart_manager.hpp
     service/autostart_manager.cpp
+    service/llama_host_manager.hpp
+    service/llama_host_manager.cpp
     service/tray_fallback_controller.hpp
     service/tray_fallback_controller.cpp
     service/watch_daemon_manager.hpp
@@ -47,6 +49,10 @@ add_executable(ciel-studio
     widgets/code_block_widget.cpp
     widgets/onboarding_dialog.hpp
     widgets/onboarding_dialog.cpp
+    widgets/model_hub_dialog.hpp
+    widgets/model_hub_dialog.cpp
+    widgets/telemetry_dashboard.hpp
+    widgets/telemetry_dashboard.cpp
     widgets/settings_page.hpp
     widgets/settings_page.cpp
     resources.qrc
@@ -119,6 +125,8 @@ add_executable(ciel_studio_service_tests
     ${CMAKE_SOURCE_DIR}/tests/studio_service_test_main.cpp
     service/autostart_manager.hpp
     service/autostart_manager.cpp
+    service/llama_host_manager.hpp
+    service/llama_host_manager.cpp
     service/tray_fallback_controller.hpp
     service/tray_fallback_controller.cpp
     service/watch_daemon_manager.hpp

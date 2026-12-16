@@ -1,4 +1,7 @@
 #include "agent.hpp"
+#include "engine/fit_planner.hpp"
+#include "engine/hf_hub.hpp"
+#include "engine/hw_probe.hpp"
 #include "provider/llama-provider.hpp"
 #include "http_client.hpp"
 #include "markdown.hpp"
@@ -6055,6 +6058,170 @@ int main() {
         m3.supports_stt = true;
         models.push_back(m3);
         assert(ciel::select_stt_model_id(models, "Gemma-4-12B") == "Gemma-4-12B");
+    }
+
+    // Hardware probe & FitPlanner tests
+    {
+        const auto hw = ciel::engine::probe_hardware("/");
+        assert(hw.ram_total_bytes > 0);
+        assert(hw.cpu_logical_cores >= 1);
+        assert(hw.cpu_physical_cores >= 1);
+        assert(hw.disk_total_bytes > 0);
+
+        constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+        constexpr uint64_t kGiB = 1024ULL * kMiB;
+
+        ciel::engine::HardwareSnapshot gpu16;
+        gpu16.has_gpu = true;
+        gpu16.vram_total_bytes = 16ULL * kGiB;
+        gpu16.vram_free_bytes = 15ULL * kGiB;
+        gpu16.ram_total_bytes = 64ULL * kGiB;
+        gpu16.ram_available_bytes = 48ULL * kGiB;
+        gpu16.cpu_physical_cores = 8;
+        gpu16.cpu_logical_cores = 16;
+
+        // 1) Small dense model fits completely in 16 GiB VRAM
+        ciel::engine::ModelMemoryProfile dense;
+        dense.arch = "llama";
+        dense.n_layers = 32;
+        dense.n_ctx_train = 32768;
+        dense.shared_non_layer_bytes = 512ULL * kMiB;
+        dense.per_layer_dense_bytes = 150ULL * kMiB;
+        dense.kv_bytes_per_token_f16 = 128ULL * 1024ULL;
+        dense.total_model_bytes = dense.shared_non_layer_bytes + 32ULL * dense.per_layer_dense_bytes;
+        const auto dense_plan = ciel::engine::compute_fit_plan(gpu16, dense);
+        assert(dense_plan.n_gpu_layers == 32);
+        assert(dense_plan.n_cpu_moe_layers == 0);
+        assert(!dense_plan.ple_on_cpu_mmap);
+        assert(dense_plan.mode_label == "Full GPU");
+
+        // 2) Large Qwen4-style MoE + PLE model: dense attention on GPU, partial MoE + PLE mmap on CPU
+        ciel::engine::ModelMemoryProfile qwen4;
+        qwen4.arch = "qwen4moe";
+        qwen4.n_layers = 32;
+        qwen4.n_expert = 128;
+        qwen4.n_expert_used = 8;
+        qwen4.n_ctx_train = 65536;
+        qwen4.shared_non_layer_bytes = 600ULL * kMiB;
+        qwen4.ple_bytes = 4ULL * kGiB;
+        qwen4.per_layer_dense_bytes = 64ULL * kMiB;
+        qwen4.per_layer_moe_exps_bytes = 800ULL * kMiB;
+        qwen4.kv_bytes_per_token_f16 = 64ULL * 1024ULL;
+        qwen4.total_model_bytes = qwen4.shared_non_layer_bytes + qwen4.ple_bytes +
+                                  32ULL * (qwen4.per_layer_dense_bytes + qwen4.per_layer_moe_exps_bytes);
+        const auto moe_plan = ciel::engine::compute_fit_plan(gpu16, qwen4);
+        assert(moe_plan.n_gpu_layers == 32);
+        assert(moe_plan.n_cpu_moe_layers > 0 && moe_plan.n_cpu_moe_layers < 32);
+        assert(moe_plan.ple_on_cpu_mmap);
+        assert(moe_plan.mode_label == "Hybrid GPU + CPU MoE");
+
+        // 3) Extreme VRAM pressure falls back cleanly to CPU + mmap
+        ciel::engine::HardwareSnapshot tiny_vram = gpu16;
+        tiny_vram.vram_free_bytes = 768ULL * kMiB;
+        const auto fallback_plan = ciel::engine::compute_fit_plan(tiny_vram, qwen4);
+        assert(fallback_plan.n_gpu_layers == 0);
+        assert(fallback_plan.cpu_moe_all);
+        assert(fallback_plan.ple_on_cpu_mmap);
+        assert(fallback_plan.mode_label == "CPU + mmap Fallback");
+    }
+
+    // HF Hub local GGUF scanner & Config sampler/models_dir roundtrip
+    {
+        assert(ciel::engine::extract_quant_hint("Qwen3-30B-A3B-Q4_K_M.gguf") == "Q4_K_M");
+        assert(ciel::engine::extract_quant_hint("model-IQ4_XS-00001-of-00002.gguf") == "IQ4_XS");
+
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "ciel_test_models_scan";
+        std::filesystem::remove_all(tmp_dir);
+        std::filesystem::create_directories(tmp_dir / "org" / "repo");
+        {
+            std::ofstream(tmp_dir / "org" / "repo" / "mmproj-model-f16.gguf") << "mm";
+            std::ofstream(tmp_dir / "org" / "repo" / "model-Q4_K_M-00001-of-00002.gguf") << "1234";
+            std::ofstream(tmp_dir / "org" / "repo" / "model-Q4_K_M-00002-of-00002.gguf") << "56789";
+        }
+        const auto scanned = ciel::engine::scan_local_gguf_models(tmp_dir.string());
+        assert(scanned.size() == 1);
+        assert(scanned[0].quant_hint == "Q4_K_M");
+        assert(scanned[0].size_bytes == 9);
+        assert(!scanned[0].mmproj_path.empty());
+        std::filesystem::remove_all(tmp_dir);
+
+        const auto cfg_path = (std::filesystem::temp_directory_path() / "ciel_test_settings_p3.json").string();
+        std::filesystem::remove(cfg_path);
+        ciel::Config wcfg;
+        wcfg.models_dir = "/tmp/my_ggufs";
+        wcfg.sampler_temperature = 0.42;
+        wcfg.sampler_top_p = 0.85;
+        wcfg.sampler_top_k = 24;
+        wcfg.sampler_min_p = 0.08;
+        wcfg.sampler_repeat_penalty = 1.12;
+        assert(ciel::save_settings(wcfg, cfg_path));
+
+        ciel::Config rcfg;
+        assert(ciel::load_settings(rcfg, cfg_path));
+        assert(rcfg.models_dir == "/tmp/my_ggufs");
+        assert(std::abs(rcfg.sampler_temperature - 0.42) < 1e-6);
+        assert(std::abs(rcfg.sampler_top_p - 0.85) < 1e-6);
+        assert(rcfg.sampler_top_k == 24);
+        assert(std::abs(rcfg.sampler_min_p - 0.08) < 1e-6);
+        assert(std::abs(rcfg.sampler_repeat_penalty - 1.12) < 1e-6);
+        std::filesystem::remove(cfg_path);
+    }
+
+    // Telemetry timings & logprobs parsing test
+    {
+        ciel::LlamaProvider prov("http://127.0.0.1:8912");
+        ciel::ProviderStreamCallbacks cbs;
+        ciel::InferenceTimingsSnapshot got_timings;
+        bool saw_timings = false;
+        cbs.on_timings_ex = [&](const ciel::InferenceTimingsSnapshot& t) {
+            got_timings = t;
+            saw_timings = true;
+        };
+        std::vector<ciel::TokenSampleEvent> samples;
+        cbs.on_token_sample = [&](const ciel::TokenSampleEvent& ev) {
+            samples.push_back(ev);
+        };
+        ciel::ChatStreamResult res;
+        const nlohmann::json chunk = {
+            {"choices", nlohmann::json::array({
+                {
+                    {"index", 0},
+                    {"delta", {{"content", "Hello"}}},
+                    {"logprobs", {
+                        {"content", nlohmann::json::array({
+                            {
+                                {"token", "Hello"},
+                                {"logprob", 0.0},
+                                {"top_logprobs", nlohmann::json::array({
+                                    {{"token", "Hello"}, {"logprob", 0.0}},
+                                    {{"token", "Hi"}, {"logprob", -2.302585}}
+                                })}
+                            }
+                        })}
+                    }}
+                }
+            })},
+            {"timings", {
+                {"cache_n", 128},
+                {"prompt_n", 256},
+                {"prompt_per_second", 412.5},
+                {"predicted_n", 12},
+                {"predicted_per_second", 88.4}
+            }}
+        };
+        prov.parse_provider_chunk(chunk, cbs, res);
+        assert(saw_timings);
+        assert(got_timings.cache_tokens == 128);
+        assert(got_timings.prompt_tokens == 256);
+        assert(std::abs(got_timings.prompt_tps - 412.5) < 1e-6);
+        assert(got_timings.predicted_tokens == 12);
+        assert(std::abs(got_timings.predicted_tps - 88.4) < 1e-6);
+        assert(samples.size() == 1);
+        assert(samples[0].chosen_token == "Hello");
+        assert(std::abs(samples[0].chosen_prob - 1.0) < 1e-6);
+        assert(samples[0].top_candidates.size() == 2);
+        assert(samples[0].top_candidates[1].token == "Hi");
+        assert(std::abs(samples[0].top_candidates[1].prob - 0.1) < 1e-3);
     }
 
     std::cout << "All ciel tests passed!\n";

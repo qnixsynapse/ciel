@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <sstream>
 
 namespace ciel {
@@ -123,6 +124,14 @@ std::vector<ProviderModelInfo> LlamaProvider::list_models(
                 info.has_status = true;
                 info.status = m["status"].value("value", "");
                 info.is_loaded = (info.status == "loaded");
+                if (m["status"].contains("progress")) {
+                    const auto& pr = m["status"]["progress"];
+                    if (pr.is_number()) {
+                        info.load_progress = std::clamp(pr.get<double>(), 0.0, 1.0);
+                    } else if (pr.is_object() && pr.contains("value") && pr["value"].is_number()) {
+                        info.load_progress = std::clamp(pr["value"].get<double>(), 0.0, 1.0);
+                    }
+                }
                 if (m["status"].contains("args")) {
                     arg_ctx = parse_ctx_from_args(m["status"]["args"]);
                     if (m["status"]["args"].is_array()) {
@@ -455,7 +464,7 @@ bool LlamaProvider::load_model(HttpClient& http, const std::string& model_name, 
         return false;
     }
     nlohmann::json body = {{"model", model_name}};
-    auto resp = http.post_json(base_url_ + "/models/load", body.dump(), 60000);
+    auto resp = http.post_json(base_url_ + "/models/load", body.dump(), 300000);
     if (!resp.ok()) {
         if (out_error) {
             *out_error = format_server_error(resp.status, resp.error, resp.body);
@@ -523,16 +532,74 @@ void LlamaProvider::parse_provider_chunk(
     if (chunk.contains("timings") && chunk["timings"].is_object()) {
         const auto& tm = chunk["timings"];
         if (tm.contains("cache_n") && tm["cache_n"].is_number_integer()) {
-            result.cache_tokens = tm["cache_n"].get<int>();
+            result.cache_tokens = std::max(0, tm["cache_n"].get<int>());
+        }
+        if (tm.contains("prompt_n") && tm["prompt_n"].is_number_integer()) {
+            result.prompt_tokens = std::max(result.prompt_tokens, std::max(0, tm["prompt_n"].get<int>()));
+        }
+        if (tm.contains("prompt_per_second") && tm["prompt_per_second"].is_number()) {
+            result.prompt_tps = std::max(0.0, tm["prompt_per_second"].get<double>());
         }
         if (tm.contains("predicted_per_second") && tm["predicted_per_second"].is_number()) {
-            result.predicted_tps = tm["predicted_per_second"].get<double>();
+            result.predicted_tps = std::max(0.0, tm["predicted_per_second"].get<double>());
         }
         if (tm.contains("predicted_n") && tm["predicted_n"].is_number_integer()) {
-            result.predicted_n = tm["predicted_n"].get<int>();
+            result.predicted_n = std::max(0, tm["predicted_n"].get<int>());
         }
         if (callbacks.on_timings) {
             callbacks.on_timings(result.cache_tokens, result.predicted_tps, result.predicted_n);
+        }
+        if (callbacks.on_timings_ex) {
+            InferenceTimingsSnapshot snap;
+            snap.cache_tokens = result.cache_tokens;
+            snap.prompt_tokens = result.prompt_tokens;
+            snap.prompt_tps = result.prompt_tps;
+            snap.predicted_tokens = result.predicted_n;
+            snap.predicted_tps = result.predicted_tps;
+            callbacks.on_timings_ex(snap);
+        }
+    }
+    if (callbacks.on_token_sample &&
+        chunk.contains("choices") && chunk["choices"].is_array() && !chunk["choices"].empty()) {
+        const auto& choice = chunk["choices"][0];
+        if (choice.is_object() && choice.contains("logprobs") && choice["logprobs"].is_object()) {
+            const auto& lp = choice["logprobs"];
+            if (lp.contains("content") && lp["content"].is_array()) {
+                for (const auto& entry : lp["content"]) {
+                    if (!entry.is_object()) continue;
+                    TokenSampleEvent ev;
+                    if (entry.contains("token") && entry["token"].is_string()) {
+                        ev.chosen_token = entry["token"].get<std::string>();
+                    }
+                    if (entry.contains("prob") && entry["prob"].is_number()) {
+                        ev.chosen_prob = std::clamp(entry["prob"].get<double>(), 0.0, 1.0);
+                        ev.chosen_logprob = ev.chosen_prob > 0.0 ? std::log(ev.chosen_prob) : -100.0;
+                    } else if (entry.contains("logprob") && entry["logprob"].is_number()) {
+                        ev.chosen_logprob = entry["logprob"].get<double>();
+                        ev.chosen_prob = std::clamp(std::exp(ev.chosen_logprob), 0.0, 1.0);
+                    }
+                    const char* top_key = entry.contains("top_logprobs") ? "top_logprobs"
+                                        : (entry.contains("top_probs") ? "top_probs" : nullptr);
+                    if (top_key && entry[top_key].is_array()) {
+                        for (const auto& cand : entry[top_key]) {
+                            if (!cand.is_object()) continue;
+                            TokenCandidateProb cp;
+                            if (cand.contains("token") && cand["token"].is_string()) {
+                                cp.token = cand["token"].get<std::string>();
+                            }
+                            if (cand.contains("prob") && cand["prob"].is_number()) {
+                                cp.prob = std::clamp(cand["prob"].get<double>(), 0.0, 1.0);
+                                cp.logprob = cp.prob > 0.0 ? std::log(cp.prob) : -100.0;
+                            } else if (cand.contains("logprob") && cand["logprob"].is_number()) {
+                                cp.logprob = cand["logprob"].get<double>();
+                                cp.prob = std::clamp(std::exp(cp.logprob), 0.0, 1.0);
+                            }
+                            ev.top_candidates.push_back(std::move(cp));
+                        }
+                    }
+                    callbacks.on_token_sample(ev);
+                }
+            }
         }
     }
 }

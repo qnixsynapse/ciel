@@ -1,4 +1,5 @@
 #include "bridge/agent_bridge.hpp"
+#include "engine/hf_hub.hpp"
 #include "tts.hpp"
 #include "watch/notifier.hpp"
 #include "watch/watch_config.hpp"
@@ -78,30 +79,28 @@ void AgentBridge::initBridge(bool load_from_settings) {
         if (!auto_dream_queued_.load() && elapsed_sec >= 300 &&
             std::chrono::duration_cast<std::chrono::seconds>(now_tp - last_dream_check_tp_).count() >= 30) {
             last_dream_check_tp_ = now_tp;
-            if (agent_->should_auto_dream()) {
-                auto_dream_queued_.store(true);
-                enqueueTask([this]() {
-                    if (busy_.load() || !agent_ || !agent_->is_selected_model_loaded()) {
-                        auto_dream_queued_.store(false);
-                        return;
-                    }
-                    busy_.store(true);
-                    ciel::DreamResult res;
-                    const std::string msg = agent_->trigger_dream(false, &res);
-                    busy_.store(false);
+            auto_dream_queued_.store(true);
+            enqueueTask([this]() {
+                if (busy_.load() || !agent_ || !agent_->should_auto_dream() || !agent_->is_selected_model_loaded()) {
                     auto_dream_queued_.store(false);
-                    if (res.status == "success" || res.status == "partial") {
-                        auto_dream_ran_this_idle_.store(true);
-                        QString qmsg = QStringLiteral("Scheduled dream: %1")
-                            .arg(QString::fromStdString(msg.empty() ? res.message : msg));
-                        QMetaObject::invokeMethod(this, [this, qmsg]() {
-                            emit noticeMessage(qmsg);
-                        }, Qt::QueuedConnection);
-                    }
-                    scheduleSystemEventPumpIfPending();
-                });
-                return;
-            }
+                    return;
+                }
+                busy_.store(true);
+                ciel::DreamResult res;
+                const std::string msg = agent_->trigger_dream(false, &res);
+                busy_.store(false);
+                auto_dream_queued_.store(false);
+                if (res.status == "success" || res.status == "partial") {
+                    auto_dream_ran_this_idle_.store(true);
+                    QString qmsg = QStringLiteral("Scheduled dream: %1")
+                        .arg(QString::fromStdString(msg.empty() ? res.message : msg));
+                    QMetaObject::invokeMethod(this, [this, qmsg]() {
+                        emit noticeMessage(qmsg);
+                    }, Qt::QueuedConnection);
+                }
+                scheduleSystemEventPumpIfPending();
+            });
+            return;
         }
 
         if (compacted_this_idle_) return;
@@ -303,6 +302,25 @@ void AgentBridge::createAgent() {
     cb.on_prompt_progress = [this](int processed, int total, int cache) {
         QMetaObject::invokeMethod(this, [this, processed, total, cache]() {
             emit promptProgress(processed, total, cache);
+        }, Qt::QueuedConnection);
+    };
+    cb.on_timings_ex = [this](const ciel::InferenceTimingsSnapshot& t) {
+        QMetaObject::invokeMethod(this, [this, t]() {
+            emit telemetryTimingsUpdated(
+                t.cache_tokens, t.prompt_tokens, t.prompt_tps, t.predicted_tokens, t.predicted_tps);
+        }, Qt::QueuedConnection);
+    };
+    cb.on_token_sample = [this](const ciel::TokenSampleEvent& ev) {
+        TokenSampleItem item;
+        item.chosenToken = QString::fromStdString(ev.chosen_token);
+        item.chosenProb = ev.chosen_prob;
+        item.chosenLogprob = ev.chosen_logprob;
+        item.candidates.reserve(static_cast<qsizetype>(ev.top_candidates.size()));
+        for (const auto& c : ev.top_candidates) {
+            item.candidates.push_back({QString::fromStdString(c.token), c.prob, c.logprob});
+        }
+        QMetaObject::invokeMethod(this, [this, item = std::move(item)]() {
+            emit tokenSampleReceived(item);
         }, Qt::QueuedConnection);
     };
     cb.on_compact_start = [this](const std::string& reason) {
@@ -1241,7 +1259,8 @@ void AgentBridge::refreshThreads() {
 
 static QVector<ModelItem> toModelItems(
     const std::vector<ProviderModelInfo>& infos,
-    bool can_manage
+    bool can_manage,
+    const QString& provider_group = QString()
 ) {
     QVector<ModelItem> models;
     models.reserve(static_cast<qsizetype>(infos.size()));
@@ -1259,18 +1278,70 @@ static QVector<ModelItem> toModelItems(
             m.input_modalities.image,
             m.input_modalities.audio,
             m.input_modalities.video,
-            QString::fromStdString(m.input_modalities.unavailable_reason)
+            QString::fromStdString(m.input_modalities.unavailable_reason),
+            provider_group,
+            QString(),
+            QString(),
+            m.load_progress
         });
     }
     return models;
 }
 
-static QVector<ModelItem> fetchModelItems(Agent* agent, QString* out_err, std::vector<ProviderModelInfo>* out_infos = nullptr) {
+static void appendLocalGgufItems(QVector<ModelItem>& models, const std::string& models_dir_cfg) {
+    const std::string dir = models_dir_cfg.empty() ? ciel::default_models_dir() : models_dir_cfg;
+    const auto local_ggufs = ciel::engine::scan_local_gguf_models(dir);
+    for (const auto& g : local_ggufs) {
+        const QString display = QString::fromStdString(g.filename);
+        const QString gpath = QString::fromStdString(g.path);
+        bool already_present = false;
+        for (const auto& existing : models) {
+            const QString existing_base = QFileInfo(existing.id).fileName();
+            if (existing.id == display || existing.id == gpath ||
+                existing.localPath == gpath || (!existing_base.isEmpty() && existing_base == display)) {
+                already_present = true;
+                break;
+            }
+        }
+        if (already_present) continue;
+        models.push_back({
+            display,
+            0,
+            false,
+            true,
+            true,
+            QStringLiteral("unloaded"),
+            false,
+            false,
+            false,
+            false,
+            false,
+            QString(),
+            QStringLiteral("Built-in Ciel Host (Local GGUF)"),
+            gpath,
+            QString::fromStdString(g.mmproj_path),
+            -1.0
+        });
+    }
+}
+
+static QVector<ModelItem> fetchModelItems(
+    Agent* agent,
+    const std::string& models_dir,
+    QString* out_err,
+    std::vector<ProviderModelInfo>* out_infos = nullptr
+) {
     std::string err;
     const auto infos = agent->available_model_infos(&err);
     const bool can_manage = agent->provider().capabilities().supports_model_management;
+    const QString group = (agent->provider().name() == "openai")
+        ? QStringLiteral("External OpenAI-Compatible")
+        : QStringLiteral("Built-in Ciel Host (Active)");
     if (out_err) *out_err = QString::fromStdString(err);
-    auto items = toModelItems(infos, can_manage);
+    auto items = toModelItems(infos, can_manage, group);
+    if (items.isEmpty()) {
+        appendLocalGgufItems(items, models_dir);
+    }
     if (out_infos) *out_infos = infos;
     return items;
 }
@@ -1548,7 +1619,7 @@ void AgentBridge::refreshModels() {
     enqueueTask([this]() {
         QString qerr;
         std::vector<ProviderModelInfo> infos;
-        QVector<ModelItem> models = fetchModelItems(agent_.get(), &qerr, &infos);
+        QVector<ModelItem> models = fetchModelItems(agent_.get(), config().models_dir, &qerr, &infos);
         updateTtsAvailability(infos);
         updateSttAvailability(infos);
         const QString active = QString::fromStdString(agent_->active_model());
@@ -1566,7 +1637,7 @@ void AgentBridge::loadModel(const QString& model) {
         std::string err;
         const bool ok = agent_->load_model(m, &err);
         QString list_err;
-        QVector<ModelItem> models = fetchModelItems(agent_.get(), &list_err);
+        QVector<ModelItem> models = fetchModelItems(agent_.get(), config().models_dir, &list_err);
         const QString active = QString::fromStdString(agent_->active_model());
         const auto mods = agent_->active_model_modalities();
         bool needs_poll = false;
@@ -1584,7 +1655,7 @@ void AgentBridge::loadModel(const QString& model) {
             emit activeModalitiesChanged(mods, active);
             if (needs_poll) {
                 QTimer::singleShot(1000, this, [this, model]() {
-                    pollModelTransition(model, true, 30);
+                    pollModelTransition(model, true, 300);
                 });
             } else {
                 emit modelActionFinished(model, true, ok, qerr);
@@ -1602,7 +1673,7 @@ void AgentBridge::unloadModel(const QString& model) {
         std::string err;
         const bool ok = agent_->unload_model(m, &err);
         QString list_err;
-        QVector<ModelItem> models = fetchModelItems(agent_.get(), &list_err);
+        QVector<ModelItem> models = fetchModelItems(agent_.get(), config().models_dir, &list_err);
         const QString active = QString::fromStdString(agent_->active_model());
         const auto mods = agent_->active_model_modalities();
         bool needs_poll = false;
@@ -1635,7 +1706,7 @@ void AgentBridge::unloadModel(const QString& model) {
 void AgentBridge::pollModelTransition(const QString& model, bool expect_loaded, int attempts_left) {
     enqueueTask([this, model, expect_loaded, attempts_left]() {
         QString list_err;
-        QVector<ModelItem> models = fetchModelItems(agent_.get(), &list_err);
+        QVector<ModelItem> models = fetchModelItems(agent_.get(), config().models_dir, &list_err);
         const QString active = QString::fromStdString(agent_->active_model());
         const auto mods = agent_->active_model_modalities();
         bool done = true;
@@ -1644,13 +1715,12 @@ void AgentBridge::pollModelTransition(const QString& model, bool expect_loaded, 
         for (const auto& item : models) {
             if (item.id == model) {
                 if (expect_loaded) {
-                    const bool failed_status = (item.status == QStringLiteral("failed")) ||
-                        (!item.isLoaded && item.status != QStringLiteral("loading") && attempts_left <= 28);
+                    const bool failed_status = (item.status == QStringLiteral("failed"));
                     done = item.isLoaded || failed_status;
                     succeeded = item.isLoaded;
                     if (!succeeded && done) {
                         fail_reason = QStringLiteral("Model '%1' failed to load (%2).")
-                            .arg(model, item.status.isEmpty() ? QStringLiteral("unloaded") : item.status);
+                            .arg(model, item.status.isEmpty() ? QStringLiteral("failed") : item.status);
                     }
                 } else {
                     done = !item.isLoaded;
@@ -1675,6 +1745,7 @@ void AgentBridge::pollModelTransition(const QString& model, bool expect_loaded, 
                     emit errorMessage(final_err);
                 }
             } else {
+                emit modelsRefreshed(models, list_err);
                 const int delay_ms = expect_loaded ? 1000 : 350;
                 QTimer::singleShot(delay_ms, this, [this, model, expect_loaded, attempts_left]() {
                     pollModelTransition(model, expect_loaded, attempts_left - 1);
@@ -1749,7 +1820,7 @@ void AgentBridge::applyConfig(const ciel::Config& cfg) {
     }
     emit configApplied(saved_cfg);
     enqueueTask([this, saved_cfg]() {
-        agent_->set_provider(saved_cfg.provider);
+        agent_->apply_runtime_config(saved_cfg);
         if (!saved_cfg.model.empty()) {
             agent_->set_model(saved_cfg.model);
         }

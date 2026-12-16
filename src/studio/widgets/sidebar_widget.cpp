@@ -146,6 +146,33 @@ SidebarWidget::SidebarWidget(ThemeManager* theme, QWidget* parent)
     connect(new_chat_btn_, &QPushButton::clicked, this, &SidebarWidget::newChatRequested);
     root->addWidget(new_chat_btn_);
 
+    // Telemetry toggle button (same format as New chat / Settings)
+    telemetry_btn_ = new QPushButton(this);
+    telemetry_btn_->setCursor(Qt::PointingHandCursor);
+    telemetry_btn_->setCheckable(true);
+    telemetry_btn_->setFixedHeight(34);
+    telemetry_btn_->setToolTip(QStringLiteral("Toggle Live Telemetry & Sampling Inspector (Ctrl+Shift+T)"));
+    auto* tel_layout = new QHBoxLayout(telemetry_btn_);
+    tel_layout->setContentsMargins(8, 4, 8, 4);
+    tel_layout->setSpacing(9);
+
+    telemetry_badge_ = new QLabel(QStringLiteral("\u25C9"), telemetry_btn_); // ◉
+    telemetry_badge_->setFixedSize(22, 22);
+    telemetry_badge_->setAlignment(Qt::AlignCenter);
+
+    auto* tel_text = new QLabel(QStringLiteral("Telemetry"), telemetry_btn_);
+    tel_text->setStyleSheet(QStringLiteral("background: transparent; font-size: 13px; font-weight: 500;"));
+
+    telemetry_shortcut_ = new QLabel(QStringLiteral("Ctrl+Shift+T"), telemetry_btn_);
+    telemetry_shortcut_->setAlignment(Qt::AlignCenter);
+
+    tel_layout->addWidget(telemetry_badge_);
+    tel_layout->addWidget(tel_text, 1);
+    tel_layout->addWidget(telemetry_shortcut_);
+
+    connect(telemetry_btn_, &QPushButton::toggled, this, &SidebarWidget::telemetryToggled);
+    root->addWidget(telemetry_btn_);
+
     // Session card: model + context usage
     auto* session_card = new QFrame(this);
     session_card->setObjectName(QStringLiteral("sessionCard"));
@@ -287,6 +314,21 @@ SidebarWidget::SidebarWidget(ThemeManager* theme, QWidget* parent)
 void SidebarWidget::setModel(const QString& model) {
     model_label_->setText(model.isEmpty() ? QStringLiteral("No model") : model);
     model_label_->setToolTip(model_label_->text());
+}
+
+void SidebarWidget::setTelemetryChecked(bool checked) {
+    if (telemetry_btn_ && telemetry_btn_->isChecked() != checked) {
+        telemetry_btn_->setChecked(checked);
+    }
+}
+
+void SidebarWidget::setTelemetryVisible(bool visible) {
+    if (telemetry_btn_) {
+        telemetry_btn_->setVisible(visible);
+        if (!visible && telemetry_btn_->isChecked()) {
+            telemetry_btn_->setChecked(false);
+        }
+    }
 }
 
 void SidebarWidget::setContextStats(int used_tokens, int max_tokens) {
@@ -648,9 +690,28 @@ void SidebarWidget::applyTheme() {
 
     new_chat_badge_->setStyleSheet(icon_css);
 
-    new_chat_shortcut_->setStyleSheet(QStringLiteral(
+    const QString shortcut_css = QStringLiteral(
         "background-color: %1; color: %2; border-radius: 5px; padding: 2px 5px; font-family: monospace; font-size: 10px;"
-    ).arg(pal.hoverBg.name(), pal.textMuted.name()));
+    ).arg(pal.hoverBg.name(), pal.textMuted.name());
+
+    new_chat_shortcut_->setStyleSheet(shortcut_css);
+
+    telemetry_btn_->setStyleSheet(QStringLiteral(R"(
+        QPushButton {
+            background-color: transparent;
+            border: none;
+            border-radius: 10px;
+            text-align: left;
+        }
+        QPushButton:hover {
+            background-color: %1;
+        }
+        QPushButton:checked {
+            background-color: %2;
+        }
+    )").arg(pal.hoverBg.name(), ThemeManager::withAlpha(pal.accent, 0.14).name(QColor::HexArgb)));
+    telemetry_badge_->setStyleSheet(icon_css);
+    telemetry_shortcut_->setStyleSheet(shortcut_css);
 
     settings_icon_->setStyleSheet(icon_css);
 

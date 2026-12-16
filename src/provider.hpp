@@ -55,6 +55,7 @@ struct ProviderModelInfo {
     bool is_loaded = false;
     bool has_status = false;
     std::string status;
+    double load_progress = -1.0; // 0.0..1.0 while loading, -1 if unavailable
     bool is_embedding = false;
     bool supports_tts = false;
     bool supports_stt = false;
@@ -89,12 +90,35 @@ struct SttResult {
     std::string error;
 };
 
+struct TokenCandidateProb {
+    std::string token;
+    double prob = 0.0;
+    double logprob = 0.0;
+};
+
+struct TokenSampleEvent {
+    std::string chosen_token;
+    double chosen_prob = 0.0;
+    double chosen_logprob = 0.0;
+    std::vector<TokenCandidateProb> top_candidates;
+};
+
+struct InferenceTimingsSnapshot {
+    int cache_tokens = 0;
+    int prompt_tokens = 0;
+    double prompt_tps = 0.0;
+    int predicted_tokens = 0;
+    double predicted_tps = 0.0;
+};
+
 struct ProviderStreamCallbacks {
     std::function<void(const std::string& delta)> on_content_delta;
     std::function<void(const std::string& key, const std::string& delta)> on_reasoning_delta;
     std::function<void(size_t index, const std::string& id, const std::string& name, const std::string& args_delta)> on_tool_call_delta;
     std::function<void(int processed, int total, int cache)> on_prefill_progress;
     std::function<void(int cache_tokens, double predicted_tps, int predicted_n)> on_timings;
+    std::function<void(const InferenceTimingsSnapshot& timings)> on_timings_ex;
+    std::function<void(const TokenSampleEvent& sample)> on_token_sample;
 };
 
 struct ChatStreamResult {
@@ -102,6 +126,7 @@ struct ChatStreamResult {
     int prompt_tokens = 0;
     int completion_tokens = 0;
     int cache_tokens = 0;
+    double prompt_tps = 0.0;
     double predicted_tps = 0.0;
     int predicted_n = 0;
     std::string finish_reason;

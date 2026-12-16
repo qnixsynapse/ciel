@@ -15,6 +15,16 @@ struct Config {
     bool auto_dream_enabled = true;
     std::vector<std::string> dream_times = {"03:00"}; // HH:MM local time
     std::string model = "";
+    std::string models_dir = "";  // empty = $XDG_DATA_HOME/ciel/models
+    std::string hf_token = "";    // optional Hugging Face token (or HF_TOKEN env var)
+    double sampler_temperature = 0.7;
+    double sampler_top_p = 0.9;
+    int sampler_top_k = 40;
+    double sampler_min_p = 0.05;
+    double sampler_repeat_penalty = 1.05;
+    bool telemetry_logprobs_enabled = true;
+    int telemetry_top_logprobs = 5;
+    bool allow_logprobs_with_tools = false; // enabled automatically for patched ciel-llama-host
     std::string reasoning_effort = ""; // empty = server default; e.g. none, minimal, low, medium, high, xhigh, max
     std::string settings_path = "";    // empty = $XDG_CONFIG_HOME/ciel/settings.json
     std::string user_profile_path = ""; // empty = $XDG_CONFIG_HOME/ciel/user_profile.json (not persisted to settings)
@@ -61,6 +71,7 @@ std::string default_settings_path();
 [[nodiscard]] std::string default_user_profile_path();
 [[nodiscard]] std::string default_onboarding_flag_path();
 std::string default_memory_dir();
+[[nodiscard]] std::string default_models_dir();
 bool load_settings(Config& cfg, const std::string& path = "");
 bool save_settings(const Config& cfg, const std::string& path = "");
 [[nodiscard]] std::optional<std::filesystem::file_time_type> settings_mtime(

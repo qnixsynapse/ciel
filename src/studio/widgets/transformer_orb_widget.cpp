@@ -58,7 +58,7 @@ TransformerOrbWidget::TransformerOrbWidget(ThemeManager* theme, QWidget* parent)
     setFocusPolicy(Qt::NoFocus);
 
     timer_.setTimerType(Qt::PreciseTimer);
-    timer_.setInterval(8); // ~120 Hz
+    timer_.setInterval(16); // ~60 Hz
     connect(&timer_, &QTimer::timeout, this, &TransformerOrbWidget::tick);
 
     frame_clock_.start();
@@ -127,7 +127,7 @@ void TransformerOrbWidget::setState(OrbState state) {
     case OrbState::Dreaming:
         target_opacity_ = 1.0;
         target_radius_ = custom_radius_.value_or(11.5);
-        timer_.setInterval(8); // ~120 Hz
+        timer_.setInterval(16); // ~60 Hz
         if (!headless_) {
             show();
             raise();
@@ -137,7 +137,7 @@ void TransformerOrbWidget::setState(OrbState state) {
     case OrbState::Streaming:
         target_opacity_ = 1.0;
         target_radius_ = custom_radius_.value_or(7.0); // ~14px true cursor height matching 15px prose
-        timer_.setInterval(8); // ~120 Hz
+        timer_.setInterval(16); // ~60 Hz
         if (!headless_) {
             show();
             raise();

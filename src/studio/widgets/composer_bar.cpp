@@ -29,6 +29,21 @@ namespace ciel::studio {
 
 namespace {
 
+QString formatModelDisplayName(const QString& rawId) {
+    if (rawId.isEmpty()) return QString();
+    QString name = rawId;
+    if (name.contains(QLatin1Char('/')) || name.contains(QLatin1Char('\\'))) {
+        const QString base = QFileInfo(name).fileName();
+        if (!base.isEmpty()) {
+            name = base;
+        }
+    }
+    if (name.endsWith(QStringLiteral(".gguf"), Qt::CaseInsensitive)) {
+        name.chop(5);
+    }
+    return name;
+}
+
 QIcon makeMicIcon(const QColor& color, bool recording_stop) {
     constexpr int size = 16;
     constexpr qreal dpr = 2.0;
@@ -654,12 +669,24 @@ void ComposerBar::setModels(const QVector<ModelItem>& models, const QString& err
     models_ = models;
     model_list_error_ = error.trimmed();
     is_refreshing_models_ = false;
-    for (const auto& m : models_) {
-        const QString pending = pending_model_actions_.value(m.id);
-        if (pending == QStringLiteral("load") && m.isLoaded) {
-            pending_model_actions_.remove(m.id);
-        } else if (pending == QStringLiteral("unload") && !m.isLoaded) {
-            pending_model_actions_.remove(m.id);
+    for (auto it = pending_model_actions_.begin(); it != pending_model_actions_.end(); ) {
+        const QString pendingKey = it.key();
+        const QString pendingAction = it.value();
+        const QString pendingDisp = formatModelDisplayName(pendingKey);
+        bool resolved = false;
+        for (const auto& m : models_) {
+            if (m.id == pendingKey || formatModelDisplayName(m.id) == pendingDisp) {
+                if ((pendingAction == QStringLiteral("load") && m.isLoaded) ||
+                    (pendingAction == QStringLiteral("unload") && !m.isLoaded)) {
+                    resolved = true;
+                    break;
+                }
+            }
+        }
+        if (resolved) {
+            it = pending_model_actions_.erase(it);
+        } else {
+            ++it;
         }
     }
     if (active_model_.isEmpty() && !models_.isEmpty()) {
@@ -681,9 +708,10 @@ void ComposerBar::setModels(const QVector<ModelItem>& models, const QString& err
 
 void ComposerBar::setActiveModel(const QString& model) {
     active_model_ = model;
-    const QString short_name = active_model_.isEmpty()
+    const QString display = formatModelDisplayName(active_model_);
+    const QString short_name = display.isEmpty()
         ? QStringLiteral("Auto")
-        : (active_model_.size() > 22 ? active_model_.left(21) + QStringLiteral("…") : active_model_);
+        : (display.size() > 22 ? display.left(21) + QStringLiteral("…") : display);
     model_btn_->setText(QStringLiteral("%1  %2 ▾").arg(short_name, formattedEffortLabel(effort_)));
 
     bool active_loaded_with_status = false;
@@ -1064,96 +1092,151 @@ void ComposerBar::rebuildModelPopover() {
         none_lbl->setStyleSheet(QStringLiteral("font-size: 12px; padding: 4px 6px; color: %1;").arg(pal.textSecondary.name()));
         layout->addWidget(none_lbl);
     } else {
+        auto* scroll = new QScrollArea(model_popover_);
+        scroll->setWidgetResizable(true);
+        scroll->setFrameShape(QFrame::NoFrame);
+        scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        scroll->setMaximumHeight(320);
+        scroll->setStyleSheet(QStringLiteral("QScrollArea { background: transparent; border: none; }"));
+
+        auto* list_host = new QWidget(scroll);
+        list_host->setStyleSheet(QStringLiteral("background: transparent;"));
+        auto* list_lay = new QVBoxLayout(list_host);
+        list_lay->setContentsMargins(0, 0, 2, 0);
+        list_lay->setSpacing(4);
+
+        // Preserve insertion order of provider groups
+        QStringList groups;
         for (const auto& m : models_) {
-            const bool selected = (m.id == active_model_);
-            auto* row_w = new QWidget(model_popover_);
-            auto* row_l = new QHBoxLayout(row_w);
-            row_l->setContentsMargins(0, 0, 0, 0);
-            row_l->setSpacing(6);
-
-            auto* btn = new QPushButton(m.id, row_w);
-            btn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-            btn->setCursor(Qt::PointingHandCursor);
-            if (m.hasStatus) {
-                const QString pending = pending_model_actions_.value(m.id);
-                if (m.isLoaded) {
-                    btn->setIcon(makeStatusDotIcon(pal.toolColor));
-                } else if (m.status == QStringLiteral("loading") || pending == QStringLiteral("load")) {
-                    btn->setIcon(makeStatusDotIcon(pal.reasoningColor));
-                } else {
-                    btn->setIcon(makeStatusDotIcon(QColor(), ThemeManager::withAlpha(pal.textMuted, 0.5)));
-                }
-                btn->setIconSize(QSize(10, 10));
+            const QString g = m.providerGroup.isEmpty() ? QStringLiteral("Models") : m.providerGroup;
+            if (!groups.contains(g)) {
+                groups.push_back(g);
             }
-            btn->setStyleSheet(QStringLiteral(
-                "QPushButton { text-align: left; padding: 6px 8px; border-radius: 8px; border: none; "
-                "background-color: %1; color: %2; font-size: 12px; font-weight: %3; }"
-                "QPushButton:hover { background-color: %4; }"
-            ).arg(
-                selected ? ThemeManager::withAlpha(pal.accent, 0.16).name(QColor::HexArgb) : QStringLiteral("transparent"),
-                selected ? pal.accentFg.name() : pal.textPrimary.name(),
-                selected ? QStringLiteral("600") : QStringLiteral("400"),
-                pal.hoverBg.name()
-            ));
-            connect(btn, &QPushButton::clicked, this, [this, id = m.id]() {
-                setActiveModel(id);
-                model_popover_->hide();
-                focusInput();
-                emit modelSelected(id);
-            });
-            row_l->addWidget(btn, 1);
+        }
 
-            if (m.canManage) {
-                const QString pending = pending_model_actions_.value(m.id);
-                const bool is_loading = (pending == QStringLiteral("load") || m.status == QStringLiteral("loading"));
-                const bool is_unloading = (pending == QStringLiteral("unload"));
+        for (int gi = 0; gi < groups.size(); ++gi) {
+            const QString& groupName = groups[gi];
+            if (gi > 0) {
+                auto* sep = new QFrame(list_host);
+                sep->setFrameShape(QFrame::HLine);
+                sep->setStyleSheet(QStringLiteral("color: %1; margin: 4px 0px;").arg(pal.borderSubtle.name()));
+                list_lay->addWidget(sep);
+            }
+            auto* g_hdr = new QLabel(groupName.toUpper(), list_host);
+            g_hdr->setStyleSheet(QStringLiteral("font-size: 9px; font-weight: 700; letter-spacing: 0.5px; color: %1; padding: 2px 4px;")
+                .arg(pal.textMuted.name()));
+            list_lay->addWidget(g_hdr);
 
-                QString action_text;
-                bool enabled = true;
-                if (is_loading) {
-                    action_text = QStringLiteral("Loading…");
-                    enabled = false;
-                } else if (is_unloading) {
-                    action_text = QStringLiteral("Unloading…");
-                    enabled = false;
-                } else if (m.isLoaded) {
-                    action_text = QStringLiteral("Unload");
-                } else {
-                    action_text = QStringLiteral("Load");
+            for (const auto& m : models_) {
+                const QString mg = m.providerGroup.isEmpty() ? QStringLiteral("Models") : m.providerGroup;
+                if (mg != groupName) continue;
+
+                const bool selected = (m.id == active_model_);
+                auto* row_w = new QWidget(list_host);
+                auto* row_l = new QHBoxLayout(row_w);
+                row_l->setContentsMargins(0, 0, 0, 0);
+                row_l->setSpacing(6);
+
+                const QString display_name = formatModelDisplayName(m.id);
+                auto* btn = new QPushButton(display_name, row_w);
+                if (display_name != m.id) {
+                    btn->setToolTip(m.id);
                 }
-
-                auto* act_btn = new QPushButton(action_text, row_w);
-                act_btn->setEnabled(enabled);
-                act_btn->setCursor(enabled ? Qt::PointingHandCursor : Qt::ArrowCursor);
-                act_btn->setToolTip(m.isLoaded ? QStringLiteral("Unload model from memory") : QStringLiteral("Load model into memory"));
-                act_btn->setStyleSheet(QStringLiteral(
-                    "QPushButton { padding: 3px 8px; border-radius: 6px; border: 1px solid %1; "
-                    "background-color: transparent; color: %2; font-size: 10px; font-weight: 500; }"
-                    "QPushButton:hover:enabled { background-color: %3; color: %4; border-color: %4; }"
-                    "QPushButton:disabled { color: %5; border-color: %6; }"
-                ).arg(
-                    pal.borderSubtle.name(),
-                    m.isLoaded ? pal.textSecondary.name() : pal.toolColor.name(),
-                    pal.hoverBg.name(),
-                    m.isLoaded ? pal.textPrimary.name() : pal.toolColor.name(),
-                    pal.textMuted.name(),
-                    pal.borderSubtle.name()
-                ));
-                const bool do_unload = m.isLoaded;
-                connect(act_btn, &QPushButton::clicked, this, [this, id = m.id, do_unload]() {
-                    pending_model_actions_[id] = do_unload ? QStringLiteral("unload") : QStringLiteral("load");
-                    rebuildModelPopover();
-                    if (do_unload) {
-                        emit unloadModelRequested(id);
+                btn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+                btn->setCursor(Qt::PointingHandCursor);
+                if (m.hasStatus) {
+                    const QString pending = pending_model_actions_.value(m.id);
+                    if (m.isLoaded) {
+                        btn->setIcon(makeStatusDotIcon(pal.toolColor));
+                    } else if (m.status == QStringLiteral("loading") || pending == QStringLiteral("load")) {
+                        btn->setIcon(makeStatusDotIcon(pal.reasoningColor));
                     } else {
-                        emit loadModelRequested(id);
+                        btn->setIcon(makeStatusDotIcon(QColor(), ThemeManager::withAlpha(pal.textMuted, 0.5)));
+                    }
+                    btn->setIconSize(QSize(10, 10));
+                }
+                btn->setStyleSheet(QStringLiteral(
+                    "QPushButton { text-align: left; padding: 6px 8px; border-radius: 8px; border: none; "
+                    "background-color: %1; color: %2; font-size: 12px; font-weight: %3; }"
+                    "QPushButton:hover { background-color: %4; }"
+                ).arg(
+                    selected ? ThemeManager::withAlpha(pal.accent, 0.16).name(QColor::HexArgb) : QStringLiteral("transparent"),
+                    selected ? pal.accentFg.name() : pal.textPrimary.name(),
+                    selected ? QStringLiteral("600") : QStringLiteral("400"),
+                    pal.hoverBg.name()
+                ));
+                connect(btn, &QPushButton::clicked, this, [this, id = m.id, lp = m.localPath, mp = m.mmprojPath]() {
+                    setActiveModel(id);
+                    model_popover_->hide();
+                    focusInput();
+                    if (!lp.isEmpty()) {
+                        emit localModelLoadRequested(lp, mp);
+                    } else {
+                        emit modelSelected(id);
                     }
                 });
-                row_l->addWidget(act_btn, 0);
-            }
+                row_l->addWidget(btn, 1);
 
-            layout->addWidget(row_w);
+                if (m.canManage) {
+                    const QString pending = pending_model_actions_.value(m.id);
+                    const bool is_loading = (pending == QStringLiteral("load") || m.status == QStringLiteral("loading"));
+                    const bool is_unloading = (pending == QStringLiteral("unload"));
+
+                    QString action_text;
+                    bool enabled = true;
+                    if (is_loading) {
+                        action_text = m.loadProgress >= 0.0
+                            ? QStringLiteral("Loading %1%").arg(qRound(m.loadProgress * 100.0))
+                            : QStringLiteral("Loading…");
+                        enabled = false;
+                    } else if (is_unloading) {
+                        action_text = QStringLiteral("Unloading…");
+                        enabled = false;
+                    } else if (m.isLoaded) {
+                        action_text = QStringLiteral("Unload");
+                    } else {
+                        action_text = QStringLiteral("Load");
+                    }
+
+                    auto* act_btn = new QPushButton(action_text, row_w);
+                    act_btn->setEnabled(enabled);
+                    act_btn->setCursor(enabled ? Qt::PointingHandCursor : Qt::ArrowCursor);
+                    act_btn->setToolTip(m.isLoaded ? QStringLiteral("Unload model from memory") : QStringLiteral("Load model into memory"));
+                    act_btn->setStyleSheet(QStringLiteral(
+                        "QPushButton { padding: 3px 8px; border-radius: 6px; border: 1px solid %1; "
+                        "background-color: transparent; color: %2; font-size: 10px; font-weight: 500; }"
+                        "QPushButton:hover:enabled { background-color: %3; color: %4; border-color: %4; }"
+                        "QPushButton:disabled { color: %5; border-color: %6; }"
+                    ).arg(
+                        pal.borderSubtle.name(),
+                        m.isLoaded ? pal.textSecondary.name() : pal.toolColor.name(),
+                        pal.hoverBg.name(),
+                        m.isLoaded ? pal.textPrimary.name() : pal.toolColor.name(),
+                        pal.textMuted.name(),
+                        pal.borderSubtle.name()
+                    ));
+                    const bool do_unload = m.isLoaded;
+                    connect(act_btn, &QPushButton::clicked, this, [this, id = m.id, lp = m.localPath, mp = m.mmprojPath, do_unload]() {
+                        pending_model_actions_[id] = do_unload ? QStringLiteral("unload") : QStringLiteral("load");
+                        rebuildModelPopover();
+                        if (do_unload) {
+                            emit unloadModelRequested(id);
+                        } else if (!lp.isEmpty()) {
+                            model_popover_->hide();
+                            emit localModelLoadRequested(lp, mp);
+                        } else {
+                            emit loadModelRequested(id);
+                        }
+                    });
+                    row_l->addWidget(act_btn, 0);
+                }
+
+                list_lay->addWidget(row_w);
+            }
         }
+
+        scroll->setWidget(list_host);
+        layout->addWidget(scroll);
     }
 
     auto* sep = new QFrame(model_popover_);

@@ -25,6 +25,9 @@ FetchContent_MakeAvailable(nlohmann_json)
 
 add_library(ciel_core STATIC
     src/config.cpp
+    src/engine/fit_planner.cpp
+    src/engine/hf_hub.cpp
+    src/engine/hw_probe_linux.cpp
     src/http_client.cpp
     src/job_sandbox.cpp
     src/markdown.cpp
@@ -88,6 +91,73 @@ target_compile_options(ciel-watch PRIVATE -Wall -Wextra -Wpedantic)
 install(TARGETS ciel ciel-watch RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 enable_testing()
+
+option(CIEL_ENABLE_EMBEDDED_LLAMA "Build embedded llama.cpp host pinned to v1.1.1" ON)
+if(CIEL_ENABLE_EMBEDDED_LLAMA)
+    set(LLAMA_BUILD_COMMON ON CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_TOOLS ON CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_SERVER ON CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_APP OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_UI OFF CACHE BOOL "" FORCE)
+    set(LLAMA_CONNECT OFF CACHE BOOL "" FORCE)
+    set(LLAMA_TOOLS_INSTALL OFF CACHE BOOL "" FORCE)
+    set(LLAMA_TESTS_INSTALL OFF CACHE BOOL "" FORCE)
+
+    # Allow CUDA, HIP, and Vulkan explicitly; auto-detect if none are specified.
+    if(NOT DEFINED GGML_CUDA AND NOT DEFINED GGML_HIP AND NOT DEFINED GGML_VULKAN)
+        find_package(CUDAToolkit QUIET)
+        if(CUDAToolkit_FOUND)
+            set(GGML_CUDA ON CACHE BOOL "" FORCE)
+        elseif(EXISTS "/opt/rocm/lib/cmake/hip/hip-config.cmake" OR DEFINED ENV{ROCM_PATH})
+            set(GGML_HIP ON CACHE BOOL "" FORCE)
+            if(EXISTS "/opt/rocm")
+                list(APPEND CMAKE_PREFIX_PATH "/opt/rocm")
+            endif()
+        else()
+            find_package(Vulkan QUIET)
+            find_program(CIEL_GLSLC_EXECUTABLE glslc QUIET)
+            if(Vulkan_FOUND AND CIEL_GLSLC_EXECUTABLE)
+                set(GGML_VULKAN ON CACHE BOOL "" FORCE)
+            endif()
+        endif()
+    elseif(GGML_HIP AND EXISTS "/opt/rocm")
+        list(APPEND CMAKE_PREFIX_PATH "/opt/rocm")
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../llama.cpp_upstream/.git")
+        set(CIEL_LLAMA_GIT_REPO "file://${CMAKE_CURRENT_SOURCE_DIR}/../llama.cpp_upstream")
+    else()
+        set(CIEL_LLAMA_GIT_REPO "https://github.com/ggml-org/llama.cpp.git")
+    endif()
+
+    FetchContent_Declare(
+        llama_cpp
+        GIT_REPOSITORY "${CIEL_LLAMA_GIT_REPO}"
+        GIT_TAG v1.1.1
+        GIT_SHALLOW TRUE
+        PATCH_COMMAND "${CMAKE_COMMAND}"
+            "-DSRC_DIR=<SOURCE_DIR>"
+            "-DPATCH_DIR=${CMAKE_CURRENT_SOURCE_DIR}/patches"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/apply_patches.cmake"
+    )
+    FetchContent_MakeAvailable(llama_cpp)
+
+    # Re-run idempotent patch check on reconfigure in case new patches were added.
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}"
+            "-DSRC_DIR=${llama_cpp_SOURCE_DIR}"
+            "-DPATCH_DIR=${CMAKE_CURRENT_SOURCE_DIR}/patches"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/apply_patches.cmake"
+        RESULT_VARIABLE _ciel_patch_res
+    )
+    if(NOT _ciel_patch_res EQUAL 0)
+        message(FATAL_ERROR "Failed to apply llama.cpp patches from ${CMAKE_CURRENT_SOURCE_DIR}/patches")
+    endif()
+
+    add_subdirectory(src/llama_host)
+endif()
 
 option(BUILD_STUDIO "Build Ciel Studio Qt 6 desktop GUI" ON)
 if(BUILD_STUDIO)

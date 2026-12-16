@@ -39,6 +39,8 @@ struct AgentCallbacks {
     std::function<void(const std::string& error)> on_error;
     std::function<void()> on_stats_updated;
     std::function<void(int processed, int total, int cache)> on_prompt_progress;
+    std::function<void(const InferenceTimingsSnapshot& timings)> on_timings_ex;
+    std::function<void(const TokenSampleEvent& sample)> on_token_sample;
     std::function<void(const std::string& status)> on_status;
     std::function<void(const std::string& reason)> on_compact_start;
     std::function<void()> on_compact_token;
@@ -113,6 +115,7 @@ public:
     ModelInputModalities active_model_modalities() const;
     void set_model(const std::string& model);
     void set_provider(const std::string& provider_name);
+    void apply_runtime_config(const Config& cfg);
     std::string reasoning_effort() const;
     bool set_reasoning_effort(const std::string& effort);
     std::vector<std::string> available_models(std::string* out_error = nullptr);
@@ -266,6 +269,7 @@ private:
     void mark_slot_save_unsupported(const std::string& prov, const std::string& url);
 
     Config config_;
+    std::atomic<bool> runtime_disable_logprobs_{false};
     AgentCallbacks callbacks_;
     HttpClient http_;
     HttpClient slot_http_;

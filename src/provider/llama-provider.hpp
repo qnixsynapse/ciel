@@ -73,7 +73,6 @@ public:
     static int parse_ctx_from_args(const nlohmann::json& args);
     static bool parse_props_modalities(const nlohmann::json& props_json, ModelInputModalities& out);
 
-protected:
     void parse_provider_chunk(
         const nlohmann::json& chunk,
         const ProviderStreamCallbacks& callbacks,

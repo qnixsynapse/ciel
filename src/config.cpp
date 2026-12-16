@@ -105,6 +105,18 @@ std::string default_memory_dir() {
     return (base / "ciel" / "memories").string();
 }
 
+std::string default_models_dir() {
+    const char* xdg = std::getenv("XDG_DATA_HOME");
+    fs::path base;
+    if (xdg && *xdg) {
+        base = fs::path(xdg);
+    } else {
+        const char* home = std::getenv("HOME");
+        base = home ? (fs::path(home) / ".local" / "share") : fs::temp_directory_path();
+    }
+    return (base / "ciel" / "models").string();
+}
+
 bool load_settings(Config& cfg, const std::string& path) {
     std::string target = resolve_settings_path(cfg, path);
     std::ifstream ifs(target);
@@ -122,6 +134,27 @@ bool load_settings(Config& cfg, const std::string& path) {
         }
         if (j.contains("model") && j["model"].is_string()) {
             cfg.model = j["model"].get<std::string>();
+        }
+        if (j.contains("models_dir") && j["models_dir"].is_string()) {
+            cfg.models_dir = trim_ws(j["models_dir"].get<std::string>());
+        }
+        if (j.contains("hf_token") && j["hf_token"].is_string()) {
+            cfg.hf_token = trim_ws(j["hf_token"].get<std::string>());
+        }
+        if (j.contains("sampler_temperature") && j["sampler_temperature"].is_number()) {
+            cfg.sampler_temperature = std::clamp(j["sampler_temperature"].get<double>(), 0.0, 2.0);
+        }
+        if (j.contains("sampler_top_p") && j["sampler_top_p"].is_number()) {
+            cfg.sampler_top_p = std::clamp(j["sampler_top_p"].get<double>(), 0.0, 1.0);
+        }
+        if (j.contains("sampler_top_k") && j["sampler_top_k"].is_number_integer()) {
+            cfg.sampler_top_k = std::max(0, j["sampler_top_k"].get<int>());
+        }
+        if (j.contains("sampler_min_p") && j["sampler_min_p"].is_number()) {
+            cfg.sampler_min_p = std::clamp(j["sampler_min_p"].get<double>(), 0.0, 1.0);
+        }
+        if (j.contains("sampler_repeat_penalty") && j["sampler_repeat_penalty"].is_number()) {
+            cfg.sampler_repeat_penalty = std::clamp(j["sampler_repeat_penalty"].get<double>(), 0.5, 2.0);
         }
         if (j.contains("reasoning_effort") && j["reasoning_effort"].is_string()) {
             cfg.reasoning_effort = j["reasoning_effort"].get<std::string>();
@@ -197,6 +230,15 @@ bool save_settings(const Config& cfg, const std::string& path) {
         }
         j["provider"] = cfg.provider;
         j["model"] = cfg.model;
+        j["models_dir"] = cfg.models_dir;
+        if (!cfg.hf_token.empty()) {
+            j["hf_token"] = cfg.hf_token;
+        }
+        j["sampler_temperature"] = cfg.sampler_temperature;
+        j["sampler_top_p"] = cfg.sampler_top_p;
+        j["sampler_top_k"] = cfg.sampler_top_k;
+        j["sampler_min_p"] = cfg.sampler_min_p;
+        j["sampler_repeat_penalty"] = cfg.sampler_repeat_penalty;
         j["reasoning_effort"] = cfg.reasoning_effort;
         j["auto_dream_enabled"] = cfg.auto_dream_enabled;
         j["dream_times"] = cfg.dream_times;

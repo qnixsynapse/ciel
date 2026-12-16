@@ -1643,6 +1643,60 @@ void Agent::set_provider(const std::string& provider_name) {
     }
 }
 
+void Agent::apply_runtime_config(const Config& cfg) {
+    std::string clean_url = cfg.llama_url;
+    while (!clean_url.empty() && clean_url.back() == '/') {
+        clean_url.pop_back();
+    }
+
+    std::string prev_provider;
+    std::string prev_url;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        prev_provider = provider_ ? provider_->name() : "";
+        prev_url = provider_ ? provider_->base_url() : "";
+
+        config_.provider = cfg.provider;
+        config_.llama_url = clean_url;
+        config_.api_key = cfg.api_key;
+        config_.context_length = cfg.context_length;
+        config_.sampler_temperature = cfg.sampler_temperature;
+        config_.sampler_top_p = cfg.sampler_top_p;
+        config_.sampler_top_k = cfg.sampler_top_k;
+        config_.sampler_min_p = cfg.sampler_min_p;
+        config_.sampler_repeat_penalty = cfg.sampler_repeat_penalty;
+        config_.telemetry_logprobs_enabled = cfg.telemetry_logprobs_enabled;
+        config_.telemetry_top_logprobs = cfg.telemetry_top_logprobs;
+        config_.allow_logprobs_with_tools = cfg.allow_logprobs_with_tools;
+    }
+
+    const bool endpoint_changed = (prev_provider != cfg.provider || prev_url != clean_url);
+    if (endpoint_changed) {
+        cancel_and_wait_idle_slot_save();
+        invalidate_current_thread_slot_state();
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        provider_ = Provider::create(clean_url, cfg.provider);
+        slot_evaluated_on_server_ = false;
+        resumed_from_disk_ = false;
+        last_used_slot_id_ = -1;
+        last_saved_prefix_hash_.clear();
+        slot_save_unsupported_ = false;
+        slot_support_checked_provider_.clear();
+        slot_support_checked_url_.clear();
+    }
+
+    http_.set_bearer_token(cfg.api_key);
+    slot_http_.set_bearer_token(cfg.api_key);
+    runtime_disable_logprobs_.store(false, std::memory_order_release);
+
+    if (endpoint_changed) {
+        memory_.set_provider(cfg.provider);
+        memory_.set_llama_url(clean_url);
+        detect_model_and_context();
+        memory_.set_preferred_model(active_model());
+    }
+}
+
 std::string Agent::reasoning_effort() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
     return reasoning_effort_;
@@ -1912,6 +1966,18 @@ void Agent::run_turn_with_message(json initial_message) {
                 std::lock_guard<std::mutex> lock(state_mutex_);
                 sanitize_tool_call_arguments(messages_);
                 req = provider_->build_chat_request(messages_, tools, active_model_, reasoning_effort_);
+                if (provider_->name() == "llama") {
+                    req["temperature"] = config_.sampler_temperature;
+                    req["top_p"] = config_.sampler_top_p;
+                    req["top_k"] = config_.sampler_top_k;
+                    req["min_p"] = config_.sampler_min_p;
+                    req["repeat_penalty"] = config_.sampler_repeat_penalty;
+                    req["timings_per_token"] = true;
+                    if (config_.telemetry_logprobs_enabled && !runtime_disable_logprobs_.load(std::memory_order_acquire)) {
+                        req["logprobs"] = true;
+                        req["top_logprobs"] = std::clamp(config_.telemetry_top_logprobs, 1, 10);
+                    }
+                }
                 supports_slots = provider_->capabilities().supports_slots;
                 if (pinned_slot_id.has_value() && supports_slots) {
                     req["id_slot"] = *pinned_slot_id;
@@ -1950,6 +2016,16 @@ void Agent::run_turn_with_message(json initial_message) {
                 std::lock_guard<std::mutex> lock(state_mutex_);
                 if (cache > 0) cache_tokens_ = cache;
                 if (tps > 0.0) predicted_tps_ = tps;
+            };
+            stream_cbs.on_timings_ex = [&](const InferenceTimingsSnapshot& timings) {
+                if (callbacks_.on_timings_ex) {
+                    callbacks_.on_timings_ex(timings);
+                }
+            };
+            stream_cbs.on_token_sample = [&](const TokenSampleEvent& sample) {
+                if (callbacks_.on_token_sample) {
+                    callbacks_.on_token_sample(sample);
+                }
             };
             stream_cbs.on_reasoning_delta = [&](const std::string& rk, const std::string& rtok) {
                 if (reasoning_key.empty()) reasoning_key = rk;
@@ -2051,6 +2127,14 @@ void Agent::run_turn_with_message(json initial_message) {
             if (is_cancelled()) {
                 if (callbacks_.on_notice) callbacks_.on_notice("Generation cancelled.");
                 break;
+            }
+            if (resp.status == 400 &&
+                resp.body.find("logprobs is not supported") != std::string::npos &&
+                !runtime_disable_logprobs_.exchange(true, std::memory_order_acq_rel)) {
+                if (callbacks_.on_notice) {
+                    callbacks_.on_notice("Connected llama-server rejected logprobs with tools; token certainty inspector disabled for this session (use Built-in Ciel Host for full logprobs).");
+                }
+                continue;
             }
             int server_ctx = 0;
             bool is_ctx_err = provider_->is_context_exceeded_error(resp, &server_ctx);
