@@ -488,6 +488,30 @@ void MainWindow::wireSignals() {
         bridge_->applyConfig(cfg);
         showToast(QStringLiteral("Ciel Host ready on secured local port %1").arg(baseUrl.port()), 3500);
     });
+    connect(llama_host_, &LlamaHostManager::modelStatusEvent, this,
+            [this](const QString& modelId, const QString& status, double loadProgress) {
+        for (auto& m : last_models_) {
+            if (m.id == modelId) {
+                m.hasStatus = true;
+                m.status = status;
+                m.isLoaded = (status == QStringLiteral("loaded"));
+                m.loadProgress = loadProgress;
+            }
+        }
+        if (chat_view_ && chat_view_->composer()) {
+            chat_view_->composer()->applyModelStatusEvent(modelId, status, loadProgress);
+        }
+        recomputeSelectedModelLoaded();
+        if ((status == QStringLiteral("loaded") || status == QStringLiteral("unloaded")) &&
+            bridge_ && !bridge_->isBusy()) {
+            bridge_->refreshModels();
+        }
+    });
+    connect(llama_host_, &LlamaHostManager::modelsReloaded, this, [this]() {
+        if (bridge_ && !bridge_->isBusy()) {
+            bridge_->refreshModels();
+        }
+    });
     connect(composer, &ComposerBar::localModelLoadRequested, this,
             [this](const QString& modelPath, const QString& /*mmprojPath*/) {
         if (!llama_host_) return;
@@ -516,6 +540,11 @@ void MainWindow::wireSignals() {
         LlamaHostManager::LaunchOptions opts;
         opts.modelsDir = models_dir;
         opts.contextLength = cfg.context_length;
+        opts.disableAutoFit = cfg.override_auto_fit_with_llama_configs;
+        if (cfg.override_auto_fit_with_llama_configs) {
+            opts.envFilePath = QString::fromStdString(cfg.llama_env_path);
+            opts.modelsPresetPath = QString::fromStdString(cfg.llama_preset_path);
+        }
         if (cfg.slot_save_enabled && !cfg.slot_save_path.empty()) {
             opts.slotSavePath = QString::fromStdString(cfg.slot_save_path);
         }
@@ -1002,6 +1031,11 @@ void MainWindow::handleOpenModelHub() {
         LlamaHostManager::LaunchOptions opts;
         opts.modelsDir = models_dir;
         opts.contextLength = cfg.context_length;
+        opts.disableAutoFit = cfg.override_auto_fit_with_llama_configs;
+        if (cfg.override_auto_fit_with_llama_configs) {
+            opts.envFilePath = QString::fromStdString(cfg.llama_env_path);
+            opts.modelsPresetPath = QString::fromStdString(cfg.llama_preset_path);
+        }
         if (cfg.slot_save_enabled && !cfg.slot_save_path.empty()) {
             opts.slotSavePath = QString::fromStdString(cfg.slot_save_path);
         }
@@ -1056,7 +1090,18 @@ void MainWindow::ensureLlamaRouterStarted(const ciel::Config& cfg) {
     if (models_dir.isEmpty() || !QDir(models_dir).exists()) {
         return;
     }
-    if (llama_host_->isRunning() && llama_host_->isRouterMode() && llama_host_->modelsDir() == models_dir) {
+    const QString env_path = cfg.override_auto_fit_with_llama_configs
+        ? QString::fromStdString(cfg.llama_env_path)
+        : QString();
+    const QString preset_path = cfg.override_auto_fit_with_llama_configs
+        ? QString::fromStdString(cfg.llama_preset_path)
+        : QString();
+    if (llama_host_->isRunning() &&
+        llama_host_->isRouterMode() &&
+        llama_host_->modelsDir() == models_dir &&
+        llama_host_->envFilePath() == env_path &&
+        llama_host_->modelsPresetPath() == preset_path &&
+        llama_host_->disableAutoFit() == cfg.override_auto_fit_with_llama_configs) {
         return;
     }
     if (LlamaHostManager::resolveBinary().isEmpty()) {
@@ -1066,6 +1111,9 @@ void MainWindow::ensureLlamaRouterStarted(const ciel::Config& cfg) {
     LlamaHostManager::LaunchOptions opts;
     opts.modelsDir = models_dir;
     opts.contextLength = cfg.context_length;
+    opts.disableAutoFit = cfg.override_auto_fit_with_llama_configs;
+    opts.envFilePath = env_path;
+    opts.modelsPresetPath = preset_path;
     if (cfg.slot_save_enabled && !cfg.slot_save_path.empty()) {
         opts.slotSavePath = QString::fromStdString(cfg.slot_save_path);
     }

@@ -16,6 +16,9 @@ struct Config {
     std::vector<std::string> dream_times = {"03:00"}; // HH:MM local time
     std::string model = "";
     std::string models_dir = "";  // empty = $XDG_DATA_HOME/ciel/models
+    std::string llama_env_path = "";    // optional ~/.config/llama-server.env
+    std::string llama_preset_path = ""; // optional ~/.config/model_def.ini
+    bool override_auto_fit_with_llama_configs = false;
     std::string hf_token = "";    // optional Hugging Face token (or HF_TOKEN env var)
     double sampler_temperature = 0.7;
     double sampler_top_p = 0.9;

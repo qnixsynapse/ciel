@@ -56,6 +56,12 @@ private:
     QLineEdit* models_dir_edit_ = nullptr;
     QPushButton* models_dir_browse_btn_ = nullptr;
     QPushButton* open_hub_btn_ = nullptr;
+    QCheckBox* override_fit_check_ = nullptr;
+    QLineEdit* llama_env_edit_ = nullptr;
+    QPushButton* llama_env_browse_btn_ = nullptr;
+    QLineEdit* llama_preset_edit_ = nullptr;
+    QPushButton* llama_preset_browse_btn_ = nullptr;
+    QPushButton* import_llama_cfg_btn_ = nullptr;
     QComboBox* effort_combo_ = nullptr;
     QSpinBox* ctx_spin_ = nullptr;
     QDoubleSpinBox* sampler_temp_spin_ = nullptr;

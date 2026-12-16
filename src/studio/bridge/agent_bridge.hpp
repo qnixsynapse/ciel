@@ -75,6 +75,8 @@ struct ModelItem {
     QString localPath;
     QString mmprojPath;
     double loadProgress = -1.0;
+
+    bool operator==(const ModelItem& other) const = default;
 };
 
 struct JobSummary {

@@ -51,6 +51,7 @@ public:
     ~ComposerBar() override;
 
     void setModels(const QVector<ModelItem>& models, const QString& error = QString());
+    void applyModelStatusEvent(const QString& modelId, const QString& status, double loadProgress);
     void setActiveModel(const QString& model);
     void setInputModalities(const ciel::ModelInputModalities& modalities, const QString& model = QString());
     void onModelActionFinished(const QString& model, bool is_load, bool ok, const QString& error);

@@ -156,6 +156,15 @@ bool load_settings(Config& cfg, const std::string& path) {
         if (j.contains("sampler_repeat_penalty") && j["sampler_repeat_penalty"].is_number()) {
             cfg.sampler_repeat_penalty = std::clamp(j["sampler_repeat_penalty"].get<double>(), 0.5, 2.0);
         }
+        if (j.contains("llama_env_path") && j["llama_env_path"].is_string()) {
+            cfg.llama_env_path = j["llama_env_path"].get<std::string>();
+        }
+        if (j.contains("llama_preset_path") && j["llama_preset_path"].is_string()) {
+            cfg.llama_preset_path = j["llama_preset_path"].get<std::string>();
+        }
+        if (j.contains("override_auto_fit_with_llama_configs") && j["override_auto_fit_with_llama_configs"].is_boolean()) {
+            cfg.override_auto_fit_with_llama_configs = j["override_auto_fit_with_llama_configs"].get<bool>();
+        }
         if (j.contains("reasoning_effort") && j["reasoning_effort"].is_string()) {
             cfg.reasoning_effort = j["reasoning_effort"].get<std::string>();
         }
@@ -231,6 +240,9 @@ bool save_settings(const Config& cfg, const std::string& path) {
         j["provider"] = cfg.provider;
         j["model"] = cfg.model;
         j["models_dir"] = cfg.models_dir;
+        j["llama_env_path"] = cfg.llama_env_path;
+        j["llama_preset_path"] = cfg.llama_preset_path;
+        j["override_auto_fit_with_llama_configs"] = cfg.override_auto_fit_with_llama_configs;
         if (!cfg.hf_token.empty()) {
             j["hf_token"] = cfg.hf_token;
         }

@@ -3,7 +3,10 @@
 #include "agent.hpp"
 #include "service/autostart_manager.hpp"
 
+#include <QDir>
+#include <QFile>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFormLayout>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -208,6 +211,97 @@ SettingsPage::SettingsPage(ThemeManager* theme, QWidget* parent)
     inf_form->addRow(QStringLiteral("KV Slot Save"), slot_save_enabled_check_);
     inf_form->addRow(QStringLiteral("Slot Save Path"), slot_save_path_edit_);
     inf_form->addRow(QStringLiteral("Min Prompt Tokens"), slot_save_min_tokens_spin_);
+
+    override_fit_check_ = new QCheckBox(
+        QStringLiteral("Override FitPlanner auto-fitting using llama-server.env & model_def.ini"), col);
+
+    auto* env_row = new QWidget(col);
+    auto* env_lay = new QHBoxLayout(env_row);
+    env_lay->setContentsMargins(0, 0, 0, 0);
+    env_lay->setSpacing(6);
+    llama_env_edit_ = new QLineEdit(env_row);
+    llama_env_edit_->setPlaceholderText(QStringLiteral("Optional ~/.config/llama-server.env"));
+    llama_env_browse_btn_ = new QPushButton(QStringLiteral("Browse..."), env_row);
+    connect(llama_env_browse_btn_, &QPushButton::clicked, this, [this]() {
+        const QString start_dir = QDir::homePath() + QStringLiteral("/.config");
+        const QString picked = QFileDialog::getOpenFileName(
+            this, QStringLiteral("Select llama-server.env"), start_dir,
+            QStringLiteral("Env files (*.env);;All files (*)"));
+        if (!picked.isEmpty()) {
+            llama_env_edit_->setText(picked);
+        }
+    });
+    env_lay->addWidget(llama_env_edit_, 1);
+    env_lay->addWidget(llama_env_browse_btn_);
+
+    auto* preset_row = new QWidget(col);
+    auto* preset_lay = new QHBoxLayout(preset_row);
+    preset_lay->setContentsMargins(0, 0, 0, 0);
+    preset_lay->setSpacing(6);
+    llama_preset_edit_ = new QLineEdit(preset_row);
+    llama_preset_edit_->setPlaceholderText(QStringLiteral("Optional ~/.config/model_def.ini"));
+    llama_preset_browse_btn_ = new QPushButton(QStringLiteral("Browse..."), preset_row);
+    connect(llama_preset_browse_btn_, &QPushButton::clicked, this, [this]() {
+        const QString start_dir = QDir::homePath() + QStringLiteral("/.config");
+        const QString picked = QFileDialog::getOpenFileName(
+            this, QStringLiteral("Select model_def.ini"), start_dir,
+            QStringLiteral("INI files (*.ini);;All files (*)"));
+        if (!picked.isEmpty()) {
+            llama_preset_edit_->setText(picked);
+        }
+    });
+    preset_lay->addWidget(llama_preset_edit_, 1);
+    preset_lay->addWidget(llama_preset_browse_btn_);
+
+    import_llama_cfg_btn_ = new QPushButton(
+        QStringLiteral("Import ~/.config/llama-server.env && model_def.ini"), col);
+    import_llama_cfg_btn_->setCursor(Qt::PointingHandCursor);
+    connect(import_llama_cfg_btn_, &QPushButton::clicked, this, [this]() {
+        const QString cfg_dir = QDir::homePath() + QStringLiteral("/.config");
+        const QString def_env = cfg_dir + QStringLiteral("/llama-server.env");
+        const QString def_ini = cfg_dir + QStringLiteral("/model_def.ini");
+        QStringList found;
+        if (QFileInfo::exists(def_env)) {
+            llama_env_edit_->setText(def_env);
+            found << QStringLiteral("llama-server.env");
+            QFile f(def_env);
+            if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                while (!f.atEnd()) {
+                    const QString line = QString::fromUtf8(f.readLine()).trimmed();
+                    if (line.isEmpty() || line.startsWith(QLatin1Char('#'))) continue;
+                    const qsizetype eq = line.indexOf(QLatin1Char('='));
+                    if (eq <= 0) continue;
+                    const QString k = line.left(eq).trimmed();
+                    const QString v = line.mid(eq + 1).trimmed();
+                    if (k == QLatin1String("LLAMA_ARG_MODELS_DIR") && !v.isEmpty()) {
+                        models_dir_edit_->setText(v);
+                    } else if (k == QLatin1String("LLAMA_ARG_MODELS_PRESET") && !v.isEmpty() && QFileInfo::exists(v)) {
+                        llama_preset_edit_->setText(v);
+                        if (!found.contains(QStringLiteral("model_def.ini"))) {
+                            found << QFileInfo(v).fileName();
+                        }
+                    } else if (k == QLatin1String("LLAMA_ARG_SLOT_SAVE_PATH") && !v.isEmpty()) {
+                        slot_save_path_edit_->setText(v);
+                    }
+                }
+            }
+        }
+        if (QFileInfo::exists(def_ini) && llama_preset_edit_->text().trimmed().isEmpty()) {
+            llama_preset_edit_->setText(def_ini);
+            found << QStringLiteral("model_def.ini");
+        }
+        if (found.isEmpty()) {
+            emit noticeRequested(QStringLiteral("No ~/.config/llama-server.env or model_def.ini found."));
+        } else {
+            override_fit_check_->setChecked(true);
+            emit noticeRequested(QStringLiteral("Imported %1 (click Save to apply).").arg(found.join(QStringLiteral(", "))));
+        }
+    });
+
+    inf_form->addRow(QStringLiteral("Override Auto-Fit"), override_fit_check_);
+    inf_form->addRow(QStringLiteral("llama-server.env"), env_row);
+    inf_form->addRow(QStringLiteral("model_def.ini"), preset_row);
+    inf_form->addRow(QString(), import_llama_cfg_btn_);
     inf_form->addRow(QString(), slot_hint);
 
     // 2a. External / Third-Party OpenAI-Compatible Endpoints
@@ -369,6 +463,9 @@ void SettingsPage::loadConfig(const ciel::Config& cfg) {
     slot_save_enabled_check_->setChecked(cfg.slot_save_enabled);
     slot_save_path_edit_->setText(QString::fromStdString(cfg.slot_save_path));
     slot_save_min_tokens_spin_->setValue(cfg.slot_save_min_tokens);
+    override_fit_check_->setChecked(cfg.override_auto_fit_with_llama_configs);
+    llama_env_edit_->setText(QString::fromStdString(cfg.llama_env_path));
+    llama_preset_edit_->setText(QString::fromStdString(cfg.llama_preset_path));
     memory_dir_edit_->setText(QString::fromStdString(cfg.memory_dir));
     auto_dream_check_->setChecked(cfg.auto_dream_enabled);
     compact_thresh_spin_->setValue(cfg.compact_threshold);
@@ -396,6 +493,9 @@ void SettingsPage::handleSave() {
     cfg.slot_save_enabled = slot_save_enabled_check_->isChecked();
     cfg.slot_save_path = slot_save_path_edit_->text().trimmed().toStdString();
     cfg.slot_save_min_tokens = slot_save_min_tokens_spin_->value();
+    cfg.override_auto_fit_with_llama_configs = override_fit_check_->isChecked();
+    cfg.llama_env_path = llama_env_edit_->text().trimmed().toStdString();
+    cfg.llama_preset_path = llama_preset_edit_->text().trimmed().toStdString();
     cfg.memory_dir = memory_dir_edit_->text().trimmed().toStdString();
     cfg.auto_dream_enabled = auto_dream_check_->isChecked();
     cfg.compact_threshold = compact_thresh_spin_->value();

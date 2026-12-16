@@ -204,7 +204,10 @@ void LlamaServerShim::prepare_params(common_params& params, const ShimOptions& o
             params.port = free_port;
         }
     }
-    if (opts.disable_upstream_fit) {
+    const char* env_disable_fit = std::getenv("CIEL_DISABLE_AUTO_FIT");
+    const bool disable_auto_fit = opts.disable_upstream_fit ||
+        (env_disable_fit && std::string_view(env_disable_fit) == "1");
+    if (disable_auto_fit) {
         params.fit_params = false;
     }
 
@@ -212,7 +215,7 @@ void LlamaServerShim::prepare_params(common_params& params, const ShimOptions& o
     // and the user hasn't manually overridden tensor_buft_overrides or disabled auto-fit.
     const bool has_user_tbo = !params.tensor_buft_overrides.empty() &&
                               params.tensor_buft_overrides.front().pattern != nullptr;
-    if (!params.model.path.empty() && !has_user_tbo) {
+    if (!disable_auto_fit && !params.model.path.empty() && !has_user_tbo) {
         ciel::engine::ModelMemoryProfile profile;
         std::string err;
         if (inspect_gguf_profile(params.model.path, profile, &err)) {

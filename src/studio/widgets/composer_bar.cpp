@@ -666,9 +666,12 @@ void ComposerBar::dispatchComposerPayload(bool as_steering) {
 }
 
 void ComposerBar::setModels(const QVector<ModelItem>& models, const QString& error) {
+    const QString trimmed_err = error.trimmed();
+    const bool models_unchanged = (models_ == models && model_list_error_ == trimmed_err && !is_refreshing_models_);
     models_ = models;
-    model_list_error_ = error.trimmed();
+    model_list_error_ = trimmed_err;
     is_refreshing_models_ = false;
+    bool pending_changed = false;
     for (auto it = pending_model_actions_.begin(); it != pending_model_actions_.end(); ) {
         const QString pendingKey = it.key();
         const QString pendingAction = it.value();
@@ -685,6 +688,7 @@ void ComposerBar::setModels(const QVector<ModelItem>& models, const QString& err
         }
         if (resolved) {
             it = pending_model_actions_.erase(it);
+            pending_changed = true;
         } else {
             ++it;
         }
@@ -701,8 +705,40 @@ void ComposerBar::setModels(const QVector<ModelItem>& models, const QString& err
         }
     }
     setActiveModel(active_model_);
-    if (model_popover_ && model_popover_->isVisible()) {
+    if (model_popover_ && model_popover_->isVisible() && (!models_unchanged || pending_changed)) {
         rebuildModelPopover();
+    }
+}
+
+void ComposerBar::applyModelStatusEvent(const QString& modelId, const QString& status, double loadProgress) {
+    bool changed = false;
+    const QString targetDisp = formatModelDisplayName(modelId);
+    for (auto& m : models_) {
+        if (m.id == modelId || formatModelDisplayName(m.id) == targetDisp) {
+            const bool next_loaded = (status == QStringLiteral("loaded"));
+            if (m.status != status || m.isLoaded != next_loaded ||
+                !qFuzzyCompare(m.loadProgress + 2.0, loadProgress + 2.0)) {
+                m.hasStatus = true;
+                m.status = status;
+                m.isLoaded = next_loaded;
+                m.loadProgress = loadProgress;
+                changed = true;
+            }
+            if (next_loaded && pending_model_actions_.value(m.id) == QStringLiteral("load")) {
+                pending_model_actions_.remove(m.id);
+                changed = true;
+            } else if (!next_loaded && status == QStringLiteral("unloaded") &&
+                       pending_model_actions_.value(m.id) == QStringLiteral("unload")) {
+                pending_model_actions_.remove(m.id);
+                changed = true;
+            }
+        }
+    }
+    if (changed) {
+        setActiveModel(active_model_);
+        if (model_popover_ && model_popover_->isVisible()) {
+            rebuildModelPopover();
+        }
     }
 }
 
@@ -1054,6 +1090,12 @@ void ComposerBar::toggleModelPopover() {
 }
 
 void ComposerBar::rebuildModelPopover() {
+    int saved_scroll = 0;
+    if (auto* old_scroll = model_popover_->findChild<QScrollArea*>()) {
+        if (auto* sb = old_scroll->verticalScrollBar()) {
+            saved_scroll = sb->value();
+        }
+    }
     if (model_popover_->layout()) {
         QLayoutItem* child = nullptr;
         while ((child = model_popover_->layout()->takeAt(0)) != nullptr) {
@@ -1237,6 +1279,13 @@ void ComposerBar::rebuildModelPopover() {
 
         scroll->setWidget(list_host);
         layout->addWidget(scroll);
+        if (saved_scroll > 0) {
+            QTimer::singleShot(0, scroll, [scroll, saved_scroll]() {
+                if (scroll && scroll->verticalScrollBar()) {
+                    scroll->verticalScrollBar()->setValue(saved_scroll);
+                }
+            });
+        }
     }
 
     auto* sep = new QFrame(model_popover_);

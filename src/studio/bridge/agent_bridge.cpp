@@ -1257,6 +1257,22 @@ void AgentBridge::refreshThreads() {
     });
 }
 
+static bool isAuxiliaryNonChatModel(const QString& rawId) {
+    const QString base = QFileInfo(rawId).fileName().toLower();
+    if (base.isEmpty()) return false;
+    return base.startsWith(QStringLiteral("mtp-")) ||
+           base.startsWith(QStringLiteral("mtp_")) ||
+           base.startsWith(QStringLiteral("dspark-")) ||
+           base.startsWith(QStringLiteral("dflash-")) ||
+           base.startsWith(QStringLiteral("ngram_embeddings")) ||
+           base.startsWith(QStringLiteral("embedding")) ||
+           base.contains(QStringLiteral("-embedding")) ||
+           base.contains(QStringLiteral("_embedding")) ||
+           base.contains(QStringLiteral("mmproj")) ||
+           base.startsWith(QStringLiteral("draft-")) ||
+           base.contains(QStringLiteral("-draft."));
+}
+
 static QVector<ModelItem> toModelItems(
     const std::vector<ProviderModelInfo>& infos,
     bool can_manage,
@@ -1266,8 +1282,10 @@ static QVector<ModelItem> toModelItems(
     models.reserve(static_cast<qsizetype>(infos.size()));
     for (const auto& m : infos) {
         if (m.is_embedding) continue;
+        const QString qid = QString::fromStdString(m.id);
+        if (!m.is_loaded && isAuxiliaryNonChatModel(qid)) continue;
         models.push_back({
-            QString::fromStdString(m.id),
+            qid,
             m.context_length,
             m.is_loaded,
             m.has_status,
