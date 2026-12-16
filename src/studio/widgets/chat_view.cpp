@@ -2977,8 +2977,10 @@ void ChatView::stopActiveTts(bool cancel_remote) {
         emit cancelTtsRequested(active_tts_request_id_);
     }
     if (tts_audio_sink_) {
+        QObject::disconnect(tts_audio_sink_.get(), nullptr, this, nullptr);
         tts_audio_sink_->stop();
-        tts_audio_sink_.reset();
+        // Defer deletion until the current event-loop / audio-backend signal unwinds.
+        tts_audio_sink_.release()->deleteLater();
     }
     if (tts_audio_buffer_) {
         tts_audio_buffer_->close();
@@ -3022,7 +3024,7 @@ void ChatView::onTtsAudioReady(quint64 request_id, const QByteArray& wav_data) {
         if (state == QAudio::IdleState || state == QAudio::StoppedState) {
             stopActiveTts(false);
         }
-    });
+    }, Qt::QueuedConnection);
 
     tts_state_ = TtsPlaybackState::Playing;
     updateTtsButtonVisual(active_tts_btn_, TtsPlaybackState::Playing);
