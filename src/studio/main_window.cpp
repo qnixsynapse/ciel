@@ -392,7 +392,14 @@ void MainWindow::wireSignals() {
     connect(sidebar_, &SidebarWidget::newChatRequested, this, &MainWindow::handleNewChat);
     connect(sidebar_, &SidebarWidget::settingsRequested, this, &MainWindow::handleOpenSettings);
     connect(sidebar_, &SidebarWidget::threadSelected, this, [this](const QString& tid) {
+        if (in_dream_view_) {
+            exitDreamView();
+        }
         stack_->setCurrentWidget(chat_view_);
+        if (bridge_ && bridge_->currentThreadId() == tid) {
+            chat_view_->composer()->focusInput();
+            return;
+        }
         bridge_->resumeThread(tid);
     });
     connect(sidebar_, &SidebarWidget::threadDeleteRequested, bridge_, &AgentBridge::deleteThread);
@@ -798,6 +805,10 @@ void MainWindow::openThreadById(const QString& thread_id) {
         exitDreamView();
     }
     stack_->setCurrentWidget(chat_view_);
+    if (bridge_ && bridge_->currentThreadId() == tid) {
+        chat_view_->composer()->focusInput();
+        return;
+    }
     bridge_->resumeThread(tid);
 }
 

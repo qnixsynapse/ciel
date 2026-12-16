@@ -741,8 +741,7 @@ void Agent::detect_model_and_context(std::string* out_error) {
 std::string Agent::build_bootstrap_system_prompt(bool memory_reachable) {
     std::ostringstream sys;
     sys << "# Onboarding\n\n"
-        << "Ciel is your harness: your equipment for taking action, researching, and getting things done.\n"
-        << "- Reply concisely `[NO_OP]` if no action or owner notification is needed.\n";
+        << "Ciel is your harness: your equipment for taking action, researching, and getting things done.\n";
 
     if (memory_reachable) {
         sys << "\n## Memory Bootstrap\n"

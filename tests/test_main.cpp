@@ -428,12 +428,12 @@ void test_separated_identity_system_prompt() {
     const std::string boot_reach_mem = ciel::Agent::build_bootstrap_system_prompt(true);
     assert(boot_reach_mem.find("# Onboarding") == 0);
     assert(boot_reach_mem.find("Ciel is your harness") != std::string::npos);
-    assert(boot_reach_mem.find("[NO_OP]") != std::string::npos);
+    assert(boot_reach_mem.find("[NO_OP]") == std::string::npos);
     assert(boot_reach_mem.find("Memory Bootstrap") != std::string::npos);
 
     const std::string boot_no_mem = ciel::Agent::build_bootstrap_system_prompt(false);
     assert(boot_no_mem.find("# Onboarding") == 0);
-    assert(boot_no_mem.find("[NO_OP]") != std::string::npos);
+    assert(boot_no_mem.find("[NO_OP]") == std::string::npos);
     assert(boot_no_mem.find("Memory Bootstrap") == std::string::npos);
 
     const std::string fallback_prompt = ciel::Agent::build_session_system_prompt("ENV", true, "   \n");
