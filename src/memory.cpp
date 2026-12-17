@@ -1885,7 +1885,7 @@ std::string MemoryManager::get_active_model(bool allow_unloaded) {
     }
     if (!preferred_model_.empty()) {
         for (const auto& m : models) {
-            if (m.id == preferred_model_ && m.is_loaded) {
+            if ((m.id == preferred_model_ || (!m.alias.empty() && m.alias == preferred_model_)) && m.is_loaded) {
                 return m.id;
             }
         }

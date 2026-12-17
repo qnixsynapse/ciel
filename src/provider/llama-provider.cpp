@@ -83,11 +83,14 @@ int LlamaProvider::parse_ctx_from_args(const nlohmann::json& args) {
                 if (v > 0) return v;
             } catch (...) {}
         }
-        const std::string prefix = "--ctx-size=";
-        if (flag.rfind(prefix, 0) == 0) {
-            try {
-                return std::stoi(flag.substr(prefix.size()));
-            } catch (...) {}
+        for (const char* prefix : {"--ctx-size=", "--fit-ctx=", "-c="}) {
+            const std::string p(prefix);
+            if (flag.rfind(p, 0) == 0) {
+                try {
+                    int v = std::stoi(flag.substr(p.size()));
+                    if (v > 0) return v;
+                } catch (...) {}
+            }
         }
     }
     return 0;
@@ -160,6 +163,10 @@ std::vector<ProviderModelInfo> LlamaProvider::list_models(
                         }
                     }
                 }
+            } else {
+                // Single-model llama-server omits "status"; listed models are loaded and ready.
+                info.is_loaded = true;
+                info.status = "loaded";
             }
             if (arg_ctx > 0) {
                 info.context_length = arg_ctx;
@@ -211,8 +218,10 @@ bool LlamaProvider::parse_props_modalities(const nlohmann::json& props_json, Mod
 ModelInputModalities LlamaProvider::query_model_input_modalities(
     HttpClient& http,
     const ProviderModelInfo& model,
-    int timeout_ms
+    int timeout_ms,
+    int* out_n_ctx
 ) const {
+    if (out_n_ctx) *out_n_ctx = 0;
     if (base_url_.empty() || model.id.empty()) {
         ModelInputModalities out;
         out.unavailable_reason = base_url_.empty() ? "Server URL is not configured." : "No model selected.";
@@ -242,6 +251,16 @@ ModelInputModalities LlamaProvider::query_model_input_modalities(
     }
     try {
         auto j = nlohmann::json::parse(resp.body);
+        if (out_n_ctx) {
+            if (j.contains("default_generation_settings") &&
+                j["default_generation_settings"].is_object() &&
+                j["default_generation_settings"].contains("n_ctx") &&
+                j["default_generation_settings"]["n_ctx"].is_number_integer()) {
+                *out_n_ctx = std::max(0, j["default_generation_settings"]["n_ctx"].get<int>());
+            } else if (j.contains("n_ctx") && j["n_ctx"].is_number_integer()) {
+                *out_n_ctx = std::max(0, j["n_ctx"].get<int>());
+            }
+        }
         ModelInputModalities parsed;
         if (parse_props_modalities(j, parsed)) {
             return parsed;
@@ -553,7 +572,8 @@ void LlamaProvider::parse_provider_chunk(
             result.cache_tokens = std::max(0, tm["cache_n"].get<int>());
         }
         if (tm.contains("prompt_n") && tm["prompt_n"].is_number_integer()) {
-            result.prompt_tokens = std::max(result.prompt_tokens, std::max(0, tm["prompt_n"].get<int>()));
+            const int timings_prompt = result.cache_tokens + std::max(0, tm["prompt_n"].get<int>());
+            result.prompt_tokens = std::max(result.prompt_tokens, timings_prompt);
         }
         if (tm.contains("prompt_per_second") && tm["prompt_per_second"].is_number()) {
             result.prompt_tps = std::max(0.0, tm["prompt_per_second"].get<double>());

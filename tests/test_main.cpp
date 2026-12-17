@@ -6199,6 +6199,32 @@ int main() {
         assert(std::abs(rcfg.sampler_min_p - 0.08) < 1e-6);
         assert(std::abs(rcfg.sampler_repeat_penalty - 1.12) < 1e-6);
         std::filesystem::remove(cfg_path);
+
+        // Separate CLI vs Studio settings paths & remote endpoint / context fields roundtrip
+        assert(ciel::default_cli_settings_path() != ciel::default_settings_path());
+        const auto cli_cfg_path = (std::filesystem::temp_directory_path() / "ciel_test_cli_settings.json").string();
+        std::filesystem::remove(cli_cfg_path);
+        ciel::Config wcli;
+        wcli.provider = "llama";
+        wcli.llama_url = "http://10.0.0.42:8912";
+        wcli.context_length = 65536;
+        wcli.idle_compact_sec = 90;
+        wcli.compact_threshold = 0.45;
+        wcli.auto_compact_threshold = 0.78;
+        assert(ciel::save_settings(wcli, cli_cfg_path));
+
+        ciel::Config rcli;
+        assert(ciel::load_settings(rcli, cli_cfg_path));
+        assert(rcli.provider == "llama");
+        assert(rcli.llama_url == "http://10.0.0.42:8912");
+        assert(rcli.context_length == 65536);
+        assert(rcli.idle_compact_sec == 90);
+        assert(std::abs(rcli.compact_threshold - 0.45) < 1e-6);
+        assert(std::abs(rcli.auto_compact_threshold - 0.78) < 1e-6);
+        std::filesystem::remove(cli_cfg_path);
+
+        assert(ciel::LlamaProvider::parse_ctx_from_args(nlohmann::json::array({"--fit-ctx=32768"})) == 32768);
+        assert(ciel::LlamaProvider::parse_ctx_from_args(nlohmann::json::array({"-c=16384"})) == 16384);
     }
 
     // Telemetry timings & logprobs parsing test
@@ -6246,7 +6272,7 @@ int main() {
         prov.parse_provider_chunk(chunk, cbs, res);
         assert(saw_timings);
         assert(got_timings.cache_tokens == 128);
-        assert(got_timings.prompt_tokens == 256);
+        assert(got_timings.prompt_tokens == 384); // cache_n (128) + prompt_n (256)
         assert(std::abs(got_timings.prompt_tps - 412.5) < 1e-6);
         assert(got_timings.predicted_tokens == 12);
         assert(std::abs(got_timings.predicted_tps - 88.4) < 1e-6);

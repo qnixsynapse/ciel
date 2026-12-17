@@ -192,7 +192,8 @@ public:
     virtual ModelInputModalities query_model_input_modalities(
         HttpClient& http,
         const ProviderModelInfo& model,
-        int timeout_ms = 3000
+        int timeout_ms = 3000,
+        int* out_n_ctx = nullptr
     ) const;
 
     virtual ServerSlotProbe probe_server_slots(

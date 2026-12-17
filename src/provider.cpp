@@ -161,6 +161,10 @@ std::vector<ProviderModelInfo> Provider::list_models(
                 info.has_status = true;
                 info.status = m["status"].value("value", "");
                 info.is_loaded = (info.status == "loaded");
+            } else {
+                // Single-model / OpenAI-compatible endpoints omit "status"; listed models are ready.
+                info.is_loaded = true;
+                info.status = "loaded";
             }
             if (m.contains("architecture") && m["architecture"].is_object()) {
                 const auto& arch = m["architecture"];
@@ -192,8 +196,10 @@ std::vector<ProviderModelInfo> Provider::list_models(
 ModelInputModalities Provider::query_model_input_modalities(
     HttpClient& /*http*/,
     const ProviderModelInfo& model,
-    int /*timeout_ms*/
+    int /*timeout_ms*/,
+    int* out_n_ctx
 ) const {
+    if (out_n_ctx) *out_n_ctx = 0;
     if (model.id.empty()) {
         ModelInputModalities out;
         out.unavailable_reason = "No model selected.";
@@ -634,9 +640,18 @@ ChatStreamResult Provider::stream_chat_completion(
 
 bool Provider::is_context_exceeded_error(const HttpResponse& resp, int* out_server_ctx) const {
     if (out_server_ctx) *out_server_ctx = 0;
-    return resp.status == 400 &&
-           (resp.body.find("exceed_context_size_error") != std::string::npos ||
-            resp.body.find("context_length_exceeded") != std::string::npos);
+    const bool matched = resp.status == 400 &&
+        (resp.body.find("exceed_context_size_error") != std::string::npos ||
+         resp.body.find("context_length_exceeded") != std::string::npos);
+    if (matched && out_server_ctx) {
+        try {
+            auto ej = nlohmann::json::parse(resp.body);
+            if (ej.contains("error") && ej["error"].contains("n_ctx") && ej["error"]["n_ctx"].is_number_integer()) {
+                *out_server_ctx = ej["error"]["n_ctx"].get<int>();
+            }
+        } catch (...) {}
+    }
+    return matched;
 }
 
 bool Provider::is_vision_unsupported_error(const HttpResponse& resp) const {

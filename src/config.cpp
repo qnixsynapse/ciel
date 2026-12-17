@@ -85,6 +85,10 @@ std::string default_settings_path() {
     return (fs::path(default_config_dir()) / "settings.json").string();
 }
 
+std::string default_cli_settings_path() {
+    return (fs::path(default_config_dir()) / "cli_settings.json").string();
+}
+
 std::string default_user_profile_path() {
     return (fs::path(default_config_dir()) / "user_profile.json").string();
 }
@@ -128,6 +132,24 @@ bool load_settings(Config& cfg, const std::string& path) {
         if (!j.is_object()) return false;
         if (j.contains("provider") && j["provider"].is_string() && !j["provider"].get<std::string>().empty()) {
             cfg.provider = j["provider"].get<std::string>();
+        }
+        if (j.contains("llama_url") && j["llama_url"].is_string()) {
+            std::string url = trim_ws(j["llama_url"].get<std::string>());
+            if (!url.empty()) {
+                cfg.llama_url = std::move(url);
+            }
+        }
+        if (j.contains("context_length") && j["context_length"].is_number_integer()) {
+            cfg.context_length = std::max(0, j["context_length"].get<int>());
+        }
+        if (j.contains("idle_compact_sec") && j["idle_compact_sec"].is_number_integer()) {
+            cfg.idle_compact_sec = std::max(0, j["idle_compact_sec"].get<int>());
+        }
+        if (j.contains("compact_threshold") && j["compact_threshold"].is_number()) {
+            cfg.compact_threshold = std::clamp(j["compact_threshold"].get<double>(), 0.1, 0.95);
+        }
+        if (j.contains("auto_compact_threshold") && j["auto_compact_threshold"].is_number()) {
+            cfg.auto_compact_threshold = std::clamp(j["auto_compact_threshold"].get<double>(), 0.2, 0.99);
         }
         if (j.contains("api_key") && j["api_key"].is_string()) {
             cfg.api_key = j["api_key"].get<std::string>();
@@ -238,6 +260,11 @@ bool save_settings(const Config& cfg, const std::string& path) {
             }
         }
         j["provider"] = cfg.provider;
+        j["llama_url"] = cfg.llama_url;
+        j["context_length"] = cfg.context_length;
+        j["idle_compact_sec"] = cfg.idle_compact_sec;
+        j["compact_threshold"] = cfg.compact_threshold;
+        j["auto_compact_threshold"] = cfg.auto_compact_threshold;
         j["model"] = cfg.model;
         j["models_dir"] = cfg.models_dir;
         j["llama_env_path"] = cfg.llama_env_path;

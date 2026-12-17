@@ -71,6 +71,7 @@ enum class OnboardingState {
 
 [[nodiscard]] std::string default_config_dir();
 std::string default_settings_path();
+[[nodiscard]] std::string default_cli_settings_path();
 [[nodiscard]] std::string default_user_profile_path();
 [[nodiscard]] std::string default_onboarding_flag_path();
 std::string default_memory_dir();

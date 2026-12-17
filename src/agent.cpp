@@ -653,9 +653,13 @@ void Agent::update_modalities_from_models(
     }
 
     // Only queries /props if the model is loaded and /v1/models lacked architecture.input_modalities.
-    ModelInputModalities resolved = provider_->query_model_input_modalities(http_, *selected_ptr, 3000);
+    int props_n_ctx = 0;
+    ModelInputModalities resolved = provider_->query_model_input_modalities(http_, *selected_ptr, 3000, &props_n_ctx);
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
+        if (config_.context_length <= 0 && props_n_ctx > 0) {
+            max_tokens_ = props_n_ctx;
+        }
         if (active_model_ == target_model) {
             active_model_modalities_ = std::move(resolved);
             cached_mod_provider_ = prov_name;
@@ -705,7 +709,7 @@ void Agent::detect_model_and_context(std::string* out_error) {
     for (const auto& m : models) {
         if (m.is_embedding || m.id.empty()) continue;
 
-        if (!cur_active.empty() && m.id == cur_active) {
+        if (!cur_active.empty() && (m.id == cur_active || (!m.alias.empty() && m.alias == cur_active))) {
             selected = m;
             has_selected = true;
             break;
@@ -2139,6 +2143,18 @@ void Agent::run_turn_with_message(json initial_message) {
             int server_ctx = 0;
             bool is_ctx_err = provider_->is_context_exceeded_error(resp, &server_ctx);
             if (is_ctx_err) {
+                bool can_summarize = false;
+                {
+                    std::lock_guard<std::mutex> lock(state_mutex_);
+                    if (server_ctx > 0) {
+                        max_tokens_ = server_ctx;
+                    }
+                    can_summarize = (messages_.size() > 2);
+                }
+                if (can_summarize &&
+                    run_compaction("context limit exceeded", /*clear_cancel_flag=*/false)) {
+                    continue;
+                }
 
                 if (callbacks_.on_compact_start) {
                     callbacks_.on_compact_start("error limit");

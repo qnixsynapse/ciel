@@ -271,6 +271,7 @@ int run_dream_cli(const ciel::Config& cfg) {
 
 int main(int argc, char** argv) {
     ciel::Config cfg;
+    cfg.settings_path = ciel::default_cli_settings_path();
     ciel::load_settings(cfg);
     auto last_settings_mtime = ciel::settings_mtime(cfg);
     std::string cli_prompt;
