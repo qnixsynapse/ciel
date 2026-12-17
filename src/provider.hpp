@@ -51,6 +51,7 @@ struct ModelInputModalities {
 
 struct ProviderModelInfo {
     std::string id;
+    std::string alias;
     int context_length = 0;
     bool is_loaded = false;
     bool has_status = false;

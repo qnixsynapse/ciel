@@ -307,7 +307,11 @@ void LlamaHostManager::onSseReadyRead() {
         const QJsonObject data = obj.value(QStringLiteral("data")).toObject();
 
         if (ev == QStringLiteral("status_change") || ev == QStringLiteral("model_status")) {
-            const QString status = data.value(QStringLiteral("status")).toString();
+            QString status = data.value(QStringLiteral("status")).toString();
+            if (status == QStringLiteral("unloaded") &&
+                data.value(QStringLiteral("exit_code")).toInt(0) != 0) {
+                status = QStringLiteral("failed");
+            }
             double progress = -1.0;
             if (data.contains(QStringLiteral("progress"))) {
                 const QJsonValue pv = data.value(QStringLiteral("progress"));

@@ -3,6 +3,7 @@
 #include "agent.hpp"
 #include "config.hpp"
 
+#include <QMap>
 #include <QObject>
 #include <QString>
 #include <QStringList>
@@ -75,6 +76,7 @@ struct ModelItem {
     QString localPath;
     QString mmprojPath;
     double loadProgress = -1.0;
+    QString displayName;
 
     bool operator==(const ModelItem& other) const = default;
 };
@@ -140,8 +142,10 @@ public:
     void deleteThread(const QString& thread_id);
     void refreshThreads();
     void refreshModels();
+    void reloadRouterPresets();
     void loadModel(const QString& model);
     void unloadModel(const QString& model);
+    void onRouterModelStatusEvent(const QString& modelId, const QString& status, double loadProgress);
     void setModel(const QString& model);
     void setReasoningEffort(const QString& effort);
     void applyConfig(const ciel::Config& cfg);
@@ -309,6 +313,7 @@ private:
     std::shared_ptr<std::atomic<bool>> active_stt_cancel_;
     void updateSttAvailability(const std::vector<ciel::ProviderModelInfo>& infos);
 
+    QMap<QString, bool> active_transitions_; // model id -> expect_loaded
     void touchActivity();
 };
 

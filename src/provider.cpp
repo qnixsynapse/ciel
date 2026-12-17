@@ -139,6 +139,20 @@ std::vector<ProviderModelInfo> Provider::list_models(
             if (id.empty()) continue;
             ProviderModelInfo info;
             info.id = std::move(id);
+            if (m.contains("aliases") && m["aliases"].is_array()) {
+                for (const auto& a : m["aliases"]) {
+                    if (a.is_string()) {
+                        std::string s = a.get<std::string>();
+                        if (!s.empty()) {
+                            info.alias = std::move(s);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (info.alias.empty() && m.contains("alias") && m["alias"].is_string()) {
+                info.alias = m["alias"].get<std::string>();
+            }
             info.is_embedding = is_embedding_model_json(m);
             if (m.contains("context_length") && m["context_length"].is_number_integer()) {
                 info.context_length = m["context_length"].get<int>();

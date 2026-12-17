@@ -117,12 +117,30 @@ std::vector<ProviderModelInfo> LlamaProvider::list_models(
             if (id.empty()) continue;
             ProviderModelInfo info;
             info.id = std::move(id);
+            if (m.contains("aliases") && m["aliases"].is_array()) {
+                for (const auto& a : m["aliases"]) {
+                    if (a.is_string()) {
+                        std::string s = a.get<std::string>();
+                        if (!s.empty()) {
+                            info.alias = std::move(s);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (info.alias.empty() && m.contains("alias") && m["alias"].is_string()) {
+                info.alias = m["alias"].get<std::string>();
+            }
             info.is_embedding = is_embedding_model_json(m);
 
             int arg_ctx = 0;
             if (m.contains("status") && m["status"].is_object()) {
                 info.has_status = true;
                 info.status = m["status"].value("value", "");
+                if (m["status"].value("failed", false) ||
+                    (info.status == "unloaded" && m["status"].value("exit_code", 0) != 0)) {
+                    info.status = "failed";
+                }
                 info.is_loaded = (info.status == "loaded");
                 if (m["status"].contains("progress")) {
                     const auto& pr = m["status"]["progress"];

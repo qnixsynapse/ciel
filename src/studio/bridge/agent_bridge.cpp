@@ -1283,6 +1283,7 @@ static QVector<ModelItem> toModelItems(
     for (const auto& m : infos) {
         if (m.is_embedding) continue;
         const QString qid = QString::fromStdString(m.id);
+        const QString qdisplay = m.alias.empty() ? qid : QString::fromStdString(m.alias);
         if (!m.is_loaded && isAuxiliaryNonChatModel(qid)) continue;
         models.push_back({
             qid,
@@ -1300,7 +1301,8 @@ static QVector<ModelItem> toModelItems(
             provider_group,
             QString(),
             QString(),
-            m.load_progress
+            m.load_progress,
+            qdisplay
         });
     }
     return models;
@@ -1310,13 +1312,28 @@ static void appendLocalGgufItems(QVector<ModelItem>& models, const std::string& 
     const std::string dir = models_dir_cfg.empty() ? ciel::default_models_dir() : models_dir_cfg;
     const auto local_ggufs = ciel::engine::scan_local_gguf_models(dir);
     for (const auto& g : local_ggufs) {
-        const QString display = QString::fromStdString(g.filename);
+        const QString fname = QString::fromStdString(g.filename);
+        if (isAuxiliaryNonChatModel(fname)) continue;
+        QString display;
+        if (!g.repo_hint.empty()) {
+            display = QString::fromStdString(g.repo_hint);
+            display.replace(QLatin1Char('\\'), QLatin1Char('/'));
+            const qsizetype slash = display.indexOf(QLatin1Char('/'));
+            if (slash > 0) {
+                display = display.left(slash);
+            }
+        } else {
+            display = fname;
+            if (display.endsWith(QStringLiteral(".gguf"), Qt::CaseInsensitive)) {
+                display.chop(5);
+            }
+        }
         const QString gpath = QString::fromStdString(g.path);
         bool already_present = false;
         for (const auto& existing : models) {
             const QString existing_base = QFileInfo(existing.id).fileName();
             if (existing.id == display || existing.id == gpath ||
-                existing.localPath == gpath || (!existing_base.isEmpty() && existing_base == display)) {
+                existing.localPath == gpath || (!existing_base.isEmpty() && existing_base == fname)) {
                 already_present = true;
                 break;
             }
@@ -1338,7 +1355,8 @@ static void appendLocalGgufItems(QVector<ModelItem>& models, const std::string& 
             QStringLiteral("Built-in Ciel Host (Local GGUF)"),
             gpath,
             QString::fromStdString(g.mmproj_path),
-            -1.0
+            -1.0,
+            display
         });
     }
 }
@@ -1649,7 +1667,35 @@ void AgentBridge::refreshModels() {
     });
 }
 
+void AgentBridge::reloadRouterPresets() {
+    std::string url;
+    std::string key;
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        url = config_.llama_url;
+        key = config_.api_key;
+    }
+    if (url.empty()) {
+        refreshModels();
+        return;
+    }
+    QPointer<AgentBridge> guard(this);
+    std::thread([guard, url = std::move(url), key = std::move(key)]() {
+        HttpClient local_http;
+        if (!key.empty()) {
+            local_http.set_bearer_token(key);
+        }
+        (void)local_http.get(url + "/v1/models?reload=1", 5000);
+        if (!guard) return;
+        QMetaObject::invokeMethod(guard, [guard]() {
+            if (!guard) return;
+            guard->refreshModels();
+        }, Qt::QueuedConnection);
+    }).detach();
+}
+
 void AgentBridge::loadModel(const QString& model) {
+    active_transitions_[model] = true;
     const std::string m = model.toStdString();
     enqueueTask([this, model, m]() {
         std::string err;
@@ -1661,7 +1707,7 @@ void AgentBridge::loadModel(const QString& model) {
         bool needs_poll = false;
         if (ok) {
             for (const auto& item : models) {
-                if (item.id == model && !item.isLoaded) {
+                if ((item.id == model || item.displayName == model) && !item.isLoaded) {
                     needs_poll = true;
                     break;
                 }
@@ -1669,6 +1715,9 @@ void AgentBridge::loadModel(const QString& model) {
         }
         const QString qerr = QString::fromStdString(err);
         QMetaObject::invokeMethod(this, [this, model, ok, qerr, models = std::move(models), list_err, needs_poll, active, mods]() {
+            if (!active_transitions_.contains(model)) {
+                return; // Already resolved via router SSE.
+            }
             emit modelsRefreshed(models, list_err);
             emit activeModalitiesChanged(mods, active);
             if (needs_poll) {
@@ -1676,6 +1725,7 @@ void AgentBridge::loadModel(const QString& model) {
                     pollModelTransition(model, true, 300);
                 });
             } else {
+                active_transitions_.remove(model);
                 emit modelActionFinished(model, true, ok, qerr);
                 if (!ok && !qerr.isEmpty()) {
                     emit errorMessage(qerr);
@@ -1686,6 +1736,7 @@ void AgentBridge::loadModel(const QString& model) {
 }
 
 void AgentBridge::unloadModel(const QString& model) {
+    active_transitions_[model] = false;
     const std::string m = model.toStdString();
     enqueueTask([this, model, m]() {
         std::string err;
@@ -1697,7 +1748,7 @@ void AgentBridge::unloadModel(const QString& model) {
         bool needs_poll = false;
         if (ok) {
             for (const auto& item : models) {
-                if (item.id == model && item.isLoaded) {
+                if ((item.id == model || item.displayName == model) && item.isLoaded) {
                     needs_poll = true;
                     break;
                 }
@@ -1705,13 +1756,17 @@ void AgentBridge::unloadModel(const QString& model) {
         }
         const QString qerr = QString::fromStdString(err);
         QMetaObject::invokeMethod(this, [this, model, ok, qerr, models = std::move(models), list_err, needs_poll, active, mods]() {
+            if (!active_transitions_.contains(model)) {
+                return; // Already resolved via router SSE.
+            }
             emit modelsRefreshed(models, list_err);
             emit activeModalitiesChanged(mods, active);
             if (needs_poll) {
-                QTimer::singleShot(350, this, [this, model]() {
-                    pollModelTransition(model, false, 15);
+                QTimer::singleShot(500, this, [this, model]() {
+                    pollModelTransition(model, false, 60);
                 });
             } else {
+                active_transitions_.remove(model);
                 emit modelActionFinished(model, false, ok, qerr);
                 if (!ok && !qerr.isEmpty()) {
                     emit errorMessage(qerr);
@@ -1721,7 +1776,46 @@ void AgentBridge::unloadModel(const QString& model) {
     });
 }
 
+void AgentBridge::onRouterModelStatusEvent(const QString& modelId, const QString& status, double /*loadProgress*/) {
+    if (modelId.isEmpty() || status.isEmpty()) {
+        return;
+    }
+    const QString incoming_base = QFileInfo(modelId).fileName();
+    QString matched_key;
+    bool expect_loaded = false;
+    for (auto it = active_transitions_.cbegin(); it != active_transitions_.cend(); ++it) {
+        const QString& k = it.key();
+        if (k == modelId || (!incoming_base.isEmpty() && QFileInfo(k).fileName() == incoming_base)) {
+            matched_key = k;
+            expect_loaded = it.value();
+            break;
+        }
+    }
+    if (matched_key.isEmpty()) {
+        return;
+    }
+
+    if (expect_loaded && status == QStringLiteral("loaded")) {
+        active_transitions_.remove(matched_key);
+        emit modelActionFinished(matched_key, true, true, QString());
+        refreshModels();
+    } else if (expect_loaded && (status == QStringLiteral("failed") || status == QStringLiteral("unloaded"))) {
+        active_transitions_.remove(matched_key);
+        const QString err = QStringLiteral("Model '%1' failed to load.").arg(matched_key);
+        emit modelActionFinished(matched_key, true, false, err);
+        emit errorMessage(err);
+        refreshModels();
+    } else if (!expect_loaded && (status == QStringLiteral("unloaded") || status == QStringLiteral("failed"))) {
+        active_transitions_.remove(matched_key);
+        emit modelActionFinished(matched_key, false, true, QString());
+        refreshModels();
+    }
+}
+
 void AgentBridge::pollModelTransition(const QString& model, bool expect_loaded, int attempts_left) {
+    if (!active_transitions_.contains(model)) {
+        return;
+    }
     enqueueTask([this, model, expect_loaded, attempts_left]() {
         QString list_err;
         QVector<ModelItem> models = fetchModelItems(agent_.get(), config().models_dir, &list_err);
@@ -1731,9 +1825,10 @@ void AgentBridge::pollModelTransition(const QString& model, bool expect_loaded, 
         bool succeeded = true;
         QString fail_reason;
         for (const auto& item : models) {
-            if (item.id == model) {
+            if (item.id == model || item.displayName == model) {
                 if (expect_loaded) {
-                    const bool failed_status = (item.status == QStringLiteral("failed"));
+                    const bool failed_status = (item.status == QStringLiteral("failed") ||
+                                                item.status == QStringLiteral("unloaded"));
                     done = item.isLoaded || failed_status;
                     succeeded = item.isLoaded;
                     if (!succeeded && done) {
@@ -1748,7 +1843,11 @@ void AgentBridge::pollModelTransition(const QString& model, bool expect_loaded, 
             }
         }
         QMetaObject::invokeMethod(this, [this, model, expect_loaded, attempts_left, done, succeeded, fail_reason, models = std::move(models), list_err, active, mods]() {
+            if (!active_transitions_.contains(model)) {
+                return;
+            }
             if (done || attempts_left <= 1) {
+                active_transitions_.remove(model);
                 const bool final_ok = done && succeeded;
                 QString final_err = fail_reason;
                 if (!final_ok && final_err.isEmpty()) {
@@ -1764,7 +1863,7 @@ void AgentBridge::pollModelTransition(const QString& model, bool expect_loaded, 
                 }
             } else {
                 emit modelsRefreshed(models, list_err);
-                const int delay_ms = expect_loaded ? 1000 : 350;
+                const int delay_ms = expect_loaded ? 1000 : 500;
                 QTimer::singleShot(delay_ms, this, [this, model, expect_loaded, attempts_left]() {
                     pollModelTransition(model, expect_loaded, attempts_left - 1);
                 });
