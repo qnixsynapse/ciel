@@ -2161,6 +2161,97 @@ void test_tui_reasoning_layout_and_header_status() {
     }
 }
 
+void test_thread_retention_archive_delete_unarchive() {
+    namespace fs = std::filesystem;
+    fs::path tmp_dir = fs::temp_directory_path() / (
+        "ciel_test_retention_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+    );
+    fs::remove_all(tmp_dir);
+
+    auto iso_days_ago = [](int days) {
+        return ciel::MemoryStore::utc_iso_now(std::time(nullptr) - static_cast<std::time_t>(days) * 86400);
+    };
+
+    {
+        ciel::MemoryStore store(tmp_dir.string());
+        store.set_retention_policy(90, 4);
+
+        auto write_thread = [&](const std::string& id, int days_ago, int n_msgs) {
+            nlohmann::json msgs = nlohmann::json::array();
+            for (int i = 0; i < n_msgs; ++i) {
+                msgs.push_back({{"role", i % 2 == 0 ? "user" : "assistant"}, {"content", "msg " + std::to_string(i)}});
+            }
+            nlohmann::json doc = {
+                {"id", id},
+                {"created_at", iso_days_ago(days_ago)},
+                {"updated_at", iso_days_ago(days_ago)},
+                {"message_count", n_msgs},
+                {"messages", msgs}
+            };
+            fs::path p = tmp_dir / "threads" / ("thread_" + id + ".json");
+            std::ofstream ofs(p);
+            ofs << doc.dump(2) << "\n";
+            return p;
+        };
+
+        fs::path old_big = write_thread("oldbig01", 100, 10);   // expired, big -> archived
+        fs::path old_small = write_thread("oldsmal01", 100, 2); // expired, tiny -> deleted
+        fs::path old_excl = write_thread("oldexclu1", 100, 10); // expired but excluded -> untouched
+        fs::path recent = write_thread("recent001", 5, 10);     // fresh -> untouched
+        fs::path old_inbox = write_thread("oldinbox1", 100, 10);// expired with pending events -> untouched
+        {
+            std::ofstream ofs(tmp_dir / "threads" / ".inbox_oldinbox1.jsonl");
+            ofs << "{\"ts\": 1, \"text\": \"pending event\"}\n";
+        }
+
+        auto stats = store.enforce_thread_retention("oldexclu1");
+        assert(stats.archived == 1);
+        assert(stats.deleted == 1);
+        assert(!fs::exists(old_big));
+        assert(fs::exists(tmp_dir / "archive" / "threads" / old_big.filename()));
+        assert(!fs::exists(old_small));
+        assert(fs::exists(old_excl));
+        assert(fs::exists(recent));
+        assert(fs::exists(old_inbox));
+        // Pending inbox must survive for the guarded thread.
+        assert(fs::exists(tmp_dir / "threads" / ".inbox_oldinbox1.jsonl"));
+
+        // Archived threads remain loadable (resume fallback).
+        nlohmann::json doc;
+        assert(store.load_thread("oldbig01", doc));
+        assert(doc["id"] == "oldbig01");
+
+        // Unarchive promotes it back into the active set.
+        assert(store.unarchive_thread("oldbig01"));
+        assert(fs::exists(old_big));
+        assert(!fs::exists(tmp_dir / "archive" / "threads" / old_big.filename()));
+        auto threads = store.list_threads();
+        assert(threads.size() == 4); // oldbig01, oldexclu1, recent001, oldinbox1
+
+        // save_thread on an archived id removes the archived copy (promotion safety net).
+        std::vector<nlohmann::json> msgs = {{{"role", "user"}, {"content", "revived"}}};
+        std::string p2 = store.save_thread("oldbig01", "", msgs, "test-model");
+        assert(!p2.empty());
+        assert(fs::exists(p2));
+
+        // Disabled policy is a no-op.
+        ciel::MemoryStore store2(tmp_dir.string());
+        store2.set_retention_policy(0, 4);
+        auto s2 = store2.enforce_thread_retention();
+        assert(s2.archived == 0 && s2.deleted == 0);
+
+        // delete_below_messages = 0 means never delete, always archive.
+        ciel::MemoryStore store3(tmp_dir.string());
+        store3.set_retention_policy(90, 0);
+        fs::path tiny = write_thread("tinythread", 100, 1);
+        auto s3 = store3.enforce_thread_retention();
+        assert(s3.archived == 1 && s3.deleted == 0);
+        assert(fs::exists(tmp_dir / "archive" / "threads" / tiny.filename()));
+    }
+
+    fs::remove_all(tmp_dir);
+}
+
 void test_persistent_threads_storage_and_search() {
     namespace fs = std::filesystem;
     fs::path tmp_dir = fs::temp_directory_path() / (
@@ -4966,6 +5057,7 @@ int main() {
     test_python_shell_file_diffs_and_tui_collapsed_layout();
     test_tui_reasoning_layout_and_header_status();
     test_persistent_threads_storage_and_search();
+    test_thread_retention_archive_delete_unarchive();
     test_agent_persistent_thread_lifecycle();
     test_agent_resume_and_continue_session();
     test_agent_memory_read_excludes_current_thread();

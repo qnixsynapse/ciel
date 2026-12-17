@@ -173,6 +173,9 @@ Agent::Agent(Config config, AgentCallbacks callbacks)
     }
     provider_->set_base_url(config_.llama_url);
     memory_.set_llama_url(config_.llama_url);
+    memory_.store().set_retention_policy(
+        config_.threads_archive_after_days,
+        config_.threads_delete_below_messages);
     shell_.set_watchdog_limits(config_.bg_job_stall_min, config_.bg_job_max_runtime_sec, config_.bg_job_auto_kill);
     {
         JobResourceLimits job_limits;
@@ -1211,6 +1214,8 @@ bool Agent::resume_thread(const std::string& thread_id_or_filename, std::string*
         if (out_error) *out_error = "Thread file has invalid or missing 'messages' array.";
         return false;
     }
+    // Resuming an archived thread promotes it back to the active set.
+    memory_.store().unarchive_thread(thread_id_or_filename);
 
     std::string tid = doc.value("id", "");
     if (tid.empty()) tid = thread_id_or_filename;

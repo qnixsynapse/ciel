@@ -1037,6 +1037,50 @@ std::vector<SearchMatch> MemoryStore::search(const std::string& query, const std
     return results;
 }
 
+static std::filesystem::path archived_threads_dir(const std::string& threads_dir) {
+    return std::filesystem::path(threads_dir).parent_path() / "archive" / "threads";
+}
+
+// Resolve and read a thread doc from any thread directory (active or archive).
+static bool try_load_thread_from_dir(const std::filesystem::path& dir, const std::string& query, nlohmann::json& out) {
+    if (query.empty() || !std::filesystem::exists(dir)) return false;
+    std::filesystem::path direct = dir / std::filesystem::path(query).filename();
+    std::filesystem::path resolved = dir / resolve_thread_filename(query);
+    std::string raw;
+    if (std::filesystem::exists(direct) && read_file_text(direct.string(), raw)) {
+        // loaded via direct filename
+    } else if (std::filesystem::exists(resolved) && read_file_text(resolved.string(), raw)) {
+        // loaded via resolved thread_<slug>.json
+    } else {
+        std::string q = trim_copy(query);
+        if (q.empty()) return false;
+        std::vector<std::filesystem::path> matches;
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (!entry.is_regular_file() || entry.path().extension() != ".json") continue;
+            std::string stem = entry.path().stem().string();
+            std::string id = stem.rfind("thread_", 0) == 0 ? stem.substr(7) : stem;
+            if (id == q || stem == q) {
+                matches.clear();
+                matches.push_back(entry.path());
+                break;
+            }
+            if (id.find(q) != std::string::npos || stem.find(q) != std::string::npos) {
+                matches.push_back(entry.path());
+            }
+        }
+        if (matches.size() != 1 || !read_file_text(matches[0].string(), raw)) return false;
+    }
+    try {
+        auto parsed = nlohmann::json::parse(raw);
+        if (!parsed.is_object()) return false;
+        out = std::move(parsed);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 // resolve_thread_filename defined above MemoryStore::search
 
 std::string MemoryStore::save_thread(
@@ -1091,46 +1135,30 @@ std::string MemoryStore::save_thread(
     if (!write_file_atomic(path.string(), doc.dump(2, ' ', false, json::error_handler_t::replace) + "\n")) {
         return "";
     }
+
+    // LRU promotion: saving a thread un-archives any archived copy of it.
+    {
+        std::error_code pec;
+        fs::remove(archived_threads_dir(threads_dir_) / filename, pec);
+    }
+
+    // Throttled deterministic retention sweep (at most once per hour per store).
+    const std::time_t now_s = std::time(nullptr);
+    if (now_s - last_retention_sweep_ >= 3600) {
+        last_retention_sweep_ = now_s;
+        enforce_thread_retention(id);
+    }
+
     return path.string();
 }
 
 bool MemoryStore::load_thread(const std::string& thread_id_or_filename, nlohmann::json& out_thread) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    fs::path direct = fs::path(threads_dir_) / fs::path(thread_id_or_filename).filename();
-    fs::path resolved = fs::path(threads_dir_) / resolve_thread_filename(thread_id_or_filename);
-
-    std::string raw;
-    if (fs::exists(direct) && read_file_text(direct.string(), raw)) {
-        // loaded via direct filename
-    } else if (fs::exists(resolved) && read_file_text(resolved.string(), raw)) {
-        // loaded via resolved thread_<slug>.json
-    } else {
-        std::string query = trim_copy(thread_id_or_filename);
-        if (query.empty()) return false;
-        std::vector<ThreadInfo> matches;
-        for (const auto& t : list_threads()) {
-            if (t.id == query || t.filename == query) {
-                matches.clear();
-                matches.push_back(t);
-                break;
-            }
-            if (t.id.find(query) != std::string::npos || t.filename.find(query) != std::string::npos) {
-                matches.push_back(t);
-            }
-        }
-        if (matches.size() != 1 || !read_file_text(matches[0].path, raw)) {
-            return false;
-        }
-    }
-
-    try {
-        auto parsed = json::parse(raw);
-        if (!parsed.is_object()) return false;
-        out_thread = std::move(parsed);
+    if (try_load_thread_from_dir(fs::path(threads_dir_), thread_id_or_filename, out_thread)) {
         return true;
-    } catch (...) {
-        return false;
     }
+    // Archived threads stay resumable: fall back to the archive directory.
+    return try_load_thread_from_dir(archived_threads_dir(threads_dir_), thread_id_or_filename, out_thread);
 }
 
 std::vector<ThreadInfo> MemoryStore::list_threads() {
@@ -1218,6 +1246,42 @@ bool MemoryStore::archive_thread(const std::string& thread_id_or_path, std::stri
         *out_archived_path = dest.string();
     }
     return true;
+}
+
+bool MemoryStore::unarchive_thread(const std::string& thread_id_or_path) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::string q = trim_copy(thread_id_or_path);
+    if (q.empty()) return false;
+    fs::path dir = archived_threads_dir(threads_dir_);
+    std::error_code ec;
+    if (!fs::exists(dir)) return false;
+
+    // Direct or resolved filename first.
+    for (const auto& cand : {dir / fs::path(q).filename(), dir / resolve_thread_filename(q)}) {
+        if (fs::is_regular_file(cand, ec)) {
+            fs::rename(cand, fs::path(threads_dir_) / cand.filename(), ec);
+            return !ec;
+        }
+    }
+
+    // Otherwise match by id/filename substring; require a unique hit.
+    std::vector<fs::path> matches;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        if (!entry.is_regular_file() || entry.path().extension() != ".json") continue;
+        std::string stem = entry.path().stem().string();
+        std::string id = stem.rfind("thread_", 0) == 0 ? stem.substr(7) : stem;
+        if (id == q || stem == q) {
+            matches.clear();
+            matches.push_back(entry.path());
+            break;
+        }
+        if (id.find(q) != std::string::npos || stem.find(q) != std::string::npos) {
+            matches.push_back(entry.path());
+        }
+    }
+    if (matches.size() != 1) return false;
+    fs::rename(matches[0], fs::path(threads_dir_) / matches[0].filename(), ec);
+    return !ec;
 }
 
 std::time_t MemoryStore::load_last_triggered_slot() {
@@ -1546,6 +1610,84 @@ std::vector<ActiveSessionInfo> MemoryStore::list_active_sessions(bool prune_dead
         return a.updated_at > b.updated_at;
     });
     return out;
+}
+
+MemoryStore::ThreadRetentionStats MemoryStore::enforce_thread_retention(const std::string& exclude_id) {
+    ThreadRetentionStats stats;
+    if (retention_archive_after_days_ <= 0) return stats;
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::error_code ec;
+    if (!fs::exists(threads_dir_)) return stats;
+
+    const std::string excl = trim_copy(exclude_id);
+    const std::string excl_file = excl.empty() ? std::string() : resolve_thread_filename(excl);
+    constexpr long kDaySec = 86400;
+    const std::time_t now_s = std::time(nullptr);
+
+    for (const auto& entry : fs::directory_iterator(threads_dir_, ec)) {
+        if (!entry.is_regular_file() || entry.path().extension() != ".json") continue;
+        const std::string fname = entry.path().filename().string();
+        const std::string stem = entry.path().stem().string();
+        const std::string id = stem.rfind("thread_", 0) == 0 ? stem.substr(7) : stem;
+        if (!excl.empty() && (id == excl || fname == excl || fname == excl_file)) continue;
+
+        std::string raw;
+        if (!read_file_text(entry.path().string(), raw)) continue;
+        json doc;
+        try {
+            doc = json::parse(raw);
+        } catch (...) {
+            continue;
+        }
+        if (!doc.is_object()) continue;
+
+        std::time_t last = parse_journal_iso_sec(doc.value("updated_at", ""));
+        if (last == 0) last = parse_journal_iso_sec(doc.value("created_at", ""));
+        if (last == 0) continue; // unknown age: leave untouched
+        const long inactive_days = static_cast<long>((now_s - last) / kDaySec);
+        if (inactive_days <= retention_archive_after_days_) continue;
+
+        int msg_count = -1;
+        if (doc.contains("message_count") && doc["message_count"].is_number_integer()) {
+            msg_count = doc["message_count"].get<int>();
+        } else if (doc.contains("messages") && doc["messages"].is_array()) {
+            msg_count = static_cast<int>(doc["messages"].size());
+        }
+
+        // Never orphan pending system events for a thread.
+        const std::string inbox = thread_inbox_path(threads_dir_, id);
+        if (!inbox.empty()) {
+            std::string content;
+            if (fs::exists(inbox) && read_file_text(inbox, content) && !trim_copy(content).empty()) {
+                continue;
+            }
+        }
+
+        const bool delete_it = retention_delete_below_messages_ > 0 && msg_count >= 0 &&
+                               msg_count < retention_delete_below_messages_;
+        if (delete_it) {
+            fs::remove(entry.path(), ec);
+            if (ec) continue;
+            if (!inbox.empty()) {
+                fs::remove(inbox, ec);
+                fs::remove(inbox + ".lock", ec);
+            }
+            stats.deleted++;
+            continue;
+        }
+
+        fs::path dest_dir = archived_threads_dir(threads_dir_);
+        fs::create_directories(dest_dir, ec);
+        if (ec) continue;
+        fs::rename(entry.path(), dest_dir / fname, ec);
+        if (ec) continue;
+        if (!inbox.empty()) {
+            fs::remove(inbox, ec);
+            fs::remove(inbox + ".lock", ec);
+        }
+        stats.archived++;
+    }
+    return stats;
 }
 
 bool MemoryStore::enqueue_thread_system_event(const std::string& thread_id, const std::string& event_text) {

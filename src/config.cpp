@@ -223,6 +223,12 @@ bool load_settings(Config& cfg, const std::string& path) {
         if (j.contains("slot_save_min_tokens") && j["slot_save_min_tokens"].is_number_integer()) {
             cfg.slot_save_min_tokens = std::max(0, j["slot_save_min_tokens"].get<int>());
         }
+        if (j.contains("threads_archive_after_days") && j["threads_archive_after_days"].is_number_integer()) {
+            cfg.threads_archive_after_days = std::max(0, j["threads_archive_after_days"].get<int>());
+        }
+        if (j.contains("threads_delete_below_messages") && j["threads_delete_below_messages"].is_number_integer()) {
+            cfg.threads_delete_below_messages = std::max(0, j["threads_delete_below_messages"].get<int>());
+        }
         if (j.contains("dream_times") && j["dream_times"].is_array()) {
             std::vector<std::string> times;
             for (const auto& item : j["dream_times"]) {
@@ -291,6 +297,8 @@ bool save_settings(const Config& cfg, const std::string& path) {
         j["slot_save_enabled"] = cfg.slot_save_enabled;
         j["slot_save_path"] = cfg.slot_save_path;
         j["slot_save_min_tokens"] = cfg.slot_save_min_tokens;
+        j["threads_archive_after_days"] = cfg.threads_archive_after_days;
+        j["threads_delete_below_messages"] = cfg.threads_delete_below_messages;
 
         return write_json_atomic(p, j);
     } catch (...) {

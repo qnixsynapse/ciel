@@ -52,6 +52,8 @@ struct Config {
     bool slot_save_enabled = true;
     std::string slot_save_path = ""; // optional local path override matching server --slot-save-path DIR
     int slot_save_min_tokens = 2048; // minimum context tokens before saving slot state on idle (0 = always save)
+    int threads_archive_after_days = 90;   // threads inactive longer than this get archived (0 = disabled)
+    int threads_delete_below_messages = 4; // expired threads with fewer messages are deleted instead of archived (0 = never delete)
 };
 
 struct UserProfile {

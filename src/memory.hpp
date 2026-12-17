@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include "http_client.hpp"
 #include "provider.hpp"
 
@@ -163,6 +164,17 @@ public:
     bool load_thread(const std::string& thread_id_or_filename, nlohmann::json& out_thread);
     std::vector<ThreadInfo> list_threads();
     bool archive_thread(const std::string& thread_id_or_path, std::string* out_archived_path = nullptr);
+    bool unarchive_thread(const std::string& thread_id_or_path);
+
+    struct ThreadRetentionStats {
+        int archived = 0;
+        int deleted = 0;
+    };
+    void set_retention_policy(int archive_after_days, int delete_below_messages) {
+        retention_archive_after_days_ = archive_after_days > 0 ? archive_after_days : 0;
+        retention_delete_below_messages_ = delete_below_messages > 0 ? delete_below_messages : 0;
+    }
+    ThreadRetentionStats enforce_thread_retention(const std::string& exclude_id = "");
 
     // Dream schedule state persistence (memories/dream_state.json)
     std::time_t load_last_triggered_slot();
@@ -206,6 +218,9 @@ private:
     std::string archive_dir_;
     std::string dreams_dir_;
     std::string threads_dir_;
+    int retention_archive_after_days_ = 90;
+    int retention_delete_below_messages_ = 4;
+    std::time_t last_retention_sweep_ = 0;
     std::string memory_file_;
     std::string active_journal_file_;
     std::string dream_state_file_;
