@@ -15,6 +15,7 @@ struct ShimOptions {
     pid_t expected_parent_pid = 0;
     bool auto_port = false;
     bool disable_upstream_fit = false;
+    bool measure_memory = false;
 };
 
 /// Watches stdin for EOF / "shutdown" command and Linux parent death (PR_SET_PDEATHSIG),

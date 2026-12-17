@@ -6,9 +6,12 @@
 
 #include "arg.h"
 #include "common.h"
+#include "fit.h"
 #include "http.h"
 #include "llama.h"
 #include "server-stream.h"
+
+#include <nlohmann/json.hpp>
 
 #include <cerrno>
 #include <clocale>
@@ -197,6 +200,23 @@ void LlamaServerShim::request_shutdown() {
     }
 }
 
+static ggml_type to_ggml_kv_type(ciel::engine::KvCacheQuant q) noexcept {
+    switch (q) {
+        case ciel::engine::KvCacheQuant::F32:     return GGML_TYPE_F32;
+        case ciel::engine::KvCacheQuant::F16:     return GGML_TYPE_F16;
+        case ciel::engine::KvCacheQuant::BF16:    return GGML_TYPE_BF16;
+        case ciel::engine::KvCacheQuant::F8_E4M3: return GGML_TYPE_F8_E4M3;
+        case ciel::engine::KvCacheQuant::Q8_0:    return GGML_TYPE_Q8_0;
+        case ciel::engine::KvCacheQuant::Q4_0:    return GGML_TYPE_Q4_0;
+        case ciel::engine::KvCacheQuant::Q4_1:    return GGML_TYPE_Q4_1;
+        case ciel::engine::KvCacheQuant::IQ4_NL:  return GGML_TYPE_IQ4_NL;
+        case ciel::engine::KvCacheQuant::Q5_0:    return GGML_TYPE_Q5_0;
+        case ciel::engine::KvCacheQuant::Q5_1:    return GGML_TYPE_Q5_1;
+        case ciel::engine::KvCacheQuant::Auto:    return GGML_TYPE_F16;
+    }
+    return GGML_TYPE_F16;
+}
+
 void LlamaServerShim::prepare_params(common_params& params, const ShimOptions& opts) {
     if (opts.auto_port || params.port == 0) {
         const int free_port = common_http_get_free_port();
@@ -215,7 +235,7 @@ void LlamaServerShim::prepare_params(common_params& params, const ShimOptions& o
     // and the user hasn't manually overridden tensor_buft_overrides or disabled auto-fit.
     const bool has_user_tbo = !params.tensor_buft_overrides.empty() &&
                               params.tensor_buft_overrides.front().pattern != nullptr;
-    if (!disable_auto_fit && !params.model.path.empty() && !has_user_tbo) {
+    if (!disable_auto_fit && params.fit_params && !params.model.path.empty() && !has_user_tbo) {
         ciel::engine::ModelMemoryProfile profile;
         std::string err;
         if (inspect_gguf_profile(params.model.path, profile, &err)) {
@@ -223,6 +243,7 @@ void LlamaServerShim::prepare_params(common_params& params, const ShimOptions& o
             ciel::engine::FitPreferences prefs;
             prefs.requested_n_ctx = params.n_ctx > 0 ? params.n_ctx : 0;
             prefs.requested_n_gpu_layers = params.n_gpu_layers;
+            prefs.prefer_cmoe_cache = true;
 
             const auto plan = ciel::engine::compute_fit_plan(hw, profile, prefs);
 
@@ -233,14 +254,9 @@ void LlamaServerShim::prepare_params(common_params& params, const ShimOptions& o
             if (params.n_ctx <= 0) {
                 params.n_ctx = plan.n_ctx;
             }
-            if (plan.kv_quant == ciel::engine::KvCacheQuant::Q8_0) {
-                params.cache_type_k = GGML_TYPE_Q8_0;
-                params.cache_type_v = GGML_TYPE_Q8_0;
-            } else if (plan.kv_quant == ciel::engine::KvCacheQuant::Q4_0) {
-                params.cache_type_k = GGML_TYPE_Q4_0;
-                params.cache_type_v = GGML_TYPE_Q4_0;
-            }
-            params.load_mode = plan.use_mmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_AUTO;
+            params.cache_type_k = to_ggml_kv_type(plan.kv_type_k);
+            params.cache_type_v = to_ggml_kv_type(plan.kv_type_v);
+            params.load_mode = LLAMA_LOAD_MODE_NONE;
             params.lazy_mode = plan.ple_on_cpu_mmap ? LLAMA_LAZY_MODE_ON : LLAMA_LAZY_MODE_AUTO;
             params.cpuparams.n_threads = plan.n_threads;
             params.cpuparams_batch.n_threads = plan.n_threads_batch;
@@ -248,6 +264,9 @@ void LlamaServerShim::prepare_params(common_params& params, const ShimOptions& o
             params.tensor_buft_overrides.clear();
             if (plan.cpu_moe_all) {
                 params.tensor_buft_overrides.push_back(llm_ffn_exps_cpu_override());
+                if (plan.moe_cache_mib > 0 && params.moe_cache_size == 0) {
+                    params.moe_cache_size = static_cast<size_t>(plan.moe_cache_mib) * 1024ULL * 1024ULL;
+                }
             } else if (plan.n_cpu_moe_layers > 0) {
                 llm_add_n_cpu_ffn_overrides(
                     plan.n_cpu_moe_layers, LLM_FFN_EXPS_REGEX, params.tensor_buft_overrides);
@@ -293,6 +312,8 @@ int LlamaServerShim::run(int argc, char** argv) {
             opts.auto_port = true;
         } else if (arg == "--ciel-no-upstream-fit") {
             opts.disable_upstream_fit = true;
+        } else if (arg == "--ciel-measure-memory") {
+            opts.measure_memory = true;
         } else {
             filtered_argv.push_back(argv[i]);
         }
@@ -307,6 +328,58 @@ int LlamaServerShim::run(int argc, char** argv) {
     common_params params;
     if (!common_params_parse(filtered_argc, filtered_argv.data(), params, LLAMA_EXAMPLE_SERVER)) {
         return 1;
+    }
+
+    if (opts.measure_memory) {
+        ggml_backend_load_all();
+        llama_backend_init();
+        nlohmann::json out;
+        try {
+            auto mparams = common_model_params_to_llama(params);
+            auto cparams = common_context_params_to_llama(params);
+            if (params.n_gpu_layers == -1) {
+                mparams.n_gpu_layers = 999;
+            }
+            if (cparams.n_seq_max == 0 || cparams.n_seq_max > 256) {
+                cparams.n_seq_max = 1;
+            }
+            uint32_t n_ctx_train = 0;
+            uint32_t n_ctx_out = cparams.n_ctx;
+            const auto rows = common_fit_measure(
+                params.model.get_paths(), &mparams, &cparams,
+                &n_ctx_train, &n_ctx_out, GGML_LOG_LEVEL_ERROR);
+            nlohmann::json jrows = nlohmann::json::array();
+            for (const auto& r : rows) {
+                const char* kind = "buffer";
+                if (r.kind == common_memory_breakdown_row::DEVICE) kind = "device";
+                else if (r.kind == common_memory_breakdown_row::HOST) kind = "host";
+                jrows.push_back({
+                    {"kind", kind},
+                    {"name", r.name},
+                    {"description", r.description},
+                    {"total", r.total},
+                    {"free", r.free},
+                    {"model", r.model},
+                    {"context", r.context},
+                    {"compute", r.compute},
+                });
+            }
+            out = {
+                {"ok", true},
+                {"n_ctx_train", n_ctx_train},
+                {"n_ctx", n_ctx_out},
+                {"rows", jrows},
+            };
+        } catch (const std::exception& e) {
+            out = {
+                {"ok", false},
+                {"error", e.what()},
+            };
+        }
+        std::fprintf(stdout, "CIEL_MEASURE_JSON=%s\n", out.dump().c_str());
+        std::fflush(stdout);
+        llama_backend_free();
+        return out.value("ok", false) ? 0 : 1;
     }
 
     prepare_params(params, opts);

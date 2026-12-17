@@ -45,6 +45,10 @@ bool is_ple_tensor(std::string_view name) {
     return name.find("per_layer_") != std::string_view::npos;
 }
 
+bool is_token_embd_tensor(std::string_view name) {
+    return name.rfind("token_embd", 0) == 0;
+}
+
 bool is_moe_exps_tensor(std::string_view name) {
     return name.find("_exps.") != std::string_view::npos ||
            name.find("_chexps.") != std::string_view::npos;
@@ -114,6 +118,8 @@ bool inspect_gguf_profile(
 
         if (is_ple_tensor(name)) {
             out.ple_bytes += sz;
+        } else if (is_token_embd_tensor(name)) {
+            out.token_embd_bytes += sz;
         } else if (is_layer_tensor(name)) {
             if (is_moe_exps_tensor(name)) {
                 total_layer_moe += sz;

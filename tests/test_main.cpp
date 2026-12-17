@@ -6111,9 +6111,10 @@ int main() {
                                   32ULL * (qwen4.per_layer_dense_bytes + qwen4.per_layer_moe_exps_bytes);
         const auto moe_plan = ciel::engine::compute_fit_plan(gpu16, qwen4);
         assert(moe_plan.n_gpu_layers == 32);
-        assert(moe_plan.n_cpu_moe_layers > 0 && moe_plan.n_cpu_moe_layers < 32);
+        assert(moe_plan.cpu_moe_all);
+        assert(moe_plan.moe_cache_mib > 0);
         assert(moe_plan.ple_on_cpu_mmap);
-        assert(moe_plan.mode_label == "Hybrid GPU + CPU MoE");
+        assert(moe_plan.mode_label == "GPU Attention + CPU MoE Cache");
 
         // 3) Extreme VRAM pressure falls back cleanly to CPU + mmap
         ciel::engine::HardwareSnapshot tiny_vram = gpu16;
@@ -6123,6 +6124,39 @@ int main() {
         assert(fallback_plan.cpu_moe_all);
         assert(fallback_plan.ple_on_cpu_mmap);
         assert(fallback_plan.mode_label == "CPU + mmap Fallback");
+
+        // 4) MoE with -cmoe + --moe-cache-mib + explicit KV types and fit_target_mib
+        assert(ciel::engine::supported_kv_cache_types().size() == 10);
+        assert(ciel::engine::parse_kv_cache_type("f8_e4m3") == ciel::engine::KvCacheQuant::F8_E4M3);
+        assert(ciel::engine::parse_kv_cache_type("iq4_nl") == ciel::engine::KvCacheQuant::IQ4_NL);
+
+        ciel::engine::FitPreferences cmoe_prefs;
+        cmoe_prefs.prefer_cmoe_cache = true;
+        cmoe_prefs.fit_target_mib = 500;
+        cmoe_prefs.min_n_ctx = 8192;
+        cmoe_prefs.kv_type_k = ciel::engine::KvCacheQuant::BF16;
+        cmoe_prefs.kv_type_v = ciel::engine::KvCacheQuant::Q8_0;
+        cmoe_prefs.load_mode = "none";
+        const auto cmoe_plan = ciel::engine::compute_fit_plan(gpu16, qwen4, cmoe_prefs);
+        assert(cmoe_plan.n_gpu_layers == 32);
+        assert(cmoe_plan.cpu_moe_all);
+        assert(cmoe_plan.moe_cache_mib > 0);
+        assert(cmoe_plan.kv_type_k == ciel::engine::KvCacheQuant::BF16);
+        assert(cmoe_plan.kv_type_v == ciel::engine::KvCacheQuant::Q8_0);
+        assert(cmoe_plan.load_mode == "none");
+        assert(cmoe_plan.n_ctx >= 8192);
+
+        // 5) Small PLE and token_embd always reside in RAM (lazy mmap for PLE), never VRAM
+        ciel::engine::ModelMemoryProfile ple_dense = dense;
+        ple_dense.token_embd_bytes = 1ULL * kGiB;
+        ple_dense.ple_bytes = 512ULL * kMiB;
+        ple_dense.total_model_bytes += ple_dense.token_embd_bytes + ple_dense.ple_bytes;
+        const auto ple_dense_plan = ciel::engine::compute_fit_plan(gpu16, ple_dense);
+        assert(ple_dense_plan.ple_on_cpu_mmap);
+        assert(ple_dense_plan.mode_label == "Full GPU (PLE mmap)");
+        assert(ple_dense_plan.estimated_ram_bytes == ple_dense.token_embd_bytes + ple_dense.ple_bytes);
+        assert(ple_dense_plan.estimated_mmap_bytes == ple_dense.token_embd_bytes + ple_dense.ple_bytes);
+        assert(ple_dense_plan.estimated_vram_bytes < dense_plan.estimated_vram_bytes + 1ULL * kGiB);
     }
 
     // HF Hub local GGUF scanner & Config sampler/models_dir roundtrip
