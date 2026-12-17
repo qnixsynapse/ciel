@@ -24,6 +24,7 @@ public:
     void setThreads(const QVector<ThreadSummary>& threads, const QString& active_id = {});
     void setActiveThreadId(const QString& id);
     void setModel(const QString& model);
+    void setModelLoadingState(const QString& modelName, bool loading, double progress = -1.0);
     void setContextStats(int used_tokens, int max_tokens);
     void setJobs(const QVector<JobSummary>& jobs);
     void setTelemetryChecked(bool checked);
@@ -35,6 +36,8 @@ signals:
     void threadSelected(const QString& thread_id);
     void threadDeleteRequested(const QString& thread_id);
     void settingsRequested();
+    void modelHubRequested();
+    void modelSettingsRequested();
     void jobsPanelRequested();
     void themeToggleRequested();
     void quitRequested();
@@ -58,11 +61,18 @@ private:
     QLabel* telemetry_badge_ = nullptr;
     QLabel* telemetry_shortcut_ = nullptr;
 
+    QPushButton* model_hub_btn_ = nullptr;
+    QLabel* model_hub_badge_ = nullptr;
+    QPushButton* model_settings_btn_ = nullptr;
+    QLabel* model_settings_badge_ = nullptr;
+
     QLabel* model_icon_ = nullptr;
     QLabel* model_label_ = nullptr;
     QLabel* ctx_label_ = nullptr;
     QLabel* ctx_value_ = nullptr;
     QProgressBar* ctx_bar_ = nullptr;
+    QLabel* model_load_label_ = nullptr;
+    QProgressBar* model_load_bar_ = nullptr;
 
     QPushButton* jobs_hdr_btn_ = nullptr;
     QPushButton* jobs_clear_btn_ = nullptr;

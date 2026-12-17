@@ -8,6 +8,8 @@
 #include "widgets/chat_view.hpp"
 #include "widgets/diff_sidebar_widget.hpp"
 #include "widgets/dream_view.hpp"
+#include "widgets/model_hub_page.hpp"
+#include "widgets/model_settings_page.hpp"
 #include "widgets/settings_page.hpp"
 #include "widgets/sidebar_widget.hpp"
 #include "widgets/telemetry_dashboard.hpp"
@@ -51,6 +53,7 @@ private slots:
     void handleNewChat();
     void handleOpenSettings();
     void handleOpenModelHub();
+    void handleOpenModelSettings();
     void handleBackFromSettings();
     void handleToggleSidebar();
     void handleConfigApplied(const ciel::Config& cfg);
@@ -66,6 +69,7 @@ private:
     void updateModelLoadedState(bool loaded);
     void recomputeSelectedModelLoaded();
     void ensureLlamaRouterStarted(const ciel::Config& cfg);
+    void loadLocalModelInRouter(const QString& modelPath);
     void runFirstLaunchOnboardingIfNeeded();
     void showToast(const QString& text, int duration_ms = 3500);
     void repositionToast();
@@ -100,6 +104,8 @@ private:
     QStackedWidget* stack_ = nullptr;
     ChatView* chat_view_ = nullptr;
     SettingsPage* settings_page_ = nullptr;
+    ModelHubPage* model_hub_page_ = nullptr;
+    ModelSettingsPage* model_settings_page_ = nullptr;
 
     QWidget* toast_layer_ = nullptr;
     QVBoxLayout* toast_layout_ = nullptr;

@@ -8,11 +8,13 @@
 #include <QElapsedTimer>
 #include <QLabel>
 #include <QListWidget>
+#include <QProgressBar>
 #include <QTimer>
 #include <QVector>
 #include <QWidget>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <deque>
 
 namespace ciel::studio {
@@ -162,6 +164,7 @@ public slots:
     void onTurnFinished(double tps);
     void onConfigUpdated(const ciel::Config& cfg);
     void onFitPlanJson(const QString& json);
+    void setModelLoadingState(const QString& modelName, bool loading, double progress = -1.0);
     void onTimingsUpdated(int cacheTokens, int promptTokens, double promptTps, int predictedTokens, double predictedTps);
     void onTokenSample(const ciel::studio::TokenSampleItem& sample);
     void refreshHardware();
@@ -183,6 +186,12 @@ private:
 
     QLabel* title_label_ = nullptr;
     QLabel* fit_badge_label_ = nullptr;
+    QLabel* model_load_label_ = nullptr;
+    QProgressBar* model_load_bar_ = nullptr;
+    QTimer* model_load_timer_ = nullptr;
+    std::chrono::steady_clock::time_point model_load_start_tp_{};
+    QString loading_model_name_;
+    double loading_progress_ = -1.0;
     QLabel* sampler_badge_label_ = nullptr;
 
     ResourceGaugeWidget* vram_gauge_ = nullptr;

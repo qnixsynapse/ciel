@@ -51,6 +51,10 @@ add_executable(ciel-studio
     widgets/onboarding_dialog.cpp
     widgets/model_hub_dialog.hpp
     widgets/model_hub_dialog.cpp
+    widgets/model_hub_page.hpp
+    widgets/model_hub_page.cpp
+    widgets/model_settings_page.hpp
+    widgets/model_settings_page.cpp
     widgets/telemetry_dashboard.hpp
     widgets/telemetry_dashboard.cpp
     widgets/settings_page.hpp
@@ -146,6 +150,7 @@ target_include_directories(ciel_studio_service_tests PRIVATE
 target_link_libraries(ciel_studio_service_tests PRIVATE
     ciel_core
     Qt6::Core
+    Qt6::Network
 )
 target_compile_options(ciel_studio_service_tests PRIVATE -Wall -Wextra -Wpedantic -UNDEBUG -g)
 add_test(NAME ciel_studio_service_tests COMMAND ciel_studio_service_tests)

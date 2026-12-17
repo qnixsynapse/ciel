@@ -694,6 +694,32 @@ TelemetryDashboard::TelemetryDashboard(ThemeManager* theme, QWidget* parent)
     fit_badge_label_->setStyleSheet(QStringLiteral("font-size: 11px; padding: 6px 8px; border-radius: 6px;"));
     root->addWidget(fit_badge_label_);
 
+    model_load_label_ = new QLabel(this);
+    model_load_label_->setWordWrap(true);
+    model_load_label_->hide();
+    root->addWidget(model_load_label_);
+
+    model_load_bar_ = new QProgressBar(this);
+    model_load_bar_->setTextVisible(false);
+    model_load_bar_->setFixedHeight(5);
+    model_load_bar_->hide();
+    root->addWidget(model_load_bar_);
+
+    model_load_timer_ = new QTimer(this);
+    model_load_timer_->setInterval(500);
+    connect(model_load_timer_, &QTimer::timeout, this, [this]() {
+        if (!model_load_label_ || !model_load_label_->isVisible()) return;
+        const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::steady_clock::now() - model_load_start_tp_).count();
+        const QString name = loading_model_name_.isEmpty() ? QStringLiteral("model") : loading_model_name_;
+        if (loading_progress_ >= 0.0) {
+            const int pct = std::clamp(qRound(loading_progress_ * 100.0), 0, 100);
+            model_load_label_->setText(QStringLiteral("Loading %1… %2% (%3s)").arg(name).arg(pct).arg(elapsed));
+        } else {
+            model_load_label_->setText(QStringLiteral("Loading %1… (%2s)").arg(name).arg(elapsed));
+        }
+    });
+
     sampler_badge_label_ = new QLabel(
         QStringLiteral("Sampler: Temp 0.70 · Top-P 0.90 · Top-K 40 · Min-P 0.05 · Rep 1.05"), this);
     sampler_badge_label_->setWordWrap(true);
@@ -782,6 +808,50 @@ void TelemetryDashboard::applyTheme() {
     ).arg(p.surfaceBg.name(), p.borderSubtle.name(), p.textSecondary.name());
     fit_badge_label_->setStyleSheet(badgeCss);
     sampler_badge_label_->setStyleSheet(badgeCss);
+    model_load_label_->setStyleSheet(QStringLiteral(
+        "font-size: 11px; font-weight: 600; color: %1; padding: 2px 2px 0px 2px;"
+    ).arg(p.reasoningColor.name()));
+    model_load_bar_->setStyleSheet(QStringLiteral(
+        "QProgressBar { background: %1; border: none; border-radius: 2px; }"
+        "QProgressBar::chunk { background: %2; border-radius: 2px; }"
+    ).arg(p.borderSubtle.name(), p.reasoningColor.name()));
+}
+
+void TelemetryDashboard::setModelLoadingState(const QString& modelName, bool loading, double progress) {
+    if (!model_load_label_ || !model_load_bar_) return;
+    if (!loading) {
+        if (model_load_timer_) model_load_timer_->stop();
+        loading_model_name_.clear();
+        loading_progress_ = -1.0;
+        model_load_label_->hide();
+        model_load_bar_->hide();
+        return;
+    }
+    const bool new_load = !model_load_label_->isVisible() || (loading_model_name_ != modelName && !modelName.isEmpty());
+    if (new_load) {
+        model_load_start_tp_ = std::chrono::steady_clock::now();
+    }
+    if (!modelName.isEmpty()) {
+        loading_model_name_ = modelName;
+    }
+    loading_progress_ = progress;
+    const QString name = loading_model_name_.isEmpty() ? QStringLiteral("model") : loading_model_name_;
+    const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now() - model_load_start_tp_).count();
+    if (progress >= 0.0) {
+        const int pct = std::clamp(qRound(progress * 100.0), 0, 100);
+        model_load_label_->setText(QStringLiteral("Loading %1… %2% (%3s)").arg(name).arg(pct).arg(elapsed));
+        model_load_bar_->setRange(0, 100);
+        model_load_bar_->setValue(pct);
+    } else {
+        model_load_label_->setText(QStringLiteral("Loading %1… (%2s)").arg(name).arg(elapsed));
+        model_load_bar_->setRange(0, 0);
+    }
+    model_load_label_->show();
+    model_load_bar_->show();
+    if (model_load_timer_ && !model_load_timer_->isActive()) {
+        model_load_timer_->start();
+    }
 }
 
 void TelemetryDashboard::resetTurn() {

@@ -292,8 +292,12 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
 
     chat_view_ = new ChatView(theme_, stack_);
     settings_page_ = new SettingsPage(theme_, stack_);
+    model_hub_page_ = new ModelHubPage(theme_, stack_);
+    model_settings_page_ = new ModelSettingsPage(theme_, stack_);
     stack_->addWidget(chat_view_);
     stack_->addWidget(settings_page_);
+    stack_->addWidget(model_hub_page_);
+    stack_->addWidget(model_settings_page_);
 
     right_v->addWidget(stack_, 1);
     root_h->addWidget(right_col, 1);
@@ -413,6 +417,8 @@ void MainWindow::wireSignals() {
         }
     });
     connect(sidebar_, &SidebarWidget::settingsRequested, this, &MainWindow::handleOpenSettings);
+    connect(sidebar_, &SidebarWidget::modelHubRequested, this, &MainWindow::handleOpenModelHub);
+    connect(sidebar_, &SidebarWidget::modelSettingsRequested, this, &MainWindow::handleOpenModelSettings);
     connect(sidebar_, &SidebarWidget::threadSelected, this, [this](const QString& tid) {
         if (in_dream_view_) {
             exitDreamView();
@@ -478,6 +484,32 @@ void MainWindow::wireSignals() {
     });
     connect(settings_page_, &SettingsPage::modelHubRequested, this, &MainWindow::handleOpenModelHub);
 
+    connect(model_hub_page_, &ModelHubPage::backRequested, this, &MainWindow::handleBackFromSettings);
+    connect(model_hub_page_, &ModelHubPage::loadModelRequested, this,
+            [this](const QString& modelPath, const QString& /*mmprojPath*/) {
+        loadLocalModelInRouter(modelPath);
+    });
+    connect(model_hub_page_, &ModelHubPage::modelsChanged, this, [this]() {
+        if (bridge_ && !bridge_->isBusy()) {
+            bridge_->refreshModels();
+        }
+    });
+
+    connect(model_settings_page_, &ModelSettingsPage::backRequested, this, &MainWindow::handleBackFromSettings);
+    connect(model_settings_page_, &ModelSettingsPage::noticeRequested, this, [this](const QString& msg) {
+        showToast(msg, 4500);
+    });
+    connect(model_settings_page_, &ModelSettingsPage::presetSaved, this, [this](const QString& presetPath) {
+        if (!llama_host_ || !bridge_) return;
+        const ciel::Config cfg = bridge_->config();
+        if (llama_host_->isRunning() && llama_host_->isRouterMode() &&
+            llama_host_->modelsPresetPath() == presetPath) {
+            bridge_->reloadRouterPresets();
+        } else {
+            ensureLlamaRouterStarted(cfg);
+        }
+    });
+
     connect(llama_host_, &LlamaHostManager::listening, this, [this](const QUrl& baseUrl, const QString& apiKey) {
         if (!bridge_) return;
         ciel::Config cfg = bridge_->config();
@@ -501,8 +533,29 @@ void MainWindow::wireSignals() {
         if (chat_view_ && chat_view_->composer()) {
             chat_view_->composer()->applyModelStatusEvent(modelId, status, loadProgress);
         }
+        if (bridge_) {
+            bridge_->onRouterModelStatusEvent(modelId, status, loadProgress);
+        }
+        if (sidebar_ || telemetry_panel_) {
+            if (status == QStringLiteral("loading")) {
+                QString disp = modelId;
+                for (const auto& m : last_models_) {
+                    if (m.id == modelId && !m.displayName.isEmpty()) {
+                        disp = m.displayName;
+                        break;
+                    }
+                }
+                if (sidebar_) sidebar_->setModelLoadingState(disp, true, loadProgress);
+                if (telemetry_panel_) telemetry_panel_->setModelLoadingState(disp, true, loadProgress);
+            } else if (status == QStringLiteral("loaded") || status == QStringLiteral("unloaded") ||
+                       status == QStringLiteral("failed")) {
+                if (sidebar_) sidebar_->setModelLoadingState(QString(), false);
+                if (telemetry_panel_) telemetry_panel_->setModelLoadingState(QString(), false);
+            }
+        }
         recomputeSelectedModelLoaded();
-        if ((status == QStringLiteral("loaded") || status == QStringLiteral("unloaded")) &&
+        if ((status == QStringLiteral("loaded") || status == QStringLiteral("unloaded") ||
+             status == QStringLiteral("failed")) &&
             bridge_ && !bridge_->isBusy()) {
             bridge_->refreshModels();
         }
@@ -514,43 +567,7 @@ void MainWindow::wireSignals() {
     });
     connect(composer, &ComposerBar::localModelLoadRequested, this,
             [this](const QString& modelPath, const QString& /*mmprojPath*/) {
-        if (!llama_host_) return;
-        const ciel::Config cfg = bridge_ ? bridge_->config() : ciel::Config{};
-        const QString models_dir = cfg.models_dir.empty()
-            ? QFileInfo(modelPath).absolutePath()
-            : QString::fromStdString(cfg.models_dir);
-        const QString target_name = QFileInfo(modelPath).fileName();
-
-        if (llama_host_->isRunning() && llama_host_->isRouterMode() && llama_host_->modelsDir() == models_dir) {
-            QString match_id = target_name;
-            const QString target_stem = QFileInfo(modelPath).completeBaseName();
-            for (const auto& m : last_models_) {
-                if (m.id == target_name || m.id == target_stem || QFileInfo(m.id).fileName() == target_name) {
-                    match_id = m.id;
-                    break;
-                }
-            }
-            if (bridge_) {
-                bridge_->loadModel(match_id);
-            }
-            return;
-        }
-
-        pending_router_load_model_ = modelPath;
-        LlamaHostManager::LaunchOptions opts;
-        opts.modelsDir = models_dir;
-        opts.contextLength = cfg.context_length;
-        opts.disableAutoFit = cfg.override_auto_fit_with_llama_configs;
-        if (cfg.override_auto_fit_with_llama_configs) {
-            opts.envFilePath = QString::fromStdString(cfg.llama_env_path);
-            opts.modelsPresetPath = QString::fromStdString(cfg.llama_preset_path);
-        }
-        if (cfg.slot_save_enabled && !cfg.slot_save_path.empty()) {
-            opts.slotSavePath = QString::fromStdString(cfg.slot_save_path);
-        }
-        if (llama_host_->start(opts)) {
-            showToast(QStringLiteral("Starting Ciel Host (router mode)..."), 3500);
-        }
+        loadLocalModelInRouter(modelPath);
     });
     connect(llama_host_, &LlamaHostManager::errorOccurred, this, [this](const QString& msg) {
         showToast(QStringLiteral("Ciel Host error: %1").arg(msg), 5000);
@@ -617,6 +634,12 @@ void MainWindow::wireSignals() {
         showToast(reason, 4200);
     });
     connect(bridge_, &AgentBridge::modelActionFinished, composer, &ComposerBar::onModelActionFinished);
+    connect(bridge_, &AgentBridge::modelActionFinished, this,
+            [this](const QString& /*model*/, bool /*is_load*/, bool /*ok*/, const QString& /*error*/) {
+        if (sidebar_) sidebar_->setModelLoadingState(QString(), false);
+        if (telemetry_panel_) telemetry_panel_->setModelLoadingState(QString(), false);
+        recomputeSelectedModelLoaded();
+    });
     connect(composer, &ComposerBar::effortSelected, bridge_, &AgentBridge::setReasoningEffort);
     connect(composer, &ComposerBar::dreamRequested, bridge_, &AgentBridge::triggerDream);
     connect(composer, &ComposerBar::compactRequested, bridge_, &AgentBridge::triggerCompact);
@@ -674,16 +697,36 @@ void MainWindow::wireSignals() {
         if (active_model_.isEmpty() && bridge_) {
             active_model_ = bridge_->activeModel();
         }
+        if (model_settings_page_) {
+            model_settings_page_->setModels(models);
+        }
         chat_view_->composer()->setModels(models, err);
+        if (sidebar_ || telemetry_panel_) {
+            bool any_loading = false;
+            for (const auto& m : models) {
+                if (m.status == QStringLiteral("loading")) {
+                    const QString disp = m.displayName.isEmpty() ? m.id : m.displayName;
+                    if (sidebar_) sidebar_->setModelLoadingState(disp, true, m.loadProgress);
+                    if (telemetry_panel_) telemetry_panel_->setModelLoadingState(disp, true, m.loadProgress);
+                    any_loading = true;
+                    break;
+                }
+            }
+            if (!any_loading) {
+                if (sidebar_) sidebar_->setModelLoadingState(QString(), false);
+                if (telemetry_panel_) telemetry_panel_->setModelLoadingState(QString(), false);
+            }
+        }
         recomputeSelectedModelLoaded();
 
         if (!pending_router_load_model_.isEmpty() && llama_host_ && llama_host_->isRunning() && llama_host_->port() > 0) {
             const QString target_path = pending_router_load_model_;
+            const QString target_rel = QDir(llama_host_->modelsDir()).relativeFilePath(target_path);
             const QString target_name = QFileInfo(target_path).fileName();
             const QString target_stem = QFileInfo(target_path).completeBaseName();
             QString match_id;
             for (const auto& m : models) {
-                if (m.id == target_name || m.id == target_stem || QFileInfo(m.id).fileName() == target_name) {
+                if (m.id == target_rel || m.id == target_name || m.id == target_stem || QFileInfo(m.id).fileName() == target_name) {
                     if (m.localPath.isEmpty()) { // server-known model entry in router
                         match_id = m.id;
                         break;
@@ -1003,47 +1046,20 @@ void MainWindow::handleOpenModelHub() {
     const QString models_dir = cfg.models_dir.empty()
         ? QString::fromStdString(ciel::default_models_dir())
         : QString::fromStdString(cfg.models_dir);
-    ModelHubDialog dlg(theme_, models_dir, QString::fromStdString(cfg.hf_token), this);
-    connect(&dlg, &ModelHubDialog::loadModelRequested, this,
-            [this, cfg](const QString& modelPath, const QString& /*mmprojPath*/) {
-        if (!llama_host_) return;
-        const QString models_dir = cfg.models_dir.empty()
-            ? QFileInfo(modelPath).absolutePath()
-            : QString::fromStdString(cfg.models_dir);
-        const QString target_name = QFileInfo(modelPath).fileName();
+    model_hub_page_->setModelsDir(models_dir);
+    model_hub_page_->setHfToken(QString::fromStdString(cfg.hf_token));
+    model_hub_page_->ensureInitialModelsLoaded();
+    stack_->setCurrentWidget(model_hub_page_);
+}
 
-        if (llama_host_->isRunning() && llama_host_->isRouterMode() && llama_host_->modelsDir() == models_dir) {
-            QString match_id = target_name;
-            const QString target_stem = QFileInfo(modelPath).completeBaseName();
-            for (const auto& m : last_models_) {
-                if (m.id == target_name || m.id == target_stem || QFileInfo(m.id).fileName() == target_name) {
-                    match_id = m.id;
-                    break;
-                }
-            }
-            if (bridge_) {
-                bridge_->loadModel(match_id);
-            }
-            return;
-        }
-
-        pending_router_load_model_ = modelPath;
-        LlamaHostManager::LaunchOptions opts;
-        opts.modelsDir = models_dir;
-        opts.contextLength = cfg.context_length;
-        opts.disableAutoFit = cfg.override_auto_fit_with_llama_configs;
-        if (cfg.override_auto_fit_with_llama_configs) {
-            opts.envFilePath = QString::fromStdString(cfg.llama_env_path);
-            opts.modelsPresetPath = QString::fromStdString(cfg.llama_preset_path);
-        }
-        if (cfg.slot_save_enabled && !cfg.slot_save_path.empty()) {
-            opts.slotSavePath = QString::fromStdString(cfg.slot_save_path);
-        }
-        if (llama_host_->start(opts)) {
-            showToast(QStringLiteral("Starting Ciel Host (router mode)..."), 3500);
-        }
-    });
-    dlg.exec();
+void MainWindow::handleOpenModelSettings() {
+    const ciel::Config cfg = bridge_ ? bridge_->config() : ciel::Config{};
+    model_settings_page_->setConfig(cfg);
+    model_settings_page_->setModels(last_models_);
+    if (!active_model_.isEmpty()) {
+        model_settings_page_->selectModel(active_model_);
+    }
+    stack_->setCurrentWidget(model_settings_page_);
 }
 
 void MainWindow::handleBackFromSettings() {
@@ -1080,25 +1096,113 @@ void MainWindow::handleConfigApplied(const ciel::Config& cfg) {
     ensureLlamaRouterStarted(cfg);
 }
 
+namespace {
+
+QString normalizeDirPath(const QString& raw) {
+    QString p = raw.trimmed();
+    if (p == QLatin1String("~")) {
+        p = QDir::homePath();
+    } else if (p.startsWith(QLatin1String("~/"))) {
+        p = QDir::homePath() + p.mid(1);
+    }
+    p = QDir::cleanPath(p);
+    if (!p.isEmpty()) {
+        const QString canon = QFileInfo(p).canonicalFilePath();
+        if (!canon.isEmpty()) {
+            p = canon;
+        }
+    }
+    return p;
+}
+
+} // namespace
+
+void MainWindow::loadLocalModelInRouter(const QString& modelPath) {
+    if (!llama_host_) return;
+    const ciel::Config cfg = bridge_ ? bridge_->config() : ciel::Config{};
+    const QString clean_model_path = normalizeDirPath(modelPath);
+    const QString default_dir = normalizeDirPath(QString::fromStdString(ciel::default_models_dir()));
+    QString models_dir = !cfg.models_dir.empty()
+        ? normalizeDirPath(QString::fromStdString(cfg.models_dir))
+        : default_dir;
+    if (models_dir.isEmpty() || !QDir(models_dir).exists() ||
+        (!clean_model_path.startsWith(models_dir + QLatin1Char('/')) && clean_model_path != models_dir)) {
+        models_dir = normalizeDirPath(QFileInfo(modelPath).absolutePath());
+    }
+
+    const QString host_dir = normalizeDirPath(llama_host_->modelsDir());
+    const bool inside_running_router = llama_host_->isRunning() && llama_host_->isRouterMode() &&
+        !host_dir.isEmpty() &&
+        (host_dir == models_dir || clean_model_path.startsWith(host_dir + QLatin1Char('/')));
+    if (inside_running_router) {
+        if (llama_host_->port() <= 0) {
+            pending_router_load_model_ = modelPath;
+            return;
+        }
+        const QString target_rel = QDir(host_dir).relativeFilePath(clean_model_path);
+        const QString target_name = QFileInfo(clean_model_path).fileName();
+        const QString target_stem = QFileInfo(clean_model_path).completeBaseName();
+        QString match_id = target_rel.isEmpty() ? target_name : target_rel;
+        for (const auto& m : last_models_) {
+            if (m.id == target_rel || m.id == target_name || m.id == target_stem ||
+                QFileInfo(m.id).fileName() == target_name) {
+                match_id = m.id;
+                break;
+            }
+        }
+        if (bridge_) {
+            bridge_->loadModel(match_id);
+        }
+        return;
+    }
+
+    pending_router_load_model_ = modelPath;
+    LlamaHostManager::LaunchOptions opts;
+    opts.modelsDir = models_dir;
+    opts.contextLength = cfg.context_length;
+    opts.disableAutoFit = cfg.override_auto_fit_with_llama_configs;
+    if (cfg.override_auto_fit_with_llama_configs) {
+        opts.envFilePath = QString::fromStdString(cfg.llama_env_path);
+        opts.modelsPresetPath = QString::fromStdString(cfg.llama_preset_path);
+    } else {
+        const QString managed_preset = ModelSettingsPage::defaultManagedPresetPath();
+        if (QFileInfo::exists(managed_preset)) {
+            opts.modelsPresetPath = managed_preset;
+        }
+    }
+    if (cfg.slot_save_enabled && !cfg.slot_save_path.empty()) {
+        opts.slotSavePath = QString::fromStdString(cfg.slot_save_path);
+    }
+    if (llama_host_->start(opts)) {
+        showToast(QStringLiteral("Starting Ciel Host (router mode)..."), 3500);
+    }
+}
+
 void MainWindow::ensureLlamaRouterStarted(const ciel::Config& cfg) {
     if (!llama_host_ || cfg.provider != "llama") {
         return;
     }
-    const QString models_dir = cfg.models_dir.empty()
+    const QString models_dir = normalizeDirPath(cfg.models_dir.empty()
         ? QString::fromStdString(ciel::default_models_dir())
-        : QString::fromStdString(cfg.models_dir);
+        : QString::fromStdString(cfg.models_dir));
     if (models_dir.isEmpty() || !QDir(models_dir).exists()) {
         return;
     }
     const QString env_path = cfg.override_auto_fit_with_llama_configs
         ? QString::fromStdString(cfg.llama_env_path)
         : QString();
-    const QString preset_path = cfg.override_auto_fit_with_llama_configs
+    QString preset_path = cfg.override_auto_fit_with_llama_configs
         ? QString::fromStdString(cfg.llama_preset_path)
         : QString();
+    if (preset_path.isEmpty()) {
+        const QString managed_preset = ModelSettingsPage::defaultManagedPresetPath();
+        if (QFileInfo::exists(managed_preset)) {
+            preset_path = managed_preset;
+        }
+    }
     if (llama_host_->isRunning() &&
         llama_host_->isRouterMode() &&
-        llama_host_->modelsDir() == models_dir &&
+        normalizeDirPath(llama_host_->modelsDir()) == models_dir &&
         llama_host_->envFilePath() == env_path &&
         llama_host_->modelsPresetPath() == preset_path &&
         llama_host_->disableAutoFit() == cfg.override_auto_fit_with_llama_configs) {
@@ -1155,9 +1259,6 @@ void MainWindow::updateModelLoadedState(bool loaded) {
     }
     if (watch_service_) {
         watch_service_->setEnabled(watch_daemon_enabled_ && model_loaded_);
-    }
-    if (!loaded && !isVisible() && !force_quit_) {
-        raiseAndActivate();
     }
 }
 

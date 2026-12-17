@@ -29,19 +29,8 @@ namespace ciel::studio {
 
 namespace {
 
-QString formatModelDisplayName(const QString& rawId) {
-    if (rawId.isEmpty()) return QString();
-    QString name = rawId;
-    if (name.contains(QLatin1Char('/')) || name.contains(QLatin1Char('\\'))) {
-        const QString base = QFileInfo(name).fileName();
-        if (!base.isEmpty()) {
-            name = base;
-        }
-    }
-    if (name.endsWith(QStringLiteral(".gguf"), Qt::CaseInsensitive)) {
-        name.chop(5);
-    }
-    return name;
+QString modelDisplayLabel(const ModelItem& m) {
+    return m.displayName.isEmpty() ? m.id : m.displayName;
 }
 
 QIcon makeMicIcon(const QColor& color, bool recording_stop) {
@@ -675,11 +664,11 @@ void ComposerBar::setModels(const QVector<ModelItem>& models, const QString& err
     for (auto it = pending_model_actions_.begin(); it != pending_model_actions_.end(); ) {
         const QString pendingKey = it.key();
         const QString pendingAction = it.value();
-        const QString pendingDisp = formatModelDisplayName(pendingKey);
         bool resolved = false;
         for (const auto& m : models_) {
-            if (m.id == pendingKey || formatModelDisplayName(m.id) == pendingDisp) {
-                if ((pendingAction == QStringLiteral("load") && m.isLoaded) ||
+            if (m.id == pendingKey || m.displayName == pendingKey) {
+                if ((pendingAction == QStringLiteral("load") &&
+                     (m.isLoaded || (m.hasStatus && m.status != QStringLiteral("loading")))) ||
                     (pendingAction == QStringLiteral("unload") && !m.isLoaded)) {
                     resolved = true;
                     break;
@@ -712,9 +701,8 @@ void ComposerBar::setModels(const QVector<ModelItem>& models, const QString& err
 
 void ComposerBar::applyModelStatusEvent(const QString& modelId, const QString& status, double loadProgress) {
     bool changed = false;
-    const QString targetDisp = formatModelDisplayName(modelId);
     for (auto& m : models_) {
-        if (m.id == modelId || formatModelDisplayName(m.id) == targetDisp) {
+        if (m.id == modelId || m.displayName == modelId) {
             const bool next_loaded = (status == QStringLiteral("loaded"));
             if (m.status != status || m.isLoaded != next_loaded ||
                 !qFuzzyCompare(m.loadProgress + 2.0, loadProgress + 2.0)) {
@@ -727,8 +715,9 @@ void ComposerBar::applyModelStatusEvent(const QString& modelId, const QString& s
             if (next_loaded && pending_model_actions_.value(m.id) == QStringLiteral("load")) {
                 pending_model_actions_.remove(m.id);
                 changed = true;
-            } else if (!next_loaded && status == QStringLiteral("unloaded") &&
-                       pending_model_actions_.value(m.id) == QStringLiteral("unload")) {
+            } else if (!next_loaded && (status == QStringLiteral("unloaded") || status == QStringLiteral("failed")) &&
+                       (pending_model_actions_.value(m.id) == QStringLiteral("unload") ||
+                        pending_model_actions_.value(m.id) == QStringLiteral("load"))) {
                 pending_model_actions_.remove(m.id);
                 changed = true;
             }
@@ -744,24 +733,49 @@ void ComposerBar::applyModelStatusEvent(const QString& modelId, const QString& s
 
 void ComposerBar::setActiveModel(const QString& model) {
     active_model_ = model;
-    const QString display = formatModelDisplayName(active_model_);
-    const QString short_name = display.isEmpty()
-        ? QStringLiteral("Auto")
-        : (display.size() > 22 ? display.left(21) + QStringLiteral("…") : display);
-    model_btn_->setText(QStringLiteral("%1  %2 ▾").arg(short_name, formattedEffortLabel(effort_)));
-
+    QString display = active_model_;
     bool active_loaded_with_status = false;
+    bool active_loading = false;
+    double active_progress = -1.0;
     for (const auto& m : models_) {
-        if (m.id == active_model_) {
+        const bool is_this_loading = (m.status == QLatin1String("loading") ||
+                                      pending_model_actions_.value(m.id) == QLatin1String("load"));
+        if (m.id == active_model_ || (!m.displayName.isEmpty() && m.displayName == active_model_)) {
+            display = modelDisplayLabel(m);
             active_loaded_with_status = (m.hasStatus && m.isLoaded);
+            active_loading = is_this_loading;
+            active_progress = m.loadProgress;
             break;
         }
     }
-    if (active_loaded_with_status) {
-        model_btn_->setIcon(makeStatusDotIcon(theme_->palette().toolColor));
+    if (!active_loading) {
+        for (const auto& m : models_) {
+            if (m.status == QLatin1String("loading") ||
+                pending_model_actions_.value(m.id) == QLatin1String("load")) {
+                active_loading = true;
+                active_progress = m.loadProgress;
+                break;
+            }
+        }
+    }
+    const QString short_name = display.isEmpty()
+        ? QStringLiteral("Auto")
+        : (display.size() > 22 ? display.left(21) + QStringLiteral("…") : display);
+    if (active_loading) {
+        const QString prog = active_progress >= 0.0
+            ? QStringLiteral("Loading %1%").arg(qRound(active_progress * 100.0))
+            : QStringLiteral("Loading…");
+        model_btn_->setText(QStringLiteral("%1 · %2 ▾").arg(short_name, prog));
+        model_btn_->setIcon(makeStatusDotIcon(theme_->palette().reasoningColor));
         model_btn_->setIconSize(QSize(8, 8));
     } else {
-        model_btn_->setIcon(QIcon());
+        model_btn_->setText(QStringLiteral("%1  %2 ▾").arg(short_name, formattedEffortLabel(effort_)));
+        if (active_loaded_with_status) {
+            model_btn_->setIcon(makeStatusDotIcon(theme_->palette().toolColor));
+            model_btn_->setIconSize(QSize(8, 8));
+        } else {
+            model_btn_->setIcon(QIcon());
+        }
     }
 }
 
@@ -817,8 +831,19 @@ void ComposerBar::setInputModalities(const ciel::ModelInputModalities& modalitie
     }
 }
 
-void ComposerBar::onModelActionFinished(const QString& model, bool /*is_load*/, bool /*ok*/, const QString& /*error*/) {
+void ComposerBar::onModelActionFinished(const QString& model, bool is_load, bool ok, const QString& /*error*/) {
     pending_model_actions_.remove(model);
+    for (auto& m : models_) {
+        if (m.id == model || (!m.displayName.isEmpty() && m.displayName == model)) {
+            pending_model_actions_.remove(m.id);
+            if (!ok && is_load && m.status == QStringLiteral("loading")) {
+                m.status = QStringLiteral("failed");
+                m.isLoaded = false;
+                m.loadProgress = -1.0;
+            }
+        }
+    }
+    setActiveModel(active_model_);
     if (model_popover_ && model_popover_->isVisible()) {
         rebuildModelPopover();
     }
@@ -1173,13 +1198,13 @@ void ComposerBar::rebuildModelPopover() {
                 const QString mg = m.providerGroup.isEmpty() ? QStringLiteral("Models") : m.providerGroup;
                 if (mg != groupName) continue;
 
-                const bool selected = (m.id == active_model_);
+                const bool selected = (m.id == active_model_ || (!m.displayName.isEmpty() && m.displayName == active_model_));
                 auto* row_w = new QWidget(list_host);
                 auto* row_l = new QHBoxLayout(row_w);
                 row_l->setContentsMargins(0, 0, 0, 0);
                 row_l->setSpacing(6);
 
-                const QString display_name = formatModelDisplayName(m.id);
+                const QString display_name = modelDisplayLabel(m);
                 auto* btn = new QPushButton(display_name, row_w);
                 if (display_name != m.id) {
                     btn->setToolTip(m.id);
@@ -1260,6 +1285,7 @@ void ComposerBar::rebuildModelPopover() {
                     const bool do_unload = m.isLoaded;
                     connect(act_btn, &QPushButton::clicked, this, [this, id = m.id, lp = m.localPath, mp = m.mmprojPath, do_unload]() {
                         pending_model_actions_[id] = do_unload ? QStringLiteral("unload") : QStringLiteral("load");
+                        setActiveModel(active_model_);
                         rebuildModelPopover();
                         if (do_unload) {
                             emit unloadModelRequested(id);

@@ -173,6 +173,42 @@ SidebarWidget::SidebarWidget(ThemeManager* theme, QWidget* parent)
     connect(telemetry_btn_, &QPushButton::toggled, this, &SidebarWidget::telemetryToggled);
     root->addWidget(telemetry_btn_);
 
+    auto makeNavButton = [&](const QString& iconChar, const QString& labelText, const QString& tip, QLabel*& outBadge) -> QPushButton* {
+        auto* btn = new QPushButton(this);
+        btn->setCursor(Qt::PointingHandCursor);
+        btn->setFixedHeight(32);
+        btn->setToolTip(tip);
+        auto* lay = new QHBoxLayout(btn);
+        lay->setContentsMargins(8, 4, 8, 4);
+        lay->setSpacing(9);
+
+        outBadge = new QLabel(iconChar, btn);
+        outBadge->setFixedSize(22, 22);
+        outBadge->setAlignment(Qt::AlignCenter);
+
+        auto* txt = new QLabel(labelText, btn);
+        txt->setStyleSheet(QStringLiteral("background: transparent; font-size: 13px; font-weight: 500;"));
+
+        lay->addWidget(outBadge);
+        lay->addWidget(txt, 1);
+        root->addWidget(btn);
+        return btn;
+    };
+
+    model_hub_btn_ = makeNavButton(
+        QStringLiteral("\u2B07"), // ⬇
+        QStringLiteral("HF Model Hub"),
+        QStringLiteral("Browse and download Hugging Face GGUF models & quantizations"),
+        model_hub_badge_);
+    connect(model_hub_btn_, &QPushButton::clicked, this, &SidebarWidget::modelHubRequested);
+
+    model_settings_btn_ = makeNavButton(
+        QStringLiteral("\u2699"), // ⚙
+        QStringLiteral("Model Settings"),
+        QStringLiteral("Per-model KV cache, fit context (-fitc), load mode & MoE cache"),
+        model_settings_badge_);
+    connect(model_settings_btn_, &QPushButton::clicked, this, &SidebarWidget::modelSettingsRequested);
+
     // Session card: model + context usage
     auto* session_card = new QFrame(this);
     session_card->setObjectName(QStringLiteral("sessionCard"));
@@ -207,6 +243,18 @@ SidebarWidget::SidebarWidget(ThemeManager* theme, QWidget* parent)
     ctx_bar_->setValue(0);
     ctx_bar_->setFixedHeight(5);
     session_v->addWidget(ctx_bar_);
+
+    model_load_label_ = new QLabel(session_card);
+    model_load_label_->hide();
+    session_v->addWidget(model_load_label_);
+
+    model_load_bar_ = new QProgressBar(session_card);
+    model_load_bar_->setTextVisible(false);
+    model_load_bar_->setRange(0, 100);
+    model_load_bar_->setValue(0);
+    model_load_bar_->setFixedHeight(4);
+    model_load_bar_->hide();
+    session_v->addWidget(model_load_bar_);
 
     root->addWidget(session_card);
 
@@ -314,6 +362,27 @@ SidebarWidget::SidebarWidget(ThemeManager* theme, QWidget* parent)
 void SidebarWidget::setModel(const QString& model) {
     model_label_->setText(model.isEmpty() ? QStringLiteral("No model") : model);
     model_label_->setToolTip(model_label_->text());
+}
+
+void SidebarWidget::setModelLoadingState(const QString& modelName, bool loading, double progress) {
+    if (!model_load_label_ || !model_load_bar_) return;
+    if (!loading) {
+        model_load_label_->hide();
+        model_load_bar_->hide();
+        return;
+    }
+    const QString name = modelName.isEmpty() ? QStringLiteral("model") : modelName;
+    if (progress >= 0.0) {
+        const int pct = std::clamp(qRound(progress * 100.0), 0, 100);
+        model_load_label_->setText(QStringLiteral("Loading %1… %2%").arg(name).arg(pct));
+        model_load_bar_->setRange(0, 100);
+        model_load_bar_->setValue(pct);
+    } else {
+        model_load_label_->setText(QStringLiteral("Loading %1…").arg(name));
+        model_load_bar_->setRange(0, 0);
+    }
+    model_load_label_->show();
+    model_load_bar_->show();
 }
 
 void SidebarWidget::setTelemetryChecked(bool checked) {
@@ -713,6 +782,22 @@ void SidebarWidget::applyTheme() {
     telemetry_badge_->setStyleSheet(icon_css);
     telemetry_shortcut_->setStyleSheet(shortcut_css);
 
+    const QString nav_btn_css = QStringLiteral(R"(
+        QPushButton {
+            background-color: transparent;
+            border: none;
+            border-radius: 10px;
+            text-align: left;
+        }
+        QPushButton:hover {
+            background-color: %1;
+        }
+    )").arg(pal.hoverBg.name());
+    model_hub_btn_->setStyleSheet(nav_btn_css);
+    model_hub_badge_->setStyleSheet(icon_css);
+    model_settings_btn_->setStyleSheet(nav_btn_css);
+    model_settings_badge_->setStyleSheet(icon_css);
+
     settings_icon_->setStyleSheet(icon_css);
 
     settings_btn_->setStyleSheet(QStringLiteral(R"(
@@ -807,6 +892,19 @@ void SidebarWidget::applyTheme() {
             border-radius: 2px;
         }
     )").arg(pal.border.name(), pal.accent.name()));
+    model_load_label_->setStyleSheet(QStringLiteral("background: transparent; font-size: 10.5px; font-weight: 600; color: %1;")
+        .arg(pal.reasoningColor.name()));
+    model_load_bar_->setStyleSheet(QStringLiteral(R"(
+        QProgressBar {
+            background-color: %1;
+            border: none;
+            border-radius: 2px;
+        }
+        QProgressBar::chunk {
+            background-color: %2;
+            border-radius: 2px;
+        }
+    )").arg(pal.border.name(), pal.reasoningColor.name()));
 
     jobs_count_badge_->setStyleSheet(QStringLiteral(R"(
         QLabel {
