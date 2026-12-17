@@ -134,6 +134,7 @@ void AgentBridge::initBridge(bool load_from_settings) {
         watch_outbox_path_ = watch_cfg.outbox_events_path();
         watch_outbox_cursor_path_ = (std::filesystem::path(watch_cfg.state_dir()) / "studio_outbox_cursor.json").string();
         watch_handled_events_path_ = watch_cfg.handled_events_path();
+        system_event_drain_idle_sec_ = watch_cfg.agent_drain_idle_sec;
         watch_outbox_timer_ = new QTimer(this);
         watch_outbox_timer_->setInterval(2500);
         connect(watch_outbox_timer_, &QTimer::timeout, this, [this]() {
@@ -403,7 +404,7 @@ void AgentBridge::createAgent() {
     agent_ = std::make_unique<ciel::Agent>(cfg_copy, std::move(cb));
     agent_->set_bg_callbacks(
         [this](const ciel::BgJobSnapshot& job) {
-            dispatchSystemEvent(ciel::format_bg_job_completion_event(job));
+            dispatchSystemEvent(ciel::format_bg_job_completion_event(job), /*explicit_wake=*/true);
             QString notice = QStringLiteral("Background job #%1 (%2) %3 in %4s.")
                 .arg(job.id)
                 .arg(QString::fromStdString(job.task_description.empty() ? "python" : job.task_description))
@@ -425,7 +426,8 @@ void AgentBridge::createAgent() {
             }, Qt::QueuedConnection);
         },
         [this](const ciel::BgJobSnapshot& job, const std::string& message) {
-            dispatchSystemEvent("Background job #" + std::to_string(job.id) + " notice: " + message);
+            dispatchSystemEvent("Background job #" + std::to_string(job.id) + " notice: " + message,
+                                /*explicit_wake=*/true);
             auto notice = QString::fromStdString("Background job #" + std::to_string(job.id) + ": " + message);
             QMetaObject::invokeMethod(this, [this, notice]() {
                 emit noticeMessage(notice);
@@ -733,14 +735,28 @@ void AgentBridge::rewindAndSendUserTurn(size_t user_turn_idx, const QString& tex
     runUserTurnImpl(user_turn_idx, text, image_data_uris, {});
 }
 
-void AgentBridge::dispatchSystemEvent(const std::string& ev) {
+void AgentBridge::dispatchSystemEvent(const std::string& ev, bool explicit_wake) {
     if (!agent_ || ev.empty()) return;
+    if (explicit_wake) {
+        explicit_wake_pending_.fetch_add(1);
+    }
     agent_->enqueue_system_event(ev);
     scheduleSystemEventPumpIfPending();
 }
 
+bool AgentBridge::systemEventDrainAllowed() const {
+    if (system_event_drain_idle_sec_ <= 0) return true;
+    // Explicit wakes (bg job completion/notices) bypass the settle window; only
+    // outbox backlog waits for a quiet idle period.
+    if (explicit_wake_pending_.load() > 0) return true;
+    const auto now_tp = std::chrono::steady_clock::now();
+    return std::chrono::duration_cast<std::chrono::seconds>(now_tp - last_activity_tp_).count()
+        >= system_event_drain_idle_sec_;
+}
+
 void AgentBridge::scheduleSystemEventPumpIfPending() {
     if (!agent_) return;
+    if (!systemEventDrainAllowed()) return; // backlog waits until the idle window is met
     if (!busy_.load() && agent_->has_pending_system_events() &&
         !system_event_pump_scheduled_.exchange(true)) {
         enqueueTask([this]() {
@@ -770,8 +786,10 @@ void AgentBridge::drainTurnQueues() {
             }
         }
         if (agent_->has_pending_system_events()) {
+            if (!systemEventDrainAllowed()) break; // hold backlog until idle window met
             std::string sys_ev = agent_->drain_system_events_combined();
             if (!sys_ev.empty()) {
+                explicit_wake_pending_.store(0);
                 agent_->run_system_event(sys_ev);
             }
         }
@@ -779,7 +797,7 @@ void AgentBridge::drainTurnQueues() {
 }
 
 void AgentBridge::drainAndRunPendingSystemEvents() {
-    if (!agent_ || busy_.load()) {
+    if (!agent_ || busy_.load() || !systemEventDrainAllowed()) {
         system_event_pump_scheduled_.store(false);
         return;
     }
@@ -792,6 +810,7 @@ void AgentBridge::drainAndRunPendingSystemEvents() {
         scheduleSystemEventPumpIfPending();
         return;
     }
+    explicit_wake_pending_.store(0);
 
     current_prose_block_.clear();
     last_turn_prose_.clear();
@@ -1794,6 +1813,9 @@ void AgentBridge::onRouterModelStatusEvent(const QString& modelId, const QString
     if (matched_key.isEmpty()) {
         return;
     }
+    // A load/unload transition counts as activity so the queued-event drain idle
+    // window restarts; a fresh model load must not instantly flush the backlog.
+    last_activity_tp_ = std::chrono::steady_clock::now();
 
     if (expect_loaded && status == QStringLiteral("loaded")) {
         active_transitions_.remove(matched_key);

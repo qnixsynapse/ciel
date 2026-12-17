@@ -264,7 +264,9 @@ std::string TriageEngine::build_triage_prompt(const WatchEvent& ev) {
     std::ostringstream oss;
     oss << "Classify this event for a proactive desktop assistant.\n"
         << "Choose exactly one action: ignore | defer-to-digest | interrupt-now | act\n"
-        << "Return strict JSON: {\"action\": \"...\", \"reason\": \"...\", \"summary\": \"...\"}\n\n"
+        << "Return strict JSON: {\"action\": \"...\", \"reason\": \"...\", \"summary\": \"...\", \"suppress\": \"...\"}\n"
+        << "\"suppress\" is optional and only valid with action \"ignore\": for a recurring nuisance event, set it to a\n"
+        << "short case-insensitive substring pattern so future matching events are auto-ignored without re-triage.\n\n"
         << "Event:\n"
         << "- source: " << ev.source << "\n"
         << "- severity_hint: " << severity_to_string(ev.severity_hint) << "\n"
@@ -292,6 +294,7 @@ std::optional<TriageDecision> TriageEngine::parse_triage_response(std::string_vi
         d.reason = trim_copy(j.value("reason", "classified by triage model"));
         d.summary = trim_copy(j.value("summary", ""));
         d.suggested_action = trim_copy(j.value("suggested_action", ""));
+        d.suppress_pattern = trim_copy(j.value("suppress", ""));
         if (d.reason.empty()) d.reason = "classified by triage model";
         return d;
     } catch (...) {
@@ -444,6 +447,9 @@ void TriageEngine::write_audit_entry(
         {"classifier", final_decision.classifier},
         {"summary", final_decision.summary}
     };
+    if (!final_decision.suppress_pattern.empty()) {
+        entry["suppress"] = final_decision.suppress_pattern;
+    }
     (void)audit_log_->append_line(entry.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
 }
 
@@ -479,6 +485,11 @@ TriagedEvent TriageEngine::triage_one(const WatchEvent& ev, int64_t now_epoch) {
     const TriageAction raw_action = decision.action;
     decision = InterruptPolicy::apply(ev, std::move(decision), cfg_, now_epoch);
     write_audit_entry(ev, raw_action, decision, now_epoch);
+    if (decision.action == TriageAction::Ignore && !decision.suppress_pattern.empty() && feedback_) {
+        feedback_->add_suppression(
+            decision.suppress_pattern, ev.source,
+            "agent triage suppression: " + decision.reason);
+    }
     return TriagedEvent{ev, raw_action, std::move(decision)};
 }
 

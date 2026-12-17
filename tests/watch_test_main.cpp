@@ -484,6 +484,73 @@ void test_feedback_suppression_and_long_term_memory() {
     fs::remove_all(tmp);
 }
 
+void test_triage_agent_suppress_pattern_and_drain_idle_config() {
+    const fs::path tmp = make_temp_dir("ciel_watch_agent_suppress");
+
+    // Config round-trip preserves agent_drain_idle_sec
+    {
+        ciel::watch::WatchConfig cfg;
+        cfg.agent_drain_idle_sec = 90;
+        const std::string cpath = (tmp / "watch_idle.json").string();
+        assert(ciel::watch::save_watch_config(cfg, cpath));
+        ciel::watch::WatchConfig loaded;
+        assert(ciel::watch::load_watch_config(loaded, cpath));
+        assert(loaded.agent_drain_idle_sec == 90);
+    }
+
+    // Fake small-model backend: ignore + suppress pattern (recurring nuisance events)
+    struct FakeBackend final : ciel::watch::ITriageModelBackend {
+        int calls = 0;
+        [[nodiscard]] ciel::watch::TriageDecision classify(
+            const ciel::watch::WatchEvent& ev, const std::string&) override {
+            ++calls;
+            ciel::watch::TriageDecision d;
+            d.action = ciel::watch::TriageAction::Ignore;
+            d.reason = "recurring non-actionable failure noise";
+            d.summary = ev.text;
+            d.suppress_pattern = "ctest";
+            return d;
+        }
+    };
+
+    auto feedback = std::make_unique<ciel::watch::FeedbackManager>(
+        (tmp / "rules.json").string(), (tmp / "mem").string());
+    ciel::watch::RotatingLog audit((tmp / "audit.log").string(), 64 * 1024, 1);
+    auto backend = std::make_unique<FakeBackend>();
+    FakeBackend* backend_ptr = backend.get();
+    ciel::watch::WatchConfig cfg;
+    cfg.triage_mode = ciel::watch::TriageMode::SmallModel;
+    ciel::watch::TriageEngine engine(cfg, feedback.get(), &audit, std::move(backend));
+
+    ciel::watch::WatchEvent ev1;
+    ev1.source = "jobs";
+    ev1.severity_hint = ciel::watch::SeverityHint::Warn;
+    ev1.text = "ctest failure: 3 tests failed in ci_suite";
+    ev1.ts = 1700000000;
+    const auto t1 = engine.triage_one(ev1, 1700000001);
+    assert(t1.decision.action == ciel::watch::TriageAction::Ignore);
+    assert(backend_ptr->calls == 1);
+
+    // Audit log retains the agent-requested suppress pattern
+    const auto audit_lines = audit.tail_lines(5);
+    assert(audit_lines.size() == 1);
+    const auto aj = nlohmann::json::parse(audit_lines[0]);
+    assert(aj["suppress"] == "ctest");
+
+    // Similar event is now suppressed by the recorded rule: zero extra model calls
+    ciel::watch::WatchEvent ev2 = ev1;
+    ev2.text = "ctest failure again: ci_suite red";
+    const auto t2 = engine.triage_one(ev2, 1700000002);
+    assert(t2.decision.action == ciel::watch::TriageAction::Ignore);
+    assert(t2.decision.classifier == "user_suppression");
+    assert(backend_ptr->calls == 1);
+
+    // Suppress patterns only honored on Ignore decisions, never on interrupts
+    assert(feedback->list_rules().size() == 1);
+
+    fs::remove_all(tmp);
+}
+
 void test_sources_and_outbox_and_sni_pixmap() {
     const fs::path tmp = make_temp_dir("ciel_watch_sources");
 
@@ -1499,6 +1566,7 @@ int main() {
     test_reminder_fires_toast_and_zero_inference_when_empty();
     test_simulated_log_triage_instant_vs_digest_and_quiet_hours();
     test_feedback_suppression_and_long_term_memory();
+    test_triage_agent_suppress_pattern_and_drain_idle_config();
     test_sources_and_outbox_and_sni_pixmap();
     test_watch_agent_delivery_active_and_autonomous();
     test_watch_real_backend_with_mock_llama_server();

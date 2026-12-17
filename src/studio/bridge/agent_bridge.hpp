@@ -221,8 +221,9 @@ signals:
 
 private:
     void enqueueTask(std::function<void()> fn);
-    void dispatchSystemEvent(const std::string& ev);
+    void dispatchSystemEvent(const std::string& ev, bool explicit_wake = false);
     void scheduleSystemEventPumpIfPending();
+    [[nodiscard]] bool systemEventDrainAllowed() const;
     void drainAndRunPendingSystemEvents();
     void drainTurnQueues();
     void runUserTurnImpl(std::optional<size_t> rewind_user_turn_idx,
@@ -292,6 +293,10 @@ private:
     std::atomic<bool> dream_cancel_noted_{false};
     std::chrono::steady_clock::time_point last_ui_touch_tp_{};
     std::atomic<bool> auto_dream_ran_this_idle_{false};
+    int system_event_drain_idle_sec_ = 1200;
+    // Explicit wakes (bg job completion/notice) queued but not yet drained; they
+    // bypass the settle window that holds outbox backlog until the model is idle.
+    std::atomic<int> explicit_wake_pending_{0};
     QVector<ToolDiffItem> session_diffs_;
     QString current_prose_block_;
     QString last_turn_prose_;

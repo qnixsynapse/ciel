@@ -32,6 +32,7 @@ struct TriageDecision {
     std::string classifier;       // "user_suppression", "rule", "small_model", "small_model_stub", "policy"
     std::string summary;
     std::string suggested_action; // optional hint for Act / notification buttons
+    std::string suppress_pattern{}; // agent-requested suppression pattern (only honored on Ignore)
 };
 
 struct TriagedEvent {

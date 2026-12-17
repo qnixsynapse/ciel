@@ -52,6 +52,10 @@ struct WatchConfig {
     std::string agent_model = "";
     int max_concurrent_agent_threads = 2;
     int agent_delivery_dedup_sec = 60;
+    // Queued system events only drain autonomously after the model has been idle
+    // for at least this many seconds (0 = drain immediately). Prevents a backlog
+    // accumulated while unloaded from flushing right after a model load.
+    int agent_drain_idle_sec = 1200;
     int agent_max_tool_iterations = 16;
 
     // When false, triaged events route only to the agent/outbox without desktop

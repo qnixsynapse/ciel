@@ -205,6 +205,9 @@ bool load_watch_config(WatchConfig& cfg, const std::string& path) {
         if (j.contains("agent_delivery_dedup_sec") && j["agent_delivery_dedup_sec"].is_number_integer()) {
             cfg.agent_delivery_dedup_sec = std::max(0, j["agent_delivery_dedup_sec"].get<int>());
         }
+        if (j.contains("agent_drain_idle_sec") && j["agent_drain_idle_sec"].is_number_integer()) {
+            cfg.agent_drain_idle_sec = std::max(0, j["agent_drain_idle_sec"].get<int>());
+        }
         if (j.contains("agent_max_tool_iterations") && j["agent_max_tool_iterations"].is_number_integer()) {
             cfg.agent_max_tool_iterations = std::max(1, j["agent_max_tool_iterations"].get<int>());
         }
@@ -333,6 +336,7 @@ bool save_watch_config(const WatchConfig& cfg, const std::string& path) {
             {"agent_model", cfg.agent_model},
             {"max_concurrent_agent_threads", cfg.max_concurrent_agent_threads},
             {"agent_delivery_dedup_sec", cfg.agent_delivery_dedup_sec},
+            {"agent_drain_idle_sec", cfg.agent_drain_idle_sec},
             {"agent_max_tool_iterations", cfg.agent_max_tool_iterations},
             {"event_toast_enabled", cfg.event_toast_enabled},
             {"reminders_enabled", cfg.reminders_enabled},
