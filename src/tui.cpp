@@ -1115,7 +1115,9 @@ void Tui::render_visible() {
                     } else if (vl.is_command_line) {
                         frame << "\x1b[90m" << vl.prefix << "\x1b[38;5;222m" << vl.text << "\x1b[0m";
                     } else {
-                        frame << "\x1b[90m" << vl.prefix << "\x1b[0m" << vl.text;
+                        // Wrapped brief continuation lines keep the tool-brief gray
+                        // instead of falling back to the default prose color.
+                        frame << "\x1b[90m" << vl.prefix << "\x1b[38;5;246m" << vl.text << "\x1b[0m";
                     }
                     break;
                 }
