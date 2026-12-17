@@ -273,6 +273,9 @@ int main(int argc, char** argv) {
     ciel::Config cfg;
     cfg.settings_path = ciel::default_cli_settings_path();
     ciel::load_settings(cfg);
+    // CLI/TUI never displays logprob metrics (token certainty inspector is studio-only),
+    // so skip requesting n_probs to avoid per-token sampling overhead on the server.
+    cfg.telemetry_logprobs_enabled = false;
     auto last_settings_mtime = ciel::settings_mtime(cfg);
     std::string cli_prompt;
     bool cli_is_system_event = false;
