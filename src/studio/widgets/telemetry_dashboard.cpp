@@ -241,8 +241,8 @@ void DualRingGaugeWidget::paintEvent(QPaintEvent* /*event*/) {
 CandidateBarsWidget::CandidateBarsWidget(ThemeManager* theme, QWidget* parent)
     : QWidget(parent)
     , theme_(theme) {
-    setMinimumHeight(118);
-    setMaximumHeight(136);
+    setMinimumHeight(124);
+    setMaximumHeight(150);
 }
 
 void CandidateBarsWidget::setCandidates(
@@ -286,45 +286,75 @@ void CandidateBarsWidget::paintEvent(QPaintEvent* /*event*/) {
         return;
     }
 
-    const int rowH = 22;
-    const int padX = 10;
-    const int topY = 8;
-    const int maxRows = std::min<int>(5, static_cast<int>(candidates_.size()));
-
+    // Branching tree: root dot at the sampling position fans out to candidate leaves.
+    const int n = std::min<int>(5, static_cast<int>(candidates_.size()));
     QFont f = font();
     f.setPointSize(9);
+    p.setFont(f);
 
-    for (int i = 0; i < maxRows; ++i) {
-        const auto& c = candidates_[i];
-        const int y = topY + i * rowH;
-        const bool isChosen = (c.token == chosen_token_);
+    const int padX = 12;
+    const double midY = height() / 2.0;
+    const int rootX = padX + 5;
 
-        const int labelW = std::clamp(width() / 4, 88, 150);
-        const int pctW = 50;
-        const int barX = padX + labelW + 6;
-        const int barW = std::max(24, width() - barX - pctW - padX);
+    const int rowH = 22;
+    const int labelW = std::clamp(width() / 2, 128, 196);
+    const int leafX = width() - padX - labelW - 16;
+    const int totalH = n * rowH;
+    const int startY = (height() - totalH) / 2 + 3;
 
-        f.setWeight(isChosen ? QFont::Bold : QFont::Normal);
-        p.setFont(f);
-        p.setPen(isChosen ? pal.textPrimary : pal.textSecondary);
-        const QString tokDisp = QStringLiteral("\"%1\"").arg(sanitizeTokenForDisplay(c.token));
-        p.drawText(QRect(padX, y, labelW, rowH), Qt::AlignLeft | Qt::AlignVCenter,
-                   p.fontMetrics().elidedText(tokDisp, Qt::ElideRight, labelW));
+    // Pass 1: non-chosen branches, pass 2: chosen branch on top.
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int i = 0; i < n; ++i) {
+            const auto& c = candidates_[i];
+            const bool isChosen = (c.token == chosen_token_);
+            if ((pass == 0) == isChosen) continue;
 
-        p.setPen(Qt::NoPen);
-        p.setBrush(pal.elevatedBg);
-        p.drawRoundedRect(QRectF(barX, y + 6, barW, 9), 4, 4);
+            const double cy = startY + i * rowH + rowH / 2.0;
+            const double frac = std::clamp(c.prob, 0.0, 1.0);
 
-        const double frac = std::clamp(c.prob, 0.0, 1.0);
-        if (frac > 0.01) {
-            p.setBrush(isChosen ? confidenceColor(frac) : pal.accent);
-            p.drawRoundedRect(QRectF(barX, y + 6, std::max(6.0, barW * frac), 9), 4, 4);
+            QPainterPath path;
+            path.moveTo(rootX + 5, midY);
+            const double cx1 = rootX + (leafX - rootX) * 0.45;
+            const double cx2 = leafX - (leafX - rootX) * 0.30;
+            path.cubicTo(cx1, midY, cx2, cy, leafX - 5, cy);
+
+            QColor branchCol = isChosen ? confidenceColor(frac) : pal.textMuted;
+            if (!isChosen) {
+                QColor dim = branchCol;
+                dim.setAlphaF(0.45);
+                branchCol = dim;
+            }
+            QPen pen(branchCol, std::clamp(1.0 + frac * 6.0, 1.0, 7.0));
+            pen.setCapStyle(Qt::RoundCap);
+            p.setPen(pen);
+            p.setBrush(Qt::NoBrush);
+            p.drawPath(path);
+
+            // Leaf dot sized by probability
+            const double r = std::clamp(2.5 + frac * 3.0, 2.5, 5.5);
+            p.setPen(Qt::NoPen);
+            p.setBrush(isChosen ? confidenceColor(frac) : QColor(pal.textMuted).darker(110));
+            p.drawEllipse(QPointF(leafX, cy), r, r);
+
+            // Label: token + probability
+            const QString tokDisp = QStringLiteral("\"%1\"").arg(sanitizeTokenForDisplay(c.token));
+            QFont lf = f;
+            lf.setWeight(isChosen ? QFont::Bold : QFont::Normal);
+            p.setFont(lf);
+            p.setPen(isChosen ? pal.textPrimary : pal.textSecondary);
+            const QString pctStr = QStringLiteral("  %1%").arg(QString::number(frac * 100.0, 'f', 1));
+            const int pctW = p.fontMetrics().horizontalAdvance(pctStr);
+            const QString elidedTok = p.fontMetrics().elidedText(
+                tokDisp, Qt::ElideRight, std::max(24, labelW - pctW - 4));
+            p.drawText(QRect(leafX + 10, cy - rowH / 2.0, labelW, rowH),
+                       Qt::AlignLeft | Qt::AlignVCenter, elidedTok + pctStr);
         }
-
-        p.setPen(isChosen ? pal.textPrimary : pal.textMuted);
-        p.drawText(QRect(barX + barW + 4, y, pctW, rowH), Qt::AlignRight | Qt::AlignVCenter,
-                   QStringLiteral("%1%").arg(QString::number(frac * 100.0, 'f', 1)));
     }
+
+    // Root node on top of branch origins
+    p.setPen(Qt::NoPen);
+    p.setBrush(pal.accent);
+    p.drawEllipse(QPointF(rootX, midY), 5.0, 5.0);
 }
 
 // --- NeuralActivityWidget ---
