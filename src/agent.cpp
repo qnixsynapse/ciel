@@ -298,16 +298,18 @@ json Agent::build_compaction_request(
 static std::string build_python_shell_description(const ModelInputModalities& modalities) {
     std::string desc =
         "Stateful Python REPL (CodeAct) in an isolated virtual environment; variables, functions, and imports persist across calls. "
-        "Use it to perform calculations, inspect or edit files, run shell commands or install packages via `subprocess` (bash/pip), "
-        "and launch or manage long-running work. Prefer the preloaded `file` helper for safe file modifications: "
-        "`file.edit(path, old_string, new_string, replace_all=False)` for exact anchor-based replacements (errors on 0 or >1 matches, returns compact diff) "
+        "Use it to perform calculations, inspect or edit files, and launch or manage long-running work. "
+        "Prefer native Python and the preloaded `file` helper over shell/bash commands: "
+        "`file.read(path, start_line=1, end_line=None, numbered=True)` for line-numbered file reads, "
+        "`file.edit(path, old_string, new_string, replace_all=False)` / `file.edits(path, [(old, new), ...], replace_all=False)` for exact anchor-based replacements (errors on 0 or >1 matches, atomic write, returns compact diff), "
         "and `file.write(path, content, overwrite=False, force=False)` for full-file writes (refuses implicit clobbers or empty/truncated payloads unless explicit, snapshots previous bytes on overwrite, returns compact diff). "
+        "Avoid `subprocess` and bash overuse; when a shell command is genuinely needed (e.g. builds, tests, git, `pip`), prefer `!cmd` lines for short foreground commands. "
         "Calls with `timeout=0` or that exceed `timeout` continue running in the background; "
         "manage them with the preloaded `jobs` helper (`jobs.list()`, `jobs.get(id)`, `jobs.kill(id, escalate=False)`, "
         "`jobs.tail(id, n)`, `jobs.spawn(cmd, task=..., cwd=None, env=None, shell=None)`). "
-        "For long-running work, either pass call-level `timeout=0` on `python_shell` with a plain blocking inner call "
+        "For long-running work, either pass call-level `timeout=0` on `python_shell` with a plain blocking inner call/`!cmd` "
         "(detaches the worker), or call `jobs.spawn(cmd, task=...)` (spawns a managed background job without detaching the REPL); "
-        "never pass `timeout=0` to inner `subprocess.run(...)` to background (CPython kills the child immediately with `TimeoutExpired`). "
+        "never pass `timeout<=0` to inner `subprocess` (blocked; CPython would kill the child with `TimeoutExpired`). "
         "Job IDs persist across context compaction—call `jobs.list()` to re-orient. "
         "Standing monitors run in `ciel-watch` (injecting `[SYSTEM EVENT]` messages; inspect or configure them here), while ephemeral "
         "watches can be launched as background jobs (`timeout=0`) that tee output to a log and exit on a wake condition.";

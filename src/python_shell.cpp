@@ -30,10 +30,12 @@ import ast
 import base64
 import builtins
 import difflib
+import hashlib
 import io
 import json
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -178,10 +180,35 @@ def _backup_file(path_like):
     except OSError:
         pass
 
+def _warn_raw_text_overwrite(file_like, mode):
+    if not _diff_tracking_active or not isinstance(mode, str):
+        return
+    if "w" not in mode or "b" in mode:
+        return
+    try:
+        caller = sys._getframe(2)
+    except (ValueError, AttributeError):
+        return
+    if caller is None or caller.f_code.co_filename != "<python_shell>":
+        return
+    real_path = _resolve_target_path(file_like)
+    if real_path is None or not _is_within_workspace(real_path):
+        return
+    if real_path.startswith(("/dev/", "/proc/", "/sys/")):
+        return
+    if os.path.isfile(real_path):
+        print(
+            f"[ciel] Tip: prefer file.edit(...) or file.write({os.path.basename(real_path)!r}, ..., overwrite=True) "
+            "instead of open(..., 'w') for clobber protection and compact diffs.",
+            file=sys.stderr,
+            flush=True,
+        )
+
 def _tracked_open(file, mode="r", *args, **kwargs):
     m = kwargs.get("mode", mode) if isinstance(mode, str) else mode
     if isinstance(m, str) and any(ch in m for ch in ("w", "a", "x", "+")):
         _confirm_outside_workspace("modify", file)
+        _warn_raw_text_overwrite(file, m)
         _backup_file(file)
     return _real_open(file, mode, *args, **kwargs)
 
@@ -241,6 +268,57 @@ os.remove = _tracked_os_remove
 os.unlink = _tracked_os_unlink
 os.rmdir = _tracked_os_rmdir
 os.truncate = _tracked_os_truncate
+
+_real_subprocess_run = subprocess.run
+_real_subprocess_call = subprocess.call
+_real_subprocess_check_call = subprocess.check_call
+_real_subprocess_check_output = subprocess.check_output
+_real_popen_wait = subprocess.Popen.wait
+_real_popen_communicate = subprocess.Popen.communicate
+
+def _guard_subprocess_timeout(timeout):
+    if timeout is None or timeout > 0:
+        return
+    try:
+        caller = sys._getframe(2)
+    except (ValueError, AttributeError):
+        return
+    if caller is not None and caller.f_code.co_filename == "<python_shell>":
+        raise ValueError(
+            "subprocess timeout <= 0 kills the child immediately and is not backgrounding; "
+            "use jobs.spawn(cmd, task=...) or call-level timeout=0 with !cmd"
+        )
+
+def _guarded_subprocess_run(*args, **kwargs):
+    _guard_subprocess_timeout(kwargs.get("timeout"))
+    return _real_subprocess_run(*args, **kwargs)
+
+def _guarded_subprocess_call(*args, **kwargs):
+    _guard_subprocess_timeout(kwargs.get("timeout"))
+    return _real_subprocess_call(*args, **kwargs)
+
+def _guarded_subprocess_check_call(*args, **kwargs):
+    _guard_subprocess_timeout(kwargs.get("timeout"))
+    return _real_subprocess_check_call(*args, **kwargs)
+
+def _guarded_subprocess_check_output(*args, **kwargs):
+    _guard_subprocess_timeout(kwargs.get("timeout"))
+    return _real_subprocess_check_output(*args, **kwargs)
+
+def _guarded_popen_wait(self, timeout=None, *args, **kwargs):
+    _guard_subprocess_timeout(timeout)
+    return _real_popen_wait(self, timeout=timeout, *args, **kwargs)
+
+def _guarded_popen_communicate(self, input=None, timeout=None, *args, **kwargs):
+    _guard_subprocess_timeout(timeout)
+    return _real_popen_communicate(self, input=input, timeout=timeout, *args, **kwargs)
+
+subprocess.run = _guarded_subprocess_run
+subprocess.call = _guarded_subprocess_call
+subprocess.check_call = _guarded_subprocess_check_call
+subprocess.check_output = _guarded_subprocess_check_output
+subprocess.Popen.wait = _guarded_popen_wait
+subprocess.Popen.communicate = _guarded_popen_communicate
 
 def _compute_file_diffs():
     diffs = []
@@ -648,9 +726,14 @@ class _Jobs:
 jobs = _Jobs()
 
 class _File:
-    """Safe file helpers: file.edit(path, old_string, new_string, replace_all=False), file.write(path, content, overwrite=False, force=False)."""
+    """Safe file helpers: file.read(path, start_line=1, end_line=None, numbered=True), file.edit(path, old_string, new_string, replace_all=False), file.edits(path, edits, replace_all=False), file.write(path, content, overwrite=False, force=False)."""
 
     _MAX_COMPACT_DIFF_LINES = 80
+    _DEFAULT_READ_LINES = 400
+    _MAX_READ_LINES = 800
+    _MAX_READ_BYTES = 5 * 1024 * 1024
+    _MAX_BACKUPS = 50
+    _read_fingerprints = {}
 
     @staticmethod
     def _coerce_path(path_like) -> str:
@@ -660,6 +743,142 @@ class _File:
         if not isinstance(path, str) or not path or "\x00" in path:
             raise ValueError("path must be a non-empty string or PathLike")
         return path
+
+    @classmethod
+    def _record_fingerprint(cls, path: str, raw_bytes: bytes | None = None):
+        try:
+            real_p = os.path.realpath(path)
+            st = os.stat(real_p)
+            if raw_bytes is None:
+                with _real_open(real_p, "rb") as f:
+                    raw_bytes = f.read()
+            cls._read_fingerprints[real_p] = (
+                st.st_mtime_ns,
+                st.st_size,
+                hashlib.sha256(raw_bytes).hexdigest(),
+            )
+        except OSError:
+            pass
+
+    @classmethod
+    def _check_not_stale(cls, path: str, force: bool = False):
+        if force:
+            return
+        real_p = os.path.realpath(path)
+        prev = cls._read_fingerprints.get(real_p)
+        if prev is None or not os.path.isfile(real_p):
+            return
+        try:
+            st = os.stat(real_p)
+            if st.st_mtime_ns == prev[0] and st.st_size == prev[1]:
+                return
+            with _real_open(real_p, "rb") as f:
+                cur_hash = hashlib.sha256(f.read()).hexdigest()
+            if cur_hash != prev[2]:
+                raise RuntimeError(
+                    f"Stale file {path}: modified on disk since last file.read/edit/write; "
+                    f"call file.read({path!r}) to inspect current contents"
+                )
+        except OSError:
+            pass
+
+    @classmethod
+    def _backup_dir(cls) -> str:
+        xdg = os.environ.get("XDG_CACHE_HOME")
+        if xdg:
+            base = os.path.join(xdg, "ciel", "backups")
+        else:
+            home = os.path.expanduser("~")
+            if home and home != "~":
+                base = os.path.join(home, ".cache", "ciel", "backups")
+            else:
+                base = os.path.join(tempfile.gettempdir(), "ciel_backups")
+        os.makedirs(base, exist_ok=True)
+        return base
+
+    @classmethod
+    def _save_backup(cls, path: str, raw_bytes: bytes) -> str:
+        bdir = cls._backup_dir()
+        ext = os.path.splitext(path)[1]
+        fd, bpath = tempfile.mkstemp(prefix="bak_", suffix=ext, dir=bdir)
+        try:
+            os.write(fd, raw_bytes)
+        finally:
+            os.close(fd)
+        try:
+            entries = [
+                os.path.join(bdir, name)
+                for name in os.listdir(bdir)
+                if name.startswith("bak_")
+            ]
+            if len(entries) > cls._MAX_BACKUPS:
+                entries.sort(key=lambda ep: os.path.getmtime(ep))
+                for old_ep in entries[: len(entries) - cls._MAX_BACKUPS]:
+                    try:
+                        _real_os_remove(old_ep)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return bpath
+
+    @classmethod
+    def _atomic_write_text(cls, path: str, content: str, newline: str = ""):
+        _confirm_outside_workspace("modify", path)
+        _backup_file(path)
+        abs_p = os.path.abspath(path)
+        parent = os.path.dirname(abs_p)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        exists = os.path.lexists(abs_p)
+        fd, tmp_path = tempfile.mkstemp(prefix=".ciel_tmp_", dir=parent or ".")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as f:
+                f.write(content)
+                f.flush()
+                os.fsync(f.fileno())
+            if exists and os.path.isfile(abs_p):
+                shutil.copymode(abs_p, tmp_path)
+            _real_os_replace(tmp_path, abs_p)
+        except Exception:
+            try:
+                if os.path.lexists(tmp_path):
+                    _real_os_remove(tmp_path)
+            except OSError:
+                pass
+            raise
+        cls._record_fingerprint(abs_p, content.encode("utf-8"))
+
+    @staticmethod
+    def _closest_match_hint(data: str, old_string: str) -> str:
+        data_lines = data.splitlines()
+        old_lines = old_string.splitlines()
+        if not data_lines or not old_lines or len(data_lines) > 2500:
+            return ""
+        n = len(old_lines)
+        stripped_old = [ln.strip() for ln in old_lines]
+        for i in range(max(1, len(data_lines) - n + 1)):
+            window = data_lines[i : i + n]
+            if [ln.strip() for ln in window] == stripped_old:
+                return f"\nClosest match near lines {i + 1}-{i + len(window)} (whitespace/indentation differs)."
+        best_ratio = 0.0
+        best_idx = -1
+        for i in range(max(1, len(data_lines) - n + 1)):
+            window = data_lines[i : i + n]
+            sm = difflib.SequenceMatcher(None, window, old_lines)
+            if sm.quick_ratio() <= best_ratio:
+                continue
+            r = sm.ratio()
+            if r > best_ratio:
+                best_ratio = r
+                best_idx = i
+        if best_idx >= 0 and best_ratio >= 0.45:
+            snippet = "\n".join(
+                f"  {best_idx + k + 1}: {ln}"
+                for k, ln in enumerate(data_lines[best_idx : best_idx + min(n, 6)])
+            )
+            return f"\nClosest match near lines {best_idx + 1}-{best_idx + n} ({best_ratio:.0%} similar):\n{snippet}"
+        return ""
 
     @classmethod
     def _format_compact_diff(cls, path: str, old_text: str, new_text: str, is_new: bool = False, backup_path: str = "") -> str:
@@ -687,6 +906,60 @@ class _File:
         return header + "\n" + "\n".join(body)
 
     @classmethod
+    def read(cls, path, start_line: int = 1, end_line=None, numbered: bool = True):
+        p = cls._coerce_path(path)
+        if not isinstance(start_line, int) or isinstance(start_line, bool) or start_line < 1:
+            raise ValueError(f"start_line must be an int >= 1, got {start_line!r}")
+        if end_line is not None:
+            if not isinstance(end_line, int) or isinstance(end_line, bool) or end_line < start_line:
+                raise ValueError(f"end_line must be an int >= start_line ({start_line}), got {end_line!r}")
+        if not os.path.isfile(p):
+            raise FileNotFoundError(f"No such file: {p}")
+        fsize = os.path.getsize(p)
+        if fsize > cls._MAX_READ_BYTES:
+            raise ValueError(
+                f"Refusing to read large file {p} ({fsize} bytes > {cls._MAX_READ_BYTES} bytes)"
+            )
+        with _real_open(p, "rb") as bf:
+            head = bf.read(8192)
+        if b"\x00" in head:
+            raise ValueError(f"Refusing to read binary file {p}")
+
+        with open(p, "r", encoding="utf-8", errors="replace", newline="") as f:
+            raw_text = f.read()
+        cls._record_fingerprint(p)
+        all_lines = raw_text.splitlines()
+
+        total_lines = len(all_lines)
+        if total_lines == 0:
+            print(f"{p}: 0 lines (empty file)", flush=True)
+            return
+        if start_line > total_lines:
+            print(f"{p}: {total_lines} lines (start_line={start_line} > {total_lines})", flush=True)
+            return
+
+        if end_line is None:
+            effective_end = min(total_lines, start_line + cls._DEFAULT_READ_LINES - 1)
+            capped = (effective_end < total_lines)
+        else:
+            max_allowed_end = start_line + cls._MAX_READ_LINES - 1
+            effective_end = min(total_lines, end_line, max_allowed_end)
+            capped = (end_line > max_allowed_end and effective_end < total_lines)
+
+        slice_lines = all_lines[start_line - 1 : effective_end]
+        width = len(str(effective_end))
+        header = f"{p}: lines {start_line}-{effective_end} of {total_lines}"
+        if numbered:
+            body = [f"{idx:>{width}}: {ln}" for idx, ln in enumerate(slice_lines, start=start_line)]
+        else:
+            body = list(slice_lines)
+        if capped:
+            body.append(
+                f"... ({total_lines - effective_end} more lines; pass start_line={effective_end + 1} to continue)"
+            )
+        print(header + "\n" + "\n".join(body), flush=True)
+
+    @classmethod
     def write(cls, path, content: str, overwrite: bool = False, force: bool = False):
         p = cls._coerce_path(path)
         if not isinstance(content, str):
@@ -702,8 +975,9 @@ class _File:
                 raise FileExistsError(
                     f"Refusing to clobber existing file {p}; pass overwrite=True or use file.edit(...)"
                 )
+            cls._check_not_stale(p, force=force)
             if os.path.isfile(p):
-                with open(p, "r", encoding="utf-8", errors="replace") as f:
+                with open(p, "r", encoding="utf-8", errors="replace", newline="") as f:
                     old_text = f.read()
                 old_bytes = len(old_text.encode("utf-8", "replace"))
                 new_bytes = len(content.encode("utf-8"))
@@ -714,18 +988,48 @@ class _File:
                     )
                 with _real_open(p, "rb") as src:
                     raw_old = src.read()
-                fd, backup_path = tempfile.mkstemp(prefix="ciel_bak_", suffix=os.path.splitext(p)[1])
-                try:
-                    os.write(fd, raw_old)
-                finally:
-                    os.close(fd)
+                backup_path = cls._save_backup(p, raw_old)
 
-        parent = os.path.dirname(os.path.abspath(p))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        with open(p, "w", encoding="utf-8") as f:
-            f.write(content)
+        cls._atomic_write_text(p, content, newline="")
         print(cls._format_compact_diff(p, old_text, content, is_new=not exists, backup_path=backup_path), flush=True)
+
+    @classmethod
+    def edits(cls, path, edits, replace_all: bool = False):
+        p = cls._coerce_path(path)
+        if not isinstance(edits, (list, tuple)) or not edits:
+            raise ValueError("edits must be a non-empty sequence of (old_string, new_string) pairs")
+        parsed = []
+        for idx, pair in enumerate(edits):
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                raise ValueError(f"edits[{idx}] must be a (old_string, new_string) pair")
+            old_s, new_s = pair
+            if not isinstance(old_s, str):
+                raise TypeError(f"edits[{idx}] old_string must be str, got {type(old_s).__name__}")
+            if not isinstance(new_s, str):
+                raise TypeError(f"edits[{idx}] new_string must be str, got {type(new_s).__name__}")
+            if not old_s:
+                raise ValueError(f"edits[{idx}] old_string must not be empty")
+            parsed.append((old_s, new_s))
+
+        if not os.path.isfile(p):
+            raise FileNotFoundError(f"No such file: {p}")
+        cls._check_not_stale(p)
+        with open(p, "r", encoding="utf-8", newline="") as f:
+            data = f.read()
+        updated = data
+        for idx, (old_s, new_s) in enumerate(parsed):
+            count = updated.count(old_s)
+            if count == 0:
+                hint = cls._closest_match_hint(updated, old_s)
+                raise ValueError(f"file.edits[{idx}] failed: exact anchor block not found in {p}{hint}")
+            if count > 1 and not replace_all:
+                raise ValueError(
+                    f"file.edits[{idx}] failed: anchor block matched {count} times in {p}; "
+                    "include more surrounding lines for a unique match or pass replace_all=True"
+                )
+            updated = updated.replace(old_s, new_s) if replace_all else updated.replace(old_s, new_s, 1)
+        cls._atomic_write_text(p, updated, newline="")
+        print(cls._format_compact_diff(p, data, updated, is_new=False), flush=True)
 
     @classmethod
     def edit(cls, path, old_string: str, new_string: str, replace_all: bool = False):
@@ -738,19 +1042,20 @@ class _File:
             raise ValueError("old_string must not be empty")
         if not os.path.isfile(p):
             raise FileNotFoundError(f"No such file: {p}")
-        with open(p, "r", encoding="utf-8") as f:
+        cls._check_not_stale(p)
+        with open(p, "r", encoding="utf-8", newline="") as f:
             data = f.read()
         count = data.count(old_string)
         if count == 0:
-            raise ValueError(f"file.edit failed: exact anchor block not found in {p}")
+            hint = cls._closest_match_hint(data, old_string)
+            raise ValueError(f"file.edit failed: exact anchor block not found in {p}{hint}")
         if count > 1 and not replace_all:
             raise ValueError(
                 f"file.edit failed: anchor block matched {count} times in {p}; "
                 "include more surrounding lines for a unique match or pass replace_all=True"
             )
         updated = data.replace(old_string, new_string) if replace_all else data.replace(old_string, new_string, 1)
-        with open(p, "w", encoding="utf-8") as f:
-            f.write(updated)
+        cls._atomic_write_text(p, updated, newline="")
         print(cls._format_compact_diff(p, data, updated, is_new=False), flush=True)
 
 file = _File()

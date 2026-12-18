@@ -58,6 +58,8 @@ void test_tool_schema() {
     assert(desc.find("jobs.list()") != std::string::npos);
     assert(desc.find("jobs.spawn") != std::string::npos);
     assert(desc.find("TimeoutExpired") != std::string::npos);
+    assert(desc.find("!cmd") != std::string::npos);
+    assert(desc.find("Avoid `subprocess`") != std::string::npos);
     assert(desc.find("ciel-watch") != std::string::npos);
 
     assert(schema.size() == 3);
@@ -307,10 +309,112 @@ void test_python_shell_isolated_venv_and_state() {
         assert(cur == "ALPHA\nBETA\nALPHA\n");
     }
 
-    // Tool schema documents file.edit and file.write
+    // file.read: full read with line numbers, slice, numbered=False, empty/EOF, error cases
+    auto r_read_all = shell.execute("file.read('nested/sample.txt')", nullptr);
+    assert(r_read_all.ok);
+    assert(r_read_all.output.find("nested/sample.txt: lines 1-3 of 3") != std::string::npos);
+    assert(r_read_all.output.find("1: ALPHA") != std::string::npos);
+    assert(r_read_all.output.find("2: BETA") != std::string::npos);
+    assert(r_read_all.output.find("3: ALPHA") != std::string::npos);
+
+    auto r_read_slice = shell.execute("file.read('nested/sample.txt', start_line=2, end_line=3)", nullptr);
+    assert(r_read_slice.ok);
+    assert(r_read_slice.output.find("nested/sample.txt: lines 2-3 of 3") != std::string::npos);
+    assert(r_read_slice.output.find("1: ALPHA") == std::string::npos);
+    assert(r_read_slice.output.find("2: BETA") != std::string::npos);
+    assert(r_read_slice.output.find("3: ALPHA") != std::string::npos);
+
+    auto r_read_unnumbered = shell.execute("file.read('nested/sample.txt', start_line=2, end_line=2, numbered=False)", nullptr);
+    assert(r_read_unnumbered.ok);
+    assert(r_read_unnumbered.output.find("2: BETA") == std::string::npos);
+    assert(r_read_unnumbered.output.find("BETA") != std::string::npos);
+
+    auto r_read_eof = shell.execute("file.read('nested/sample.txt', start_line=10)", nullptr);
+    assert(r_read_eof.ok);
+    assert(r_read_eof.output.find("start_line=10 > 3") != std::string::npos);
+
+    auto r_read_empty = shell.execute(
+        "file.write('nested/empty_read.txt', '', force=True)\n"
+        "file.read('nested/empty_read.txt')", nullptr);
+    assert(r_read_empty.ok);
+    assert(r_read_empty.output.find("0 lines (empty file)") != std::string::npos);
+
+    auto r_read_bad_range = shell.execute("file.read('nested/sample.txt', start_line=3, end_line=2)", nullptr);
+    assert(!r_read_bad_range.ok);
+    assert(r_read_bad_range.output.find("end_line must be an int >= start_line") != std::string::npos);
+
+    auto r_read_missing = shell.execute("file.read('nested/does_not_exist.txt')", nullptr);
+    assert(!r_read_missing.ok);
+    assert(r_read_missing.output.find("FileNotFoundError") != std::string::npos);
+
+    // file.read rejects binary files
+    auto r_read_bin = shell.execute(
+        "with open('nested/bin.dat', 'wb') as f: f.write(b'\\x00\\x01\\x02')\n"
+        "file.read('nested/bin.dat')", nullptr);
+    assert(!r_read_bin.ok);
+    assert(r_read_bin.output.find("binary file") != std::string::npos);
+
+    // file.edits: atomic batch edits (fails without partial write if any anchor misses)
+    auto r_edits_fail = shell.execute(
+        "file.edits('nested/sample.txt', [('BETA', 'beta2'), ('MISSING_ANCHOR', 'x')])", nullptr);
+    assert(!r_edits_fail.ok);
+    assert(r_edits_fail.output.find("file.edits[1] failed") != std::string::npos);
+    {
+        std::ifstream ifs(target);
+        std::string cur((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        assert(cur == "ALPHA\nBETA\nALPHA\n");
+    }
+    auto r_edits_ok = shell.execute(
+        "file.edits('nested/sample.txt', [('BETA', 'beta2'), ('ALPHA', 'alpha2')], replace_all=True)", nullptr);
+    assert(r_edits_ok.ok);
+    {
+        std::ifstream ifs(target);
+        std::string cur((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        assert(cur == "alpha2\nbeta2\nalpha2\n");
+    }
+
+    // file.edit closest-match hint on anchor mismatch
+    auto r_hint = shell.execute(
+        "file.write('nested/hint.py', 'def greet():\\n    print(\"hello world\")\\n    return 1\\n')\n"
+        "file.edit('nested/hint.py', 'def greet():\\n  print(\"hello world\")', 'def greet():\\n  print(\"hi\")')", nullptr);
+    assert(!r_hint.ok);
+    assert(r_hint.output.find("Closest match near lines") != std::string::npos);
+
+    // Staleness guard: external modification after file.read blocks stale edit until re-read
+    assert(shell.execute("file.read('nested/hint.py')", nullptr).ok);
+    {
+        std::ofstream ofs(ws_dir / "nested" / "hint.py", std::ios::binary);
+        ofs << "def greet():\n    print(\"changed externally\")\n    return 1\n";
+    }
+    auto r_stale = shell.execute("file.edit('nested/hint.py', 'return 1', 'return 2')", nullptr);
+    assert(!r_stale.ok);
+    assert(r_stale.output.find("Stale file") != std::string::npos);
+    assert(shell.execute("file.read('nested/hint.py')", nullptr).ok);
+    assert(shell.execute("file.edit('nested/hint.py', 'return 1', 'return 2')", nullptr).ok);
+
+    // CRLF preservation
+    auto r_crlf = shell.execute(
+        "with open('nested/crlf.txt', 'wb') as f: f.write(b'one\\r\\ntwo\\r\\n')\n"
+        "file.edit('nested/crlf.txt', 'two', 'TWO')", nullptr);
+    assert(r_crlf.ok);
+    {
+        std::ifstream ifs(ws_dir / "nested" / "crlf.txt", std::ios::binary);
+        std::string cur((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        assert(cur == "one\r\nTWO\r\n");
+    }
+
+    // Raw open(..., 'w') on existing workspace file emits a non-blocking tip
+    auto r_raw_tip = shell.execute(
+        "with open('nested/crlf.txt', 'w') as f: f.write('overwritten\\n')", nullptr);
+    assert(r_raw_tip.ok);
+    assert(r_raw_tip.output.find("[ciel] Tip: prefer file.edit") != std::string::npos);
+
+    // Tool schema documents file.read, file.edit, file.edits and file.write
     auto schema = ciel::Agent::build_tool_schema();
     std::string py_desc = schema[0]["function"]["description"].get<std::string>();
+    assert(py_desc.find("file.read(") != std::string::npos);
     assert(py_desc.find("file.edit(") != std::string::npos);
+    assert(py_desc.find("file.edits(") != std::string::npos);
     assert(py_desc.find("file.write(") != std::string::npos);
 
     shell.shutdown();
@@ -3212,15 +3316,24 @@ void test_python_shell_jobs_registry_and_helper() {
     assert(completed[4].status == "killed");
     assert(!completed[4].ok);
 
-    // Footgun guard: inner subprocess.run(..., timeout=0) appends explicit guidance
+    // Pre-spawn guard: inner subprocess.run(..., timeout<=0) from <python_shell> is blocked before spawning
     auto r_footgun = shell.execute(
         "import subprocess\n"
         "subprocess.run('sleep 2', shell=True, timeout=0)",
         nullptr, nullptr, 15.0);
     assert(!r_footgun.ok);
-    assert(r_footgun.output.find("TimeoutExpired") != std::string::npos);
-    assert(r_footgun.output.find("[ciel] Note: inner subprocess") != std::string::npos);
+    assert(r_footgun.output.find("ValueError: subprocess timeout <= 0") != std::string::npos);
     assert(r_footgun.output.find("jobs.spawn") != std::string::npos);
+
+    // Fallback footgun guard: TimeoutExpired(timeout<=0) still appends explicit guidance
+    auto r_footgun_fallback = shell.execute(
+        "import subprocess\n"
+        "raise subprocess.TimeoutExpired('sleep 2', 0)",
+        nullptr, nullptr, 15.0);
+    assert(!r_footgun_fallback.ok);
+    assert(r_footgun_fallback.output.find("TimeoutExpired") != std::string::npos);
+    assert(r_footgun_fallback.output.find("[ciel] Note: inner subprocess") != std::string::npos);
+    assert(r_footgun_fallback.output.find("jobs.spawn") != std::string::npos);
 
     shell.shutdown();
     fs::remove_all(tmp);
