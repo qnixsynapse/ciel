@@ -313,13 +313,27 @@ void test_python_shell_isolated_venv_and_state() {
         assert(cur == "ALPHA\nBETA\nALPHA\n");
     }
 
-    // file.read: full read with line numbers, slice, numbered=False, empty/EOF, error cases
+    // file.read: full read with line numbers, slice, numbered=False, empty/EOF, error cases, and str return
     auto r_read_all = shell.execute("file.read('nested/sample.txt')", nullptr);
     assert(r_read_all.ok);
     assert(r_read_all.output.find("nested/sample.txt: lines 1-3 of 3") != std::string::npos);
     assert(r_read_all.output.find("1: ALPHA") != std::string::npos);
     assert(r_read_all.output.find("2: BETA") != std::string::npos);
     assert(r_read_all.output.find("3: ALPHA") != std::string::npos);
+    // Bare file.read() must not double-print repr(val)
+    assert(r_read_all.output.find("'ALPHA\\nBETA\\nALPHA\\n'") == std::string::npos);
+
+    // Assignment from file.read() returns str suitable for read-modify-write
+    auto r_read_assign = shell.execute(
+        "s = file.read('nested/sample.txt')\n"
+        "assert isinstance(s, str)\n"
+        "assert s == 'ALPHA\\nbeta\\nALPHA\\n'.replace('beta', 'BETA')\n"
+        "s_slice = file.read('nested/sample.txt', start_line=2, end_line=2)\n"
+        "assert s_slice == 'BETA\\n'\n"
+        "s_derived = file.read('nested/sample.txt').strip()\n"
+        "s_derived", nullptr);
+    assert(r_read_assign.ok);
+    assert(r_read_assign.output.find("'ALPHA\\nBETA\\nALPHA'") != std::string::npos);
 
     auto r_read_slice = shell.execute("file.read('nested/sample.txt', start_line=2, end_line=3)", nullptr);
     assert(r_read_slice.ok);
@@ -333,15 +347,26 @@ void test_python_shell_isolated_venv_and_state() {
     assert(r_read_unnumbered.output.find("2: BETA") == std::string::npos);
     assert(r_read_unnumbered.output.find("BETA") != std::string::npos);
 
-    auto r_read_eof = shell.execute("file.read('nested/sample.txt', start_line=10)", nullptr);
+    auto r_read_eof = shell.execute(
+        "s_eof = file.read('nested/sample.txt', start_line=10)\n"
+        "assert s_eof == ''", nullptr);
     assert(r_read_eof.ok);
     assert(r_read_eof.output.find("start_line=10 > 3") != std::string::npos);
 
     auto r_read_empty = shell.execute(
         "file.write('nested/empty_read.txt', '', force=True)\n"
-        "file.read('nested/empty_read.txt')", nullptr);
+        "s_empty = file.read('nested/empty_read.txt')\n"
+        "assert s_empty == ''", nullptr);
     assert(r_read_empty.ok);
     assert(r_read_empty.output.find("0 lines (empty file)") != std::string::npos);
+
+    // file.read_text: full-file read beyond 400 lines without truncation or stdout noise
+    auto r_read_text = shell.execute(
+        "file.write('nested/many_lines.txt', ''.join(f'line {i}\\n' for i in range(450)))\n"
+        "full = file.read_text('nested/many_lines.txt')\n"
+        "assert isinstance(full, str) and len(full.splitlines()) == 450", nullptr);
+    assert(r_read_text.ok);
+    assert(r_read_text.output.find("many_lines.txt: lines") == std::string::npos);
 
     auto r_read_bad_range = shell.execute("file.read('nested/sample.txt', start_line=3, end_line=2)", nullptr);
     assert(!r_read_bad_range.ok);

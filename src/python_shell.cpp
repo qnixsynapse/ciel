@@ -791,8 +791,13 @@ class _Memory:
 
 memory = _Memory()
 
+class _FileReadStr(str):
+    """str subclass returned by file.read() so bare REPL calls skip duplicate repr() echo."""
+
+_last_displayed_read = None
+
 class _File:
-    """Safe file helpers: file.read(path, start_line=1, end_line=None, numbered=True), file.edit(path, old_string, new_string, replace_all=False), file.edits(path, edits, replace_all=False), file.write(path, content, overwrite=False, force=False)."""
+    """Safe file helpers: file.read(path, start_line=1, end_line=None, numbered=True) -> str, file.read_text(path) -> str, file.edit(path, old_string, new_string, replace_all=False), file.edits(path, edits, replace_all=False), file.write(path, content, overwrite=False, force=False)."""
 
     _DEFAULT_READ_LINES = 400
     _MAX_READ_LINES = 800
@@ -938,13 +943,8 @@ class _File:
         return summary
 
     @classmethod
-    def read(cls, path, start_line: int = 1, end_line=None, numbered: bool = True):
+    def _read_validated_text(cls, path) -> tuple[str, str]:
         p = cls._coerce_path(path)
-        if not isinstance(start_line, int) or isinstance(start_line, bool) or start_line < 1:
-            raise ValueError(f"start_line must be an int >= 1, got {start_line!r}")
-        if end_line is not None:
-            if not isinstance(end_line, int) or isinstance(end_line, bool) or end_line < start_line:
-                raise ValueError(f"end_line must be an int >= start_line ({start_line}), got {end_line!r}")
         if not os.path.isfile(p):
             raise FileNotFoundError(f"No such file: {p}")
         fsize = os.path.getsize(p)
@@ -956,18 +956,41 @@ class _File:
             head = bf.read(8192)
         if b"\x00" in head:
             raise ValueError(f"Refusing to read binary file {p}")
-
         with open(p, "r", encoding="utf-8", errors="replace", newline="") as f:
-            raw_text = f.read()
-        all_lines = raw_text.splitlines()
+            return p, f.read()
 
+    @classmethod
+    def read_text(cls, path) -> str:
+        """Return the full UTF-8 text of path (up to _MAX_READ_BYTES) without printing or line capping."""
+        _, raw_text = cls._read_validated_text(path)
+        return raw_text
+
+    @classmethod
+    def read(cls, path, start_line: int = 1, end_line=None, numbered: bool = True) -> str:
+        """Print a line-numbered view of path and return the unnumbered slice text ('' on empty/EOF).
+
+        Note: end_line=None caps at 400 lines (800 max per call); use file.read_text(path) for full-file reads.
+        """
+        global _last_displayed_read
+        if not isinstance(start_line, int) or isinstance(start_line, bool) or start_line < 1:
+            raise ValueError(f"start_line must be an int >= 1, got {start_line!r}")
+        if end_line is not None:
+            if not isinstance(end_line, int) or isinstance(end_line, bool) or end_line < start_line:
+                raise ValueError(f"end_line must be an int >= start_line ({start_line}), got {end_line!r}")
+        p, raw_text = cls._read_validated_text(path)
+
+        all_lines = raw_text.splitlines()
         total_lines = len(all_lines)
         if total_lines == 0:
             print(f"{p}: 0 lines (empty file)", flush=True)
-            return
+            res = _FileReadStr("")
+            _last_displayed_read = res
+            return res
         if start_line > total_lines:
             print(f"{p}: {total_lines} lines (start_line={start_line} > {total_lines})", flush=True)
-            return
+            res = _FileReadStr("")
+            _last_displayed_read = res
+            return res
 
         if end_line is None:
             effective_end = min(total_lines, start_line + cls._DEFAULT_READ_LINES - 1)
@@ -989,6 +1012,14 @@ class _File:
                 f"... ({total_lines - effective_end} more lines; pass start_line={effective_end + 1} to continue)"
             )
         print(header + "\n" + "\n".join(body), flush=True)
+
+        if start_line == 1 and effective_end == total_lines:
+            slice_raw = raw_text
+        else:
+            slice_raw = "".join(raw_text.splitlines(keepends=True)[start_line - 1 : effective_end])
+        res = _FileReadStr(slice_raw)
+        _last_displayed_read = res
+        return res
 
     @classmethod
     def write(cls, path, content: str, overwrite: bool = False, force: bool = False):
@@ -1164,18 +1195,23 @@ def run_code(code: str) -> bool:
     return exec_python(code)
 
 def exec_python(code: str) -> bool:
+    global _last_displayed_read
     try:
         tree = ast.parse(code, mode="exec")
         if tree.body and isinstance(tree.body[-1], ast.Expr):
             last_expr = ast.Expression(body=tree.body.pop().value)
             if tree.body:
                 exec(compile(tree, "<python_shell>", "exec"), env_globals)
+            _last_displayed_read = None
             val = eval(compile(last_expr, "<python_shell>", "eval"), env_globals)
-            if val is not None:
+            displayed_read = _last_displayed_read
+            _last_displayed_read = None
+            if val is not None and val is not displayed_read:
                 _try_capture_repr_image(val)
                 print(repr(val), flush=True)
         else:
             exec(compile(tree, "<python_shell>", "exec"), env_globals)
+            _last_displayed_read = None
         sys.stdout.flush()
         sys.stderr.flush()
         return True
