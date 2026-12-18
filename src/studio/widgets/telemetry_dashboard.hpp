@@ -206,6 +206,7 @@ private:
     QLabel* speed_label_ = nullptr;
     SparklineWidget* tg_sparkline_ = nullptr;
     QLabel* tok_hdr_label_ = nullptr;
+    QLabel* cand_hdr_label_ = nullptr;
     DualRingGaugeWidget* rings_widget_ = nullptr;
 
     QListWidget* token_list_ = nullptr;

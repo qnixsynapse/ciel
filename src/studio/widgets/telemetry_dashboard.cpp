@@ -777,11 +777,13 @@ TelemetryDashboard::TelemetryDashboard(ThemeManager* theme, QWidget* parent)
     token_list_->hide();
     root->addWidget(token_list_);
 
-    auto* cand_hdr = new QLabel(QStringLiteral("Why did the AI choose this word?"), this);
-    cand_hdr->setStyleSheet(QStringLiteral("font-weight: 600; font-size: 12px;"));
-    root->addWidget(cand_hdr);
+    cand_hdr_label_ = new QLabel(QStringLiteral("Why did the AI choose this word?"), this);
+    cand_hdr_label_->setStyleSheet(QStringLiteral("font-weight: 600; font-size: 12px;"));
+    cand_hdr_label_->hide(); // appears once a generated word is selected
+    root->addWidget(cand_hdr_label_);
 
     candidate_bars_ = new CandidateBarsWidget(theme_, this);
+    candidate_bars_->hide();
     root->addWidget(candidate_bars_);
 
     connect(token_list_, &QListWidget::currentRowChanged,
@@ -886,6 +888,8 @@ void TelemetryDashboard::resetTurn() {
     tok_hdr_label_->hide();
     token_list_->hide();
     candidate_bars_->clear();
+    cand_hdr_label_->hide();
+    candidate_bars_->hide();
     rings_widget_->setConfidenceStats(0.0, QStringLiteral("--"));
     rings_widget_->setCacheStats(0.0, QStringLiteral("--"));
     if (neural_viz_) {
@@ -1056,10 +1060,14 @@ void TelemetryDashboard::flushPendingTokenSamples() {
 void TelemetryDashboard::onTokenRowSelected(int row) {
     if (row < 0 || static_cast<size_t>(row) >= turn_samples_.size()) {
         candidate_bars_->clear();
+        cand_hdr_label_->hide();
+        candidate_bars_->hide();
         return;
     }
     const auto& s = turn_samples_[static_cast<size_t>(row)];
     candidate_bars_->setCandidates(s.chosenToken, s.chosenProb, s.candidates);
+    cand_hdr_label_->show();
+    candidate_bars_->show();
 }
 
 void TelemetryDashboard::refreshHardware() {
