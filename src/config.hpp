@@ -9,7 +9,7 @@ namespace ciel {
 
 struct Config {
     std::string llama_url = "http://127.0.0.1:8912";
-    std::string provider = "llama"; // "llama" (llama.cpp) or "openai"
+    std::string provider = "llama"; // "llama", "llama-remote", or "openai"
     std::string api_key = "";       // optional Bearer token (or CIEL_API_KEY / OPENAI_API_KEY)
     std::string memory_dir = ""; // empty = $XDG_DATA_HOME/ciel/memories
     bool auto_dream_enabled = true;
@@ -33,6 +33,9 @@ struct Config {
     std::string user_profile_path = ""; // empty = $XDG_CONFIG_HOME/ciel/user_profile.json (not persisted to settings)
     std::string venv_dir = "";
     int context_length = 0;       // 0 = auto-detect from llama-server
+    std::string remote_url = "";        // external endpoint for "openai"/"llama-remote" modes (empty = fall back to llama_url)
+    std::string remote_api_key = "";    // bearer key for the external endpoint (empty = fall back to api_key)
+    int remote_context_length = 0;      // explicit ctx override for external endpoints, 0 = auto-detect
     int idle_compact_sec = 120;   // idle seconds before checking >50% compaction (2 min)
     int idle_event_sec = 0;       // 0 = disabled; idle seconds before emitting a proactive system event
     bool hide_sidebar_by_default = false; // studio UI: start with the left sidebar hidden

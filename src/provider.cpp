@@ -154,6 +154,7 @@ std::vector<ProviderModelInfo> Provider::list_models(
                 info.alias = m["alias"].get<std::string>();
             }
             info.is_embedding = is_embedding_model_json(m);
+            int arg_ctx = 0;
             if (m.contains("context_length") && m["context_length"].is_number_integer()) {
                 info.context_length = m["context_length"].get<int>();
             }
@@ -161,6 +162,9 @@ std::vector<ProviderModelInfo> Provider::list_models(
                 info.has_status = true;
                 info.status = m["status"].value("value", "");
                 info.is_loaded = (info.status == "loaded");
+                if (m["status"].contains("args")) {
+                    arg_ctx = parse_ctx_from_args(m["status"]["args"]);
+                }
             } else {
                 // Single-model / OpenAI-compatible endpoints omit "status"; listed models are ready.
                 info.is_loaded = true;
@@ -178,6 +182,11 @@ std::vector<ProviderModelInfo> Provider::list_models(
                     }
                 }
             }
+            if (arg_ctx > 0) {
+                // Runtime --ctx-size beats the top-level context_length field, which for
+                // llama-server mirrors n_ctx_train rather than the served context.
+                info.context_length = arg_ctx;
+            }
             if (info.has_status && !info.is_loaded) {
                 info.input_modalities.known = false;
                 info.input_modalities.unavailable_reason =
@@ -191,6 +200,30 @@ std::vector<ProviderModelInfo> Provider::list_models(
         }
     } catch (...) {}
     return out;
+}
+
+int Provider::parse_ctx_from_args(const nlohmann::json& args) {
+    if (!args.is_array()) return 0;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (!args[i].is_string()) continue;
+        std::string flag = args[i].get<std::string>();
+        if ((flag == "--ctx-size" || flag == "--fit-ctx" || flag == "-c") && i + 1 < args.size() && args[i + 1].is_string()) {
+            try {
+                int v = std::stoi(args[i + 1].get<std::string>());
+                if (v > 0) return v;
+            } catch (...) {}
+        }
+        for (const char* prefix : {"--ctx-size=", "--fit-ctx=", "-c="}) {
+            const std::string pfx(prefix);
+            if (flag.rfind(pfx, 0) == 0) {
+                try {
+                    int v = std::stoi(flag.substr(pfx.size()));
+                    if (v > 0) return v;
+                } catch (...) {}
+            }
+        }
+    }
+    return 0;
 }
 
 ModelInputModalities Provider::query_model_input_modalities(
@@ -681,7 +714,8 @@ std::unique_ptr<Provider> Provider::create(
     const std::string& provider_name
 ) {
     std::string lower = to_lower_copy(provider_name);
-    if (lower.empty() || lower == "auto" || lower == "llama" || lower == "llama-cpp" || lower == "llamacpp" || lower == "llama-server") {
+    if (lower.empty() || lower == "auto" || lower == "llama" || lower == "llama-cpp" || lower == "llamacpp" || lower == "llama-server" ||
+        lower == "llama-remote" || lower == "llama_remote") {
         return std::make_unique<LlamaProvider>(base_url);
     }
     return std::make_unique<Provider>(base_url);

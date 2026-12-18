@@ -116,6 +116,22 @@ public:
     void set_model(const std::string& model);
     void set_provider(const std::string& provider_name);
     void apply_runtime_config(const Config& cfg);
+
+    // Endpoint resolution per provider mode: "llama" uses the in-house fields
+    // (llama_url/api_key/context_length); external modes ("openai", "llama-remote")
+    // use remote_* and fall back to the legacy shared fields when unset.
+    static std::string resolve_endpoint_url(const Config& cfg) {
+        if (cfg.provider == "llama") return cfg.llama_url;
+        return cfg.remote_url.empty() ? cfg.llama_url : cfg.remote_url;
+    }
+    static std::string resolve_endpoint_api_key(const Config& cfg) {
+        if (cfg.provider == "llama") return cfg.api_key;
+        return cfg.remote_api_key.empty() ? cfg.api_key : cfg.remote_api_key;
+    }
+    static int resolve_endpoint_context_length(const Config& cfg) {
+        if (cfg.provider == "llama") return cfg.context_length;
+        return cfg.remote_context_length; // strict: in-house ctx must not cap remote sessions
+    }
     std::string reasoning_effort() const;
     bool set_reasoning_effort(const std::string& effort);
     std::vector<std::string> available_models(std::string* out_error = nullptr);

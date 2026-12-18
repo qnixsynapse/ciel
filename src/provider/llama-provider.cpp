@@ -72,30 +72,6 @@ std::string LlamaProvider::format_prefill_status(int processed, int total, int c
     return st;
 }
 
-int LlamaProvider::parse_ctx_from_args(const nlohmann::json& args) {
-    if (!args.is_array()) return 0;
-    for (size_t i = 0; i < args.size(); ++i) {
-        if (!args[i].is_string()) continue;
-        std::string flag = args[i].get<std::string>();
-        if ((flag == "--ctx-size" || flag == "--fit-ctx" || flag == "-c") && i + 1 < args.size() && args[i + 1].is_string()) {
-            try {
-                int v = std::stoi(args[i + 1].get<std::string>());
-                if (v > 0) return v;
-            } catch (...) {}
-        }
-        for (const char* prefix : {"--ctx-size=", "--fit-ctx=", "-c="}) {
-            const std::string p(prefix);
-            if (flag.rfind(p, 0) == 0) {
-                try {
-                    int v = std::stoi(flag.substr(p.size()));
-                    if (v > 0) return v;
-                } catch (...) {}
-            }
-        }
-    }
-    return 0;
-}
-
 std::vector<ProviderModelInfo> LlamaProvider::list_models(
     HttpClient& http,
     int timeout_ms,

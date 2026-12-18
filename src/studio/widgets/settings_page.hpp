@@ -64,6 +64,7 @@ private:
     QPushButton* import_llama_cfg_btn_ = nullptr;
     QComboBox* effort_combo_ = nullptr;
     QSpinBox* ctx_spin_ = nullptr;
+    QSpinBox* remote_ctx_spin_ = nullptr;
     QDoubleSpinBox* sampler_temp_spin_ = nullptr;
     QDoubleSpinBox* sampler_top_p_spin_ = nullptr;
     QSpinBox* sampler_top_k_spin_ = nullptr;

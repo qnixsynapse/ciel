@@ -51,7 +51,7 @@ std::string resolve_agent_base_url(const WatchConfig& cfg, const ciel::Config& s
     if (!cfg.triage_llama_url.empty()) {
         return cfg.triage_llama_url;
     }
-    return settings_cfg.llama_url;
+    return ciel::Agent::resolve_endpoint_url(settings_cfg);
 }
 
 std::string truncate_summary(std::string s, size_t max_chars = 240) {
@@ -206,7 +206,11 @@ AgentTurnResult CielAgentDeliveryBackend::run_new_thread_turn(
     (void)ciel::load_settings(agent_cfg);
     agent_cfg.memory_dir = cfg.resolved_memory_dir();
     agent_cfg.jobs_registry_dir = cfg.resolved_jobs_registry_dir();
-    agent_cfg.llama_url = resolve_agent_base_url(cfg, agent_cfg);
+    const std::string pinned_url = resolve_agent_base_url(cfg, agent_cfg);
+    // Delivery pins one explicit endpoint: write it to both fields so no
+    // provider-mode resolution (remote_url priority) can redirect it elsewhere.
+    agent_cfg.llama_url = pinned_url;
+    agent_cfg.remote_url = pinned_url;
     if (!cfg.agent_model.empty()) {
         agent_cfg.model = cfg.agent_model;
     }
@@ -217,7 +221,7 @@ AgentTurnResult CielAgentDeliveryBackend::run_new_thread_turn(
         return res;
     }
 
-    if (agent_cfg.provider == "llama" || agent_cfg.provider.empty()) {
+    if (agent_cfg.provider == "llama" || agent_cfg.provider == "llama-remote" || agent_cfg.provider.empty()) {
         ciel::HttpClient http;
         if (!agent_cfg.api_key.empty()) {
             http.set_bearer_token(agent_cfg.api_key);

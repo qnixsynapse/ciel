@@ -272,6 +272,8 @@ public:
         const std::string& body
     );
     static bool is_embedding_model_json(const nlohmann::json& model_obj);
+    // Extracts the runtime context size from a llama-server status.args array (0 if absent).
+    static int parse_ctx_from_args(const nlohmann::json& args);
     static bool parse_input_modalities_array(const nlohmann::json& arr, ModelInputModalities& out);
     static bool parse_output_modalities_tts(const nlohmann::json& arr);
     static const char* modality_label(AttachmentModality modality);

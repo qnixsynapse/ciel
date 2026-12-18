@@ -309,6 +309,7 @@ SettingsPage::SettingsPage(ThemeManager* theme, QWidget* parent)
     provider_combo_ = new QComboBox(col);
     provider_combo_->addItem(QStringLiteral("Built-in Ciel Host (Local llama.cpp)"), QStringLiteral("llama"));
     provider_combo_->addItem(QStringLiteral("Third-Party OpenAI-Compatible Endpoint"), QStringLiteral("openai"));
+    provider_combo_->addItem(QStringLiteral("Remote llama.cpp Server"), QStringLiteral("llama-remote"));
 
     url_edit_ = new QLineEdit(col);
     url_edit_->setPlaceholderText(QStringLiteral("https://api.openai.com/v1 or custom endpoint"));
@@ -321,10 +322,16 @@ SettingsPage::SettingsPage(ThemeManager* theme, QWidget* parent)
     hf_token_edit_->setEchoMode(QLineEdit::Password);
     hf_token_edit_->setPlaceholderText(QStringLiteral("Optional Hugging Face token for gated models"));
 
+    remote_ctx_spin_ = new QSpinBox(col);
+    remote_ctx_spin_->setRange(0, 1048576);
+    remote_ctx_spin_->setSingleStep(4096);
+    remote_ctx_spin_->setSpecialValueText(QStringLiteral("Auto-detect"));
+
     auto updateEndpointInputs = [this]() {
-        const bool is_external = (provider_combo_->currentData().toString() == QStringLiteral("openai"));
+        const bool is_external = (provider_combo_->currentData().toString() != QStringLiteral("llama"));
         url_edit_->setEnabled(is_external);
         api_key_edit_->setEnabled(is_external);
+        remote_ctx_spin_->setEnabled(is_external);
     };
     connect(provider_combo_, qOverload<int>(&QComboBox::currentIndexChanged), this,
             [updateEndpointInputs](int) { updateEndpointInputs(); });
@@ -332,6 +339,7 @@ SettingsPage::SettingsPage(ThemeManager* theme, QWidget* parent)
     ext_form->addRow(QStringLiteral("Backend Mode"), provider_combo_);
     ext_form->addRow(QStringLiteral("Endpoint URL"), url_edit_);
     ext_form->addRow(QStringLiteral("API Key"), api_key_edit_);
+    ext_form->addRow(QStringLiteral("Context Length Override"), remote_ctx_spin_);
     ext_form->addRow(QStringLiteral("HF Hub Token"), hf_token_edit_);
 
     // 2b. Sampling (everything else is autonomously adjusted by Ciel FitPlanner)
@@ -438,12 +446,16 @@ void SettingsPage::loadConfig(const ciel::Config& cfg) {
     const int prov_idx = provider_combo_->findData(QString::fromStdString(cfg.provider));
     provider_combo_->setCurrentIndex(prov_idx >= 0 ? prov_idx : 0);
 
-    url_edit_->setText(QString::fromStdString(cfg.llama_url));
-    api_key_edit_->setText(QString::fromStdString(cfg.api_key));
+    const std::string eff_ext_url = cfg.remote_url.empty() ? cfg.llama_url : cfg.remote_url;
+    const std::string eff_ext_key = cfg.remote_api_key.empty() ? cfg.api_key : cfg.remote_api_key;
+    url_edit_->setText(QString::fromStdString(eff_ext_url));
+    api_key_edit_->setText(QString::fromStdString(eff_ext_key));
     hf_token_edit_->setText(QString::fromStdString(cfg.hf_token));
-    const bool is_external = (cfg.provider == "openai");
+    remote_ctx_spin_->setValue(cfg.remote_context_length);
+    const bool is_external = (cfg.provider != "llama");
     url_edit_->setEnabled(is_external);
     api_key_edit_->setEnabled(is_external);
+    remote_ctx_spin_->setEnabled(is_external);
     model_edit_->setText(QString::fromStdString(cfg.model));
     models_dir_edit_->setText(QString::fromStdString(cfg.models_dir));
 
@@ -476,9 +488,11 @@ void SettingsPage::loadConfig(const ciel::Config& cfg) {
 void SettingsPage::handleSave() {
     ciel::Config cfg = current_cfg_;
     cfg.provider = provider_combo_->currentData().toString().toStdString();
-    if (cfg.provider == "openai") {
-        cfg.llama_url = url_edit_->text().trimmed().toStdString();
-        cfg.api_key = api_key_edit_->text().trimmed().toStdString();
+    if (cfg.provider != "llama") {
+        // External modes keep their own endpoint fields; the in-house trio is never clobbered.
+        cfg.remote_url = url_edit_->text().trimmed().toStdString();
+        cfg.remote_api_key = api_key_edit_->text().trimmed().toStdString();
+        cfg.remote_context_length = remote_ctx_spin_->value();
     }
     cfg.hf_token = hf_token_edit_->text().trimmed().toStdString();
     cfg.model = model_edit_->text().trimmed().toStdString();

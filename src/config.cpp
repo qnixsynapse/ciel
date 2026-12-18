@@ -142,6 +142,28 @@ bool load_settings(Config& cfg, const std::string& path) {
         if (j.contains("context_length") && j["context_length"].is_number_integer()) {
             cfg.context_length = std::max(0, j["context_length"].get<int>());
         }
+        if (j.contains("remote_url") && j["remote_url"].is_string()) {
+            cfg.remote_url = trim_ws(j["remote_url"].get<std::string>());
+        }
+        if (j.contains("remote_api_key") && j["remote_api_key"].is_string()) {
+            cfg.remote_api_key = j["remote_api_key"].get<std::string>();
+        }
+        if (j.contains("remote_context_length") && j["remote_context_length"].is_number_integer()) {
+            cfg.remote_context_length = std::max(0, j["remote_context_length"].get<int>());
+        }
+        if (!j.contains("remote_url")) {
+            // One-time migration: pre-split configs used a single endpoint field set for both engines.
+            // Only seed from values actually present in the file, never from struct defaults.
+            if (j.contains("llama_url")) {
+                cfg.remote_url = cfg.llama_url;
+            }
+            if (j.contains("api_key")) {
+                cfg.remote_api_key = cfg.api_key;
+            }
+            if (j.contains("context_length")) {
+                cfg.remote_context_length = cfg.context_length;
+            }
+        }
         if (j.contains("idle_compact_sec") && j["idle_compact_sec"].is_number_integer()) {
             cfg.idle_compact_sec = std::max(0, j["idle_compact_sec"].get<int>());
         }
@@ -267,7 +289,11 @@ bool save_settings(const Config& cfg, const std::string& path) {
         }
         j["provider"] = cfg.provider;
         j["llama_url"] = cfg.llama_url;
+        j["api_key"] = cfg.api_key;
         j["context_length"] = cfg.context_length;
+        j["remote_url"] = cfg.remote_url;
+        j["remote_api_key"] = cfg.remote_api_key;
+        j["remote_context_length"] = cfg.remote_context_length;
         j["idle_compact_sec"] = cfg.idle_compact_sec;
         j["compact_threshold"] = cfg.compact_threshold;
         j["auto_compact_threshold"] = cfg.auto_compact_threshold;

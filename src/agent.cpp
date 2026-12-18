@@ -145,7 +145,9 @@ std::string format_journal_entry_line(const JournalEntry& e, size_t max_content_
 Agent::Agent(Config config, AgentCallbacks callbacks)
     : config_(std::move(config)),
       callbacks_(std::move(callbacks)),
-      provider_(Provider::create(config_.llama_url, config_.provider)),
+      provider_(Provider::create(
+          (config_.provider == "llama" || config_.remote_url.empty()) ? config_.llama_url : config_.remote_url,
+          config_.provider)),
       memory_(
           config_.memory_dir.empty() ? default_memory_dir() : config_.memory_dir,
           config_.llama_url,
@@ -160,6 +162,9 @@ Agent::Agent(Config config, AgentCallbacks callbacks)
     while (!config_.llama_url.empty() && config_.llama_url.back() == '/') {
         config_.llama_url.pop_back();
     }
+    while (!config_.remote_url.empty() && config_.remote_url.back() == '/') {
+        config_.remote_url.pop_back();
+    }
     if (config_.api_key.empty()) {
         if (const char* k = std::getenv("CIEL_API_KEY"); k && *k) {
             config_.api_key = k;
@@ -167,12 +172,14 @@ Agent::Agent(Config config, AgentCallbacks callbacks)
             config_.api_key = k2;
         }
     }
-    if (!config_.api_key.empty()) {
-        http_.set_bearer_token(config_.api_key);
-        slot_http_.set_bearer_token(config_.api_key);
+    const std::string eff_url = resolve_endpoint_url(config_);
+    const std::string eff_key = resolve_endpoint_api_key(config_);
+    if (!eff_key.empty()) {
+        http_.set_bearer_token(eff_key);
+        slot_http_.set_bearer_token(eff_key);
     }
-    provider_->set_base_url(config_.llama_url);
-    memory_.set_llama_url(config_.llama_url);
+    provider_->set_base_url(eff_url);
+    memory_.set_llama_url(eff_url);
     memory_.store().set_retention_policy(
         config_.threads_archive_after_days,
         config_.threads_delete_below_messages);
@@ -660,7 +667,7 @@ void Agent::update_modalities_from_models(
     ModelInputModalities resolved = provider_->query_model_input_modalities(http_, *selected_ptr, 3000, &props_n_ctx);
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        if (config_.context_length <= 0 && props_n_ctx > 0) {
+        if (resolve_endpoint_context_length(config_) <= 0 && props_n_ctx > 0) {
             max_tokens_ = props_n_ctx;
         }
         if (active_model_ == target_model) {
@@ -681,8 +688,9 @@ void Agent::detect_model_and_context(std::string* out_error) {
         if (!config_.model.empty()) {
             active_model_ = config_.model;
         }
-        if (config_.context_length > 0) {
-            max_tokens_ = config_.context_length;
+        const int eff_ctx = resolve_endpoint_context_length(config_);
+        if (eff_ctx > 0) {
+            max_tokens_ = eff_ctx;
         }
     }
 
@@ -706,7 +714,7 @@ void Agent::detect_model_and_context(std::string* out_error) {
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         cur_active = active_model_;
-        cfg_ctx = config_.context_length;
+        cfg_ctx = resolve_endpoint_context_length(config_);
     }
 
     for (const auto& m : models) {
@@ -1620,7 +1628,7 @@ void Agent::set_provider(const std::string& provider_name) {
         std::lock_guard<std::mutex> lock(state_mutex_);
         prev_provider = provider_ ? provider_->name() : "";
         config_.provider = provider_name;
-        provider_ = Provider::create(config_.llama_url, provider_name);
+        provider_ = Provider::create(resolve_endpoint_url(config_), provider_name);
     }
     const std::string new_provider = provider_->name();
     if (new_provider != prev_provider) {
@@ -1657,6 +1665,15 @@ void Agent::apply_runtime_config(const Config& cfg) {
     while (!clean_url.empty() && clean_url.back() == '/') {
         clean_url.pop_back();
     }
+    std::string clean_remote_url = cfg.remote_url;
+    while (!clean_remote_url.empty() && clean_remote_url.back() == '/') {
+        clean_remote_url.pop_back();
+    }
+    Config resolved_cfg = cfg;
+    resolved_cfg.llama_url = clean_url;
+    resolved_cfg.remote_url = clean_remote_url;
+    const std::string eff_url = resolve_endpoint_url(resolved_cfg);
+    const std::string eff_key = resolve_endpoint_api_key(resolved_cfg);
 
     std::string prev_provider;
     std::string prev_url;
@@ -1669,6 +1686,9 @@ void Agent::apply_runtime_config(const Config& cfg) {
         config_.llama_url = clean_url;
         config_.api_key = cfg.api_key;
         config_.context_length = cfg.context_length;
+        config_.remote_url = clean_remote_url;
+        config_.remote_api_key = cfg.remote_api_key;
+        config_.remote_context_length = cfg.remote_context_length;
         config_.sampler_temperature = cfg.sampler_temperature;
         config_.sampler_top_p = cfg.sampler_top_p;
         config_.sampler_top_k = cfg.sampler_top_k;
@@ -1679,12 +1699,12 @@ void Agent::apply_runtime_config(const Config& cfg) {
         config_.allow_logprobs_with_tools = cfg.allow_logprobs_with_tools;
     }
 
-    const bool endpoint_changed = (prev_provider != cfg.provider || prev_url != clean_url);
+    const bool endpoint_changed = (prev_provider != cfg.provider || prev_url != eff_url);
     if (endpoint_changed) {
         cancel_and_wait_idle_slot_save();
         invalidate_current_thread_slot_state();
         std::lock_guard<std::mutex> lock(state_mutex_);
-        provider_ = Provider::create(clean_url, cfg.provider);
+        provider_ = Provider::create(eff_url, cfg.provider);
         slot_evaluated_on_server_ = false;
         resumed_from_disk_ = false;
         last_used_slot_id_ = -1;
@@ -1694,13 +1714,13 @@ void Agent::apply_runtime_config(const Config& cfg) {
         slot_support_checked_url_.clear();
     }
 
-    http_.set_bearer_token(cfg.api_key);
-    slot_http_.set_bearer_token(cfg.api_key);
+    http_.set_bearer_token(eff_key);
+    slot_http_.set_bearer_token(eff_key);
     runtime_disable_logprobs_.store(false, std::memory_order_release);
 
     if (endpoint_changed) {
         memory_.set_provider(cfg.provider);
-        memory_.set_llama_url(clean_url);
+        memory_.set_llama_url(eff_url);
         detect_model_and_context();
         memory_.set_preferred_model(active_model());
     }

@@ -71,7 +71,6 @@ public:
     bool is_context_exceeded_error(const HttpResponse& resp, int* out_server_ctx = nullptr) const override;
     bool is_vision_unsupported_error(const HttpResponse& resp) const override;
 
-    static int parse_ctx_from_args(const nlohmann::json& args);
     static bool parse_props_modalities(const nlohmann::json& props_json, ModelInputModalities& out);
 
     void parse_provider_chunk(
