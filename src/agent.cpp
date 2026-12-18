@@ -304,7 +304,11 @@ static std::string build_python_shell_description(const ModelInputModalities& mo
         "and `file.write(path, content, overwrite=False, force=False)` for full-file writes (refuses implicit clobbers or empty/truncated payloads unless explicit, snapshots previous bytes on overwrite, returns compact diff). "
         "Calls with `timeout=0` or that exceed `timeout` continue running in the background; "
         "manage them with the preloaded `jobs` helper (`jobs.list()`, `jobs.get(id)`, `jobs.kill(id, escalate=False)`, "
-        "`jobs.tail(id, n)`). Job IDs persist across context compaction—call `jobs.list()` to re-orient. "
+        "`jobs.tail(id, n)`, `jobs.spawn(cmd, task=..., cwd=None, env=None, shell=None)`). "
+        "For long-running work, either pass call-level `timeout=0` on `python_shell` with a plain blocking inner call "
+        "(detaches the worker), or call `jobs.spawn(cmd, task=...)` (spawns a managed background job without detaching the REPL); "
+        "never pass `timeout=0` to inner `subprocess.run(...)` to background (CPython kills the child immediately with `TimeoutExpired`). "
+        "Job IDs persist across context compaction—call `jobs.list()` to re-orient. "
         "Standing monitors run in `ciel-watch` (injecting `[SYSTEM EVENT]` messages; inspect or configure them here), while ephemeral "
         "watches can be launched as background jobs (`timeout=0`) that tee output to a log and exit on a wake condition.";
 
@@ -356,7 +360,7 @@ json Agent::build_tool_schema(const ModelInputModalities& modalities) {
                         }},
                         {"timeout", {
                             {"type", "number"},
-                            {"description", "Seconds to wait before backgrounding (default 120; 0 backgrounds immediately)."}
+                            {"description", "Seconds to wait before backgrounding the python_shell call (default 120; 0 backgrounds immediately—use with a plain blocking inner call, not inner subprocess timeout=0)."}
                         }}
                     }},
                     {"required", json::array({"brief", "code"})}

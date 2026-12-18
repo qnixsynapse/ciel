@@ -56,6 +56,8 @@ void test_tool_schema() {
     assert(desc.find("REPL") != std::string::npos);
     assert(desc.find("CodeAct") != std::string::npos);
     assert(desc.find("jobs.list()") != std::string::npos);
+    assert(desc.find("jobs.spawn") != std::string::npos);
+    assert(desc.find("TimeoutExpired") != std::string::npos);
     assert(desc.find("ciel-watch") != std::string::npos);
 
     assert(schema.size() == 3);
@@ -3149,6 +3151,76 @@ void test_python_shell_jobs_registry_and_helper() {
         nullptr, nullptr, 10.0);
     assert(r_kstatus.ok);
     assert(r_kstatus.output.find("KSTATUS= killed") != std::string::npos);
+
+    // First-class jobs.spawn(): spawns a managed bg job without detaching the REPL
+    auto r_spawn_ok = shell.execute(
+        "repl_alive = 42\n"
+        "sp1 = jobs.spawn('echo SPAWN_OK && exit 0', task='Spawn success')\n"
+        "print('SPAWN1=', sp1['id'], sp1['status'], sp1['pid'] > 0, sp1['task'])",
+        nullptr, nullptr, 15.0);
+    assert(r_spawn_ok.ok);
+    assert(!r_spawn_ok.backgrounded);
+    assert(r_spawn_ok.output.find("SPAWN1= 3 running True Spawn success") != std::string::npos);
+    {
+        std::unique_lock<std::mutex> lk(cb_mu);
+        bool ok_sp1 = cb_cv.wait_for(lk, std::chrono::seconds(10), [&]() { return completed.size() == 3; });
+        assert(ok_sp1);
+    }
+    assert(completed[2].id == 3);
+    assert(completed[2].status == "done");
+    assert(completed[2].ok);
+    auto r_sp1_tail = shell.execute(
+        "print('REPL_ALIVE=', repl_alive, 'TAIL3=', jobs.tail(3, 5))",
+        nullptr, nullptr, 10.0);
+    assert(r_sp1_tail.ok);
+    assert(r_sp1_tail.output.find("REPL_ALIVE= 42") != std::string::npos);
+    assert(r_sp1_tail.output.find("SPAWN_OK") != std::string::npos);
+
+    // jobs.spawn() non-zero exit -> status="error", ok=false
+    auto r_spawn_err = shell.execute(
+        "sp2 = jobs.spawn(['sh', '-c', 'echo SPAWN_ERR >&2; exit 7'], task='Spawn fail')\n"
+        "print('SPAWN2=', sp2['id'])",
+        nullptr, nullptr, 15.0);
+    assert(r_spawn_err.ok);
+    assert(r_spawn_err.output.find("SPAWN2= 4") != std::string::npos);
+    {
+        std::unique_lock<std::mutex> lk(cb_mu);
+        bool ok_sp2 = cb_cv.wait_for(lk, std::chrono::seconds(10), [&]() { return completed.size() == 4; });
+        assert(ok_sp2);
+    }
+    assert(completed[3].id == 4);
+    assert(completed[3].status == "error");
+    assert(!completed[3].ok);
+    auto r_sp2_tail = shell.execute("print('TAIL4=', jobs.tail(4, 5))", nullptr, nullptr, 10.0);
+    assert(r_sp2_tail.ok);
+    assert(r_sp2_tail.output.find("SPAWN_ERR") != std::string::npos);
+
+    // jobs.spawn() + jobs.kill() -> status="killed"
+    auto r_spawn_kill = shell.execute(
+        "sp3 = jobs.spawn('sleep 60', task='Spawn kill')\n"
+        "kres = jobs.kill(sp3['id'])\n"
+        "print('SPAWN3_KILL=', sp3['id'], kres)",
+        nullptr, nullptr, 15.0);
+    assert(r_spawn_kill.ok);
+    assert(r_spawn_kill.output.find("SPAWN3_KILL= 5 True") != std::string::npos);
+    {
+        std::unique_lock<std::mutex> lk(cb_mu);
+        bool ok_sp3 = cb_cv.wait_for(lk, std::chrono::seconds(10), [&]() { return completed.size() == 5; });
+        assert(ok_sp3);
+    }
+    assert(completed[4].id == 5);
+    assert(completed[4].status == "killed");
+    assert(!completed[4].ok);
+
+    // Footgun guard: inner subprocess.run(..., timeout=0) appends explicit guidance
+    auto r_footgun = shell.execute(
+        "import subprocess\n"
+        "subprocess.run('sleep 2', shell=True, timeout=0)",
+        nullptr, nullptr, 15.0);
+    assert(!r_footgun.ok);
+    assert(r_footgun.output.find("TimeoutExpired") != std::string::npos);
+    assert(r_footgun.output.find("[ciel] Note: inner subprocess") != std::string::npos);
+    assert(r_footgun.output.find("jobs.spawn") != std::string::npos);
 
     shell.shutdown();
     fs::remove_all(tmp);

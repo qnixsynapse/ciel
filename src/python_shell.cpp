@@ -490,7 +490,7 @@ def _proc_state(pid):
         return None
 
 class _Jobs:
-    """Handle for background Python jobs: jobs.list(), jobs.get(id), jobs.kill(id, escalate=False), jobs.tail(id, n=50)."""
+    """Handle for background Python jobs: jobs.list(), jobs.get(id), jobs.kill(id, escalate=False), jobs.tail(id, n=50), jobs.spawn(cmd, task="")."""
 
     @staticmethod
     def _load():
@@ -580,6 +580,70 @@ class _Jobs:
                 return []
         lines = rec.get("lines") or []
         return lines[-n:] if n > 0 else list(lines)
+
+    @classmethod
+    def spawn(cls, cmd, task="", cwd=None, env=None, shell=None):
+        """Spawn a background command registered as a harness job (visible in jobs.list() and Studio sidebar)."""
+        if isinstance(cmd, (str, bytes, os.PathLike)):
+            cmd_str = os.fsdecode(cmd) if isinstance(cmd, (bytes, os.PathLike)) else cmd
+            if not cmd_str or not cmd_str.strip():
+                raise ValueError("cmd must be a non-empty string or sequence")
+            use_shell = True if shell is None else bool(shell)
+            if use_shell:
+                _check_shell_command_outside_workspace(cmd_str)
+                argv = []
+                shell_cmd = cmd_str
+            else:
+                argv = shlex.split(cmd_str)
+                if not argv:
+                    raise ValueError("cmd must be non-empty")
+                _check_shell_command_outside_workspace(cmd_str)
+                shell_cmd = ""
+        elif isinstance(cmd, (list, tuple)):
+            argv = [os.fspath(x) for x in cmd]
+            argv = [os.fsdecode(x) if isinstance(x, bytes) else x for x in argv]
+            if not argv:
+                raise ValueError("cmd sequence must be non-empty")
+            use_shell = False if shell is None else bool(shell)
+            joined = " ".join(shlex.quote(a) for a in argv)
+            _check_shell_command_outside_workspace(joined)
+            if use_shell:
+                shell_cmd = joined
+                argv = []
+            else:
+                shell_cmd = ""
+        else:
+            raise TypeError("cmd must be a string, PathLike, or sequence of strings")
+
+        if cwd is not None:
+            cwd_val = os.fspath(cwd)
+            cwd_str = os.fsdecode(cwd_val) if isinstance(cwd_val, bytes) else cwd_val
+        else:
+            cwd_str = os.getcwd()
+
+        env_source = os.environ if env is None else env
+        env_dict = {}
+        for k, v in env_source.items():
+            ks = os.fsdecode(k) if isinstance(k, bytes) else str(k)
+            vs = os.fsdecode(v) if isinstance(v, bytes) else str(v)
+            env_dict[ks] = vs
+
+        req = {
+            "type": "spawn_bg_job",
+            "shell": use_shell,
+            "cmd": shell_cmd if use_shell else argv,
+            "task": "" if task is None else str(task),
+            "cwd": cwd_str,
+            "env": env_dict,
+        }
+        os.write(ctrl_fd, (json.dumps(req) + "\n").encode("utf-8"))
+        resp_line = sys.stdin.readline()
+        if not resp_line:
+            raise RuntimeError("jobs.spawn() failed: control channel closed (worker may be backgrounded)")
+        resp = json.loads(resp_line)
+        if not resp.get("ok"):
+            raise RuntimeError(resp.get("error") or "jobs.spawn() failed")
+        return resp.get("job")
 
 jobs = _Jobs()
 
@@ -781,8 +845,22 @@ def exec_python(code: str) -> bool:
     except KeyboardInterrupt:
         print("KeyboardInterrupt", file=sys.stderr, flush=True)
         return False
-    except Exception:
+    except Exception as exc:
         traceback.print_exc()
+        cur = exc
+        seen_exc = set()
+        while cur is not None and id(cur) not in seen_exc:
+            seen_exc.add(id(cur))
+            if isinstance(cur, subprocess.TimeoutExpired) and cur.timeout is not None and cur.timeout <= 0:
+                print(
+                    "\n[ciel] Note: inner subprocess `timeout <= 0` uses standard CPython semantics "
+                    "(kills the child immediately and raises TimeoutExpired) — it does NOT background the command. "
+                    "For background execution, either pass `timeout=0` on the `python_shell` tool call with a "
+                    "blocking inner call, or use `jobs.spawn(cmd, task=...)`.",
+                    file=sys.stderr,
+                )
+                break
+            cur = cur.__cause__ or cur.__context__
         sys.stderr.flush()
         return False
 
@@ -1884,6 +1962,26 @@ void PythonShell::recover_orphaned_jobs() {
     }
 }
 
+void PythonShell::cap_finished_jobs_locked() {
+    size_t finished_cnt = 0;
+    for (const auto& j : jobs_) {
+        if (j->finished) ++finished_cnt;
+    }
+    if (finished_cnt > kMaxFinishedJobs) {
+        size_t to_remove = finished_cnt - kMaxFinishedJobs;
+        std::vector<std::unique_ptr<BgJob>> kept;
+        kept.reserve(jobs_.size());
+        for (auto& j : jobs_) {
+            if (j->finished && to_remove > 0) {
+                --to_remove;
+                continue;
+            }
+            kept.push_back(std::move(j));
+        }
+        jobs_ = std::move(kept);
+    }
+}
+
 int PythonShell::detach_current_worker_as_job(
     const std::string& command,
     const std::string& task_description,
@@ -1916,24 +2014,7 @@ int PythonShell::detach_current_worker_as_job(
         if (out_pid) *out_pid = job->pid;
         if (out_log_path) *out_log_path = job->log_path;
         jobs_.push_back(std::move(job));
-        // Cap memory: keep all unfinished jobs plus the newest kMaxFinishedJobs finished ones.
-        size_t finished_cnt = 0;
-        for (const auto& j : jobs_) {
-            if (j->finished) ++finished_cnt;
-        }
-        if (finished_cnt > kMaxFinishedJobs) {
-            size_t to_remove = finished_cnt - kMaxFinishedJobs;
-            std::vector<std::unique_ptr<BgJob>> kept;
-            kept.reserve(jobs_.size());
-            for (auto& j : jobs_) {
-                if (j->finished && to_remove > 0) {
-                    --to_remove;
-                    continue;
-                }
-                kept.push_back(std::move(j));
-            }
-            jobs_ = std::move(kept);
-        }
+        cap_finished_jobs_locked();
         persist_registry_locked();
         changed_cb = on_jobs_changed_;
     }
@@ -1943,6 +2024,156 @@ int PythonShell::detach_current_worker_as_job(
     notify_watcher();
     if (changed_cb) changed_cb();
     return job_id;
+}
+
+PythonShell::SpawnBgJobResult PythonShell::spawn_bg_job(
+    const std::vector<std::string>& argv,
+    const std::string& shell_cmd,
+    bool use_shell,
+    const std::string& task_description,
+    const std::string& cwd,
+    const std::vector<std::pair<std::string, std::string>>& env_vars,
+    bool has_env
+) {
+    SpawnBgJobResult res;
+    if (use_shell) {
+        if (shell_cmd.empty()) {
+            res.error = "Empty shell command";
+            return res;
+        }
+    } else if (argv.empty() || argv[0].empty()) {
+        res.error = "Empty command argv";
+        return res;
+    }
+
+    if (!cwd.empty()) {
+        std::error_code ec;
+        if (!fs::is_directory(cwd, ec)) {
+            res.error = "Working directory does not exist: " + cwd;
+            return res;
+        }
+    }
+
+    ensure_watcher_started();
+
+    int out_pipe[2]{-1, -1};
+    int sync_pipe[2]{-1, -1};
+    if (pipe(out_pipe) != 0 || pipe(sync_pipe) != 0) {
+        res.error = "pipe() failed spawning background job";
+        for (int fd : {out_pipe[0], out_pipe[1], sync_pipe[0], sync_pipe[1]}) {
+            if (fd >= 0) close(fd);
+        }
+        return res;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        res.error = std::string("fork() failed spawning background job: ") + std::strerror(errno);
+        for (int fd : {out_pipe[0], out_pipe[1], sync_pipe[0], sync_pipe[1]}) {
+            close(fd);
+        }
+        return res;
+    }
+
+    if (pid == 0) {
+        setpgid(0, 0);
+        close(sync_pipe[1]);
+        char sync_byte = 0;
+        while (read(sync_pipe[0], &sync_byte, 1) < 0 && errno == EINTR) {}
+        close(sync_pipe[0]);
+
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        dup2(out_pipe[1], STDOUT_FILENO);
+        dup2(out_pipe[1], STDERR_FILENO);
+        close(out_pipe[0]);
+        if (out_pipe[1] > STDERR_FILENO) close(out_pipe[1]);
+
+        if (!cwd.empty() && chdir(cwd.c_str()) != 0) {
+            const char* err_msg = std::strerror(errno);
+            std::string full = "chdir(" + cwd + ") failed: " + (err_msg ? err_msg : "error") + "\n";
+            write_all_fd(STDERR_FILENO, full.data(), full.size());
+            _exit(127);
+        }
+
+        if (has_env) {
+            clearenv();
+            for (const auto& [k, v] : env_vars) {
+                setenv(k.c_str(), v.c_str(), 1);
+            }
+        }
+
+        if (use_shell) {
+            execl("/bin/sh", "sh", "-c", shell_cmd.c_str(), nullptr);
+        } else {
+            std::vector<char*> arg_ptrs;
+            arg_ptrs.reserve(argv.size() + 1);
+            for (const auto& a : argv) {
+                arg_ptrs.push_back(const_cast<char*>(a.c_str()));
+            }
+            arg_ptrs.push_back(nullptr);
+            execvp(arg_ptrs[0], arg_ptrs.data());
+        }
+        const char* err_msg = std::strerror(errno);
+        std::string full = "exec failed: " + std::string(err_msg ? err_msg : "error") + "\n";
+        write_all_fd(STDERR_FILENO, full.data(), full.size());
+        _exit(127);
+    }
+
+    close(sync_pipe[0]);
+    JobResourceLimits limits_copy;
+    {
+        std::lock_guard<std::mutex> lock(jobs_mutex_);
+        limits_copy = resource_limits_;
+    }
+    JobSandbox sandbox;
+    (void)sandbox.attach_pid(pid, limits_copy, "python_shell spawned job");
+    close(sync_pipe[1]);
+
+    close(out_pipe[1]);
+    set_nonblocking(out_pipe[0]);
+    set_cloexec(out_pipe[0]);
+
+    std::string cmd_display;
+    if (use_shell) {
+        cmd_display = shell_cmd;
+    } else {
+        for (size_t i = 0; i < argv.size(); ++i) {
+            if (i > 0) cmd_display += ' ';
+            cmd_display += argv[i];
+        }
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    std::function<void()> changed_cb;
+    {
+        std::lock_guard<std::mutex> lock(jobs_mutex_);
+        auto job = std::make_unique<BgJob>();
+        job->id = next_job_id_++;
+        job->task_description = task_description.empty()
+            ? (cmd_display.empty() ? "Background command" : cmd_display)
+            : task_description;
+        job->command = cmd_display;
+        job->submitted_tp = now;
+        job->started_at = now;
+        job->pid = pid;
+        job->out_fd = out_pipe[0];
+        job->ctrl_fd = -1;
+        job->sandbox = std::move(sandbox);
+        res.snapshot = job->snapshot(construction_tp_, construction_sys_tp_);
+        res.pid = pid;
+        jobs_.push_back(std::move(job));
+        cap_finished_jobs_locked();
+        persist_registry_locked();
+        changed_cb = on_jobs_changed_;
+    }
+    notify_watcher();
+    if (changed_cb) changed_cb();
+    res.ok = true;
+    return res;
 }
 
 void PythonShell::watcher_loop() {
@@ -2012,6 +2243,77 @@ void PythonShell::watcher_loop() {
                 return nullptr;
             };
 
+            auto finalize_job_locked = [&](BgJob* job, bool wait_briefly, bool use_exit_status) {
+                while (job->out_fd >= 0) {
+                    ssize_t n = read(job->out_fd, buf, sizeof(buf));
+                    if (n > 0) {
+                        job->append_output(std::string(buf, static_cast<size_t>(n)));
+                        any_output = true;
+                    } else {
+                        break;
+                    }
+                }
+
+                bool oom_killed = job->sandbox.check_oom_killed();
+                bool signaled_kill = oom_killed;
+                bool proc_ok = false;
+                if (job->pid > 0) {
+                    int st = 0;
+                    pid_t wp = waitpid(job->pid, &st, WNOHANG);
+                    if (wp == 0 && wait_briefly) {
+                        for (int retry = 0; retry < 25 && wp == 0; ++retry) {
+                            usleep(2000);
+                            wp = waitpid(job->pid, &st, WNOHANG);
+                        }
+                    }
+                    if (wp == 0 && use_exit_status) {
+                        // Process closed stdout/stderr but is still running; wait for actual exit.
+                        return;
+                    }
+                    if (wp > 0) {
+                        if (WIFEXITED(st)) {
+                            proc_ok = (WEXITSTATUS(st) == 0);
+                        } else if (WIFSIGNALED(st)) {
+                            int sig = WTERMSIG(st);
+                            if (sig == SIGTERM || sig == SIGKILL) {
+                                signaled_kill = true;
+                                if (sig == SIGKILL && !oom_killed) {
+                                    oom_killed = job->sandbox.check_oom_killed();
+                                }
+                            }
+                        }
+                    }
+                    if (wp > 0 || (wp < 0 && errno == ECHILD)) {
+                        job->pid = -1;
+                    }
+                }
+
+                if (job->out_fd >= 0) { close(job->out_fd); job->out_fd = -1; }
+                if (job->ctrl_fd >= 0) { close(job->ctrl_fd); job->ctrl_fd = -1; }
+                if (job->log_fd >= 0) { close(job->log_fd); job->log_fd = -1; }
+
+                if (oom_killed) {
+                    job->oom_killed = true;
+                    const uint64_t lim = job->sandbox.memory_max_bytes();
+                    job->termination_reason = "cgroup OOM: memory limit exceeded";
+                    if (lim > 0 && lim != kJobMemoryUnlimited) {
+                        job->termination_reason += " (" + format_bytes_human(lim) + ")";
+                    }
+                    signaled_kill = true;
+                }
+                job->sandbox.reset();
+                job->finished = true;
+                if (use_exit_status) {
+                    job->ok = signaled_kill ? false : proc_ok;
+                } else if (signaled_kill) {
+                    job->ok = false;
+                }
+                job->status = signaled_kill ? "killed" : (job->ok ? "done" : "error");
+                job->ended_at = std::chrono::steady_clock::now();
+                persist_registry_locked();
+                newly_done.push_back(job->snapshot(construction_tp_, construction_sys_tp_));
+            };
+
             for (size_t i = (wake_r >= 0 ? 1 : 0); i < pfds.size(); ++i) {
                 if (pfds[i].revents == 0) continue;
                 BgJob* job = find_job(targets[i].job_id);
@@ -2035,6 +2337,9 @@ void PythonShell::watcher_loop() {
                     }
                     if (pfds[i].revents & (POLLHUP | POLLERR)) {
                         if (job->out_fd >= 0) { close(job->out_fd); job->out_fd = -1; }
+                        if (job->ctrl_fd < 0) {
+                            finalize_job_locked(job, true, true);
+                        }
                     }
                 } else {
                     bool ctrl_done = false;
@@ -2061,60 +2366,14 @@ void PythonShell::watcher_loop() {
                         }
                     }
                     if (ctrl_done || (pfds[i].revents & (POLLHUP | POLLERR))) {
-                        // Final drain of stdout/stderr before marking finished
-                        while (job->out_fd >= 0) {
-                            ssize_t n = read(job->out_fd, buf, sizeof(buf));
-                            if (n > 0) {
-                                job->append_output(std::string(buf, static_cast<size_t>(n)));
-                                any_output = true;
-                            } else {
-                                break;
-                            }
-                        }
-                        if (job->out_fd >= 0) { close(job->out_fd); job->out_fd = -1; }
-                        if (job->ctrl_fd >= 0) { close(job->ctrl_fd); job->ctrl_fd = -1; }
-                        if (job->log_fd >= 0) { close(job->log_fd); job->log_fd = -1; }
-                        bool oom_killed = job->sandbox.check_oom_killed();
-                        bool signaled_kill = oom_killed;
-                        if (job->pid > 0) {
-                            int st = 0;
-                            pid_t wp = waitpid(job->pid, &st, WNOHANG);
-                            if (wp == 0 && !ctrl_done) {
-                                for (int retry = 0; retry < 25 && wp == 0; ++retry) {
-                                    usleep(2000);
-                                    wp = waitpid(job->pid, &st, WNOHANG);
-                                }
-                            }
-                            if (wp > 0 && WIFSIGNALED(st)) {
-                                int sig = WTERMSIG(st);
-                                if (sig == SIGTERM || sig == SIGKILL) {
-                                    signaled_kill = true;
-                                    if (sig == SIGKILL && !oom_killed) {
-                                        oom_killed = job->sandbox.check_oom_killed();
-                                    }
-                                }
-                            }
-                            if (wp > 0 || (wp < 0 && errno == ECHILD)) {
-                                job->pid = -1;
-                            }
-                        }
-                        if (oom_killed) {
-                            job->oom_killed = true;
-                            const uint64_t lim = job->sandbox.memory_max_bytes();
-                            job->termination_reason = "cgroup OOM: memory limit exceeded";
-                            if (lim > 0 && lim != kJobMemoryUnlimited) {
-                                job->termination_reason += " (" + format_bytes_human(lim) + ")";
-                            }
-                            signaled_kill = true;
-                        }
-                        job->sandbox.reset();
-                        job->finished = true;
-                        if (signaled_kill) job->ok = false;
-                        job->status = signaled_kill ? "killed" : (job->ok ? "done" : "error");
-                        job->ended_at = std::chrono::steady_clock::now();
-                        persist_registry_locked();
-                        newly_done.push_back(job->snapshot(construction_tp_, construction_sys_tp_));
+                        finalize_job_locked(job, !ctrl_done, false);
                     }
+                }
+            }
+            // Check any spawned jobs (ctrl_fd < 0) whose out_fd already closed
+            for (auto& job : jobs_) {
+                if (!job->finished && job->ctrl_fd < 0 && job->out_fd < 0) {
+                    finalize_job_locked(job.get(), false, true);
                 }
             }
             // Reap any finished jobs that exited slightly after writing ctrl_fd
@@ -2334,6 +2593,59 @@ ShellResult PythonShell::execute(
                                 if (wn <= 0) break;
                                 resp_written += static_cast<size_t>(wn);
                             }
+                            continue;
+                        }
+                        if (j.value("type", "") == "spawn_bg_job") {
+                            bool use_shell = j.value("shell", true);
+                            std::string shell_cmd;
+                            std::vector<std::string> argv;
+                            if (use_shell) {
+                                if (j.contains("cmd") && j["cmd"].is_string()) {
+                                    shell_cmd = j["cmd"].get<std::string>();
+                                }
+                            } else if (j.contains("cmd") && j["cmd"].is_array()) {
+                                for (const auto& item : j["cmd"]) {
+                                    if (item.is_string()) {
+                                        argv.push_back(item.get<std::string>());
+                                    }
+                                }
+                            }
+                            std::string task = j.value("task", "");
+                            std::string cwd = j.value("cwd", "");
+                            std::vector<std::pair<std::string, std::string>> env_vars;
+                            bool has_env = false;
+                            if (j.contains("env") && j["env"].is_object()) {
+                                has_env = true;
+                                for (auto it = j["env"].begin(); it != j["env"].end(); ++it) {
+                                    if (it.value().is_string()) {
+                                        env_vars.emplace_back(it.key(), it.value().get<std::string>());
+                                    }
+                                }
+                            }
+                            SpawnBgJobResult sp = spawn_bg_job(argv, shell_cmd, use_shell, task, cwd, env_vars, has_env);
+                            json resp;
+                            resp["ok"] = sp.ok;
+                            if (sp.ok) {
+                                resp["job"] = {
+                                    {"id", sp.snapshot.id},
+                                    {"task", sp.snapshot.task_description},
+                                    {"command", sp.snapshot.command},
+                                    {"status", sp.snapshot.status},
+                                    {"ok", sp.snapshot.ok},
+                                    {"pid", sp.pid},
+                                    {"pgid", sp.pid},
+                                    {"log_path", sp.snapshot.log_path},
+                                    {"submitted_epoch", sp.snapshot.submitted_epoch},
+                                    {"detached_epoch", sp.snapshot.detached_epoch},
+                                    {"ended_epoch", sp.snapshot.ended_epoch},
+                                    {"total_lines", sp.snapshot.total_lines},
+                                    {"live", true}
+                                };
+                            } else {
+                                resp["error"] = sp.error;
+                            }
+                            std::string resp_line = resp.dump() + "\n";
+                            write_all_fd(stdin_fd_, resp_line.data(), resp_line.size());
                             continue;
                         }
                         result.ok = j.value("ok", false);

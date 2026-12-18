@@ -148,6 +148,7 @@ private:
     void prune_stale_registry_files();
     std::string registry_file_path() const;
     void persist_registry_locked();
+    void cap_finished_jobs_locked();
     int detach_current_worker_as_job(
         const std::string& command,
         const std::string& task_description,
@@ -155,6 +156,21 @@ private:
         std::chrono::steady_clock::time_point submitted_tp,
         int* out_pid = nullptr,
         std::string* out_log_path = nullptr
+    );
+    struct SpawnBgJobResult {
+        bool ok = false;
+        std::string error;
+        BgJobSnapshot snapshot;
+        int pid = -1;
+    };
+    SpawnBgJobResult spawn_bg_job(
+        const std::vector<std::string>& argv,
+        const std::string& shell_cmd,
+        bool use_shell,
+        const std::string& task_description,
+        const std::string& cwd,
+        const std::vector<std::pair<std::string, std::string>>& env_vars,
+        bool has_env
     );
 
     std::string venv_dir_;
