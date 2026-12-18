@@ -240,7 +240,79 @@ void test_python_shell_isolated_venv_and_state() {
     assert(r2.output.find("42") != std::string::npos);
     assert(r2.output.find(tmp.string()) != std::string::npos);
 
+    // Preloaded `file` helper: write, edit, and safety checks
+    fs::path orig_cwd = fs::current_path();
+    fs::path ws_dir = tmp / "ws";
+    fs::create_directories(ws_dir);
+    assert(shell.set_working_directory(ws_dir.string()));
+    fs::path target = ws_dir / "nested" / "sample.txt";
+
+    auto r3 = shell.execute("file.write('nested/sample.txt', 'alpha\\nbeta\\nalpha\\n')", nullptr);
+    assert(r3.ok);
+    assert(fs::exists(target));
+    assert(r3.output.find("nested/sample.txt: 3 lines (+3 -0)") != std::string::npos);
+    assert(r3.output.find("+++ b/nested/sample.txt") != std::string::npos);
+
+    // Empty payload, implicit clobber, undefined variable, and wrong type must not modify existing file
+    auto r_empty = shell.execute("file.write('nested/empty.txt', '')", nullptr);
+    assert(!r_empty.ok);
+    assert(!fs::exists(ws_dir / "nested" / "empty.txt"));
+    auto r_clobber = shell.execute("file.write('nested/sample.txt', 'new')", nullptr);
+    assert(!r_clobber.ok);
+    assert(r_clobber.output.find("overwrite=True") != std::string::npos);
+    auto r4 = shell.execute("file.write('nested/sample.txt', undefined_var, overwrite=True)", nullptr);
+    assert(!r4.ok);
+    auto r5 = shell.execute("file.write('nested/sample.txt', 123, overwrite=True)", nullptr);
+    assert(!r5.ok);
+    {
+        std::ifstream ifs(target);
+        std::string cur((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        assert(cur == "alpha\nbeta\nalpha\n");
+    }
+
+    // Truncated overwrite of a >=64-byte file is refused unless force=True; overwrite=True creates a backup
+    auto r_big = shell.execute(
+        "file.write('nested/big.txt', '0123456789abcdef' * 8)", nullptr);
+    assert(r_big.ok);
+    auto r_trunc = shell.execute("file.write('nested/big.txt', 'tiny', overwrite=True)", nullptr);
+    assert(!r_trunc.ok);
+    assert(r_trunc.output.find("force=True") != std::string::npos);
+    auto r_force = shell.execute("file.write('nested/big.txt', 'tiny', overwrite=True, force=True)", nullptr);
+    assert(r_force.ok);
+    assert(r_force.output.find("[backup:") != std::string::npos);
+
+    // Missing or ambiguous anchor fails without modifying the file
+    auto r_miss = shell.execute("file.edit('nested/sample.txt', 'nonexistent', 'gamma')", nullptr);
+    assert(!r_miss.ok);
+    assert(r_miss.output.find("exact anchor block not found") != std::string::npos);
+    auto r6 = shell.execute("file.edit('nested/sample.txt', 'alpha', 'gamma')", nullptr);
+    assert(!r6.ok);
+    assert(r6.output.find("matched 2 times") != std::string::npos);
+
+    // Unique edit succeeds and outputs compact unified diff
+    auto r7 = shell.execute("file.edit('nested/sample.txt', 'beta', 'BETA')", nullptr);
+    assert(r7.ok);
+    assert(r7.output.find("nested/sample.txt: 3 lines (+1 -1)") != std::string::npos);
+    assert(r7.output.find("-beta") != std::string::npos);
+    assert(r7.output.find("+BETA") != std::string::npos);
+
+    // replace_all=True replaces all occurrences
+    auto r8 = shell.execute("file.edit('nested/sample.txt', 'alpha', 'ALPHA', replace_all=True)", nullptr);
+    assert(r8.ok);
+    {
+        std::ifstream ifs(target);
+        std::string cur((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        assert(cur == "ALPHA\nBETA\nALPHA\n");
+    }
+
+    // Tool schema documents file.edit and file.write
+    auto schema = ciel::Agent::build_tool_schema();
+    std::string py_desc = schema[0]["function"]["description"].get<std::string>();
+    assert(py_desc.find("file.edit(") != std::string::npos);
+    assert(py_desc.find("file.write(") != std::string::npos);
+
     shell.shutdown();
+    fs::current_path(orig_cwd, ec);
     fs::remove_all(tmp, ec);
 }
 

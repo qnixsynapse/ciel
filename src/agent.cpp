@@ -299,7 +299,10 @@ static std::string build_python_shell_description(const ModelInputModalities& mo
     std::string desc =
         "Stateful Python REPL (CodeAct) in an isolated virtual environment; variables, functions, and imports persist across calls. "
         "Use it to perform calculations, inspect or edit files, run shell commands or install packages via `subprocess` (bash/pip), "
-        "and launch or manage long-running work. Calls with `timeout=0` or that exceed `timeout` continue running in the background; "
+        "and launch or manage long-running work. Prefer the preloaded `file` helper for safe file modifications: "
+        "`file.edit(path, old_string, new_string, replace_all=False)` for exact anchor-based replacements (errors on 0 or >1 matches, returns compact diff) "
+        "and `file.write(path, content, overwrite=False, force=False)` for full-file writes (refuses implicit clobbers or empty/truncated payloads unless explicit, snapshots previous bytes on overwrite, returns compact diff). "
+        "Calls with `timeout=0` or that exceed `timeout` continue running in the background; "
         "manage them with the preloaded `jobs` helper (`jobs.list()`, `jobs.get(id)`, `jobs.kill(id, escalate=False)`, "
         "`jobs.tail(id, n)`). Job IDs persist across context compaction—call `jobs.list()` to re-orient. "
         "Standing monitors run in `ciel-watch` (injecting `[SYSTEM EVENT]` messages; inspect or configure them here), while ephemeral "

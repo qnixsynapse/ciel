@@ -37,6 +37,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 
@@ -582,10 +583,119 @@ class _Jobs:
 
 jobs = _Jobs()
 
+class _File:
+    """Safe file helpers: file.edit(path, old_string, new_string, replace_all=False), file.write(path, content, overwrite=False, force=False)."""
+
+    _MAX_COMPACT_DIFF_LINES = 80
+
+    @staticmethod
+    def _coerce_path(path_like) -> str:
+        path = os.fspath(path_like)
+        if isinstance(path, bytes):
+            path = os.fsdecode(path)
+        if not isinstance(path, str) or not path or "\x00" in path:
+            raise ValueError("path must be a non-empty string or PathLike")
+        return path
+
+    @classmethod
+    def _format_compact_diff(cls, path: str, old_text: str, new_text: str, is_new: bool = False, backup_path: str = "") -> str:
+        old_lines = [] if is_new else old_text.splitlines(keepends=True)
+        new_lines = new_text.splitlines(keepends=True)
+        udiff = list(difflib.unified_diff(
+            old_lines,
+            new_lines,
+            fromfile="/dev/null" if is_new else f"a/{path}",
+            tofile=f"b/{path}",
+            n=2,
+        ))
+        added = sum(1 for ln in udiff if ln.startswith("+") and not ln.startswith("+++ "))
+        removed = sum(1 for ln in udiff if ln.startswith("-") and not ln.startswith("--- "))
+        total_lines = len(new_lines)
+        header = f"{path}: {total_lines} lines (+{added} -{removed})"
+        if backup_path:
+            header += f" [backup: {backup_path}]"
+        if not udiff:
+            return header + " (no changes)"
+        body = [ln.rstrip("\n") for ln in udiff]
+        if len(body) > cls._MAX_COMPACT_DIFF_LINES:
+            omitted = len(body) - cls._MAX_COMPACT_DIFF_LINES
+            body = body[:cls._MAX_COMPACT_DIFF_LINES] + [f"... ({omitted} more diff lines)"]
+        return header + "\n" + "\n".join(body)
+
+    @classmethod
+    def write(cls, path, content: str, overwrite: bool = False, force: bool = False):
+        p = cls._coerce_path(path)
+        if not isinstance(content, str):
+            raise TypeError(f"file.write content must be str, got {type(content).__name__}")
+        if not content and not force:
+            raise ValueError(f"Refusing to write empty payload to {p}; pass force=True to allow")
+
+        exists = os.path.lexists(p)
+        old_text = ""
+        backup_path = ""
+        if exists:
+            if not overwrite:
+                raise FileExistsError(
+                    f"Refusing to clobber existing file {p}; pass overwrite=True or use file.edit(...)"
+                )
+            if os.path.isfile(p):
+                with open(p, "r", encoding="utf-8", errors="replace") as f:
+                    old_text = f.read()
+                old_bytes = len(old_text.encode("utf-8", "replace"))
+                new_bytes = len(content.encode("utf-8"))
+                if not force and old_bytes >= 64 and new_bytes * 4 < old_bytes:
+                    raise ValueError(
+                        f"Refusing suspiciously truncated overwrite of {p} "
+                        f"({new_bytes} bytes < 25% of existing {old_bytes} bytes); pass force=True to allow"
+                    )
+                with _real_open(p, "rb") as src:
+                    raw_old = src.read()
+                fd, backup_path = tempfile.mkstemp(prefix="ciel_bak_", suffix=os.path.splitext(p)[1])
+                try:
+                    os.write(fd, raw_old)
+                finally:
+                    os.close(fd)
+
+        parent = os.path.dirname(os.path.abspath(p))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(content)
+        print(cls._format_compact_diff(p, old_text, content, is_new=not exists, backup_path=backup_path), flush=True)
+
+    @classmethod
+    def edit(cls, path, old_string: str, new_string: str, replace_all: bool = False):
+        p = cls._coerce_path(path)
+        if not isinstance(old_string, str):
+            raise TypeError(f"old_string must be str, got {type(old_string).__name__}")
+        if not isinstance(new_string, str):
+            raise TypeError(f"new_string must be str, got {type(new_string).__name__}")
+        if not old_string:
+            raise ValueError("old_string must not be empty")
+        if not os.path.isfile(p):
+            raise FileNotFoundError(f"No such file: {p}")
+        with open(p, "r", encoding="utf-8") as f:
+            data = f.read()
+        count = data.count(old_string)
+        if count == 0:
+            raise ValueError(f"file.edit failed: exact anchor block not found in {p}")
+        if count > 1 and not replace_all:
+            raise ValueError(
+                f"file.edit failed: anchor block matched {count} times in {p}; "
+                "include more surrounding lines for a unique match or pass replace_all=True"
+            )
+        updated = data.replace(old_string, new_string) if replace_all else data.replace(old_string, new_string, 1)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(updated)
+        print(cls._format_compact_diff(p, data, updated, is_new=False), flush=True)
+
+file = _File()
+
 env_globals = {
     "__name__": "__main__",
     "attach_media": attach_media,
     "display_image": display_image,
+    "file": file,
     "jobs": jobs,
 }
 
