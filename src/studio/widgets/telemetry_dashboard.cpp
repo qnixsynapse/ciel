@@ -3,6 +3,7 @@
 #include <QCoreApplication>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QFontMetrics>
 #include <QLinearGradient>
 #include <QPainter>
 #include <QPainterPath>
@@ -72,11 +73,6 @@ void SparklineWidget::paintEvent(QPaintEvent* /*event*/) {
     p.drawRoundedRect(rect().adjusted(0, 0, -1, -1), 8, 8);
 
     if (samples_.size() < 2) {
-        p.setPen(pal.textMuted);
-        QFont f = font();
-        f.setPointSize(9);
-        p.setFont(f);
-        p.drawText(rect(), Qt::AlignCenter, QStringLiteral("Waiting for AI response..."));
         return;
     }
 
@@ -167,17 +163,20 @@ DualRingGaugeWidget::DualRingGaugeWidget(ThemeManager* theme, QWidget* parent)
     : QWidget(parent)
     , theme_(theme) {
     setFixedHeight(92);
+    hide(); // no placeholder rings before real data arrives
 }
 
 void DualRingGaugeWidget::setCacheStats(double ratio, const QString& subtitle) {
     cache_ratio_ = std::clamp(ratio, 0.0, 1.0);
     cache_sub_ = subtitle;
+    setVisible(cache_sub_ != QStringLiteral("--") || conf_sub_ != QStringLiteral("--"));
     update();
 }
 
 void DualRingGaugeWidget::setConfidenceStats(double ratio, const QString& subtitle) {
     conf_ratio_ = std::clamp(ratio, 0.0, 1.0);
     conf_sub_ = subtitle;
+    setVisible(cache_sub_ != QStringLiteral("--") || conf_sub_ != QStringLiteral("--"));
     update();
 }
 
@@ -214,7 +213,7 @@ void DualRingGaugeWidget::paintEvent(QPaintEvent* /*event*/) {
         f.setWeight(QFont::Normal);
         p.setFont(f);
         p.setPen(pal.textMuted);
-        p.drawText(QRect(cx - 80, cy + r + 18, 160, 14), Qt::AlignCenter, sub);
+        p.drawText(QRect(cx - 80, cy + r + 20, 160, 14), Qt::AlignCenter, sub);
     };
 
     const int leftCx = width() / 4;
@@ -519,23 +518,32 @@ void NeuralActivityWidget::paintEvent(QPaintEvent* /*event*/) {
     p.setPen(QPen(ThemeManager::withAlpha(phaseColor, phase_ == Phase::Idle ? 0.22 : 0.55), 1.0));
     p.drawRoundedRect(card, 10, 10);
 
-    // Header label + live state badge
+    // Header label + live state badge (title elides to avoid colliding with status)
     QFont hf = font();
     hf.setPointSize(8);
     hf.setWeight(QFont::DemiBold);
     p.setFont(hf);
-    p.setPen(QColor(226, 232, 240));
-    p.drawText(QRectF(12, 7, width() * 0.55, 16), Qt::AlignLeft | Qt::AlignVCenter,
-               QStringLiteral("TRANSFORMER NEURAL PIPELINE"));
 
     const QString statusStr = (live_tps_ > 0.1 && phase_ != Phase::Idle)
         ? QStringLiteral("%1 · %2 t/s").arg(phaseText).arg(QString::number(live_tps_, 'f', 1))
         : phaseText;
+    QFontMetrics sfm(hf);
+    const int statusW = sfm.horizontalAdvance(statusStr);
+    const double titleAvail = static_cast<double>(width() - 24 - statusW - 10);
+
+    QString titleStr = QStringLiteral("TRANSFORMER NEURAL PIPELINE");
+    if (titleAvail > 20.0 && sfm.horizontalAdvance(titleStr) > titleAvail) {
+        titleStr = sfm.elidedText(titleStr, Qt::ElideRight, titleAvail);
+    }
+    p.setPen(QColor(226, 232, 240));
+    p.drawText(QRectF(12, 7, std::max(0.0, titleAvail), 16), Qt::AlignLeft | Qt::AlignVCenter, titleStr);
+
     p.setPen(phase_ == Phase::Idle ? QColor(148, 163, 184) : phaseColor.lighter(125));
-    p.drawText(QRectF(12, 7, width() - 24, 16), Qt::AlignRight | Qt::AlignVCenter, statusStr);
+    p.drawText(QRectF(width() - 12.0 - statusW, 7, static_cast<double>(statusW), 16),
+               Qt::AlignRight | Qt::AlignVCenter, statusStr);
 
     const double bodyTop = 28.0;
-    const double bodyH = height() - bodyTop - 22.0;
+    const double bodyH = height() - bodyTop - 10.0;
     const double bodyCy = bodyTop + bodyH * 0.5;
     const double w = width();
 
@@ -660,15 +668,6 @@ void NeuralActivityWidget::paintEvent(QPaintEvent* /*event*/) {
         p.drawEllipse(nodes[i], nr, nr);
     }
 
-    // Footer sub-labels
-    QFont sf = font();
-    sf.setPointSize(7);
-    p.setFont(sf);
-    p.setPen(QColor(148, 163, 184));
-    p.drawText(QRectF(startX - 24, height() - 18, gridW + 48, 14), Qt::AlignCenter, QStringLiteral("4×4 Attention"));
-    p.drawText(QRectF(orbCx - 42, height() - 18, 84, 14), Qt::AlignCenter, QStringLiteral("Visor Core"));
-    p.drawText(QRectF(ffnLeftX - 10, height() - 18, (ffnRightX - ffnLeftX) + 20, 14),
-               Qt::AlignCenter, QStringLiteral("3→6→3 MLP"));
 }
 
 // --- TelemetryDashboard ---
@@ -681,7 +680,24 @@ TelemetryDashboard::TelemetryDashboard(ThemeManager* theme, QWidget* parent)
     setMinimumWidth(340);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
 
-    auto* root = new QVBoxLayout(this);
+    // Content lives in a scroll area: the stacked sections exceed short-window
+    // height, and a plain layout would overlap them instead of scrolling.
+    auto* outer = new QVBoxLayout(this);
+    outer->setContentsMargins(0, 0, 0, 0);
+    outer->setSpacing(0);
+
+    scroll_area_ = new QScrollArea(this);
+    scroll_area_->setWidgetResizable(true);
+    scroll_area_->setFrameShape(QFrame::NoFrame);
+    scroll_area_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll_area_->viewport()->setAutoFillBackground(false);
+    outer->addWidget(scroll_area_);
+
+    auto* content = new QWidget;
+    content->setAutoFillBackground(false);
+    scroll_area_->setWidget(content);
+
+    auto* root = new QVBoxLayout(content);
     root->setContentsMargins(14, 12, 14, 12);
     root->setSpacing(8);
 
@@ -741,20 +757,25 @@ TelemetryDashboard::TelemetryDashboard(ThemeManager* theme, QWidget* parent)
 
     speed_label_ = new QLabel(QStringLiteral("Reading: --  ·  Writing: --"), this);
     speed_label_->setStyleSheet(QStringLiteral("font-size: 11px; font-weight: 600;"));
+    speed_label_->hide(); // revealed with the first real t/s measurement
     root->addWidget(speed_label_);
 
     tg_sparkline_ = new SparklineWidget(theme_, this);
+    tg_sparkline_->hide(); // no empty placeholder box before samples exist
     root->addWidget(tg_sparkline_);
 
     rings_widget_ = new DualRingGaugeWidget(theme_, this);
     root->addWidget(rings_widget_);
 
-    auto* tok_hdr = new QLabel(QStringLiteral("Words Generated (tap to inspect)"), this);
-    tok_hdr->setStyleSheet(QStringLiteral("font-weight: 600; font-size: 12px;"));
-    root->addWidget(tok_hdr);
+    tok_hdr_label_ = new QLabel(QStringLiteral("Words Generated (tap to inspect)"), this);
+    tok_hdr_label_->setStyleSheet(QStringLiteral("font-weight: 600; font-size: 12px;"));
+    tok_hdr_label_->hide(); // section appears with the first token sample
+    root->addWidget(tok_hdr_label_);
 
     token_list_ = new QListWidget(this);
-    root->addWidget(token_list_, 1);
+    token_list_->setFixedHeight(150);
+    token_list_->hide();
+    root->addWidget(token_list_);
 
     auto* cand_hdr = new QLabel(QStringLiteral("Why did the AI choose this word?"), this);
     cand_hdr->setStyleSheet(QStringLiteral("font-weight: 600; font-size: 12px;"));
@@ -801,6 +822,7 @@ void TelemetryDashboard::applyTheme() {
     const auto& p = theme_->palette();
     setStyleSheet(QStringLiteral(
         "TelemetryDashboard { background: %1; color: %2; border-left: 1px solid %3; }"
+        "QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; border: none; }"
         "QListWidget { background: %4; color: %2; border: 1px solid %3; border-radius: 8px; font-size: 11px; }"
     ).arg(p.sidebarBg.name(), p.textPrimary.name(), p.borderSubtle.name(), p.surfaceBg.name()));
     const QString badgeCss = QStringLiteral(
@@ -861,6 +883,8 @@ void TelemetryDashboard::resetTurn() {
     sum_confidence_ = 0.0;
     total_confidence_tokens_ = 0;
     token_list_->clear();
+    tok_hdr_label_->hide();
+    token_list_->hide();
     candidate_bars_->clear();
     rings_widget_->setConfidenceStats(0.0, QStringLiteral("--"));
     rings_widget_->setCacheStats(0.0, QStringLiteral("--"));
@@ -952,9 +976,15 @@ void TelemetryDashboard::onTimingsUpdated(
     if (predictedTps > 0.0) {
         last_tg_tps_ = predictedTps;
         tg_sparkline_->pushSample(predictedTps);
+        if (tg_sparkline_->sampleCount() >= 2) {
+            tg_sparkline_->show();
+        }
         if (neural_viz_) {
             neural_viz_->setThroughput(predictedTps);
         }
+    }
+    if (last_pp_tps_ > 0.0 || last_tg_tps_ > 0.0) {
+        speed_label_->show();
     }
     speed_label_->setText(QStringLiteral("Reading: %1 t/s  ·  Writing: %2 t/s")
         .arg(last_pp_tps_ > 0.0 ? QString::number(last_pp_tps_, 'f', 0) : QStringLiteral("--"),
@@ -1009,6 +1039,10 @@ void TelemetryDashboard::flushPendingTokenSamples() {
         token_list_->addItem(item);
     }
     token_list_->setUpdatesEnabled(true);
+    if (token_list_->count() > 0) {
+        tok_hdr_label_->show();
+        token_list_->show();
+    }
     token_list_->scrollToBottom();
 
     if (total_confidence_tokens_ > 0) {

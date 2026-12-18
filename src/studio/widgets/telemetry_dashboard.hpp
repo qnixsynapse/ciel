@@ -9,6 +9,7 @@
 #include <QLabel>
 #include <QListWidget>
 #include <QProgressBar>
+#include <QScrollArea>
 #include <QTimer>
 #include <QVector>
 #include <QWidget>
@@ -27,6 +28,7 @@ public:
     explicit SparklineWidget(ThemeManager* theme, QWidget* parent = nullptr);
     void pushSample(double value);
     void clear();
+    size_t sampleCount() const { return samples_.size(); }
 
 protected:
     void paintEvent(QPaintEvent* event) override;
@@ -180,6 +182,7 @@ private slots:
 
 private:
     ThemeManager* theme_ = nullptr;
+    QScrollArea* scroll_area_ = nullptr;
     QTimer* hw_timer_ = nullptr;
     QTimer* token_flush_timer_ = nullptr;
     std::atomic<bool> hw_probe_in_flight_{false};
@@ -202,6 +205,7 @@ private:
 
     QLabel* speed_label_ = nullptr;
     SparklineWidget* tg_sparkline_ = nullptr;
+    QLabel* tok_hdr_label_ = nullptr;
     DualRingGaugeWidget* rings_widget_ = nullptr;
 
     QListWidget* token_list_ = nullptr;
