@@ -258,7 +258,7 @@ void test_python_shell_isolated_venv_and_state() {
     assert(r3.ok);
     assert(fs::exists(target));
     assert(r3.output.find("nested/sample.txt: 3 lines (+3 -0)") != std::string::npos);
-    assert(r3.output.find("+++ b/nested/sample.txt") != std::string::npos);
+    assert(r3.output.find("+++ b/nested/sample.txt") == std::string::npos);
 
     // Empty payload, implicit clobber, undefined variable, and wrong type must not modify existing file
     auto r_empty = shell.execute("file.write('nested/empty.txt', '')", nullptr);
@@ -296,16 +296,17 @@ void test_python_shell_isolated_venv_and_state() {
     assert(!r6.ok);
     assert(r6.output.find("matched 2 times") != std::string::npos);
 
-    // Unique edit succeeds and outputs compact unified diff
+    // Unique edit succeeds and outputs single-line edit count summary (no full diff)
     auto r7 = shell.execute("file.edit('nested/sample.txt', 'beta', 'BETA')", nullptr);
     assert(r7.ok);
-    assert(r7.output.find("nested/sample.txt: 3 lines (+1 -1)") != std::string::npos);
-    assert(r7.output.find("-beta") != std::string::npos);
-    assert(r7.output.find("+BETA") != std::string::npos);
+    assert(r7.output.find("nested/sample.txt: 1 edit(s) applied (3 lines, +1 -1)") != std::string::npos);
+    assert(r7.output.find("-beta") == std::string::npos);
+    assert(r7.output.find("+BETA") == std::string::npos);
 
-    // replace_all=True replaces all occurrences
+    // replace_all=True replaces all occurrences and reports total edit count
     auto r8 = shell.execute("file.edit('nested/sample.txt', 'alpha', 'ALPHA', replace_all=True)", nullptr);
     assert(r8.ok);
+    assert(r8.output.find("nested/sample.txt: 2 edit(s) applied (3 lines, +2 -2)") != std::string::npos);
     {
         std::ifstream ifs(target);
         std::string cur((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
@@ -383,17 +384,15 @@ void test_python_shell_isolated_venv_and_state() {
     assert(!r_hint.ok);
     assert(r_hint.output.find("Closest match near lines") != std::string::npos);
 
-    // Staleness guard: external modification after file.read blocks stale edit until re-read
+    // External modification after file.read does not block file.edit (no stale-read requirement)
     assert(shell.execute("file.read('nested/hint.py')", nullptr).ok);
     {
         std::ofstream ofs(ws_dir / "nested" / "hint.py", std::ios::binary);
         ofs << "def greet():\n    print(\"changed externally\")\n    return 1\n";
     }
-    auto r_stale = shell.execute("file.edit('nested/hint.py', 'return 1', 'return 2')", nullptr);
-    assert(!r_stale.ok);
-    assert(r_stale.output.find("Stale file") != std::string::npos);
-    assert(shell.execute("file.read('nested/hint.py')", nullptr).ok);
-    assert(shell.execute("file.edit('nested/hint.py', 'return 1', 'return 2')", nullptr).ok);
+    auto r_ext = shell.execute("file.edit('nested/hint.py', 'return 1', 'return 2')", nullptr);
+    assert(r_ext.ok);
+    assert(r_ext.output.find("1 edit(s) applied") != std::string::npos);
 
     // CRLF preservation
     auto r_crlf = shell.execute(

@@ -794,12 +794,10 @@ memory = _Memory()
 class _File:
     """Safe file helpers: file.read(path, start_line=1, end_line=None, numbered=True), file.edit(path, old_string, new_string, replace_all=False), file.edits(path, edits, replace_all=False), file.write(path, content, overwrite=False, force=False)."""
 
-    _MAX_COMPACT_DIFF_LINES = 80
     _DEFAULT_READ_LINES = 400
     _MAX_READ_LINES = 800
     _MAX_READ_BYTES = 5 * 1024 * 1024
     _MAX_BACKUPS = 50
-    _read_fingerprints = {}
 
     @staticmethod
     def _coerce_path(path_like) -> str:
@@ -809,44 +807,6 @@ class _File:
         if not isinstance(path, str) or not path or "\x00" in path:
             raise ValueError("path must be a non-empty string or PathLike")
         return path
-
-    @classmethod
-    def _record_fingerprint(cls, path: str, raw_bytes: bytes | None = None):
-        try:
-            real_p = os.path.realpath(path)
-            st = os.stat(real_p)
-            if raw_bytes is None:
-                with _real_open(real_p, "rb") as f:
-                    raw_bytes = f.read()
-            cls._read_fingerprints[real_p] = (
-                st.st_mtime_ns,
-                st.st_size,
-                hashlib.sha256(raw_bytes).hexdigest(),
-            )
-        except OSError:
-            pass
-
-    @classmethod
-    def _check_not_stale(cls, path: str, force: bool = False):
-        if force:
-            return
-        real_p = os.path.realpath(path)
-        prev = cls._read_fingerprints.get(real_p)
-        if prev is None or not os.path.isfile(real_p):
-            return
-        try:
-            st = os.stat(real_p)
-            if st.st_mtime_ns == prev[0] and st.st_size == prev[1]:
-                return
-            with _real_open(real_p, "rb") as f:
-                cur_hash = hashlib.sha256(f.read()).hexdigest()
-            if cur_hash != prev[2]:
-                raise RuntimeError(
-                    f"Stale file {path}: modified on disk since last file.read/edit/write; "
-                    f"call file.read({path!r}) to inspect current contents"
-                )
-        except OSError:
-            pass
 
     @classmethod
     def _backup_dir(cls) -> str:
@@ -913,7 +873,6 @@ class _File:
             except OSError:
                 pass
             raise
-        cls._record_fingerprint(abs_p, content.encode("utf-8"))
 
     @staticmethod
     def _closest_match_hint(data: str, old_string: str) -> str:
@@ -947,7 +906,15 @@ class _File:
         return ""
 
     @classmethod
-    def _format_compact_diff(cls, path: str, old_text: str, new_text: str, is_new: bool = False, backup_path: str = "") -> str:
+    def _format_edit_summary(
+        cls,
+        path: str,
+        old_text: str,
+        new_text: str,
+        edit_count: int | None = None,
+        is_new: bool = False,
+        backup_path: str = "",
+    ) -> str:
         old_lines = [] if is_new else old_text.splitlines(keepends=True)
         new_lines = new_text.splitlines(keepends=True)
         udiff = list(difflib.unified_diff(
@@ -955,21 +922,20 @@ class _File:
             new_lines,
             fromfile="/dev/null" if is_new else f"a/{path}",
             tofile=f"b/{path}",
-            n=2,
+            n=0,
         ))
         added = sum(1 for ln in udiff if ln.startswith("+") and not ln.startswith("+++ "))
         removed = sum(1 for ln in udiff if ln.startswith("-") and not ln.startswith("--- "))
         total_lines = len(new_lines)
-        header = f"{path}: {total_lines} lines (+{added} -{removed})"
+        if edit_count is not None:
+            summary = f"{path}: {edit_count} edit(s) applied ({total_lines} lines, +{added} -{removed})"
+        else:
+            summary = f"{path}: {total_lines} lines (+{added} -{removed})"
         if backup_path:
-            header += f" [backup: {backup_path}]"
+            summary += f" [backup: {backup_path}]"
         if not udiff:
-            return header + " (no changes)"
-        body = [ln.rstrip("\n") for ln in udiff]
-        if len(body) > cls._MAX_COMPACT_DIFF_LINES:
-            omitted = len(body) - cls._MAX_COMPACT_DIFF_LINES
-            body = body[:cls._MAX_COMPACT_DIFF_LINES] + [f"... ({omitted} more diff lines)"]
-        return header + "\n" + "\n".join(body)
+            summary += " (no changes)"
+        return summary
 
     @classmethod
     def read(cls, path, start_line: int = 1, end_line=None, numbered: bool = True):
@@ -993,7 +959,6 @@ class _File:
 
         with open(p, "r", encoding="utf-8", errors="replace", newline="") as f:
             raw_text = f.read()
-        cls._record_fingerprint(p)
         all_lines = raw_text.splitlines()
 
         total_lines = len(all_lines)
@@ -1041,7 +1006,6 @@ class _File:
                 raise FileExistsError(
                     f"Refusing to clobber existing file {p}; pass overwrite=True or use file.edit(...)"
                 )
-            cls._check_not_stale(p, force=force)
             if os.path.isfile(p):
                 with open(p, "r", encoding="utf-8", errors="replace", newline="") as f:
                     old_text = f.read()
@@ -1057,7 +1021,7 @@ class _File:
                 backup_path = cls._save_backup(p, raw_old)
 
         cls._atomic_write_text(p, content, newline="")
-        print(cls._format_compact_diff(p, old_text, content, is_new=not exists, backup_path=backup_path), flush=True)
+        print(cls._format_edit_summary(p, old_text, content, is_new=not exists, backup_path=backup_path), flush=True)
 
     @classmethod
     def edits(cls, path, edits, replace_all: bool = False):
@@ -1079,10 +1043,10 @@ class _File:
 
         if not os.path.isfile(p):
             raise FileNotFoundError(f"No such file: {p}")
-        cls._check_not_stale(p)
         with open(p, "r", encoding="utf-8", newline="") as f:
             data = f.read()
         updated = data
+        total_edits = 0
         for idx, (old_s, new_s) in enumerate(parsed):
             count = updated.count(old_s)
             if count == 0:
@@ -1093,9 +1057,10 @@ class _File:
                     f"file.edits[{idx}] failed: anchor block matched {count} times in {p}; "
                     "include more surrounding lines for a unique match or pass replace_all=True"
                 )
+            total_edits += count if replace_all else 1
             updated = updated.replace(old_s, new_s) if replace_all else updated.replace(old_s, new_s, 1)
         cls._atomic_write_text(p, updated, newline="")
-        print(cls._format_compact_diff(p, data, updated, is_new=False), flush=True)
+        print(cls._format_edit_summary(p, data, updated, edit_count=total_edits, is_new=False), flush=True)
 
     @classmethod
     def edit(cls, path, old_string: str, new_string: str, replace_all: bool = False):
@@ -1108,7 +1073,6 @@ class _File:
             raise ValueError("old_string must not be empty")
         if not os.path.isfile(p):
             raise FileNotFoundError(f"No such file: {p}")
-        cls._check_not_stale(p)
         with open(p, "r", encoding="utf-8", newline="") as f:
             data = f.read()
         count = data.count(old_string)
@@ -1120,9 +1084,10 @@ class _File:
                 f"file.edit failed: anchor block matched {count} times in {p}; "
                 "include more surrounding lines for a unique match or pass replace_all=True"
             )
+        applied_edits = count if replace_all else 1
         updated = data.replace(old_string, new_string) if replace_all else data.replace(old_string, new_string, 1)
         cls._atomic_write_text(p, updated, newline="")
-        print(cls._format_compact_diff(p, data, updated, is_new=False), flush=True)
+        print(cls._format_edit_summary(p, data, updated, edit_count=applied_edits, is_new=False), flush=True)
 
 file = _File()
 
