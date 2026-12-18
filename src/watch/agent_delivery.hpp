@@ -1,5 +1,6 @@
 #pragma once
 
+#include "config.hpp"
 #include "watch/notifier.hpp"
 #include "watch/rotating_log.hpp"
 #include "watch/triage.hpp"
@@ -68,6 +69,12 @@ public:
 
 class CielAgentDeliveryBackend final : public IAgentDeliveryBackend {
 public:
+    using SettingsLoader = std::function<bool(ciel::Config&)>;
+
+    CielAgentDeliveryBackend() = default;
+    explicit CielAgentDeliveryBackend(ciel::Config base_config);
+    explicit CielAgentDeliveryBackend(SettingsLoader settings_loader);
+
     [[nodiscard]] ActiveAgentSession probe_session(const WatchConfig& cfg) override;
 
     [[nodiscard]] bool append_to_active_thread(
@@ -84,6 +91,12 @@ public:
         const std::atomic<bool>& cancel_flag,
         const std::function<void(std::function<void()>)>& register_cancel = nullptr
     ) override;
+
+private:
+    [[nodiscard]] ciel::Config load_effective_settings() const;
+
+    std::optional<ciel::Config> injected_config_;
+    SettingsLoader settings_loader_;
 };
 
 enum class AgentSubmitResult {

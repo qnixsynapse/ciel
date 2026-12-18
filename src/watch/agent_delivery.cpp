@@ -48,9 +48,6 @@ std::string resolve_agent_base_url(const WatchConfig& cfg, const ciel::Config& s
     if (!cfg.agent_llama_url.empty()) {
         return cfg.agent_llama_url;
     }
-    if (!cfg.triage_llama_url.empty()) {
-        return cfg.triage_llama_url;
-    }
     return ciel::Agent::resolve_endpoint_url(settings_cfg);
 }
 
@@ -121,6 +118,29 @@ bool is_self_generated_event(
 // CielAgentDeliveryBackend
 // ---------------------------------------------------------------------------
 
+CielAgentDeliveryBackend::CielAgentDeliveryBackend(ciel::Config base_config)
+    : injected_config_(std::move(base_config)) {}
+
+CielAgentDeliveryBackend::CielAgentDeliveryBackend(SettingsLoader settings_loader)
+    : settings_loader_(std::move(settings_loader)) {}
+
+ciel::Config CielAgentDeliveryBackend::load_effective_settings() const {
+    if (injected_config_.has_value()) {
+        return *injected_config_;
+    }
+    ciel::Config cfg;
+    // Treat Config::llama_url's 127.0.0.1:8912 struct default as a bootstrap
+    // convenience only; delivery must not silently target a live local router
+    // when no endpoint was explicitly configured.
+    cfg.llama_url.clear();
+    if (settings_loader_) {
+        (void)settings_loader_(cfg);
+    } else {
+        (void)ciel::load_settings(cfg);
+    }
+    return cfg;
+}
+
 ActiveAgentSession CielAgentDeliveryBackend::probe_session(const WatchConfig& cfg) {
     ActiveAgentSession result;
     ciel::MemoryStore store(cfg.resolved_memory_dir());
@@ -140,8 +160,7 @@ ActiveAgentSession CielAgentDeliveryBackend::probe_session(const WatchConfig& cf
         break;
     }
 
-    ciel::Config settings_cfg;
-    (void)ciel::load_settings(settings_cfg);
+    const ciel::Config settings_cfg = load_effective_settings();
     const std::string base_url = resolve_agent_base_url(cfg, settings_cfg);
     const std::string model = !cfg.agent_model.empty() ? cfg.agent_model : settings_cfg.model;
 
@@ -202,8 +221,7 @@ AgentTurnResult CielAgentDeliveryBackend::run_new_thread_turn(
         return res;
     }
 
-    ciel::Config agent_cfg;
-    (void)ciel::load_settings(agent_cfg);
+    ciel::Config agent_cfg = load_effective_settings();
     agent_cfg.memory_dir = cfg.resolved_memory_dir();
     agent_cfg.jobs_registry_dir = cfg.resolved_jobs_registry_dir();
     const std::string pinned_url = resolve_agent_base_url(cfg, agent_cfg);

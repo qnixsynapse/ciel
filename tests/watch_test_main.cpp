@@ -45,6 +45,26 @@ fs::path make_temp_dir(const std::string& prefix) {
     return dir;
 }
 
+ciel::Config make_isolated_agent_config(std::string url = "", std::string model = "") {
+    ciel::Config cfg;
+    cfg.provider = "llama";
+    cfg.llama_url = std::move(url);
+    cfg.remote_url.clear();
+    cfg.api_key.clear();
+    cfg.remote_api_key.clear();
+    cfg.model = std::move(model);
+    return cfg;
+}
+
+std::unique_ptr<ciel::watch::IAgentDeliveryBackend> make_isolated_delivery_backend(
+    std::string url = "",
+    std::string model = ""
+) {
+    return std::make_unique<ciel::watch::CielAgentDeliveryBackend>(
+        make_isolated_agent_config(std::move(url), std::move(model))
+    );
+}
+
 class RecordingNotifySink final : public ciel::watch::INotifySink {
 public:
     bool send(const ciel::watch::NotificationPayload& payload, ciel::watch::ActionCallback on_action) override {
@@ -274,13 +294,16 @@ void test_reminder_fires_toast_and_zero_inference_when_empty() {
     cfg.engine_health_enabled = false;
     cfg.jobs_enabled = false;
     cfg.interrupt_mode = ciel::watch::InterruptMode::Instant;
+    cfg.agent_llama_url = "http://127.0.0.1:1";
+    cfg.triage_llama_url = "http://127.0.0.1:1";
 
     auto sink = std::make_unique<RecordingNotifySink>();
     auto* sink_ptr = sink.get();
     auto backend = std::make_unique<CountingStubBackend>();
     auto* backend_ptr = backend.get();
 
-    ciel::watch::WatchDaemon daemon(cfg, std::move(sink), std::move(backend));
+    ciel::watch::WatchDaemon daemon(
+        cfg, std::move(sink), std::move(backend), {}, true, make_isolated_delivery_backend());
 
     const int64_t now_after_due = ciel::watch::parse_iso_timestamp_epoch("2026-12-13T10:01:00+00:00");
     const auto rep1 = daemon.run_once(now_after_due);
@@ -338,6 +361,8 @@ void test_simulated_log_triage_instant_vs_digest_and_quiet_hours() {
         cfg.jobs_enabled = false;
         cfg.interrupt_mode = ciel::watch::InterruptMode::Instant;
         cfg.event_toast_enabled = true;
+        cfg.agent_llama_url = "http://127.0.0.1:1";
+        cfg.triage_llama_url = "http://127.0.0.1:1";
         cfg.custom_log_files.push_back({"simlog", sim_log.string(), "ERROR", "error", 30});
 
         auto sink = std::make_unique<RecordingNotifySink>();
@@ -345,7 +370,8 @@ void test_simulated_log_triage_instant_vs_digest_and_quiet_hours() {
         auto backend = std::make_unique<CountingStubBackend>();
         auto* backend_ptr = backend.get();
 
-        ciel::watch::WatchDaemon daemon(cfg, std::move(sink), std::move(backend));
+        ciel::watch::WatchDaemon daemon(
+            cfg, std::move(sink), std::move(backend), {}, true, make_isolated_delivery_backend());
         const auto rep = daemon.run_once(1700000000);
         assert(rep.triaged_events == 1);
         assert(rep.interrupt_count == 1);
@@ -374,12 +400,15 @@ void test_simulated_log_triage_instant_vs_digest_and_quiet_hours() {
         cfg.jobs_enabled = false;
         cfg.interrupt_mode = ciel::watch::InterruptMode::Digest;
         cfg.event_toast_enabled = true;
+        cfg.agent_llama_url = "http://127.0.0.1:1";
+        cfg.triage_llama_url = "http://127.0.0.1:1";
         cfg.custom_log_files.push_back({"simlog", sim_log.string(), "ERROR", "error", 30});
 
         auto sink = std::make_unique<RecordingNotifySink>();
         auto* sink_ptr = sink.get();
 
-        ciel::watch::WatchDaemon daemon(cfg, std::move(sink));
+        ciel::watch::WatchDaemon daemon(
+            cfg, std::move(sink), nullptr, {}, true, make_isolated_delivery_backend());
         const auto rep = daemon.run_once(1700000000);
         assert(rep.triaged_events == 1);
         assert(rep.deferred_count == 1);
@@ -439,10 +468,13 @@ void test_feedback_suppression_and_long_term_memory() {
     cfg.systemd_units_enabled = false;
     cfg.engine_health_enabled = false;
     cfg.jobs_enabled = false;
+    cfg.agent_llama_url = "http://127.0.0.1:1";
+    cfg.triage_llama_url = "http://127.0.0.1:1";
 
     auto sink = std::make_unique<RecordingNotifySink>();
     auto* sink_ptr = sink.get();
-    ciel::watch::WatchDaemon daemon(cfg, std::move(sink));
+    ciel::watch::WatchDaemon daemon(
+        cfg, std::move(sink), nullptr, {}, true, make_isolated_delivery_backend());
 
     ciel::watch::SuppressionRule rule;
     assert(daemon.feedback().apply_user_correction("don't notify me about bingwallpaper", &rule));
@@ -733,6 +765,7 @@ void test_sources_and_outbox_and_sni_pixmap() {
         cfg.data_dir = (tmp / "wdata").string();
         cfg.memory_dir = (tmp / "memories").string();
         cfg.agent_llama_url = "http://127.0.0.1:1";
+        cfg.triage_llama_url = "http://127.0.0.1:1";
         cfg.reminders_enabled = false;
         cfg.journal_enabled = false;
         cfg.systemd_units_enabled = false;
@@ -741,7 +774,8 @@ void test_sources_and_outbox_and_sni_pixmap() {
         cfg.jobs_registry_dir = jobs_dir.string();
 
         auto sink = std::make_unique<RecordingNotifySink>();
-        ciel::watch::WatchDaemon daemon(cfg, std::move(sink));
+        ciel::watch::WatchDaemon daemon(
+            cfg, std::move(sink), nullptr, {}, true, make_isolated_delivery_backend());
         const auto rep = daemon.run_once(1700000005);
         assert(rep.polled_events == 1);
         assert(rep.act_count == 1);
@@ -1226,7 +1260,14 @@ void test_watch_real_backend_with_mock_llama_server() {
     }
 
     auto sink = std::make_unique<RecordingNotifySink>();
-    ciel::watch::WatchDaemon daemon(cfg, std::move(sink), nullptr, {}, false);
+    ciel::watch::WatchDaemon daemon(
+        cfg,
+        std::move(sink),
+        nullptr,
+        {},
+        false,
+        make_isolated_delivery_backend(cfg.agent_llama_url, "mock-watch-model")
+    );
 
     // 1. Slot busy -> appends role:system event to active thread conversation without spawning new chat turn
     {
@@ -1362,7 +1403,16 @@ void test_daemon_pidfile_and_spawn_decision_and_escalation() {
         cfg.data_dir = tmp.string();
         cfg.memory_dir = (tmp / "mem").string();
         cfg.poll_interval_ms = 200;
-        WatchDaemon daemon(cfg, std::make_unique<RecordingNotifySink>(), nullptr, {}, false);
+        cfg.agent_llama_url = "http://127.0.0.1:1";
+        cfg.triage_llama_url = "http://127.0.0.1:1";
+        WatchDaemon daemon(
+            cfg,
+            std::make_unique<RecordingNotifySink>(),
+            nullptr,
+            {},
+            false,
+            make_isolated_delivery_backend()
+        );
 
         std::atomic<bool> stop_flag{false};
         std::thread loop_thread([&]() {
@@ -1556,6 +1606,70 @@ void test_event_toast_restriction_routes_to_agent_only() {
     fs::remove_all(tmp);
 }
 
+void test_delivery_backend_settings_isolation_and_fail_fast() {
+    const fs::path tmp = make_temp_dir("ciel_watch_delivery_isolation");
+
+    ciel::watch::WatchConfig cfg;
+    cfg.data_dir = (tmp / "wdata").string();
+    cfg.memory_dir = (tmp / "memories").string();
+    cfg.jobs_registry_dir = (tmp / "jobs").string();
+    // Leave agent_llama_url empty while triage_llama_url keeps its 8912 struct default:
+    // delivery must NOT fall back to 127.0.0.1:8912 or read ~/.config/ciel/settings.json.
+    assert(cfg.agent_llama_url.empty());
+    assert(!cfg.triage_llama_url.empty());
+
+    ciel::watch::TriagedEvent item;
+    item.event.source = "journal";
+    item.event.severity_hint = ciel::watch::SeverityHint::Error;
+    item.event.text = "synthetic disk error";
+    item.decision.action = ciel::watch::TriageAction::Act;
+
+    // 1. Injected empty Config fails fast with "No inference server URL configured"
+    {
+        ciel::watch::CielAgentDeliveryBackend backend(make_isolated_agent_config());
+        const auto session = backend.probe_session(cfg);
+        assert(!session.server_healthy);
+        assert(!session.server_slot_busy);
+
+        std::atomic<bool> cancel{false};
+        const auto res = backend.run_new_thread_turn(cfg, item, "formatted event", cancel);
+        assert(!res.ok);
+        assert(res.error == "No inference server URL configured");
+    }
+
+    // 2. SettingsLoader returning false (e.g., missing settings file) clears the
+    //    8912 struct default and also fails fast instead of hitting 127.0.0.1:8912.
+    {
+        int loader_calls = 0;
+        ciel::watch::CielAgentDeliveryBackend backend([&](ciel::Config& out) {
+            ++loader_calls;
+            assert(out.llama_url.empty());
+            return false;
+        });
+        std::atomic<bool> cancel{false};
+        const auto res = backend.run_new_thread_turn(cfg, item, "formatted event", cancel);
+        assert(loader_calls == 1);
+        assert(!res.ok);
+        assert(res.error == "No inference server URL configured");
+    }
+
+    // 3. SettingsLoader providing an explicit endpoint uses it (and reaches the
+    //    unreachable dead port rather than falling back to 8912).
+    {
+        ciel::watch::CielAgentDeliveryBackend backend([](ciel::Config& out) {
+            out.provider = "llama";
+            out.llama_url = "http://127.0.0.1:1";
+            return true;
+        });
+        std::atomic<bool> cancel{false};
+        const auto res = backend.run_new_thread_turn(cfg, item, "formatted event", cancel);
+        assert(!res.ok);
+        assert(res.error == "Inference server unreachable");
+    }
+
+    fs::remove_all(tmp);
+}
+
 } // namespace
 
 int main() {
@@ -1572,6 +1686,7 @@ int main() {
     test_watch_real_backend_with_mock_llama_server();
     test_daemon_pidfile_and_spawn_decision_and_escalation();
     test_event_toast_restriction_routes_to_agent_only();
+    test_delivery_backend_settings_isolation_and_fail_fast();
 
     std::cout << "All ciel_watch tests passed!\n";
     return 0;
