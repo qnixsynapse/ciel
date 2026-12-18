@@ -725,6 +725,72 @@ class _Jobs:
 
 jobs = _Jobs()
 
+class _Memory:
+    """Memory helper: memory.search(query), memory.read_topic(filename, start_line=1, end_line=None), memory.record_note(content, category="fact", importance="normal"), memory.search_threads(query="", limit=10), memory.read_thread(id, section=None)."""
+
+    @staticmethod
+    def _rpc(payload: dict) -> str:
+        req = {"type": "memory_request"}
+        req.update(payload)
+        os.write(ctrl_fd, (json.dumps(req) + "\n").encode("utf-8"))
+        resp_line = sys.stdin.readline()
+        if not resp_line:
+            raise RuntimeError("memory request failed: control channel closed (worker may be backgrounded)")
+        resp = json.loads(resp_line)
+        if not resp.get("ok"):
+            raise RuntimeError(resp.get("error") or "memory request failed")
+        return resp.get("result", "")
+
+    @classmethod
+    def search(cls, query: str) -> str:
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("'query' must be a non-empty string")
+        return cls._rpc({"op": "search", "query": query})
+
+    @classmethod
+    def read_topic(cls, filename: str, start_line: int = 1, end_line=None) -> str:
+        if not isinstance(filename, str) or not filename.strip():
+            raise ValueError("'filename' must be a non-empty string")
+        payload = {"op": "read_topic", "filename": filename}
+        if start_line is not None:
+            payload["start_line"] = int(start_line)
+        if end_line is not None:
+            payload["end_line"] = int(end_line)
+        return cls._rpc(payload)
+
+    @classmethod
+    def record_note(cls, content: str, category: str = "fact", importance: str = "normal") -> str:
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("'content' must be a non-empty string")
+        return cls._rpc({
+            "op": "record_note",
+            "content": content,
+            "category": str(category or "fact"),
+            "importance": str(importance or "normal"),
+        })
+
+    @classmethod
+    def search_threads(cls, query: str = "", limit: int = 10) -> str:
+        if query is None:
+            query = ""
+        if not isinstance(query, str):
+            raise ValueError("'query' must be a string")
+        return cls._rpc({"op": "search_threads", "query": query, "limit": int(limit)})
+
+    @classmethod
+    def read_thread(cls, id: str, section=None) -> str:
+        if not isinstance(id, str) or not id.strip():
+            raise ValueError("'id' must be a non-empty string")
+        sec_str = ""
+        if section is not None:
+            if isinstance(section, (tuple, list)) and len(section) == 2:
+                sec_str = f"{int(section[0])}-{int(section[1])}"
+            else:
+                sec_str = str(section)
+        return cls._rpc({"op": "read_thread", "id": id, "section": sec_str})
+
+memory = _Memory()
+
 class _File:
     """Safe file helpers: file.read(path, start_line=1, end_line=None, numbered=True), file.edit(path, old_string, new_string, replace_all=False), file.edits(path, edits, replace_all=False), file.write(path, content, overwrite=False, force=False)."""
 
@@ -1066,6 +1132,7 @@ env_globals = {
     "display_image": display_image,
     "file": file,
     "jobs": jobs,
+    "memory": memory,
 }
 
 def _check_shell_command_outside_workspace(cmd: str):
@@ -1929,6 +1996,11 @@ std::string PythonShell::workspace_dir() const {
 void PythonShell::set_confirm_outside_workspace_callback(ConfirmOutsideWorkspaceCallback cb) {
     std::lock_guard<std::mutex> lock(confirm_mutex_);
     confirm_outside_workspace_cb_ = std::move(cb);
+}
+
+void PythonShell::set_memory_callback(MemoryRequestCallback cb) {
+    std::lock_guard<std::mutex> lock(confirm_mutex_);
+    memory_cb_ = std::move(cb);
 }
 
 bool PythonShell::send_worker_control(const std::string& req_line) {
@@ -2950,6 +3022,19 @@ ShellResult PythonShell::execute(
                                 resp["error"] = sp.error;
                             }
                             std::string resp_line = resp.dump() + "\n";
+                            write_all_fd(stdin_fd_, resp_line.data(), resp_line.size());
+                            continue;
+                        }
+                        if (j.value("type", "") == "memory_request") {
+                            MemoryRequestCallback cb;
+                            {
+                                std::lock_guard<std::mutex> lock(confirm_mutex_);
+                                cb = memory_cb_;
+                            }
+                            json resp = cb
+                                ? cb(j)
+                                : json{{"ok", false}, {"error", "memory service is not configured"}};
+                            std::string resp_line = resp.dump(-1, ' ', false, json::error_handler_t::replace) + "\n";
                             write_all_fd(stdin_fd_, resp_line.data(), resp_line.size());
                             continue;
                         }

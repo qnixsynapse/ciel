@@ -152,6 +152,24 @@ public:
 
     std::vector<SearchMatch> search(const std::string& query, const std::string& exclude_thread_id = "");
 
+    struct ThreadSearchMatch {
+        std::string thread_id;
+        std::string filename;
+        std::string timestamp;
+        size_t message_count = 0;
+        double score = 0.0;
+        std::vector<std::pair<int, std::string>> snippets; // (1-based non-system msg index, snippet)
+    };
+    std::vector<ThreadSearchMatch> search_threads(
+        const std::string& query,
+        const std::string& exclude_thread_id = "",
+        size_t limit = 10
+    );
+    std::string format_thread(
+        const std::string& thread_id_or_filename,
+        const std::string& section = ""
+    );
+
     std::string save_thread(
         const std::string& thread_id,
         const std::string& created_at,
@@ -294,6 +312,10 @@ public:
         const std::string& name,
         const nlohmann::json& arguments,
         bool* out_ok = nullptr,
+        const std::string& current_thread_id = ""
+    );
+    nlohmann::json execute_python_memory_rpc(
+        const nlohmann::json& request,
         const std::string& current_thread_id = ""
     );
 

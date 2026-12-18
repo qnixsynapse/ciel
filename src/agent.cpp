@@ -212,6 +212,17 @@ Agent::Agent(Config config, AgentCallbacks callbacks)
             return {};
         }
     );
+    shell_.set_memory_callback(
+        [this](const nlohmann::json& req) -> nlohmann::json {
+            nlohmann::json resp = memory_.execute_python_memory_rpc(req, current_thread_id());
+            if (resp.value("ok", false) && req.value("op", "") == "record_note") {
+                MemoryStatus st = memory_.get_status();
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                mem_status_ = std::move(st);
+            }
+            return resp;
+        }
+    );
 }
 
 Agent::~Agent() {
@@ -312,7 +323,13 @@ static std::string build_python_shell_description(const ModelInputModalities& mo
         "never pass `timeout<=0` to inner `subprocess` (blocked; CPython would kill the child with `TimeoutExpired`). "
         "Job IDs persist across context compaction—call `jobs.list()` to re-orient. "
         "Standing monitors run in `ciel-watch` (injecting `[SYSTEM EVENT]` messages; inspect or configure them here), while ephemeral "
-        "watches can be launched as background jobs (`timeout=0`) that tee output to a log and exit on a wake condition.";
+        "watches can be launched as background jobs (`timeout=0`) that tee output to a log and exit on a wake condition. "
+        "Long-term memory is accessed via the preloaded `memory` helper (core `memory.md` is already in the system prompt): "
+        "`memory.search(query)` searches across topic pages, active journal notes, and past conversation threads; "
+        "`memory.read_topic(filename, start_line=1, end_line=None)` reads a topic page from `topics/`; "
+        "`memory.record_note(content, category='fact', importance='normal')` records an enduring fact, preference, project detail, instruction, or insight (`importance`: `'normal'|'high'|'critical'`) to the episodic journal for future dream consolidation; "
+        "`memory.search_threads(query='', limit=10)` lists recent threads or searches past conversation threads by keyword (returning thread IDs and matching `[#msg]` indices); "
+        "and `memory.read_thread(id, section=None)` returns a compact, agent-friendly formatted thread (`section`: `None`/`'overview'` for a bounded outline, `'head'`, `'tail'`, `'compaction'`, `'<start>-<end>'`, or `'<idx>'` for a single message).";
 
     std::vector<std::string> supported;
     const bool has_image = modalities.supports(AttachmentModality::Image);
@@ -366,50 +383,6 @@ json Agent::build_tool_schema(const ModelInputModalities& modalities) {
                         }}
                     }},
                     {"required", json::array({"brief", "code"})}
-                }}
-            }}
-        },
-        {
-            {"type", "function"},
-            {"function", {
-                {"name", "memory_read"},
-                {"description", "Search across all memory notes (topics and saved conversation threads) by query terms. Core memory.md is already provided in the system prompt."},
-                {"parameters", {
-                    {"type", "object"},
-                    {"properties", {
-                        {"query", {
-                            {"type", "string"},
-                            {"description", "Search terms to find relevant snippets across all memory files."}
-                        }}
-                    }},
-                    {"required", json::array({"query"})}
-                }}
-            }}
-        },
-        {
-            {"type", "function"},
-            {"function", {
-                {"name", "memory_record"},
-                {"description", "Record an enduring fact, user preference, project detail, decision, or insight into the episodic journal for future dreaming consolidation."},
-                {"parameters", {
-                    {"type", "object"},
-                    {"properties", {
-                        {"content", {
-                            {"type", "string"},
-                            {"description", "The fact, preference, insight, or decision to remember for future sessions."}
-                        }},
-                        {"category", {
-                            {"type", "string"},
-                            {"enum", json::array({"fact", "preference", "project", "instruction", "insight"})},
-                            {"description", "Category of memory (default: 'fact')."}
-                        }},
-                        {"importance", {
-                            {"type", "string"},
-                            {"enum", json::array({"normal", "high", "critical"})},
-                            {"description", "Priority during dreaming consolidation (default: 'normal')."}
-                        }}
-                    }},
-                    {"required", json::array({"content"})}
                 }}
             }}
         }
@@ -770,8 +743,8 @@ std::string Agent::build_bootstrap_system_prompt(bool memory_reachable) {
     if (memory_reachable) {
         sys << "\n## Memory Bootstrap\n"
             << "You do not have a `memory.md` yet — this onboarding prompt is temporary.\n"
-            << "- Use `memory_record` to record enduring facts: user profile, standing directives, active projects, environment details, key decisions, and operational habits you want to keep.\n"
-            << "- Use `memory_read` to search topic pages and past conversation threads.\n"
+            << "- Use `memory.record_note(...)` in `python_shell` to record enduring facts: user profile, standing directives, active projects, environment details, key decisions, and operational habits you want to keep.\n"
+            << "- Use `memory.search(...)`, `memory.read_topic(...)`, `memory.search_threads(...)`, and `memory.read_thread(...)` in `python_shell` to search and read topic pages and past conversation threads.\n"
             << "- After dream consolidation creates your `memory.md`, it replaces this bootstrap prompt as your system prompt for future sessions.\n";
     }
     return sys.str();
@@ -873,7 +846,7 @@ std::string Agent::format_unconsolidated_memories_section(
     auto format_overflow = [](size_t omitted_count) -> std::string {
         return "... (" + std::to_string(omitted_count) + " older " +
                (omitted_count == 1 ? "entry" : "entries") +
-               " omitted; use memory_read to search)\n";
+               " omitted; use memory.search in python_shell to search)\n";
     };
 
     const size_t candidate_start = total > max_entries ? total - max_entries : 0;

@@ -1037,6 +1037,516 @@ std::vector<SearchMatch> MemoryStore::search(const std::string& query, const std
     return results;
 }
 
+namespace {
+
+std::string extract_thread_message_text(const json& m, bool summarize_media = true) {
+    std::ostringstream out;
+    if (m.contains("content")) {
+        if (m["content"].is_string()) {
+            out << m["content"].get<std::string>();
+        } else if (m["content"].is_array()) {
+            for (const auto& part : m["content"]) {
+                if (!part.is_object()) continue;
+                const std::string ptype = part.value("type", "");
+                if (ptype == "text" && part.contains("text") && part["text"].is_string()) {
+                    if (out.tellp() > 0) out << "\n";
+                    out << part["text"].get<std::string>();
+                } else if (summarize_media) {
+                    if (ptype == "image_url") {
+                        if (out.tellp() > 0) out << " ";
+                        out << "[image]";
+                    } else if (ptype == "input_audio") {
+                        if (out.tellp() > 0) out << " ";
+                        out << "[audio]";
+                    } else if (ptype == "input_video") {
+                        if (out.tellp() > 0) out << " ";
+                        out << "[video]";
+                    }
+                }
+            }
+        }
+    }
+    return out.str();
+}
+
+std::string format_tool_calls_summary(const json& m) {
+    if (!m.contains("tool_calls") || !m["tool_calls"].is_array() || m["tool_calls"].empty()) {
+        return "";
+    }
+    std::ostringstream out;
+    for (const auto& tc : m["tool_calls"]) {
+        if (!tc.is_object()) continue;
+        std::string fn_name;
+        std::string raw_args;
+        if (tc.contains("function") && tc["function"].is_object()) {
+            fn_name = tc["function"].value("name", "");
+            raw_args = tc["function"].value("arguments", "");
+        } else {
+            fn_name = tc.value("name", "");
+            raw_args = tc.value("arguments", "");
+        }
+        if (fn_name.empty()) fn_name = "tool";
+        std::string summary;
+        if (!raw_args.empty()) {
+            try {
+                auto args_json = json::parse(raw_args);
+                if (args_json.is_object()) {
+                    if (args_json.contains("brief") && args_json["brief"].is_string()) {
+                        summary = "brief=\"" + collapse_whitespace_snippet(args_json["brief"].get<std::string>(), 80) + "\"";
+                    } else if (args_json.contains("query") && args_json["query"].is_string()) {
+                        summary = "query=\"" + collapse_whitespace_snippet(args_json["query"].get<std::string>(), 80) + "\"";
+                    } else {
+                        summary = collapse_whitespace_snippet(raw_args, 80);
+                    }
+                } else {
+                    summary = collapse_whitespace_snippet(raw_args, 80);
+                }
+            } catch (...) {
+                summary = collapse_whitespace_snippet(raw_args, 80);
+            }
+        }
+        if (out.tellp() > 0) out << "\n";
+        out << "[tool_call: " << fn_name << "(" << summary << ")]";
+    }
+    return out.str();
+}
+
+struct ThreadDisplayMessage {
+    int index = 0; // 1-based non-system message index
+    std::string role;
+    std::string text;
+    std::string tool_calls;
+};
+
+std::vector<ThreadDisplayMessage> extract_display_messages(const json& doc) {
+    std::vector<ThreadDisplayMessage> out;
+    if (!doc.is_object() || !doc.contains("messages") || !doc["messages"].is_array()) {
+        return out;
+    }
+    int raw_idx = 0;
+    int disp_idx = 0;
+    for (const auto& m : doc["messages"]) {
+        ++raw_idx;
+        if (!m.is_object()) continue;
+        std::string role = m.value("role", "");
+        if (role == "system" && raw_idx == 1) {
+            continue;
+        }
+        ++disp_idx;
+        ThreadDisplayMessage dm;
+        dm.index = disp_idx;
+        dm.role = role.empty() ? "unknown" : role;
+        dm.text = trim_copy(extract_thread_message_text(m, true));
+        dm.tool_calls = format_tool_calls_summary(m);
+        out.push_back(std::move(dm));
+    }
+    return out;
+}
+
+bool parse_positive_int(const std::string& s, int& out) {
+    std::string t = trim_copy(s);
+    if (!t.empty() && t[0] == '#') t = trim_copy(t.substr(1));
+    if (t.empty()) return false;
+    for (unsigned char c : t) {
+        if (!std::isdigit(c)) return false;
+    }
+    try {
+        long long v = std::stoll(t);
+        if (v < 1 || v > 1000000) return false;
+        out = static_cast<int>(v);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+} // namespace
+
+std::vector<MemoryStore::ThreadSearchMatch> MemoryStore::search_threads(
+    const std::string& query,
+    const std::string& exclude_thread_id,
+    size_t limit
+) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::vector<ThreadSearchMatch> out;
+    if (limit == 0) limit = 10;
+
+    std::string exclude_tid = trim_copy(exclude_thread_id);
+    std::string exclude_filename = exclude_tid.empty() ? "" : resolve_thread_filename(exclude_tid);
+    auto all_threads = list_threads();
+
+    std::string trimmed_q = trim_copy(query);
+    if (trimmed_q.empty()) {
+        for (const auto& th : all_threads) {
+            if (!exclude_tid.empty() &&
+                (th.id == exclude_tid || th.filename == exclude_tid || th.filename == exclude_filename)) {
+                continue;
+            }
+            ThreadSearchMatch m;
+            m.thread_id = th.id;
+            m.filename = th.filename;
+            m.timestamp = !th.updated_at.empty() ? th.updated_at : th.created_at;
+            m.message_count = th.message_count;
+
+            std::string raw;
+            if (read_file_text(th.path, raw)) {
+                try {
+                    auto doc = json::parse(raw);
+                    auto msgs = extract_display_messages(doc);
+                    m.message_count = msgs.size();
+                    for (const auto& dm : msgs) {
+                        if (dm.role == "user" && !dm.text.empty()) {
+                            m.snippets.emplace_back(dm.index, "user: " + collapse_whitespace_snippet(dm.text, 140));
+                            break;
+                        }
+                    }
+                    if (m.snippets.empty() && !msgs.empty()) {
+                        const auto& dm = msgs.front();
+                        std::string preview = !dm.text.empty() ? dm.text : dm.tool_calls;
+                        m.snippets.emplace_back(dm.index, dm.role + ": " + collapse_whitespace_snippet(preview, 140));
+                    }
+                } catch (...) {}
+            }
+            out.push_back(std::move(m));
+            if (out.size() >= limit) break;
+        }
+        return out;
+    }
+
+    std::vector<std::string> query_terms = tokenize_unigrams(trimmed_q, true);
+    if (query_terms.empty()) {
+        query_terms = tokenize_unigrams(trimmed_q, false);
+    }
+    if (query_terms.empty()) return out;
+
+    std::vector<std::string> unique_q;
+    for (const auto& t : query_terms) {
+        if (std::find(unique_q.begin(), unique_q.end(), t) == unique_q.end()) {
+            unique_q.push_back(t);
+        }
+    }
+
+    struct ThreadChunk {
+        size_t thread_idx = 0;
+        int msg_idx = 0;
+        std::string snippet;
+        std::vector<std::string> tokens;
+        double weight = 1.0;
+    };
+    struct ThreadMeta {
+        std::string id;
+        std::string filename;
+        std::string timestamp;
+        size_t message_count = 0;
+    };
+
+    std::vector<ThreadMeta> metas;
+    std::vector<ThreadChunk> chunks;
+
+    for (const auto& th : all_threads) {
+        if (!exclude_tid.empty() &&
+            (th.id == exclude_tid || th.filename == exclude_tid || th.filename == exclude_filename)) {
+            continue;
+        }
+        std::string raw;
+        if (!read_file_text(th.path, raw)) continue;
+        try {
+            auto doc = json::parse(raw);
+            auto msgs = extract_display_messages(doc);
+            if (msgs.empty()) continue;
+
+            size_t t_idx = metas.size();
+            ThreadMeta meta;
+            meta.id = th.id;
+            meta.filename = th.filename;
+            meta.timestamp = doc.value("updated_at", doc.value("created_at", ""));
+            meta.message_count = msgs.size();
+            metas.push_back(std::move(meta));
+
+            for (const auto& dm : msgs) {
+                std::string combined = dm.text;
+                if (!dm.tool_calls.empty()) {
+                    if (!combined.empty()) combined += "\n";
+                    combined += dm.tool_calls;
+                }
+                if (combined.empty()) continue;
+                auto toks = tokenize_unigrams(combined, true);
+                if (toks.empty()) toks = tokenize_unigrams(combined, false);
+                if (toks.empty()) continue;
+
+                const double role_weight = (dm.role == "tool") ? 0.55 : 1.0;
+                std::string snip = dm.role + ": " + collapse_whitespace_snippet(combined, 180);
+                chunks.push_back(ThreadChunk{t_idx, dm.index, std::move(snip), std::move(toks), role_weight});
+            }
+        } catch (...) {
+            continue;
+        }
+    }
+
+    if (chunks.empty()) return out;
+
+    const double N = static_cast<double>(chunks.size());
+    double total_dl = 0.0;
+    for (const auto& c : chunks) total_dl += static_cast<double>(c.tokens.size());
+    const double avgdl = std::max(1.0, total_dl / N);
+
+    std::vector<int> df(unique_q.size(), 0);
+    for (const auto& c : chunks) {
+        for (size_t qi = 0; qi < unique_q.size(); ++qi) {
+            if (std::find(c.tokens.begin(), c.tokens.end(), unique_q[qi]) != c.tokens.end()) {
+                ++df[qi];
+            }
+        }
+    }
+
+    constexpr double k1 = 1.5;
+    constexpr double b = 0.75;
+    std::vector<double> idf(unique_q.size(), 0.0);
+    for (size_t qi = 0; qi < unique_q.size(); ++qi) {
+        if (df[qi] > 0) {
+            idf[qi] = std::log((N - static_cast<double>(df[qi]) + 0.5) /
+                               (static_cast<double>(df[qi]) + 0.5) + 1.0);
+        }
+    }
+
+    struct ScoredChunk {
+        size_t thread_idx;
+        int msg_idx;
+        double score;
+        std::string snippet;
+    };
+    std::vector<ScoredChunk> scored;
+    for (const auto& c : chunks) {
+        double score = 0.0;
+        const double dl = static_cast<double>(c.tokens.size());
+        for (size_t qi = 0; qi < unique_q.size(); ++qi) {
+            if (idf[qi] <= 0.0) continue;
+            int tf = 0;
+            for (const auto& tok : c.tokens) {
+                if (tok == unique_q[qi]) ++tf;
+            }
+            if (tf == 0) continue;
+            const double tf_d = static_cast<double>(tf);
+            const double num = tf_d * (k1 + 1.0);
+            const double den = tf_d + k1 * (1.0 - b + b * (dl / avgdl));
+            score += idf[qi] * (num / den);
+        }
+        if (score > 0.0) {
+            scored.push_back(ScoredChunk{c.thread_idx, c.msg_idx, score * c.weight, c.snippet});
+        }
+    }
+
+    std::stable_sort(scored.begin(), scored.end(), [](const ScoredChunk& a, const ScoredChunk& c_b) {
+        return a.score > c_b.score;
+    });
+
+    std::vector<size_t> thread_order;
+    std::vector<ThreadSearchMatch> grouped(metas.size());
+    std::vector<bool> seen(metas.size(), false);
+    for (const auto& sc : scored) {
+        if (!seen[sc.thread_idx]) {
+            seen[sc.thread_idx] = true;
+            thread_order.push_back(sc.thread_idx);
+            grouped[sc.thread_idx].thread_id = metas[sc.thread_idx].id;
+            grouped[sc.thread_idx].filename = metas[sc.thread_idx].filename;
+            grouped[sc.thread_idx].timestamp = metas[sc.thread_idx].timestamp;
+            grouped[sc.thread_idx].message_count = metas[sc.thread_idx].message_count;
+            grouped[sc.thread_idx].score = sc.score;
+        }
+        if (grouped[sc.thread_idx].snippets.size() < 3) {
+            grouped[sc.thread_idx].snippets.emplace_back(sc.msg_idx, sc.snippet);
+        }
+    }
+
+    for (size_t idx : thread_order) {
+        out.push_back(std::move(grouped[idx]));
+        if (out.size() >= limit) break;
+    }
+    return out;
+}
+
+std::string MemoryStore::format_thread(
+    const std::string& thread_id_or_filename,
+    const std::string& section
+) {
+    json doc;
+    if (!load_thread(thread_id_or_filename, doc)) {
+        return "";
+    }
+
+    const std::string tid = doc.value("id", thread_id_or_filename);
+    const std::string created_at = doc.value("created_at", "");
+    const std::string updated_at = doc.value("updated_at", "");
+    const std::string model = doc.value("model", "");
+    const std::string workspace = doc.value("workspace_dir", "");
+    std::string compaction_summary;
+    if (doc.contains("compaction") && doc["compaction"].is_object()) {
+        compaction_summary = trim_copy(doc["compaction"].value("summary", ""));
+    }
+
+    auto msgs = extract_display_messages(doc);
+    const int total = static_cast<int>(msgs.size());
+
+    std::ostringstream hdr;
+    hdr << "Thread: " << tid;
+    if (!created_at.empty()) hdr << " | Created: " << created_at;
+    if (!updated_at.empty() && updated_at != created_at) hdr << " | Updated: " << updated_at;
+    if (!model.empty()) hdr << " | Model: " << model;
+    hdr << " | Messages: " << total << "\n";
+    if (!workspace.empty()) hdr << "Workspace: " << workspace << "\n";
+
+    if (total == 0) {
+        return hdr.str() + "(no messages in thread)\n";
+    }
+
+    std::string sec = trim_copy(section);
+    std::string sec_lower = sec;
+    for (char& c : sec_lower) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+
+    constexpr size_t kMaxTotalChars = 8000;
+    constexpr size_t kAutoFullMaxChars = 5000;
+    constexpr int kAutoFullMaxMessages = 10;
+
+    auto format_range = [&](int start_idx, int end_idx, bool single_msg_mode) -> std::string {
+        start_idx = std::max(1, start_idx);
+        end_idx = std::min(total, end_idx);
+        if (start_idx > end_idx) {
+            return hdr.str() + "(empty section: thread has " + std::to_string(total) + " messages)\n";
+        }
+        std::ostringstream out;
+        out << hdr.str();
+        out << "Showing messages #" << start_idx << "-#" << end_idx << " of " << total << ":\n\n";
+
+        const size_t msg_cap = single_msg_mode ? 6000 : 1500;
+        const size_t tool_cap = single_msg_mode ? 6000 : 400;
+
+        for (int i = start_idx; i <= end_idx; ++i) {
+            const auto& dm = msgs[static_cast<size_t>(i - 1)];
+            std::ostringstream block;
+            block << "[#" << dm.index << "] " << dm.role << ":\n";
+            std::string body = dm.text;
+            if (!dm.tool_calls.empty()) {
+                if (!body.empty()) body += "\n";
+                body += dm.tool_calls;
+            }
+            if (body.empty()) {
+                body = "(empty)";
+            }
+            const size_t cap = (dm.role == "tool") ? tool_cap : msg_cap;
+            if (body.size() > cap) {
+                size_t omitted = body.size() - cap;
+                body = truncate_utf8_snippet(body, cap) +
+                       "\n... [truncated " + std::to_string(omitted) + " bytes" +
+                       (single_msg_mode ? "" : ("; pass section=\"" + std::to_string(dm.index) + "\" for more")) +
+                       "]";
+            }
+            block << body << "\n\n";
+
+            std::string block_str = block.str();
+            if (i > start_idx && static_cast<size_t>(out.tellp()) + block_str.size() > kMaxTotalChars) {
+                out << "[Stopped at #" << (i - 1) << " of #" << end_idx
+                    << " to stay within context budget; pass section=\"" << i << "-" << end_idx
+                    << "\" to continue.]\n";
+                break;
+            }
+            out << block_str;
+        }
+        return out.str();
+    };
+
+    auto format_overview = [&]() -> std::string {
+        std::ostringstream out;
+        out << hdr.str();
+        if (!compaction_summary.empty()) {
+            out << "Compaction summary: " << collapse_whitespace_snippet(compaction_summary, 400) << "\n";
+        }
+        out << "\nOutline (" << total << " messages):\n";
+        auto emit_line = [&](const ThreadDisplayMessage& dm) {
+            std::string preview = !dm.text.empty() ? dm.text : dm.tool_calls;
+            if (preview.empty()) preview = "(empty)";
+            out << "- [#" << dm.index << "] " << dm.role << ": "
+                << collapse_whitespace_snippet(preview, 130) << "\n";
+        };
+        if (total <= 30) {
+            for (const auto& dm : msgs) {
+                emit_line(dm);
+            }
+        } else {
+            for (int i = 0; i < 12; ++i) {
+                emit_line(msgs[static_cast<size_t>(i)]);
+            }
+            out << "... (" << (total - 24) << " middle messages omitted) ...\n";
+            for (int i = total - 12; i < total; ++i) {
+                emit_line(msgs[static_cast<size_t>(i)]);
+            }
+        }
+        out << "\nUse memory.read_thread(\"" << tid << "\", section=\"1-10\") for a range, "
+            << "section=\"tail\" for the latest messages, or section=\"<idx>\" for a single message.\n";
+        return out.str();
+    };
+
+    if (sec_lower.empty() || sec_lower == "auto") {
+        if (total <= kAutoFullMaxMessages) {
+            std::string full = format_range(1, total, false);
+            if (full.size() <= kAutoFullMaxChars) {
+                return full;
+            }
+        }
+        return format_overview();
+    }
+    if (sec_lower == "overview" || sec_lower == "toc" || sec_lower == "index") {
+        return format_overview();
+    }
+    if (sec_lower == "compaction" || sec_lower == "summary") {
+        if (compaction_summary.empty()) {
+            return hdr.str() + "(no compaction summary in this thread)\n";
+        }
+        std::string s = compaction_summary;
+        if (s.size() > kMaxTotalChars) {
+            s = truncate_utf8_snippet(s, kMaxTotalChars) + "\n... [truncated]";
+        }
+        return hdr.str() + "\nCompaction summary:\n" + s + "\n";
+    }
+    if (sec_lower == "head" || sec_lower == "start") {
+        return format_range(1, std::min(total, 10), false);
+    }
+    if (sec_lower == "tail" || sec_lower == "end" || sec_lower == "latest") {
+        return format_range(std::max(1, total - 9), total, false);
+    }
+    if (sec_lower == "all" || sec_lower == "full") {
+        return format_range(1, total, false);
+    }
+
+    int single_idx = 0;
+    if (parse_positive_int(sec, single_idx)) {
+        if (single_idx > total) {
+            return hdr.str() + "(Message #" + std::to_string(single_idx) + " out of range; thread has " +
+                   std::to_string(total) + " messages)\n";
+        }
+        return format_range(single_idx, single_idx, true);
+    }
+
+    size_t sep = sec.find_first_of("-:");
+    if (sep != std::string::npos) {
+        int s_idx = 0;
+        int e_idx = 0;
+        if (parse_positive_int(sec.substr(0, sep), s_idx) &&
+            parse_positive_int(sec.substr(sep + 1), e_idx)) {
+            if (s_idx > e_idx) std::swap(s_idx, e_idx);
+            if (s_idx > total) {
+                return hdr.str() + "(Range #" + std::to_string(s_idx) + "-#" + std::to_string(e_idx) +
+                       " out of range; thread has " + std::to_string(total) + " messages)\n";
+            }
+            return format_range(s_idx, e_idx, false);
+        }
+    }
+
+    return "Error: invalid section '" + sec +
+           "'. Expected None/'overview', 'head', 'tail', 'compaction', '<idx>', or '<start>-<end>'.";
+}
+
 static std::filesystem::path archived_threads_dir(const std::string& threads_dir) {
     return std::filesystem::path(threads_dir).parent_path() / "archive" / "threads";
 }
@@ -3568,6 +4078,134 @@ std::string MemoryManager::execute_tool(
 
     set_ok(false);
     return "Unknown memory tool: '" + name + "'.";
+}
+
+nlohmann::json MemoryManager::execute_python_memory_rpc(
+    const nlohmann::json& request,
+    const std::string& current_thread_id
+) {
+    const std::string op = request.value("op", "");
+    if (op == "search") {
+        std::string query = request.contains("query") && request["query"].is_string()
+            ? trim_copy(request["query"].get<std::string>()) : "";
+        if (query.empty()) {
+            return {{"ok", false}, {"error", "'query' must be a non-empty string"}};
+        }
+        auto results = store_.search(query, current_thread_id);
+        if (results.empty()) {
+            return {{"ok", true}, {"result", "No memories found matching query '" + query + "'."}};
+        }
+        std::ostringstream oss;
+        oss << "Found " << results.size() << " matches for '" << query << "':\n";
+        for (const auto& r : results) {
+            oss << "- [" << r.file << ":L" << r.line << "] " << r.text << "\n";
+        }
+        return {{"ok", true}, {"result", oss.str()}};
+    }
+
+    if (op == "read_topic") {
+        std::string filename = request.contains("filename") && request["filename"].is_string()
+            ? trim_copy(request["filename"].get<std::string>()) : "";
+        if (filename.empty()) {
+            return {{"ok", false}, {"error", "'filename' must be a non-empty string"}};
+        }
+        std::string content;
+        if (!store_.read_topic(filename, content)) {
+            auto topics = store_.list_topics();
+            std::string msg = "Topic '" + filename + "' not found.";
+            if (!topics.empty()) {
+                msg += " Available topics: ";
+                for (size_t i = 0; i < topics.size(); ++i) {
+                    if (i > 0) msg += ", ";
+                    msg += topics[i].filename;
+                }
+            }
+            return {{"ok", false}, {"error", msg}};
+        }
+        std::optional<int> start_line;
+        std::optional<int> end_line;
+        if (request.contains("start_line") && request["start_line"].is_number_integer()) {
+            start_line = request["start_line"].get<int>();
+        }
+        if (request.contains("end_line") && request["end_line"].is_number_integer()) {
+            end_line = request["end_line"].get<int>();
+        }
+        std::string formatted = format_lines_with_numbers(content, start_line, end_line);
+        if (formatted.size() > 12000) {
+            formatted = truncate_utf8_snippet(formatted, 12000) +
+                        "\n... [truncated; pass start_line/end_line to read further]";
+        }
+        return {{"ok", true}, {"result", formatted}};
+    }
+
+    if (op == "record_note") {
+        std::string content = request.contains("content") && request["content"].is_string()
+            ? trim_copy(request["content"].get<std::string>()) : "";
+        if (content.empty()) {
+            return {{"ok", false}, {"error", "'content' must be a non-empty string"}};
+        }
+        std::string cat = request.contains("category") && request["category"].is_string()
+            ? trim_copy(request["category"].get<std::string>()) : "fact";
+        if (cat.empty()) cat = "fact";
+        std::string imp = request.contains("importance") && request["importance"].is_string()
+            ? trim_copy(request["importance"].get<std::string>()) : "normal";
+        if (imp.empty()) imp = "normal";
+
+        auto entry = store_.record_journal(content, cat, imp);
+        return {
+            {"ok", true},
+            {"result", "Recorded episodic memory [" + entry.category + " | " + entry.importance + "]: " +
+                       entry.content + " (ID: " + entry.id + "). Will be consolidated during the next dream cycle."}
+        };
+    }
+
+    if (op == "search_threads") {
+        std::string query = request.contains("query") && request["query"].is_string()
+            ? trim_copy(request["query"].get<std::string>()) : "";
+        size_t limit = 10;
+        if (request.contains("limit") && request["limit"].is_number_integer()) {
+            int lim = request["limit"].get<int>();
+            if (lim > 0) limit = static_cast<size_t>(std::min(lim, 50));
+        }
+        auto matches = store_.search_threads(query, current_thread_id, limit);
+        if (matches.empty()) {
+            return {{"ok", true}, {"result", query.empty()
+                ? "No saved conversation threads found."
+                : "No conversation threads found matching '" + query + "'."}};
+        }
+        std::ostringstream oss;
+        if (query.empty()) {
+            oss << "Recent threads (" << matches.size() << "):\n";
+        } else {
+            oss << "Found " << matches.size() << " thread(s) matching '" << query << "':\n";
+        }
+        for (const auto& m : matches) {
+            oss << "- id=" << m.thread_id << " (" << m.message_count << " msgs";
+            if (!m.timestamp.empty()) oss << ", " << m.timestamp;
+            oss << ")\n";
+            for (const auto& [msg_idx, snip] : m.snippets) {
+                oss << "    [#" << msg_idx << "] " << snip << "\n";
+            }
+        }
+        return {{"ok", true}, {"result", oss.str()}};
+    }
+
+    if (op == "read_thread") {
+        std::string id = request.contains("id") && request["id"].is_string()
+            ? trim_copy(request["id"].get<std::string>()) : "";
+        if (id.empty()) {
+            return {{"ok", false}, {"error", "'id' must be a non-empty string"}};
+        }
+        std::string section = request.contains("section") && request["section"].is_string()
+            ? request["section"].get<std::string>() : "";
+        std::string formatted = store_.format_thread(id, section);
+        if (formatted.empty()) {
+            return {{"ok", false}, {"error", "Thread '" + id + "' not found."}};
+        }
+        return {{"ok", true}, {"result", formatted}};
+    }
+
+    return {{"ok", false}, {"error", "Unknown memory operation: '" + op + "'"}};
 }
 
 } // namespace ciel

@@ -34,7 +34,7 @@ namespace fs = std::filesystem;
 void test_tool_schema() {
     auto schema = ciel::Agent::build_tool_schema();
     assert(schema.is_array());
-    assert(schema.size() == 3);
+    assert(schema.size() == 1);
     assert(schema[0]["type"] == "function");
     assert(schema[0]["function"]["name"] == "python_shell");
     auto props = schema[0]["function"]["parameters"]["properties"];
@@ -62,9 +62,12 @@ void test_tool_schema() {
     assert(desc.find("Avoid `subprocess`") != std::string::npos);
     assert(desc.find("ciel-watch") != std::string::npos);
 
-    assert(schema.size() == 3);
-    assert(schema[1]["function"]["name"] == "memory_read");
-    assert(schema[2]["function"]["name"] == "memory_record");
+    assert(schema.size() == 1);
+    assert(desc.find("memory.search") != std::string::npos);
+    assert(desc.find("memory.read_topic") != std::string::npos);
+    assert(desc.find("memory.record_note") != std::string::npos);
+    assert(desc.find("memory.search_threads") != std::string::npos);
+    assert(desc.find("memory.read_thread") != std::string::npos);
 
     // Dynamic python_shell description based on ModelInputModalities
     assert(desc.find("attach_media") == std::string::npos);
@@ -725,7 +728,8 @@ void test_onboarding_and_owner_profile() {
     {
         const std::string boot = ciel::Agent::build_bootstrap_system_prompt(true);
         assert(boot.find("# Onboarding") == 0);
-        assert(boot.find("memory_record") != std::string::npos);
+        assert(boot.find("memory.record_note") != std::string::npos);
+        assert(boot.find("memory.search") != std::string::npos);
         assert(boot.find("After dream consolidation creates your `memory.md`, it replaces this bootstrap prompt") != std::string::npos);
 
         // Empty profile omits section
@@ -2874,7 +2878,7 @@ void test_agent_memory_read_excludes_current_thread() {
                 int rc = req_count.fetch_add(1);
                 if (rc == 0) {
                     body =
-                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_mem_1\",\"type\":\"function\",\"function\":{\"name\":\"memory_read\",\"arguments\":\"{\\\"query\\\":\\\"sentinel 26379\\\"}\"}}]}}]}\n\n"
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_mem_1\",\"type\":\"function\",\"function\":{\"name\":\"python_shell\",\"arguments\":\"{\\\"brief\\\":\\\"Search memory\\\",\\\"code\\\":\\\"print(memory.search('sentinel 26379'))\\\"}\"}}]}}]}\n\n"
                         "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
                         "data: [DONE]\n\n";
                 } else {
@@ -4243,8 +4247,8 @@ void test_per_model_memory_lifecycle_and_bootstrap() {
                             {"id", "am_0"},
                             {"type", "function"},
                             {"function", {
-                                {"name", "memory_record"},
-                                {"arguments", R"({"content":"Alpha prefers terse replies","category":"preference","importance":"high"})"}
+                                {"name", "python_shell"},
+                                {"arguments", R"JSON({"brief":"Record note","code":"print(memory.record_note('Alpha prefers terse replies', category='preference', importance='high'))"})JSON"}
                             }}
                         }});
                         nlohmann::json chunk = {{"choices", nlohmann::json::array({{{"index", 0}, {"delta", {{"tool_calls", tcs}}}}})}};
@@ -4414,13 +4418,13 @@ void test_unconsolidated_memories_in_system_prompt() {
         }
 
         const std::string cap4 = ciel::Agent::format_unconsolidated_memories_section(entries, 4, 8000);
-        assert(cap4.find("1 older entry omitted; use memory_read to search") != std::string::npos);
+        assert(cap4.find("1 older entry omitted; use memory.search in python_shell to search") != std::string::npos);
         assert(cap4.find("entry_payload_0") == std::string::npos);
         assert(cap4.find("entry_payload_1") != std::string::npos);
         assert(cap4.find("entry_payload_4") != std::string::npos);
 
         const std::string cap3 = ciel::Agent::format_unconsolidated_memories_section(entries, 3, 8000);
-        assert(cap3.find("2 older entries omitted; use memory_read to search") != std::string::npos);
+        assert(cap3.find("2 older entries omitted; use memory.search in python_shell to search") != std::string::npos);
         assert(cap3.find("entry_payload_0") == std::string::npos);
         assert(cap3.find("entry_payload_1") == std::string::npos);
         assert(cap3.find("entry_payload_2") != std::string::npos);
@@ -4447,7 +4451,7 @@ void test_unconsolidated_memories_in_system_prompt() {
         assert(!bounded.empty());
         assert(bounded.size() <= cap_bytes);
         assert(bounded.find("older") != std::string::npos);
-        assert(bounded.find("omitted; use memory_read to search") != std::string::npos);
+        assert(bounded.find("omitted; use memory.search in python_shell to search") != std::string::npos);
         assert(bounded.find("char_item_0_") == std::string::npos);
         assert(bounded.find("char_item_3_") != std::string::npos);
 
@@ -4483,7 +4487,7 @@ void test_unconsolidated_memories_in_system_prompt() {
         const std::string many_prompt = ciel::Agent::build_session_system_prompt(
             "ENV", true, "# Mem\n", {}, many
         );
-        assert(many_prompt.find("5 older entries omitted; use memory_read to search") != std::string::npos);
+        assert(many_prompt.find("5 older entries omitted; use memory.search in python_shell to search") != std::string::npos);
         assert(many_prompt.find("bulk_entry_token_0_end") == std::string::npos);
         assert(many_prompt.find("bulk_entry_token_4_end") == std::string::npos);
         assert(many_prompt.find("bulk_entry_token_5_end") != std::string::npos);
@@ -4605,8 +4609,8 @@ void test_unconsolidated_memories_in_system_prompt() {
                             {"id", "rec_0"},
                             {"type", "function"},
                             {"function", {
-                                {"name", "memory_record"},
-                                {"arguments", R"({"content":"Alpha project uses PostgreSQL 16 on port 5433","category":"project","importance":"critical"})"}
+                                {"name", "python_shell"},
+                                {"arguments", R"JSON({"brief":"Record DB note","code":"print(memory.record_note('Alpha project uses PostgreSQL 16 on port 5433', category='project', importance='critical'))"})JSON"}
                             }}
                         }});
                         nlohmann::json chunk = {{"choices", nlohmann::json::array({{{"index", 0}, {"delta", {{"tool_calls", tcs}}}}})}};
@@ -6631,6 +6635,125 @@ int main() {
         assert(samples[0].top_candidates.size() == 2);
         assert(samples[0].top_candidates[1].token == "Hi");
         assert(std::abs(samples[0].top_candidates[1].prob - 0.1) < 1e-3);
+    }
+
+    // Python memory.* helper + RPC + agent-friendly thread reading tests
+    {
+        namespace fs = std::filesystem;
+        fs::path tmp_dir = fs::temp_directory_path() / (
+            "ciel_test_py_memory_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+        );
+        fs::remove_all(tmp_dir);
+
+        ciel::MemoryManager mgr(tmp_dir.string(), "http://127.0.0.1:1", {}, false);
+        mgr.store().write_topic("build_notes", "# Build Notes\nUse Ninja generator for fast C++20 builds.\nRun ctest after edits.", "replace");
+
+        // Save a small thread with system prompt, tool_calls, media, and tool output
+        std::vector<nlohmann::json> small_msgs = {
+            {{"role", "system"}, {"content", "HUGE_SYSTEM_PROMPT_SHOULD_NOT_APPEAR"}},
+            {{"role", "user"}, {"content", nlohmann::json::array({
+                {{"type", "text"}, {"text", "Inspect this screenshot"}},
+                {{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,AAAA"}}}}
+            })}},
+            {{"role", "assistant"}, {"content", ""}, {"tool_calls", nlohmann::json::array({
+                {{"id", "c1"}, {"type", "function"}, {"function", {{"name", "python_shell"}, {"arguments", R"JSON({"brief":"Check GPU","code":"print(1)"})JSON"}}}}
+            })}},
+            {{"role", "tool"}, {"tool_call_id", "c1"}, {"content", "GPU OK: Radeon RX 7900 XTX"}},
+            {{"role", "assistant"}, {"content", "Your GPU is healthy."}}
+        };
+        mgr.store().save_thread("thread_small_1", "2026-12-10T10:00:00Z", small_msgs, "mock-model");
+
+        // Save a large thread (> 12 messages, with long tool output & compaction summary)
+        std::vector<nlohmann::json> big_msgs = {
+            {{"role", "system"}, {"content", "BIG_SYS_PROMPT"}}
+        };
+        for (int i = 1; i <= 16; ++i) {
+            big_msgs.push_back({{"role", "user"}, {"content", "Question " + std::to_string(i) + " about redis sentinel failover"}});
+            big_msgs.push_back({{"role", "assistant"}, {"content", "Answer " + std::to_string(i) + ": " + std::string(300, static_cast<char>('a' + (i % 26)))}});
+        }
+        big_msgs.push_back({{"role", "tool"}, {"tool_call_id", "c_big"}, {"content", std::string(5000, 'Z')}});
+        mgr.store().save_thread(
+            "thread_big_2",
+            "2026-12-11T10:00:00Z",
+            big_msgs,
+            "mock-model",
+            "/tmp/ws",
+            {{"summary", "Compacted summary: discussed redis sentinel failover."}}
+        );
+
+        // 1. Direct RPC checks (excluding thread_small_1 as current_thread_id)
+        auto s_threads = mgr.execute_python_memory_rpc({{"op", "search_threads"}, {"query", "sentinel"}}, "thread_small_1");
+        assert(s_threads.value("ok", false));
+        std::string s_threads_res = s_threads.value("result", "");
+        assert(s_threads_res.find("thread_big_2") != std::string::npos);
+        assert(s_threads_res.find("thread_small_1") == std::string::npos);
+
+        auto s_recent = mgr.execute_python_memory_rpc({{"op", "search_threads"}, {"query", ""}}, "thread_small_1");
+        assert(s_recent.value("ok", false));
+        assert(s_recent.value("result", "").find("thread_big_2") != std::string::npos);
+        assert(s_recent.value("result", "").find("thread_small_1") == std::string::npos);
+
+        // 2. End-to-end PythonShell execution of all 5 memory.* commands
+        ciel::PythonShell shell((tmp_dir / "venv").string());
+        shell.set_memory_callback([&](const nlohmann::json& req) -> nlohmann::json {
+            return mgr.execute_python_memory_rpc(req, "active_thread_xyz");
+        });
+        std::string init_err = shell.initialize();
+        assert(init_err.empty());
+
+        auto run_py = [&](const std::string& code) -> ciel::ShellResult {
+            return shell.execute(code, nullptr, nullptr, 15.0, "memory test");
+        };
+
+        auto r_rec = run_py("print(memory.record_note('Prefer Ninja over Make', category='preference', importance='high'))");
+        assert(r_rec.ok);
+        assert(r_rec.output.find("Recorded episodic memory [preference | high]") != std::string::npos);
+
+        auto r_search = run_py("print(memory.search('Ninja'))");
+        assert(r_search.ok);
+        assert(r_search.output.find("build_notes.md") != std::string::npos);
+
+        auto r_topic = run_py("print(memory.read_topic('build_notes.md'))");
+        assert(r_topic.ok);
+        assert(r_topic.output.find("L2: Use Ninja generator") != std::string::npos);
+
+        auto r_th_search = run_py("print(memory.search_threads('Radeon'))");
+        assert(r_th_search.ok);
+        assert(r_th_search.output.find("thread_small_1") != std::string::npos);
+
+        auto r_th_small = run_py("print(memory.read_thread('thread_small_1'))");
+        assert(r_th_small.ok);
+        assert(r_th_small.output.find("HUGE_SYSTEM_PROMPT_SHOULD_NOT_APPEAR") == std::string::npos);
+        assert(r_th_small.output.find("[image]") != std::string::npos);
+        assert(r_th_small.output.find("data:image/png") == std::string::npos);
+        assert(r_th_small.output.find("[tool_call: python_shell(brief=\"Check GPU\")]") != std::string::npos);
+        assert(r_th_small.output.find("Your GPU is healthy.") != std::string::npos);
+
+        // Large thread default overview must stay bounded and show outline + hints
+        auto r_th_big_auto = run_py("print(memory.read_thread('thread_big_2'))");
+        assert(r_th_big_auto.ok);
+        assert(r_th_big_auto.output.find("BIG_SYS_PROMPT") == std::string::npos);
+        assert(r_th_big_auto.output.find("Outline (33 messages):") != std::string::npos);
+        assert(r_th_big_auto.output.find("Compaction summary:") != std::string::npos);
+        assert(r_th_big_auto.output.size() < 6000);
+
+        // Range & tail & compaction sections
+        auto r_th_big_range = run_py("print(memory.read_thread('thread_big_2', section='1-3'))");
+        assert(r_th_big_range.ok);
+        assert(r_th_big_range.output.find("Showing messages #1-#3 of 33:") != std::string::npos);
+        assert(r_th_big_range.output.find("Question 1 about redis sentinel failover") != std::string::npos);
+
+        auto r_th_big_tail = run_py("print(memory.read_thread('thread_big_2', 'tail'))");
+        assert(r_th_big_tail.ok);
+        assert(r_th_big_tail.output.find("Showing messages #24-#33 of 33:") != std::string::npos);
+        assert(r_th_big_tail.output.find("... [truncated ") != std::string::npos);
+
+        auto r_th_big_comp = run_py("print(memory.read_thread('thread_big_2', 'compaction'))");
+        assert(r_th_big_comp.ok);
+        assert(r_th_big_comp.output.find("discussed redis sentinel failover") != std::string::npos);
+
+        shell.shutdown();
+        fs::remove_all(tmp_dir);
     }
 
     std::cout << "All ciel tests passed!\n";

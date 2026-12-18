@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -102,6 +103,7 @@ public:
         const std::string& path,
         const std::string& workspace
     )>;
+    using MemoryRequestCallback = std::function<nlohmann::json(const nlohmann::json& request)>;
 
     void set_bg_callbacks(
         std::function<void(const BgJobSnapshot& job)> on_job_done,
@@ -122,6 +124,7 @@ public:
     // $XDG_DATA_HOME/ciel/jobs (or ~/.local/share/ciel/jobs). Must be set before initialize().
     void set_jobs_registry_dir(std::string dir);
     void set_confirm_outside_workspace_callback(ConfirmOutsideWorkspaceCallback cb);
+    void set_memory_callback(MemoryRequestCallback cb);
     std::vector<BgJobSnapshot> list_jobs() const;
     bool kill_job(int job_id);
     int running_job_count() const;
@@ -184,6 +187,7 @@ private:
     std::mutex mutex_;
     mutable std::mutex confirm_mutex_;
     ConfirmOutsideWorkspaceCallback confirm_outside_workspace_cb_;
+    MemoryRequestCallback memory_cb_;
     int pid_ = -1;
     int stdin_fd_ = -1;
     int out_fd_ = -1;

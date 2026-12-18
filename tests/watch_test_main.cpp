@@ -93,14 +93,17 @@ public:
 void test_no_new_tools_and_instruction_note() {
     auto schema = ciel::Agent::build_tool_schema();
     assert(schema.is_array());
-    assert(schema.size() == 3);
+    assert(schema.size() == 1);
     assert(schema[0]["function"]["name"] == "python_shell");
-    assert(schema[1]["function"]["name"] == "memory_read");
-    assert(schema[2]["function"]["name"] == "memory_record");
 
     const std::string py_desc = schema[0]["function"]["description"].get<std::string>();
     assert(py_desc.find("ciel-watch") != std::string::npos);
     assert(py_desc.find("ephemeral watches") != std::string::npos);
+    assert(py_desc.find("memory.search") != std::string::npos);
+    assert(py_desc.find("memory.read_topic") != std::string::npos);
+    assert(py_desc.find("memory.record_note") != std::string::npos);
+    assert(py_desc.find("memory.search_threads") != std::string::npos);
+    assert(py_desc.find("memory.read_thread") != std::string::npos);
     const std::string prompt = ciel::Agent::build_bootstrap_system_prompt(true);
     assert(prompt.find("## Harness Tools") == std::string::npos);
 
