@@ -786,6 +786,10 @@ TelemetryDashboard::TelemetryDashboard(ThemeManager* theme, QWidget* parent)
     candidate_bars_->hide();
     root->addWidget(candidate_bars_);
 
+    // Absorb leftover viewport height so idle (collapsed) sections do not let
+    // stretchable labels balloon into giant cards.
+    root->addStretch(1);
+
     connect(token_list_, &QListWidget::currentRowChanged,
             this, &TelemetryDashboard::onTokenRowSelected);
 
