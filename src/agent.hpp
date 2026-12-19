@@ -248,10 +248,14 @@ public:
         bool memory_reachable,
         const std::string& memory_markdown,
         const UserProfile& owner_profile = {},
-        const std::vector<JournalEntry>& unconsolidated_memories = {}
+        const std::vector<JournalEntry>& unconsolidated_memories = {},
+        const std::string& session_start_time = ""
     );
     [[nodiscard]] std::string system_prompt() const;
     void refresh_user_profile();
+    // Temporary mode: conversation runs normally but nothing is persisted to
+    // thread storage (for chat/testing sessions that should not be saved).
+    void set_temporary_mode(bool on);
 
 private:
     void detect_model_and_context(std::string* out_error = nullptr);
@@ -322,6 +326,7 @@ private:
     std::vector<nlohmann::json> thread_messages_;
     nlohmann::json thread_compaction_;
     std::atomic<bool> cancel_requested_{false};
+    std::atomic<bool> temporary_mode_{false};
     std::atomic<bool> is_busy_{false};
     std::atomic<bool> system_events_supported_{true};
     struct SteeringItem {

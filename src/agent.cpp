@@ -46,7 +46,7 @@ static std::string format_current_time() {
     return std::string(date_buf) + off_buf;
 }
 
-static std::string system_environment_info(const std::string& conversation_start_time) {
+static std::string system_environment_info() {
     std::ostringstream env;
     env << "--- System Environment ---\n";
     struct utsname buf {};
@@ -77,7 +77,6 @@ static std::string system_environment_info(const std::string& conversation_start
     auto cwd = std::filesystem::current_path(ec);
     if (!ec)
       env << "You are currently in " << cwd << " directory.\n";
-    if (!conversation_start_time.empty()) env << "This session started at " << conversation_start_time << ".\n";
     return env.str();
 }
 
@@ -902,7 +901,8 @@ std::string Agent::build_session_system_prompt(
     bool memory_reachable,
     const std::string& memory_markdown,
     const UserProfile& owner_profile,
-    const std::vector<JournalEntry>& unconsolidated_memories
+    const std::vector<JournalEntry>& unconsolidated_memories,
+    const std::string& session_start_time
 ) {
     auto has_non_ws = [](const std::string& s) {
         return s.find_first_not_of(" \t\r\n") != std::string::npos;
@@ -926,6 +926,11 @@ std::string Agent::build_session_system_prompt(
     append_section(body, format_owner_profile_section(owner_profile));
     append_section(body, env_info);
     append_section(body, format_unconsolidated_memories_section(unconsolidated_memories));
+    // Kept last on purpose: a per-session-varying line in the middle of the
+    // prompt would invalidate the server prefix cache for everything after it.
+    if (!session_start_time.empty()) {
+        append_section(body, std::string("This session started at ") + session_start_time + ".");
+    }
     return body;
 }
 
@@ -977,11 +982,12 @@ void Agent::refresh_system_prompt() {
     (void)load_user_profile(owner_profile, user_profile_path);
 
     const std::string combined = build_session_system_prompt(
-        system_environment_info(start_time),
+        system_environment_info(),
         mem_reachable,
         mem_md,
         owner_profile,
-        unconsolidated
+        unconsolidated,
+        start_time
     );
 
     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -1416,7 +1422,12 @@ void Agent::record_thread_message_locked(const json& msg) {
     thread_messages_.push_back(std::move(copy));
 }
 
+void Agent::set_temporary_mode(bool on) {
+    temporary_mode_.store(on);
+}
+
 void Agent::persist_thread() {
+    if (temporary_mode_.load()) return;
     std::string tid;
     std::string created_at;
     std::string model;
@@ -2928,11 +2939,12 @@ bool Agent::run_compaction(const std::string& reason, bool clear_cancel_flag) {
     UserProfile owner_profile;
     (void)load_user_profile(owner_profile, user_profile_path);
     const std::string refreshed_base = build_session_system_prompt(
-        system_environment_info(start_time),
+        system_environment_info(),
         latest_mem_status.reachable,
         latest_mem_md,
         owner_profile,
-        latest_unconsolidated
+        latest_unconsolidated,
+        start_time
     );
 
     // Record summary to llama-memory-server

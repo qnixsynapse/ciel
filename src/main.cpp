@@ -24,6 +24,7 @@ void print_usage(const char* prog) {
               << "  --event <text>             Run non-interactively with a role=system event\n"
               << "  --non-interactive          Read prompt from stdin and run non-interactively\n"
               << "  -c, --continue             Continue the most recent conversation session\n"
+              << "  --temporary                Run without saving the thread (chat/testing)\n"
               << "  --resume <id>              Resume a specific conversation session by ID\n"
               << "  open-thread <id>           Open a specific thread ID or ciel://thread/<id> URI\n"
               << "  --llama-url <url>          Provider base URL (default: http://127.0.0.1:8912)\n"
@@ -50,7 +51,8 @@ int run_non_interactive(
     const std::string& prompt,
     bool is_system_event = false,
     const std::string& resume_id = "",
-    bool continue_latest = false
+    bool continue_latest = false,
+    bool temporary = false
 ) {
     std::atomic<bool> had_error{false};
     std::mutex io_mutex;
@@ -90,6 +92,9 @@ int run_non_interactive(
     };
 
     ciel::Agent agent(cfg, cbs);
+    if (temporary) {
+        agent.set_temporary_mode(true);
+    }
     agent.set_bg_callbacks(
         [&](const ciel::BgJobSnapshot& job) {
             std::lock_guard<std::mutex> lock(io_mutex);
@@ -284,6 +289,7 @@ int main(int argc, char** argv) {
     bool cli_jobs = false;
     std::string resume_id;
     bool continue_latest = false;
+    bool temporary = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -302,6 +308,8 @@ int main(int argc, char** argv) {
             non_interactive = true;
         } else if (arg == "-c" || arg == "--continue") {
             continue_latest = true;
+        } else if (arg == "--temporary") {
+            temporary = true;
         } else if (arg == "--resume" || arg == "--open-thread") {
             if (i + 1 >= argc) {
                 std::cerr << arg << " requires a session/thread ID.\n";
@@ -397,7 +405,7 @@ int main(int argc, char** argv) {
             std::cerr << "No prompt provided for non-interactive mode.\n";
             return 1;
         }
-        return run_non_interactive(cfg, cli_prompt, cli_is_system_event, resume_id, continue_latest);
+        return run_non_interactive(cfg, cli_prompt, cli_is_system_event, resume_id, continue_latest, temporary);
     }
 
     ciel::Tui tui;
@@ -609,6 +617,9 @@ int main(int argc, char** argv) {
     };
 
     ciel::Agent agent(cfg, cbs);
+    if (temporary) {
+        agent.set_temporary_mode(true);
+    }
     agent_ptr = &agent;
 
     auto sync_settings_if_changed = [&]() {
