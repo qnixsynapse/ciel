@@ -423,7 +423,8 @@ nlohmann::json Provider::build_chat_request(
         {"messages", messages},
         {"tools", tools},
         {"stream", true},
-        {"stream_options", {{"include_usage", true}}}
+        {"stream_options", {{"include_usage", true}}},
+        {"return_progress", true}
     };
     if (!model.empty()) {
         req["model"] = model;
@@ -445,7 +446,8 @@ nlohmann::json Provider::build_compaction_request(
         {"tools", tools},
         {"tool_choice", "none"},
         {"stream", true},
-        {"stream_options", {{"include_usage", true}}}
+        {"stream_options", {{"include_usage", true}}},
+        {"return_progress", true}
     };
     if (!model.empty()) {
         req["model"] = model;
@@ -540,11 +542,56 @@ std::string Provider::format_server_error(
 }
 
 void Provider::parse_provider_chunk(
-    const nlohmann::json& /*chunk*/,
-    const ProviderStreamCallbacks& /*callbacks*/,
-    ChatStreamResult& /*result*/
+    const nlohmann::json& chunk,
+    const ProviderStreamCallbacks& callbacks,
+    ChatStreamResult& result
 ) const {
-    // Base OpenAI-compatible provider has no custom chunk fields.
+    // llama.cpp-style extensions: prompt_progress (live prefill) and timings
+    // (attached to the final chunk alongside usage). Servers that don't send
+    // these fields simply never trigger the branches below.
+    if (chunk.contains("prompt_progress") && chunk["prompt_progress"].is_object()) {
+        const auto& pp = chunk["prompt_progress"];
+        int total = pp.value("total", 0);
+        int cache = pp.value("cache", 0);
+        int processed = pp.value("processed", 0);
+        if (cache > 0) {
+            result.cache_tokens = cache;
+        }
+        if (total > 0 && callbacks.on_prefill_progress) {
+            callbacks.on_prefill_progress(processed, total, cache);
+        }
+    }
+    if (chunk.contains("timings") && chunk["timings"].is_object()) {
+        const auto& tm = chunk["timings"];
+        if (tm.contains("cache_n") && tm["cache_n"].is_number_integer()) {
+            result.cache_tokens = std::max(0, tm["cache_n"].get<int>());
+        }
+        if (tm.contains("prompt_n") && tm["prompt_n"].is_number_integer()) {
+            const int timings_prompt = result.cache_tokens + std::max(0, tm["prompt_n"].get<int>());
+            result.prompt_tokens = std::max(result.prompt_tokens, timings_prompt);
+        }
+        if (tm.contains("prompt_per_second") && tm["prompt_per_second"].is_number()) {
+            result.prompt_tps = std::max(0.0, tm["prompt_per_second"].get<double>());
+        }
+        if (tm.contains("predicted_per_second") && tm["predicted_per_second"].is_number()) {
+            result.predicted_tps = std::max(0.0, tm["predicted_per_second"].get<double>());
+        }
+        if (tm.contains("predicted_n") && tm["predicted_n"].is_number_integer()) {
+            result.predicted_n = std::max(0, tm["predicted_n"].get<int>());
+        }
+        if (callbacks.on_timings) {
+            callbacks.on_timings(result.cache_tokens, result.predicted_tps, result.predicted_n);
+        }
+        if (callbacks.on_timings_ex) {
+            InferenceTimingsSnapshot snap;
+            snap.cache_tokens = result.cache_tokens;
+            snap.prompt_tokens = result.prompt_tokens;
+            snap.prompt_tps = result.prompt_tps;
+            snap.predicted_tokens = result.predicted_n;
+            snap.predicted_tps = result.predicted_tps;
+            callbacks.on_timings_ex(snap);
+        }
+    }
 }
 
 ChatStreamResult Provider::stream_chat_completion(

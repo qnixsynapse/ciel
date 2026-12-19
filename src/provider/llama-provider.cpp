@@ -503,76 +503,13 @@ bool LlamaProvider::unload_model(HttpClient& http, const std::string& model_name
     return check_model_action_body(resp.body, out_error, "unload");
 }
 
-nlohmann::json LlamaProvider::build_chat_request(
-    const std::vector<nlohmann::json>& messages,
-    const nlohmann::json& tools,
-    const std::string& model,
-    const std::string& reasoning_effort
-) const {
-    auto req = Provider::build_chat_request(messages, tools, model, reasoning_effort);
-    req["return_progress"] = true;
-    return req;
-}
-
-nlohmann::json LlamaProvider::build_compaction_request(
-    const std::vector<nlohmann::json>& summarize_messages,
-    const nlohmann::json& tools,
-    const std::string& model,
-    const std::string& reasoning_effort
-) const {
-    auto req = Provider::build_compaction_request(summarize_messages, tools, model, reasoning_effort);
-    req["return_progress"] = true;
-    return req;
-}
-
 void LlamaProvider::parse_provider_chunk(
     const nlohmann::json& chunk,
     const ProviderStreamCallbacks& callbacks,
     ChatStreamResult& result
 ) const {
-    if (chunk.contains("prompt_progress") && chunk["prompt_progress"].is_object()) {
-        const auto& pp = chunk["prompt_progress"];
-        int total = pp.value("total", 0);
-        int cache = pp.value("cache", 0);
-        int processed = pp.value("processed", 0);
-        if (cache > 0) {
-            result.cache_tokens = cache;
-        }
-        if (total > 0 && callbacks.on_prefill_progress) {
-            callbacks.on_prefill_progress(processed, total, cache);
-        }
-    }
-    if (chunk.contains("timings") && chunk["timings"].is_object()) {
-        const auto& tm = chunk["timings"];
-        if (tm.contains("cache_n") && tm["cache_n"].is_number_integer()) {
-            result.cache_tokens = std::max(0, tm["cache_n"].get<int>());
-        }
-        if (tm.contains("prompt_n") && tm["prompt_n"].is_number_integer()) {
-            const int timings_prompt = result.cache_tokens + std::max(0, tm["prompt_n"].get<int>());
-            result.prompt_tokens = std::max(result.prompt_tokens, timings_prompt);
-        }
-        if (tm.contains("prompt_per_second") && tm["prompt_per_second"].is_number()) {
-            result.prompt_tps = std::max(0.0, tm["prompt_per_second"].get<double>());
-        }
-        if (tm.contains("predicted_per_second") && tm["predicted_per_second"].is_number()) {
-            result.predicted_tps = std::max(0.0, tm["predicted_per_second"].get<double>());
-        }
-        if (tm.contains("predicted_n") && tm["predicted_n"].is_number_integer()) {
-            result.predicted_n = std::max(0, tm["predicted_n"].get<int>());
-        }
-        if (callbacks.on_timings) {
-            callbacks.on_timings(result.cache_tokens, result.predicted_tps, result.predicted_n);
-        }
-        if (callbacks.on_timings_ex) {
-            InferenceTimingsSnapshot snap;
-            snap.cache_tokens = result.cache_tokens;
-            snap.prompt_tokens = result.prompt_tokens;
-            snap.prompt_tps = result.prompt_tps;
-            snap.predicted_tokens = result.predicted_n;
-            snap.predicted_tps = result.predicted_tps;
-            callbacks.on_timings_ex(snap);
-        }
-    }
+    // prompt_progress + timings are handled by the shared base parser.
+    Provider::parse_provider_chunk(chunk, callbacks, result);
     if (callbacks.on_token_sample &&
         chunk.contains("choices") && chunk["choices"].is_array() && !chunk["choices"].empty()) {
         const auto& choice = chunk["choices"][0];
