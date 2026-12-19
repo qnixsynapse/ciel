@@ -2709,23 +2709,31 @@ void PythonShell::watcher_loop() {
                 } else {
                     bool ctrl_done = false;
                     if (pfds[i].revents & POLLIN) {
-                        while (job->ctrl_fd >= 0) {
+                        // Workers may emit control *requests* (spawn_bg_job,
+                        // confirm_outside_workspace, memory_request) instead of a
+                        // completion payload. Ignore those: the detached worker
+                        // sees stdin closed and fails cleanly in-job (#14).
+                        while (job->ctrl_fd >= 0 && !ctrl_done) {
                             ssize_t n = read(job->ctrl_fd, buf, sizeof(buf));
-                            if (n > 0) {
-                                job->ctrl_buf.append(buf, static_cast<size_t>(n));
-                                size_t nl = job->ctrl_buf.find('\n');
-                                if (nl != std::string::npos) {
-                                    std::string line = job->ctrl_buf.substr(0, nl);
-                                    try {
-                                        auto j = json::parse(line);
-                                        job->ok = j.value("ok", false);
-                                    } catch (...) {
-                                        job->ok = false;
+                            if (n <= 0) break;
+                            job->ctrl_buf.append(buf, static_cast<size_t>(n));
+                            size_t nl;
+                            while ((nl = job->ctrl_buf.find('\n')) != std::string::npos) {
+                                std::string line = job->ctrl_buf.substr(0, nl);
+                                job->ctrl_buf.erase(0, nl + 1);
+                                try {
+                                    auto j = json::parse(line);
+                                    std::string type = j.value("type", "");
+                                    if (type == "confirm_outside_workspace" ||
+                                        type == "spawn_bg_job" ||
+                                        type == "memory_request") {
+                                        continue;
                                     }
-                                    ctrl_done = true;
-                                    break;
+                                    job->ok = j.value("ok", false);
+                                } catch (...) {
+                                    job->ok = false;
                                 }
-                            } else {
+                                ctrl_done = true;
                                 break;
                             }
                         }

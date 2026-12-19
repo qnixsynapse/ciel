@@ -3375,6 +3375,67 @@ void test_python_shell_jobs_registry_and_helper() {
     fs::remove_all(tmp);
 }
 
+// #14 regression: a detached worker that emits a control *request* (spawn_bg_job)
+// must not be finalized by the watcher. The watcher ignores request lines and
+// lets the worker fail cleanly in-job, reporting the traceback instead of an
+// empty "error" completion with zero output lines.
+void test_python_shell_detached_worker_ctrl_requests() {
+    namespace fs = std::filesystem;
+    fs::path tmp = fs::temp_directory_path() / (
+        "ciel_test_ctrlreq_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+    );
+    fs::remove_all(tmp);
+
+    ciel::PythonShell shell;
+    shell.set_jobs_registry_dir((tmp / "jobs").string());
+    assert(shell.initialize().empty());
+
+    std::mutex cb_mu;
+    std::condition_variable cb_cv;
+    std::vector<ciel::BgJobSnapshot> completed;
+    shell.set_bg_callbacks([&](const ciel::BgJobSnapshot& job) {
+        std::lock_guard<std::mutex> lk(cb_mu);
+        completed.push_back(job);
+        cb_cv.notify_all();
+    });
+
+    // timeout=0 detaches the worker immediately; jobs.spawn() inside it sends a
+    // spawn_bg_job control request that a detached worker cannot service.
+    auto r = shell.execute(
+        "jobs.spawn('echo SHOULD_NOT_RUN', task='never-spawned')\n"
+        "print('UNREACHABLE')\n",
+        nullptr, nullptr, 0.0, "Detached ctrl-request regression");
+    assert(r.ok);
+    assert(r.backgrounded);
+    assert(r.bg_job_id == 1);
+
+    {
+        std::unique_lock<std::mutex> lk(cb_mu);
+        bool ok_done = cb_cv.wait_for(lk, std::chrono::seconds(20), [&]() { return completed.size() == 1; });
+        assert(ok_done);
+    }
+    auto snap = completed[0];
+    assert(snap.id == 1);
+    assert(!snap.ok);
+    assert(snap.status == "error");
+    std::string joined;
+    for (const auto& l : snap.lines) joined += l + "\n";
+    assert(joined.find("RuntimeError") != std::string::npos);
+    assert(joined.find("backgrounded") != std::string::npos);
+    assert(joined.find("UNREACHABLE") == std::string::npos);
+
+    // The child was never spawned: only job 1 exists in the registry
+    auto r_list = shell.execute(
+        "recs = jobs.list()\n"
+        "print('N=', len(recs))",
+        nullptr, nullptr, 10.0);
+    assert(r_list.ok);
+    assert(r_list.output.find("N= 1") != std::string::npos);
+
+    shell.shutdown();
+    fs::remove_all(tmp);
+}
+
 void test_bg_job_file_spill_and_completion_events() {
     namespace fs = std::filesystem;
     fs::path tmp = fs::temp_directory_path() / (
@@ -5326,6 +5387,7 @@ int main() {
     test_tui_bracketed_paste();
     test_python_shell_images_and_multimodal_tool_msg();
     test_python_shell_jobs_registry_and_helper();
+    test_python_shell_detached_worker_ctrl_requests();
     test_bg_job_file_spill_and_completion_events();
     test_bg_detach_note_and_idle_wakeup();
     test_http_post_json_cancel();
