@@ -534,6 +534,7 @@ int main(int argc, char** argv) {
         }
         tui.clear_transient_status();
         tui.record_stream_chunk();
+        tui.record_reasoning_chunk();
         tui.append_transient_reasoning(delta);
     };
     cbs.on_reasoning_clear = [&]() {

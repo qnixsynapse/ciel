@@ -386,12 +386,13 @@ std::vector<std::string> Tui::visible_reasoning_lines(const std::string& text, i
     return layout_transient_reasoning(text, width);
 }
 
-std::string Tui::compose_metrics_line(bool busy, const std::string& transient_status, double live_tps) {
+std::string Tui::compose_metrics_line(bool busy, const std::string& transient_status, double live_tps, uint64_t reasoning_chunks) {
     // Explicit statuses (prefill progress, compaction) take precedence over speed.
     if (!transient_status.empty()) return transient_status;
     if (!busy || live_tps <= 0.1) return "";
     std::ostringstream oss;
     oss << "tg " << std::fixed << std::setprecision(1) << live_tps << " t/s";
+    if (reasoning_chunks > 0) oss << " · reason " << reasoning_chunks;
     return oss.str();
 }
 
@@ -997,6 +998,13 @@ void Tui::record_stream_chunk() {
     }
 }
 
+void Tui::record_reasoning_chunk() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++reasoning_chunks_;
+    }
+}
+
 void Tui::set_transient_status(const std::string& text) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -1020,6 +1028,7 @@ void Tui::set_header(const TuiHeaderState& header) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (header.busy && !header_.busy) {
             live_tps_.reset(); // fresh turn: drop the previous turn's speed estimate
+            reasoning_chunks_ = 0;
         }
         header_ = header;
     }
@@ -1093,7 +1102,7 @@ void Tui::render_visible() {
     std::vector<std::string> reasoning_lines = visible_reasoning_lines(transient_reasoning_, cols_, tools_expanded_default_);
     const int reasoning_rows = static_cast<int>(reasoning_lines.size());
     // Metrics line: progress status while present, else live tg speed estimate.
-    const std::string metrics_line = compose_metrics_line(header_.busy, transient_status_, live_tps_.tps());
+    const std::string metrics_line = compose_metrics_line(header_.busy, transient_status_, live_tps_.tps(), reasoning_chunks_);
     const int status_rows = metrics_line.empty() ? 0 : 1;
     const int viewport_rows = std::max(1, rows_ - 3 - reasoning_rows - status_rows);
 

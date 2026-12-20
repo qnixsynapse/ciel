@@ -2533,6 +2533,11 @@ void test_tui_activity_metrics_and_reasoning_gating() {
     assert(ciel::Tui::compose_metrics_line(true, "", 20.34) == "tg 20.3 t/s");
     assert(ciel::Tui::compose_metrics_line(true, "", 0.05) == "");   // below floor -> hidden
 
+    // Reasoning chunk count rides along once reasoning has streamed this turn
+    assert(ciel::Tui::compose_metrics_line(true, "", 20.34, 1284) == "tg 20.3 t/s · reason 1284");
+    assert(ciel::Tui::compose_metrics_line(true, "", 20.34, 0) == "tg 20.3 t/s"); // no reasoning -> unchanged
+    assert(ciel::Tui::compose_metrics_line(true, "compacting...", 20.0, 1284) == "compacting..."); // status still wins
+
     // Live tps tracker: EMA seeded on first chunk, decays when chunks stop
     ciel::LiveTpsTracker trk;
     assert(trk.tps() == 0.0);

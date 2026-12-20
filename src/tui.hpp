@@ -162,6 +162,8 @@ public:
     void clear_transient_reasoning();
     // Feeds the live decode-speed metrics line; call once per streamed token chunk.
     void record_stream_chunk();
+    // Counts reasoning chunks separately; accumulated per turn, shown on the metrics line.
+    void record_reasoning_chunk();
     void set_transient_status(const std::string& text);
     void clear_transient_status();
 
@@ -227,7 +229,7 @@ public:
     // Reasoning stream is only rendered in the expanded state (Ctrl+O); the
     // collapsed state shows the metrics line alone.
     static std::vector<std::string> visible_reasoning_lines(const std::string& text, int width, bool expanded);
-    [[nodiscard]] static std::string compose_metrics_line(bool busy, const std::string& transient_status, double live_tps);
+    [[nodiscard]] static std::string compose_metrics_line(bool busy, const std::string& transient_status, double live_tps, uint64_t reasoning_chunks = 0);
     [[nodiscard]] static BgJobsBadge format_bg_jobs_badge(const BgJobBadgeCounts& counts);
     [[nodiscard]] static std::string format_jobs_overlay_row(const BgJobSnapshot& jb, bool selected);
     static std::string truncate_command(const std::string& cmd, int max_chars);
@@ -307,6 +309,7 @@ private:
     std::string transient_reasoning_;
     std::string transient_status_;
     LiveTpsTracker live_tps_;
+    uint64_t reasoning_chunks_ = 0;
     std::chrono::steady_clock::time_point last_render_tp_{};
     BgJobsBadge bg_jobs_badge_;
     int anim_frame_ = 0;
