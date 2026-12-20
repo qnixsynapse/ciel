@@ -3,12 +3,14 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <poll.h>
 #include <sstream>
 #include <sys/ioctl.h>
@@ -330,6 +332,31 @@ void Tui::update_terminal_size() {
     }
 }
 
+void LiveTpsTracker::reset() noexcept {
+    has_last_ = false;
+    ema_ = 0.0;
+    last_ = {};
+}
+
+void LiveTpsTracker::record_chunk() noexcept {
+    const auto now = std::chrono::steady_clock::now();
+    if (has_last_) {
+        const double dt = std::chrono::duration<double>(now - last_).count();
+        const double inst_tps = std::min(160.0, 1.0 / std::max(0.008, dt));
+        ema_ = ema_ > 0.1 ? (ema_ * 0.72 + inst_tps * 0.28) : inst_tps;
+    } else {
+        has_last_ = true;
+        ema_ = 24.0; // seed a typical decode rate until the first interval lands
+    }
+    last_ = now;
+}
+
+void LiveTpsTracker::decay(double dt_sec) noexcept {
+    if (has_last_) {
+        ema_ *= std::exp(-3.5 * dt_sec);
+    }
+}
+
 std::vector<std::string> Tui::layout_transient_reasoning(const std::string& text, int width) {
     if (text.empty()) return {};
     std::string norm;
@@ -352,6 +379,20 @@ std::vector<std::string> Tui::layout_transient_reasoning(const std::string& text
         return {wrapped.back()};
     }
     return wrapped;
+}
+
+std::vector<std::string> Tui::visible_reasoning_lines(const std::string& text, int width, bool expanded) {
+    if (!expanded) return {};
+    return layout_transient_reasoning(text, width);
+}
+
+std::string Tui::compose_metrics_line(bool busy, const std::string& transient_status, double live_tps) {
+    // Explicit statuses (prefill progress, compaction) take precedence over speed.
+    if (!transient_status.empty()) return transient_status;
+    if (!busy || live_tps <= 0.1) return "";
+    std::ostringstream oss;
+    oss << "tg " << std::fixed << std::setprecision(1) << live_tps << " t/s";
+    return oss.str();
 }
 
 std::string Tui::resolve_header_status(const TuiHeaderState& header, bool has_transient_reasoning) {
@@ -949,6 +990,13 @@ void Tui::clear_transient_reasoning() {
     notify_redraw();
 }
 
+void Tui::record_stream_chunk() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        live_tps_.record_chunk();
+    }
+}
+
 void Tui::set_transient_status(const std::string& text) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -970,6 +1018,9 @@ void Tui::clear_transient_status() {
 void Tui::set_header(const TuiHeaderState& header) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (header.busy && !header_.busy) {
+            live_tps_.reset(); // fresh turn: drop the previous turn's speed estimate
+        }
         header_ = header;
     }
     notify_redraw();
@@ -1024,14 +1075,26 @@ void Tui::render_visible() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (rows_ < 5 || cols_ < 20) return;
 
+    // Fade the speed estimate when chunks stopped arriving (e.g. tool runs):
+    // decay against real render cadence, not chunk cadence.
+    const auto now_tp = std::chrono::steady_clock::now();
+    if (last_render_tp_.time_since_epoch().count() != 0)
+    {
+        live_tps_.decay(std::chrono::duration<double>(now_tp - last_render_tp_).count());
+    }
+    last_render_tp_ = now_tp;
+
     // Layout:
     // Row 1: Header bar
     // Rows 2 .. rows_-2: Virtualized viewport (minus transient reasoning rows if active)
     // Row rows_-1: Separator / status hint
     // Row rows_: Input field
-    std::vector<std::string> reasoning_lines = layout_transient_reasoning(transient_reasoning_, cols_);
+    // Reasoning stream is expanded-state content; collapsed shows metrics only.
+    std::vector<std::string> reasoning_lines = visible_reasoning_lines(transient_reasoning_, cols_, tools_expanded_default_);
     const int reasoning_rows = static_cast<int>(reasoning_lines.size());
-    const int status_rows = transient_status_.empty() ? 0 : 1;
+    // Metrics line: progress status while present, else live tg speed estimate.
+    const std::string metrics_line = compose_metrics_line(header_.busy, transient_status_, live_tps_.tps());
+    const int status_rows = metrics_line.empty() ? 0 : 1;
     const int viewport_rows = std::max(1, rows_ - 3 - reasoning_rows - status_rows);
 
     // Ensure cached layout per block for current width, and count total lines
@@ -1256,9 +1319,9 @@ void Tui::render_visible() {
         ++screen_row;
     }
 
-    // 2c. Transient prompt processing / KV-cache status row (above input separator)
-    if (!transient_status_.empty()) {
-        std::string st = truncate_command(transient_status_, std::max(10, cols_ - 4));
+    // 2c. Metrics row (cyan): prefill/compaction progress or live tg speed
+    if (!metrics_line.empty()) {
+        std::string st = truncate_command(metrics_line, std::max(10, cols_ - 4));
         frame << "\x1b[" << screen_row << ";1H\x1b[2K\x1b[36m◌ \x1b[90m" << st << "\x1b[0m";
         ++screen_row;
     }

@@ -2518,6 +2518,32 @@ void test_tui_reasoning_layout_and_header_status() {
     }
 }
 
+void test_tui_activity_metrics_and_reasoning_gating() {
+    // Reasoning stream is gated on the expanded toggle
+    assert(ciel::Tui::visible_reasoning_lines("First\nSecond", 80, false).empty());
+    auto exp = ciel::Tui::visible_reasoning_lines("First\nSecond", 80, true);
+    assert(exp.size() == 1 && exp[0] == "Second");
+    assert(ciel::Tui::visible_reasoning_lines("", 80, true).empty());
+
+    // Metrics line: progress status wins over live speed; speed shown when busy
+    assert(ciel::Tui::compose_metrics_line(false, "", 0.0) == "");
+    assert(ciel::Tui::compose_metrics_line(true, "", 0.0) == "");
+    assert(ciel::Tui::compose_metrics_line(true, "prefill 45% (921/2048)", 20.0) == "prefill 45% (921/2048)");
+    assert(ciel::Tui::compose_metrics_line(false, "", 20.34) == ""); // not busy -> no speed line
+    assert(ciel::Tui::compose_metrics_line(true, "", 20.34) == "tg 20.3 t/s");
+    assert(ciel::Tui::compose_metrics_line(true, "", 0.05) == "");   // below floor -> hidden
+
+    // Live tps tracker: EMA seeded on first chunk, decays when chunks stop
+    ciel::LiveTpsTracker trk;
+    assert(trk.tps() == 0.0);
+    for (int i = 0; i < 20; ++i) trk.record_chunk();
+    assert(trk.tps() > 0.0 && trk.tps() <= 160.0);
+    trk.decay(10.0);
+    assert(trk.tps() < 0.1);
+    trk.reset();
+    assert(trk.tps() == 0.0);
+}
+
 void test_thread_retention_archive_delete_unarchive() {
     namespace fs = std::filesystem;
     fs::path tmp_dir = fs::temp_directory_path() / (
@@ -5557,6 +5583,7 @@ int main() {
     test_dream_edit_tools();
     test_python_shell_file_diffs_and_tui_collapsed_layout();
     test_tui_reasoning_layout_and_header_status();
+    test_tui_activity_metrics_and_reasoning_gating();
     test_persistent_threads_storage_and_search();
     test_thread_retention_archive_delete_unarchive();
     test_agent_persistent_thread_lifecycle();

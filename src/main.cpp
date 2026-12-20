@@ -519,6 +519,7 @@ int main(int argc, char** argv) {
     };
     cbs.on_prose_delta = [&](const std::string& delta) {
         std::lock_guard<std::mutex> lock(cb_mutex);
+        tui.record_stream_chunk();
         tui.append_agent_prose(current_prose_idx, delta);
     };
     cbs.on_prose_end = [&]() {
@@ -532,6 +533,7 @@ int main(int argc, char** argv) {
             }
         }
         tui.clear_transient_status();
+        tui.record_stream_chunk();
         tui.append_transient_reasoning(delta);
     };
     cbs.on_reasoning_clear = [&]() {
