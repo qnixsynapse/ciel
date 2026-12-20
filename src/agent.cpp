@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdint>
 #include <ctime>
 #include <limits>
 #include <optional>
@@ -20,6 +21,16 @@ namespace ciel {
 using json = nlohmann::json;
 
 namespace {
+
+std::int64_t steady_clock_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// Mid-turn thread persistence interval: long agentic turns persist at most
+// once per this window instead of after every tool-call round. Turn start
+// and turn end always persist unconditionally.
+constexpr long kMidTurnPersistIntervalMs = 15000;
 
 std::string format_context_bar(int used, int max_tok) {
     int pct = max_tok > 0 ? std::clamp(used * 100 / max_tok, 0, 100) : 0;
@@ -1428,6 +1439,10 @@ void Agent::set_temporary_mode(bool on) {
 
 void Agent::persist_thread() {
     if (temporary_mode_.load()) return;
+    {
+        std::lock_guard<std::mutex> lock(persist_mutex_);
+        last_persist_ms_ = steady_clock_now_ms();
+    }
     std::string tid;
     std::string created_at;
     std::string model;
@@ -1454,6 +1469,18 @@ void Agent::persist_thread() {
             current_thread_path_ = std::move(saved_path);
         }
     }
+}
+
+void Agent::persist_thread_throttled(long min_interval_ms) {
+    const std::int64_t now = steady_clock_now_ms();
+    {
+        std::lock_guard<std::mutex> lock(persist_mutex_);
+        if (now - last_persist_ms_ < static_cast<std::int64_t>(min_interval_ms)) {
+            return;
+        }
+        last_persist_ms_ = now;
+    }
+    persist_thread();
 }
 
 void Agent::enqueue_steering(const std::string& message, const std::vector<std::string>& images) {
@@ -2362,7 +2389,7 @@ void Agent::run_turn_with_message(json initial_message) {
                     used_tokens_ = std::max(used_tokens_, estimate_tokens(messages_));
                 }
             }
-            persist_thread();
+            persist_thread_throttled(kMidTurnPersistIntervalMs);
             if (callbacks_.on_stats_updated) callbacks_.on_stats_updated();
             if (!steering.empty() || !sys_events.empty()) {
                 if ((!steering.empty() || !steering_images.empty()) && callbacks_.on_steering_applied) {
@@ -2398,7 +2425,7 @@ void Agent::run_turn_with_message(json initial_message) {
                     messages_.push_back(std::move(nudge));
                     used_tokens_ = std::max(used_tokens_, estimate_tokens(messages_));
                 }
-                persist_thread();
+                persist_thread_throttled(kMidTurnPersistIntervalMs);
                 if ((!steering.empty() || !steering_images.empty()) && callbacks_.on_steering_applied) {
                     callbacks_.on_steering_applied(steering, steering_images);
                 }
@@ -2450,7 +2477,7 @@ void Agent::run_turn_with_message(json initial_message) {
             record_thread_message_locked(amsg);
             messages_.push_back(std::move(amsg));
         }
-        persist_thread();
+        persist_thread_throttled(kMidTurnPersistIntervalMs);
 
         // Execute each tool call
         for (size_t idx = 0; idx < tool_calls.size(); ++idx) {
@@ -2697,7 +2724,7 @@ void Agent::run_turn_with_message(json initial_message) {
                     estimate_tokens(messages_)
                 );
             }
-            persist_thread();
+            persist_thread_throttled(kMidTurnPersistIntervalMs);
         }
 
         if (!is_cancelled()) {
@@ -2719,7 +2746,7 @@ void Agent::run_turn_with_message(json initial_message) {
                     }
                     used_tokens_ = std::max(used_tokens_, estimate_tokens(messages_));
                 }
-                persist_thread();
+                persist_thread_throttled(kMidTurnPersistIntervalMs);
                 if ((!steering.empty() || !steering_images.empty()) && callbacks_.on_steering_applied) {
                     callbacks_.on_steering_applied(steering, steering_images);
                 }
@@ -2748,6 +2775,10 @@ void Agent::run_turn_with_message(json initial_message) {
         clear_steering();
         clear_system_events();
     }
+    // Turn boundary: unconditional persist so the final state (including
+    // cancellations) always lands on disk even if mid-turn saves were
+    // throttled.
+    persist_thread();
 }
 
 bool Agent::compact_if_needed(bool force, const std::string& reason, bool clear_cancel_flag) {

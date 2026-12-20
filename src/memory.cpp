@@ -18,6 +18,7 @@
 #include <sstream>
 #include <string_view>
 #include <sys/file.h>
+#include <unordered_set>
 #include <thread>
 #include <unistd.h>
 
@@ -1683,33 +1684,78 @@ std::vector<ThreadInfo> MemoryStore::list_threads() {
             }
         }
         std::sort(json_files.begin(), json_files.end(), std::greater<fs::path>());
+        std::unordered_set<std::string> seen_names;
         for (const auto& p : json_files) {
+            const std::string name = p.filename().string();
+            seen_names.insert(name);
             ThreadInfo info;
-            info.filename = p.filename().string();
+            info.filename = name;
             info.path = p.string();
             info.id = p.stem().string();
             if (info.id.rfind("thread_", 0) == 0) {
                 info.id = info.id.substr(7);
             }
-            std::string raw;
-            if (read_file_text(p.string(), raw)) {
-                try {
-                    auto doc = json::parse(raw);
-                    if (doc.is_object()) {
-                        if (doc.contains("id") && doc["id"].is_string()) {
-                            info.id = doc["id"].get<std::string>();
+            // Stat the file: an unchanged (mtime_ns, size) pair means the
+            // cached metadata is still valid, so we skip reading + parsing.
+            std::error_code ec;
+            const auto size = fs::file_size(p, ec);
+            std::int64_t mtime_ns = 0;
+            bool have_stat = false;
+            if (!ec) {
+                const auto lwt = fs::last_write_time(p, ec);
+                if (!ec) {
+                    mtime_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        lwt.time_since_epoch()).count();
+                    have_stat = true;
+                }
+            }
+            const auto cached_it = have_stat ? thread_meta_cache_.find(name)
+                                             : thread_meta_cache_.end();
+            if (cached_it != thread_meta_cache_.end() &&
+                cached_it->second.mtime_ns == mtime_ns &&
+                cached_it->second.size == size) {
+                info.id = cached_it->second.id;
+                info.created_at = cached_it->second.created_at;
+                info.updated_at = cached_it->second.updated_at;
+                info.message_count = cached_it->second.message_count;
+            } else {
+                std::string raw;
+                if (read_file_text(p.string(), raw)) {
+                    try {
+                        auto doc = json::parse(raw);
+                        if (doc.is_object()) {
+                            if (doc.contains("id") && doc["id"].is_string()) {
+                                info.id = doc["id"].get<std::string>();
+                            }
+                            info.created_at = doc.value("created_at", "");
+                            info.updated_at = doc.value("updated_at", "");
+                            if (doc.contains("messages") && doc["messages"].is_array()) {
+                                info.message_count = doc["messages"].size();
+                            } else {
+                                info.message_count = doc.value("message_count", size_t{0});
+                            }
                         }
-                        info.created_at = doc.value("created_at", "");
-                        info.updated_at = doc.value("updated_at", "");
-                        if (doc.contains("messages") && doc["messages"].is_array()) {
-                            info.message_count = doc["messages"].size();
-                        } else {
-                            info.message_count = doc.value("message_count", size_t{0});
-                        }
-                    }
-                } catch (...) {}
+                    } catch (...) {}
+                }
+                if (have_stat) {
+                    ThreadMetaCacheEntry& e = thread_meta_cache_[name];
+                    e.mtime_ns = mtime_ns;
+                    e.size = size;
+                    e.id = info.id;
+                    e.created_at = info.created_at;
+                    e.updated_at = info.updated_at;
+                    e.message_count = info.message_count;
+                }
             }
             threads.push_back(std::move(info));
+        }
+        // Evict cache entries for files that disappeared.
+        for (auto it = thread_meta_cache_.begin(); it != thread_meta_cache_.end();) {
+            if (seen_names.count(it->first) == 0) {
+                it = thread_meta_cache_.erase(it);
+            } else {
+                ++it;
+            }
         }
         std::sort(threads.begin(), threads.end(), [](const ThreadInfo& a, const ThreadInfo& b) {
             if (a.updated_at != b.updated_at) return a.updated_at > b.updated_at;

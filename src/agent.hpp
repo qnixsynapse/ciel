@@ -268,6 +268,12 @@ private:
     void reset_thread_state_locked();
     void record_thread_message_locked(const nlohmann::json& msg);
     void persist_thread();
+    // Persists only if at least min_interval_ms elapsed since the last
+    // persist (any kind). Used for mid-turn saves so long agentic turns do
+    // not dump the whole conversation after every tool-call round.
+    void persist_thread_throttled(long min_interval_ms);
+    std::mutex persist_mutex_;
+    std::int64_t last_persist_ms_ = 0;
 
     struct SlotSaveSnapshot {
         std::string thread_id;

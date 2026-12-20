@@ -5,11 +5,13 @@
 #include "provider.hpp"
 
 #include <ctime>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace ciel {
@@ -248,6 +250,19 @@ private:
     std::string dream_checkpoint_file_;
     bool initialized_ = false;
     mutable std::recursive_mutex mutex_;
+
+    // Metadata cache for list_threads(): avoids re-parsing every thread JSON
+    // when only a few files changed. Keyed by filename, validated by
+    // (mtime_ns, size); guarded by mutex_.
+    struct ThreadMetaCacheEntry {
+        std::int64_t mtime_ns = 0;
+        std::uintmax_t size = 0;
+        std::string id;
+        std::string created_at;
+        std::string updated_at;
+        std::size_t message_count = 0;
+    };
+    std::unordered_map<std::string, ThreadMetaCacheEntry> thread_meta_cache_;
 };
 
 class DreamScheduler {
