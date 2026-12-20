@@ -16,7 +16,11 @@
 #include <QPointer>
 #include <QStandardPaths>
 #include <QTimeZone>
+#include <algorithm>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <unordered_set>
 
 namespace ciel::studio {
 
@@ -454,7 +458,9 @@ void AgentBridge::start() {
         QMetaObject::invokeMethod(this, [this, model, mods, effort, st, threads = std::move(threads), jobs = std::move(jobs)]() {
             emit initialized(model, effort, st.used_tokens, st.max_tokens, st.predicted_tps);
             emit activeModalitiesChanged(mods, model);
-            emit threadsRefreshed(threads);
+            if (noteThreadsIfChanged(threads)) {
+                emit threadsRefreshed(threads);
+            }
             emit jobsUpdated(jobs);
         }, Qt::QueuedConnection);
 
@@ -829,7 +835,9 @@ void AgentBridge::drainAndRunPendingSystemEvents() {
     busy_.store(false);
     agent_->register_session("studio", false, outbox_polling_enabled_);
     QMetaObject::invokeMethod(this, [this, threads = std::move(threads), tps, cancelled, notification_body]() {
-        emit threadsRefreshed(threads);
+        if (noteThreadsIfChanged(threads)) {
+            emit threadsRefreshed(threads);
+        }
         emit turnFinished(tps);
         if (!cancelled) {
             emit turnNotificationRequested(notification_body);
@@ -896,7 +904,9 @@ void AgentBridge::runUserTurnImpl(std::optional<size_t> rewind_user_turn_idx,
         agent_->register_session("studio", false, outbox_polling_enabled_);
         QMetaObject::invokeMethod(this, [this, threads = std::move(threads), tps, cancelled, notification_body]() {
             touchActivity();
-            emit threadsRefreshed(threads);
+            if (noteThreadsIfChanged(threads)) {
+                emit threadsRefreshed(threads);
+            }
             emit turnFinished(tps);
             if (!cancelled) {
                 emit turnNotificationRequested(notification_body);
@@ -1257,7 +1267,9 @@ void AgentBridge::deleteThread(const QString& thread_id) {
         }
         auto threads = loadThreadSummaries();
         QMetaObject::invokeMethod(this, [this, threads = std::move(threads), was_active]() {
-            emit threadsRefreshed(threads);
+            if (noteThreadsIfChanged(threads)) {
+                emit threadsRefreshed(threads);
+            }
             if (was_active) {
                 session_diffs_.clear();
                 emit sessionDiffsChanged(session_diffs_);
@@ -1271,7 +1283,9 @@ void AgentBridge::refreshThreads() {
     enqueueTask([this]() {
         auto threads = loadThreadSummaries();
         QMetaObject::invokeMethod(this, [this, threads = std::move(threads)]() {
-            emit threadsRefreshed(threads);
+            if (noteThreadsIfChanged(threads)) {
+                emit threadsRefreshed(threads);
+            }
         }, Qt::QueuedConnection);
     });
 }
@@ -2233,47 +2247,144 @@ QStringList AgentBridge::extractMessageImages(const nlohmann::json& msg) {
     return out;
 }
 
-QVector<ThreadSummary> AgentBridge::loadThreadSummaries() const {
-    QVector<ThreadSummary> out;
+QVector<ThreadSummary> AgentBridge::loadThreadSummaries() {
     std::string mem_dir;
     {
         std::lock_guard<std::mutex> lock(config_mutex_);
         mem_dir = config_.memory_dir.empty() ? ciel::default_memory_dir() : config_.memory_dir;
     }
-    ciel::MemoryStore store(mem_dir);
-    const auto threads = store.list_threads();
-    out.reserve(static_cast<qsizetype>(threads.size()));
+    const std::filesystem::path threads_dir = std::filesystem::path(mem_dir) / "threads";
+    std::error_code ec;
+    if (!std::filesystem::is_directory(threads_dir, ec)) {
+        return {};
+    }
 
-    for (const auto& th : threads) {
-        nlohmann::json doc;
-        QString first_msg = QString::fromStdString(th.id);
-        if (store.load_thread(th.id, doc) && doc.contains("messages") && doc["messages"].is_array()) {
-            for (const auto& m : doc["messages"]) {
-                if (m.value("role", "") == "user") {
-                    const QString txt = extractMessageText(m).simplified();
-                    if (txt.startsWith(QStringLiteral("[System Event"))) {
-                        continue;
+    struct Row {
+        std::string updated_at;
+        std::string filename;
+        ThreadSummary summary;
+    };
+    std::vector<Row> rows;
+    std::unordered_set<std::string> seen;
+
+    {
+        std::lock_guard<std::mutex> lock(thread_cache_mutex_);
+        for (const auto& entry : std::filesystem::directory_iterator(threads_dir, ec)) {
+            if (ec) break;
+            if (!entry.is_regular_file() || entry.path().extension() != ".json") continue;
+            const std::string filename = entry.path().filename().string();
+            std::int64_t mtime_ns = 0;
+            std::int64_t size = 0;
+            {
+                std::error_code sec;
+                const auto mtime = std::filesystem::last_write_time(entry, sec);
+                if (!sec) {
+                    mtime_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    mtime.time_since_epoch()).count();
+                }
+                size = static_cast<std::int64_t>(entry.file_size(sec));
+            }
+            seen.insert(filename);
+
+            const auto cached_it = thread_summary_cache_.find(filename);
+            if (cached_it != thread_summary_cache_.end() &&
+                cached_it->second.mtime_ns == mtime_ns && cached_it->second.size == size) {
+                rows.push_back({cached_it->second.updated_at, filename, cached_it->second.summary});
+                continue;
+            }
+
+            std::string stem = entry.path().stem().string();
+            std::string id = stem.rfind("thread_", 0) == 0 ? stem.substr(7) : stem;
+            std::string created_at;
+            std::string updated_at;
+            QString first_msg;
+            std::ifstream in(entry.path());
+            std::ostringstream buf;
+            buf << in.rdbuf();
+            try {
+                const auto doc = nlohmann::json::parse(buf.str());
+                if (doc.is_object()) {
+                    if (doc.contains("id") && doc["id"].is_string()) {
+                        id = doc["id"].get<std::string>();
                     }
-                    if (!txt.isEmpty()) {
-                        first_msg = txt;
-                        break;
-                    }
-                    if (!extractMessageImages(m).isEmpty()) {
-                        first_msg = QStringLiteral("[image]");
-                        break;
+                    created_at = doc.value("created_at", "");
+                    updated_at = doc.value("updated_at", "");
+                    if (doc.contains("messages") && doc["messages"].is_array()) {
+                        for (const auto& m : doc["messages"]) {
+                            if (m.value("role", "") == "user") {
+                                const QString txt = extractMessageText(m).simplified();
+                                if (txt.startsWith(QStringLiteral("[System Event"))) {
+                                    continue;
+                                }
+                                if (!txt.isEmpty()) {
+                                    first_msg = txt;
+                                    break;
+                                }
+                                if (!extractMessageImages(m).isEmpty()) {
+                                    first_msg = QStringLiteral("[image]");
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
+            } catch (...) {
+            }
+            if (first_msg.isEmpty()) {
+                first_msg = QString::fromStdString(id);
+            }
+
+            ThreadSummary item;
+            item.id = QString::fromStdString(id);
+            item.timestampLabel = formatTimestampMmDdHhMm(created_at.empty() ? updated_at : created_at);
+            item.firstMessage = first_msg;
+            item.displayLabel = QStringLiteral("%1: %2").arg(item.timestampLabel, first_msg);
+
+            CachedThreadEntry cached;
+            cached.mtime_ns = mtime_ns;
+            cached.size = size;
+            cached.updated_at = updated_at;
+            cached.summary = item;
+            thread_summary_cache_[filename] = std::move(cached);
+            rows.push_back({updated_at, filename, std::move(item)});
+        }
+        for (auto it = thread_summary_cache_.begin(); it != thread_summary_cache_.end();) {
+            if (seen.count(it->first) == 0) {
+                it = thread_summary_cache_.erase(it);
+            } else {
+                ++it;
             }
         }
-        const QString stamp = formatTimestampMmDdHhMm(th.created_at.empty() ? th.updated_at : th.created_at);
-        ThreadSummary item;
-        item.id = QString::fromStdString(th.id);
-        item.timestampLabel = stamp;
-        item.firstMessage = first_msg;
-        item.displayLabel = QStringLiteral("%1: %2").arg(stamp, first_msg);
-        out.push_back(std::move(item));
+    }
+
+    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+        if (a.updated_at != b.updated_at) return a.updated_at > b.updated_at;
+        return a.filename > b.filename;
+    });
+    QVector<ThreadSummary> out;
+    out.reserve(static_cast<qsizetype>(rows.size()));
+    for (auto& row : rows) {
+        out.push_back(std::move(row.summary));
     }
     return out;
+}
+
+bool AgentBridge::noteThreadsIfChanged(const QVector<ThreadSummary>& threads) {
+    if (threads.size() == last_emitted_threads_.size()) {
+        bool equal = true;
+        for (int i = 0; i < threads.size(); ++i) {
+            const auto& a = threads.at(i);
+            const auto& b = last_emitted_threads_.at(i);
+            if (a.id != b.id || a.timestampLabel != b.timestampLabel ||
+                a.firstMessage != b.firstMessage || a.displayLabel != b.displayLabel) {
+                equal = false;
+                break;
+            }
+        }
+        if (equal) return false;
+    }
+    last_emitted_threads_ = threads;
+    return true;
 }
 
 void AgentBridge::mergeSessionDiffs(const QVector<ToolDiffItem>& diffs) {

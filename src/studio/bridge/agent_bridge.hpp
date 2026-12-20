@@ -236,7 +236,9 @@ private:
     void syncSettingsIfChanged();
     void mergeSessionDiffs(const QVector<ToolDiffItem>& diffs);
     void pollModelTransition(const QString& model, bool expect_loaded, int attempts_left);
-    [[nodiscard]] QVector<ThreadSummary> loadThreadSummaries() const;
+    [[nodiscard]] QVector<ThreadSummary> loadThreadSummaries();
+    // UI-thread only: returns true (and records) when the list differs from the last emitted one.
+    bool noteThreadsIfChanged(const QVector<ThreadSummary>& threads);
     [[nodiscard]] QVector<JobSummary> snapshotJobs() const;
     [[nodiscard]] QString attachmentsDir() const;
     [[nodiscard]] QString threadWorkspaceDir(const std::string& thread_id) const;
@@ -264,6 +266,16 @@ private:
         }
     };
     void denyAllPendingConfirms();
+
+    struct CachedThreadEntry {
+        std::int64_t mtime_ns = 0;
+        std::int64_t size = 0;
+        std::string updated_at; // raw ISO timestamp, for sort order only
+        ThreadSummary summary;
+    };
+    std::mutex thread_cache_mutex_;
+    std::unordered_map<std::string, CachedThreadEntry> thread_summary_cache_;
+    QVector<ThreadSummary> last_emitted_threads_; // touched on the UI thread only
 
     mutable std::mutex config_mutex_;
     ciel::Config config_;
