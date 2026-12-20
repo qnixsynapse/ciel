@@ -205,6 +205,7 @@ public:
     void onCompactStart(const QString& reason);
     void onCompactToken();
     void onCompactEnd();
+    void onCompacted(const QString& summary, const QString& reason, int covered_count, const QString& compacted_at);
     void onDreamStart();
     void onDreamStatus(const QString& status);
     void onDreamToken();
@@ -271,6 +272,7 @@ private:
                           const QStringList& attached_files = {});
     AssistantTurnWidgets appendAssistantBlock(const QString& summary_event, size_t user_turn_idx, const QString& user_text, const QStringList& user_images);
     void appendAssistantSegment(AssistantTurnWidgets& turn, const QString& summary_event);
+    QWidget* appendCompactionDivider(const QString& summary, const QString& reason, int covered_count, const QString& compacted_at);
     void finalizeActiveSegmentProse();
     void finalizeActiveTurnVisuals(double tps, bool show_action_bar);
     void startNewSegmentIfNeeded();

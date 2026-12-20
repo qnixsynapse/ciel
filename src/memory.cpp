@@ -1601,7 +1601,8 @@ std::string MemoryStore::save_thread(
     const std::string& model,
     const std::string& workspace_dir,
     const nlohmann::json& compaction,
-    const std::string& session_start_time
+    const std::string& session_start_time,
+    const std::vector<nlohmann::json>& compaction_marks
 ) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (messages.empty()) return "";
@@ -1632,6 +1633,20 @@ std::string MemoryStore::save_thread(
     }
     if (!session_start_time.empty()) {
         doc["session_start_time"] = session_start_time;
+    }
+    // Dual-write: "compactions" is the display history (TUI markers);
+    // "compaction" mirrors the latest checkpoint for resume/rollback readers.
+    if (!compaction_marks.empty()) {
+        json marks_arr = json::array();
+        for (const auto& m : compaction_marks) {
+            if (!m.is_object() || !m.contains("summary") || !m["summary"].is_string()
+                || m["summary"].get<std::string>().empty()) continue;
+            marks_arr.push_back(m);
+        }
+        if (!marks_arr.empty()) {
+            doc["compactions"] = marks_arr;
+            doc["compaction"] = marks_arr.back();
+        }
     }
     if (compaction.is_object() && compaction.contains("summary") &&
         compaction["summary"].is_string() && !compaction["summary"].get<std::string>().empty()) {

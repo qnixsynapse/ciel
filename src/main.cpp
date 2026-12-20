@@ -4,6 +4,7 @@
 #include "watch/notifier.hpp"
 #include "watch/watch_config.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -166,10 +167,42 @@ std::string extract_msg_display_text(const nlohmann::json& m) {
     return "";
 }
 
-void replay_thread_to_tui(ciel::Tui& tui, const std::vector<nlohmann::json>& msgs) {
+std::string last_mark_suffix(const std::vector<nlohmann::json>& marks) {
+    if (marks.empty()) return "";
+    int covered = 0;
+    for (const auto& m : marks) {
+        covered = std::max(covered, m.value("covered_count", 0));
+    }
+    return ", compacted at #" + std::to_string(covered);
+}
+
+void replay_thread_to_tui(ciel::Tui& tui, const std::vector<nlohmann::json>& msgs,
+                          const std::vector<nlohmann::json>& marks = {}) {
     std::vector<std::pair<std::string, size_t>> pending_tools;
+    // Compaction markers land between messages: a mark with covered_count N
+    // belongs after message N-1 (N == 0 -> before the first message).
+    auto sorted_marks = marks;
+    std::stable_sort(sorted_marks.begin(), sorted_marks.end(), [](const auto& a, const auto& b) {
+        return a.value("covered_count", 0) < b.value("covered_count", 0);
+    });
+    size_t next_mark = 0;
+    auto flush_marks_upto = [&](int limit) {
+        while (next_mark < sorted_marks.size()
+               && sorted_marks[next_mark].value("covered_count", 0) <= limit) {
+            const auto& mk = sorted_marks[next_mark];
+            tui.add_compaction_marker(
+                mk.value("summary", std::string()),
+                mk.value("reason", std::string()),
+                mk.value("covered_count", 0),
+                mk.value("compacted_at", std::string()));
+            ++next_mark;
+        }
+    };
+    int msg_index = -1;
     for (const auto& m : msgs) {
         if (!m.is_object()) continue;
+        ++msg_index;
+        flush_marks_upto(msg_index);
         std::string role = m.value("role", "");
         std::string text = extract_msg_display_text(m);
         if (role == "user") {
@@ -191,7 +224,9 @@ void replay_thread_to_tui(ciel::Tui& tui, const std::vector<nlohmann::json>& msg
                         fn = tc["function"].value("name", "tool");
                         args = tc["function"].value("arguments", "");
                     }
-                    size_t tidx = tui.start_tool_action(fn, args);
+                    std::string desc, cmd;
+                    ciel::Agent::describe_tool_call(fn, args, &desc, &cmd);
+                    size_t tidx = tui.start_tool_action(desc, cmd);
                     pending_tools.emplace_back(id, tidx);
                 }
             }
@@ -213,6 +248,7 @@ void replay_thread_to_tui(ciel::Tui& tui, const std::vector<nlohmann::json>& msg
             }
         }
     }
+    flush_marks_upto(static_cast<int>(msgs.size()));
     for (const auto& pt : pending_tools) {
         tui.finish_tool_action(pt.second, true);
     }
@@ -615,6 +651,10 @@ int main(int argc, char** argv) {
         tui.clear_transient_status();
         restore_base_status();
     };
+    cbs.on_compacted = [&](const std::string& summary, const std::string& reason,
+                           int covered_count, const std::string& compacted_at) {
+        tui.add_compaction_marker(summary, reason, covered_count, compacted_at);
+    };
 
     ciel::Agent agent(cfg, cbs);
     if (temporary) {
@@ -772,9 +812,10 @@ int main(int argc, char** argv) {
             std::string err;
             if (agent.resume_thread(resume_id, &err)) {
                 auto msgs = agent.thread_messages();
-                replay_thread_to_tui(tui, msgs);
+                replay_thread_to_tui(tui, msgs, agent.thread_compaction_marks());
                 tui.add_notice("Resumed session " + agent.current_thread_id() +
-                               " (" + std::to_string(msgs.size()) + " messages).");
+                               " (" + std::to_string(msgs.size()) + " messages" +
+                               last_mark_suffix(agent.thread_compaction_marks()) + ").");
             } else {
                 tui.add_error("Failed to resume session '" + resume_id + "': " + err);
             }
@@ -782,9 +823,10 @@ int main(int argc, char** argv) {
             std::string err;
             if (agent.continue_latest_thread(&err)) {
                 auto msgs = agent.thread_messages();
-                replay_thread_to_tui(tui, msgs);
+                replay_thread_to_tui(tui, msgs, agent.thread_compaction_marks());
                 tui.add_notice("Continued session " + agent.current_thread_id() +
-                               " (" + std::to_string(msgs.size()) + " messages).");
+                               " (" + std::to_string(msgs.size()) + " messages" +
+                               last_mark_suffix(agent.thread_compaction_marks()) + ").");
             } else {
                 tui.add_notice("No previous session found; starting a new session.");
             }

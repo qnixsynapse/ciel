@@ -51,12 +51,14 @@ struct ReActEventItem {
 };
 
 struct ChatMessageItem {
-    QString role;         // "user" or "assistant"
-    QString text;
-    QString summaryEvent; // e.g. "Thought · 1 tool call"
+    QString role;         // "user", "assistant", or "compaction" (divider marker)
+    QString text;         // message text, or compaction summary for "compaction"
+    QString summaryEvent; // e.g. "Thought · 1 tool call"; compaction reason for "compaction"
     QStringList images;   // data URIs, local file paths, or "placeholder:image"
     QVector<ReActEventItem> reactEvents;
     double tps = 0.0;
+    int coveredCount = 0;      // "compaction" only: raw messages covered
+    QString compactedAt;       // "compaction" only: ISO timestamp
 };
 
 struct ModelItem {
@@ -189,6 +191,7 @@ signals:
     void compactStarted(const QString& reason);
     void compactToken();
     void compactEnded();
+    void compacted(const QString& summary, const QString& reason, int covered_count, const QString& compacted_at);
     void steeringApplied(const QString& text, const QStringList& image_data_uris);
     void dreamStarted();
     void dreamStatus(const QString& status);

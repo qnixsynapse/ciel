@@ -1497,6 +1497,16 @@ void ChatView::loadMessages(const QVector<ChatMessageItem>& messages) {
     double open_turn_tps = 0.0;
 
     for (const auto& m : messages) {
+        if (m.role == QStringLiteral("compaction")) {
+            // A compaction marker closes the current assistant turn so any
+            // following messages start a fresh block.
+            has_open_turn = false;
+            open_turn = {};
+            open_turn_raw.clear();
+            open_turn_tps = 0.0;
+            appendCompactionDivider(m.text, m.summaryEvent, m.coveredCount, m.compactedAt);
+            continue;
+        }
         if (m.role == QStringLiteral("user")) {
             has_open_turn = false;
             open_turn = {};
@@ -2649,6 +2659,62 @@ void ChatView::onCompactEnd() {
     } else {
         orb_->setState(OrbState::Vanished);
     }
+}
+
+QWidget* ChatView::appendCompactionDivider(const QString& summary, const QString& reason, int covered_count, const QString& compacted_at) {
+    if (!thread_layout_) return nullptr;
+    const auto& pal = theme_->palette();
+
+    auto* row = new QWidget(thread_container_);
+    auto* v = new QVBoxLayout(row);
+    v->setContentsMargins(32, 4, 4, 4);
+    v->setSpacing(0);
+
+    QString head = QStringLiteral("Compacted %1 message%2")
+                       .arg(covered_count)
+                       .arg(covered_count == 1 ? QString() : QStringLiteral("s"));
+    if (!reason.trimmed().isEmpty()) {
+        head += QStringLiteral(" \xc2\xb7 ") + reason.trimmed();
+    }
+
+    auto* title_lbl = new QLabel(head, row);
+    title_lbl->setStyleSheet(QStringLiteral(
+        "background: transparent; font-family: monospace; font-size: 10.5px; color: %1;"
+    ).arg(pal.textSecondary.name()));
+
+    int nl = summary.indexOf(QLatin1Char('\n'));
+    QString snippet = (nl >= 0 ? summary.left(nl) : summary).trimmed();
+    if (snippet.length() > 96) {
+        snippet = snippet.left(96) + QStringLiteral("\xe2\x80\xa6");
+    }
+    QString meta = compacted_at.isEmpty() ? QStringLiteral("compacted") : compacted_at;
+    if (!snippet.isEmpty()) {
+        meta += QStringLiteral(" \xc2\xb7 ") + snippet;
+    }
+
+    auto* meta_lbl = new QLabel(meta, row);
+    meta_lbl->setStyleSheet(QStringLiteral(
+        "background: transparent; font-family: monospace; font-size: 10.5px; color: %1;"
+    ).arg(pal.textMuted.name()));
+
+    if (!summary.isEmpty()) {
+        title_lbl->setToolTip(summary);
+        meta_lbl->setToolTip(summary);
+    }
+
+    v->addWidget(title_lbl);
+    v->addWidget(meta_lbl);
+    thread_layout_->insertWidget(thread_layout_->count() - 1, row);
+    return row;
+}
+
+void ChatView::onCompacted(const QString& summary, const QString& reason, int covered_count, const QString& compacted_at) {
+    if (is_empty_mode_) return;
+    if (active_turn_.container) {
+        finalizeActiveTurnVisuals(0.0, false);
+    }
+    appendCompactionDivider(summary, reason, covered_count, compacted_at);
+    scrollToBottom();
 }
 
 void ChatView::onErrorNotice(const QString& text) {

@@ -344,6 +344,16 @@ void AgentBridge::createAgent() {
             emit compactEnded();
         }, Qt::QueuedConnection);
     };
+    cb.on_compacted = [this](const std::string& summary, const std::string& reason,
+                             int covered_count, const std::string& compacted_at) {
+        QString qs = QString::fromStdString(summary);
+        QString qr = QString::fromStdString(reason);
+        QString qt = QString::fromStdString(compacted_at);
+        QMetaObject::invokeMethod(this, [this, qs = std::move(qs), qr = std::move(qr),
+                                         covered_count, qt = std::move(qt)]() {
+            emit compacted(qs, qr, covered_count, qt);
+        }, Qt::QueuedConnection);
+    };
     cb.on_steering_applied = [this](const std::string& text, const std::vector<std::string>& images) {
         QString qt = QString::fromStdString(text);
         QStringList qimgs;
@@ -1069,6 +1079,27 @@ void AgentBridge::resumeThread(const QString& thread_id) {
         bool had_thought = false;
         int tool_count = 0;
 
+        // Compaction markers land between messages: a mark with covered_count N
+        // belongs after raw message N-1 (N == 0 -> before the first message).
+        auto marks = agent_->thread_compaction_marks();
+        std::stable_sort(marks.begin(), marks.end(), [](const auto& a, const auto& b) {
+            return a.value("covered_count", 0) < b.value("covered_count", 0);
+        });
+        size_t next_mark = 0;
+        auto flush_marks_upto = [&](int limit) {
+            while (next_mark < marks.size() && marks[next_mark].value("covered_count", 0) <= limit) {
+                const auto& mk = marks[next_mark];
+                ChatMessageItem item;
+                item.role = QStringLiteral("compaction");
+                item.text = QString::fromStdString(mk.value("summary", std::string()));
+                item.summaryEvent = QString::fromStdString(mk.value("reason", std::string()));
+                item.coveredCount = mk.value("covered_count", 0);
+                item.compactedAt = QString::fromStdString(mk.value("compacted_at", std::string()));
+                items.push_back(std::move(item));
+                ++next_mark;
+            }
+        };
+
         auto buildSummary = [&]() -> QString {
             QStringList parts;
             if (had_thought) parts << QStringLiteral("Thought");
@@ -1078,7 +1109,10 @@ void AgentBridge::resumeThread(const QString& thread_id) {
             return parts.join(QStringLiteral(" · "));
         };
 
+        int raw_idx = -1;
         for (const auto& m : raw_msgs) {
+            ++raw_idx;
+            flush_marks_upto(raw_idx);
             const std::string role = m.value("role", "");
             if (role == "user") {
                 QString content = extractMessageText(m).trimmed();
@@ -1187,6 +1221,8 @@ void AgentBridge::resumeThread(const QString& thread_id) {
                 }
             }
         }
+
+        flush_marks_upto(static_cast<int>(raw_msgs.size()));
 
         // Flush trailing ReAct-only assistant turn if no final prose was emitted
         if (!pending_react.isEmpty()) {

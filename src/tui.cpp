@@ -645,6 +645,74 @@ std::vector<VisualLine> Tui::layout_block(const DisplayBlock& b, int width) {
             }
             break;
         }
+        case BlockKind::CompactionMarker: {
+            auto first_line = [](const std::string& raw) {
+                std::string out;
+                for (size_t i = 0; i < raw.size(); ++i) {
+                    char c = raw[i];
+                    if (c == '\n' || c == '\r') break;
+                    if (c == '\t') out.append("    ");
+                    else out.push_back(c);
+                }
+                return out;
+            };
+            // Codepoint-granular clip with ellipsis (width approximated as
+            // one column per codepoint, same as the tool wave animation).
+            auto clip = [](const std::string& s, int max_cols) {
+                if (max_cols < 4) max_cols = 4;
+                if (utf8_cols(s) <= max_cols) return s;
+                std::string out;
+                size_t pos = 0;
+                int col = 0;
+                while (pos < s.size()) {
+                    size_t nxt = utf8_next(s, pos);
+                    if (col + 1 > max_cols - 1) break;
+                    out.append(s, pos, nxt - pos);
+                    ++col;
+                    pos = nxt;
+                }
+                out.push_back('\xe2\x80\xa6');
+                return out;
+            };
+            std::string head = " Compacted " + std::to_string(b.covered_count)
+                             + (b.covered_count == 1 ? " message" : " messages");
+            if (!b.compaction_reason.empty()) head += " \xc2\xb7 " + b.compaction_reason;
+            std::string head_clip = clip(head, std::max(8, width - 10));
+            std::string div_text = "\xe2\x95\xbc\xe2\x95\xbc\xe2\x95\xbc " + head_clip + " ";
+            int fill = width - 1 - utf8_cols(div_text);
+            for (int i = 0; i < fill; ++i) div_text += "\xe2\x95\xbc";
+            VisualLine divider;
+            divider.prefix = "\xe2\x94\x9c";
+            divider.text = std::move(div_text);
+            divider.is_compaction_divider = true;
+            lines.push_back(std::move(divider));
+
+            std::string meta = b.compacted_at.empty() ? std::string("compacted") : b.compacted_at;
+            if (!b.expanded) {
+                std::string snip = first_line(b.compaction_summary);
+                if (!snip.empty()) {
+                    int snip_max = std::max(8, width - 6 - utf8_cols(meta) - 3);
+                    meta += " \xc2\xb7 " + clip(snip, snip_max);
+                }
+            }
+            VisualLine meta_vl;
+            meta_vl.prefix = "    \xe2\x94\x94 ";
+            meta_vl.text = clip(meta, std::max(8, width - 6));
+            meta_vl.is_compaction_meta = true;
+            lines.push_back(std::move(meta_vl));
+
+            if (b.expanded && !b.compaction_summary.empty()) {
+                auto wrapped = wrap_text(b.compaction_summary, std::max(10, width - 6));
+                for (const auto& wl : wrapped) {
+                    VisualLine vl;
+                    vl.prefix = "      ";
+                    vl.text = wl;
+                    vl.is_compaction_meta = true;
+                    lines.push_back(std::move(vl));
+                }
+            }
+            break;
+        }
         case BlockKind::Notice: {
             auto wrapped = wrap_text(b.text, body_width);
             for (size_t i = 0; i < wrapped.size(); ++i) {
@@ -789,6 +857,26 @@ void Tui::add_notice(const std::string& text) {
     notify_redraw();
 }
 
+size_t Tui::add_compaction_marker(const std::string& summary, const std::string& reason,
+                                  int covered_count, const std::string& compacted_at) {
+    size_t idx = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        DisplayBlock b;
+        b.kind = BlockKind::CompactionMarker;
+        b.compaction_summary = summary;
+        b.compaction_reason = reason;
+        b.covered_count = covered_count;
+        b.compacted_at = compacted_at;
+        b.expanded = tools_expanded_default_;
+        idx = blocks_.size();
+        blocks_.push_back(std::move(b));
+        last_activity_ = std::chrono::steady_clock::now();
+    }
+    notify_redraw();
+    return idx;
+}
+
 void Tui::add_warning(const std::string& text) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -826,7 +914,7 @@ void Tui::toggle_expand_tools() {
         std::lock_guard<std::mutex> lock(mutex_);
         tools_expanded_default_ = !tools_expanded_default_;
         for (auto& b : blocks_) {
-            if (b.kind == BlockKind::ToolAction) {
+            if (b.kind == BlockKind::ToolAction || b.kind == BlockKind::CompactionMarker) {
                 b.expanded = tools_expanded_default_;
                 b.cached_width = -1;
             }
@@ -1117,6 +1205,14 @@ void Tui::render_visible() {
                     } else {
                         // Wrapped brief continuation lines keep the tool-brief gray
                         // instead of falling back to the default prose color.
+                        frame << "\x1b[90m" << vl.prefix << "\x1b[38;5;246m" << vl.text << "\x1b[0m";
+                    }
+                    break;
+                }
+                case BlockKind::CompactionMarker: {
+                    if (vl.is_compaction_divider) {
+                        frame << "\x1b[95m" << vl.prefix << vl.text << "\x1b[0m";
+                    } else {
                         frame << "\x1b[90m" << vl.prefix << "\x1b[38;5;246m" << vl.text << "\x1b[0m";
                     }
                     break;

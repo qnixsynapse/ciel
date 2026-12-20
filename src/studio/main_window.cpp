@@ -831,6 +831,10 @@ void MainWindow::wireSignals() {
             updateTrayActivity(OrbState::Resting, QStringLiteral("Idle"));
         }
     });
+    connect(bridge_, &AgentBridge::compacted, this,
+            [this](const QString& summary, const QString& reason, int covered_count, const QString& compacted_at) {
+        chat_view_->onCompacted(summary, reason, covered_count, compacted_at);
+    });
     connect(bridge_, &AgentBridge::steeringApplied, chat_view_, &ChatView::onSteeringApplied);
     connect(bridge_, &AgentBridge::dreamStarted, this, [this]() {
         chat_view_->onDreamStart();

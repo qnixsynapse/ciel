@@ -554,6 +554,52 @@ std::string Agent::extract_partial_json_string(const std::string& partial_json, 
     return out;
 }
 
+void Agent::describe_tool_call(
+    const std::string& name,
+    const std::string& args_json,
+    std::string* out_desc,
+    std::string* out_cmd) {
+    // Single source of truth for turning a stored tool call into the
+    // human-readable transcript pair (desc, cmd). Mirrors the live-path
+    // formatting in the streaming and execution callbacks so resumed
+    // threads render identically to fresh ones.
+    *out_desc = name.empty() ? "Tool call" : name;
+    out_cmd->clear();
+    nlohmann::json parsed = nlohmann::json::object();
+    bool is_object = true;
+    if (!args_json.empty()) {
+        try {
+            parsed = nlohmann::json::parse(args_json);
+            is_object = parsed.is_object();
+        } catch (...) {
+            is_object = false;
+        }
+    }
+    if (!is_object) return; // Malformed args: fall back to the tool name only.
+    auto get_str = [&parsed](const char* key) -> std::string {
+        auto it = parsed.find(key);
+        if (it != parsed.end() && it->is_string()) return it->get<std::string>();
+        return "";
+    };
+    if (name == "python_shell") {
+        std::string brief = get_str("brief");
+        *out_desc = brief.empty() ? "Performed an action" : brief;
+        *out_cmd = get_str("code");
+    } else if (name == "memory_read") {
+        std::string q = get_str("query");
+        *out_desc = q.empty() ? "Memory: search" : ("Memory: search \"" + q + "\"");
+        if (!q.empty()) *out_cmd = "query=" + q;
+    } else if (name == "memory_record") {
+        std::string cat = get_str("category");
+        std::string imp = get_str("importance");
+        if (cat.empty()) cat = "fact";
+        if (imp.empty()) imp = "normal";
+        *out_desc = "Memory: record [" + cat + "/" + imp + "]";
+        *out_cmd = get_str("content");
+    }
+    // Other tools: the tool name is the description, matching streaming.
+}
+
 void Agent::initialize() {
     std::string shell_err = shell_.initialize();
     if (!shell_err.empty() && callbacks_.on_error) {
@@ -1210,6 +1256,11 @@ std::vector<json> Agent::thread_messages() const {
     return thread_messages_;
 }
 
+std::vector<json> Agent::thread_compaction_marks() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return thread_compaction_marks_;
+}
+
 bool Agent::resume_thread(const std::string& thread_id_or_filename, std::string* out_error) {
     cancel_and_wait_idle_slot_save();
     json doc;
@@ -1260,27 +1311,42 @@ bool Agent::resume_thread(const std::string& thread_id_or_filename, std::string*
         // resumes from [system + summary wrapper, post-compaction tail] while
         // the raw thread log stays complete for search and rewind.
         thread_compaction_ = nlohmann::json();
+        thread_compaction_marks_.clear();
+        if (doc.contains("compactions") && doc["compactions"].is_array()) {
+            for (const auto& cp : doc["compactions"]) {
+                if (!cp.is_object()) continue;
+                if (!cp.contains("summary") || !cp["summary"].is_string()
+                    || cp["summary"].get<std::string>().empty()) continue;
+                thread_compaction_marks_.push_back(cp);
+            }
+        }
+        // The latest checkpoint drives the rebuilt live context (marks are
+        // display-only history); fall back to the legacy single-object field.
+        nlohmann::json cp = nlohmann::json();
+        if (!thread_compaction_marks_.empty()) {
+            cp = thread_compaction_marks_.back();
+        } else if (doc.contains("compaction") && doc["compaction"].is_object()
+                   && doc["compaction"].contains("summary")
+                   && doc["compaction"]["summary"].is_string()
+                   && !doc["compaction"]["summary"].get<std::string>().empty()) {
+            cp = doc["compaction"];
+        }
         int covered_count = 0;
-        if (doc.contains("compaction") && doc["compaction"].is_object()) {
-            const auto& cp = doc["compaction"];
-            if (cp.contains("summary")
-                && cp["summary"].is_string()
-                && !cp["summary"].get<std::string>().empty()) {
-                thread_compaction_ = cp;
-                covered_count = std::max(0, std::min(cp.value("covered_count", 0),
-                                                     static_cast<int>(doc["messages"].size())));
-                if (!messages_.empty() && messages_[0].value("role", "") == "system") {
-                    // Base off the clean system prompt when available so a
-                    // previous compaction wrapper is not stacked again.
-                    std::string base = !base_system_prompt_.empty()
-                        ? base_system_prompt_
-                        : messages_[0].value("content", "");
-                    messages_[0]["content"] = build_compacted_system_content(
-                        base,
-                        cp["summary"].get<std::string>(),
-                        cp.value("reason", std::string("manual"))
-                    );
-                }
+        if (cp.is_object()) {
+            thread_compaction_ = cp;
+            covered_count = std::max(0, std::min(cp.value("covered_count", 0),
+                                                 static_cast<int>(doc["messages"].size())));
+            if (!messages_.empty() && messages_[0].value("role", "") == "system") {
+                // Base off the clean system prompt when available so a
+                // previous compaction wrapper is not stacked again.
+                std::string base = !base_system_prompt_.empty()
+                    ? base_system_prompt_
+                    : messages_[0].value("content", "");
+                messages_[0]["content"] = build_compacted_system_content(
+                    base,
+                    cp["summary"].get<std::string>(),
+                    cp.value("reason", std::string("manual"))
+                );
             }
         }
         thread_messages_.clear();
@@ -1364,6 +1430,9 @@ bool Agent::rewind_to_user_turn(size_t user_turn_idx) {
                 covered_count = 0;
             }
         }
+        std::erase_if(thread_compaction_marks_, [cut_idx](const json& m) {
+            return m.value("covered_count", 0) > static_cast<int>(cut_idx);
+        });
         thread_messages_.erase(thread_messages_.begin() + static_cast<std::ptrdiff_t>(cut_idx),
                                thread_messages_.end());
         if (messages_.size() > 1) {
@@ -1422,6 +1491,7 @@ void Agent::reset_thread_state_locked() {
     workspace_dir_.clear();
     thread_messages_.clear();
     thread_compaction_ = nlohmann::json();
+    thread_compaction_marks_.clear();
 }
 
 void Agent::record_thread_message_locked(const json& msg) {
@@ -1450,6 +1520,7 @@ void Agent::persist_thread() {
     std::string start_time;
     std::vector<json> msgs;
     nlohmann::json compaction;
+    std::vector<json> marks;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         if (thread_messages_.empty()) return;
@@ -1460,9 +1531,10 @@ void Agent::persist_thread() {
         start_time = conversation_start_time_;
         msgs = thread_messages_;
         compaction = thread_compaction_;
+        marks = thread_compaction_marks_;
     }
     std::string saved_path = memory_.store().save_thread(
-        tid, created_at, msgs, model, ws_dir, compaction, start_time);
+        tid, created_at, msgs, model, ws_dir, compaction, start_time, marks);
     if (!saved_path.empty()) {
         std::lock_guard<std::mutex> lock(state_mutex_);
         if (thread_id_ == tid) {
@@ -2983,6 +3055,8 @@ bool Agent::run_compaction(const std::string& reason, bool clear_cancel_flag) {
 
     int new_used = 0;
     bool checkpointed = false;
+    std::string cp_summary, cp_reason, cp_at;
+    int cp_covered = 0;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         // Only compact if no new messages were added while summarizing
@@ -3013,6 +3087,11 @@ bool Agent::run_compaction(const std::string& reason, bool clear_cancel_flag) {
                 cp["reason"] = reason.empty() ? std::string("manual") : reason;
                 cp["covered_count"] = static_cast<int>(thread_messages_.size());
                 cp["compacted_at"] = MemoryStore::utc_iso_now();
+                thread_compaction_marks_.push_back(cp);
+                cp_summary = cp.value("summary", std::string());
+                cp_reason = cp.value("reason", std::string());
+                cp_covered = cp.value("covered_count", 0);
+                cp_at = cp.value("compacted_at", std::string());
                 thread_compaction_ = std::move(cp);
                 checkpointed = true;
             }
@@ -3039,6 +3118,9 @@ bool Agent::run_compaction(const std::string& reason, bool clear_cancel_flag) {
             "Context compacted (" + reason + "): " + format_context_bar(new_used, max_tok) +
             " (was " + std::to_string(old_pct) + "% / " + std::to_string(prev_used) + ")"
         );
+    }
+    if (callbacks_.on_compacted && checkpointed) {
+        callbacks_.on_compacted(cp_summary, cp_reason, cp_covered, cp_at);
     }
     if (callbacks_.on_stats_updated) {
         callbacks_.on_stats_updated();

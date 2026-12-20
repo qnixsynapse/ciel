@@ -45,6 +45,8 @@ struct AgentCallbacks {
     std::function<void(const std::string& reason)> on_compact_start;
     std::function<void()> on_compact_token;
     std::function<void()> on_compact_end;
+    // Fired after a successful compaction with the checkpoint data (for TUI markers).
+    std::function<void(const std::string& summary, const std::string& reason, int covered_count, const std::string& compacted_at)> on_compacted;
     std::function<void(const std::string& text, const std::vector<std::string>& images)> on_steering_applied;
     std::function<void()> on_dream_start;
     std::function<void(const std::string& status)> on_dream_status;
@@ -169,6 +171,8 @@ public:
     void set_workspace_dir(const std::string& dir);
     bool set_working_directory(const std::string& dir);
     std::vector<nlohmann::json> thread_messages() const;
+    // Compaction checkpoint marks (display-only; resume uses the latest summary).
+    std::vector<nlohmann::json> thread_compaction_marks() const;
     bool rewind_to_user_turn(size_t user_turn_idx);
     bool resume_thread(const std::string& thread_id_or_filename, std::string* out_error = nullptr);
     bool continue_latest_thread(std::string* out_error = nullptr);
@@ -209,6 +213,12 @@ public:
     );
     static bool downgrade_non_initial_system_messages(std::vector<nlohmann::json>& msgs);
     static std::string extract_partial_json_string(const std::string& partial_json, const std::string& key);
+    static void describe_tool_call(
+        const std::string& name,
+        const std::string& args_json,
+        std::string* out_desc,
+        std::string* out_cmd
+    );
     static int estimate_tokens(const std::vector<nlohmann::json>& msgs);
     static int retry_delay_seconds(int retry_attempt, int base_sec = 3);
     static bool sanitize_tool_call_arguments(std::vector<nlohmann::json>& msgs);
@@ -331,6 +341,7 @@ private:
     std::string workspace_dir_;
     std::vector<nlohmann::json> thread_messages_;
     nlohmann::json thread_compaction_;
+    std::vector<nlohmann::json> thread_compaction_marks_;
     std::atomic<bool> cancel_requested_{false};
     std::atomic<bool> temporary_mode_{false};
     std::atomic<bool> is_busy_{false};

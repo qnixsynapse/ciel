@@ -467,6 +467,149 @@ void test_partial_json_extraction() {
     assert(ciel::Agent::extract_partial_json_string(p2, "command") == "import os\nprint(os.get");
 }
 
+void test_describe_tool_call() {
+    std::string desc, cmd;
+
+    ciel::Agent::describe_tool_call("python_shell",
+        R"({"brief":"Inspect repo","code":"!ls","timeout":30})", &desc, &cmd);
+    assert(desc == "Inspect repo");
+    assert(cmd == "!ls");
+
+    // Missing brief falls back to a generic description (exec-path default).
+    ciel::Agent::describe_tool_call("python_shell", R"({"code":"ls"})", &desc, &cmd);
+    assert(desc == "Performed an action");
+    assert(cmd == "ls");
+
+    // Memory tools format like the live path.
+    ciel::Agent::describe_tool_call("memory_read", R"({"query":"ciel crashes"})", &desc, &cmd);
+    assert(desc == "Memory: search \"ciel crashes\"");
+    assert(cmd == "query=ciel crashes");
+    ciel::Agent::describe_tool_call("memory_read", "{}", &desc, &cmd);
+    assert(desc == "Memory: search");
+    assert(cmd.empty());
+    ciel::Agent::describe_tool_call("memory_record",
+        R"({"content":"note","category":"fact","importance":"high"})", &desc, &cmd);
+    assert(desc == "Memory: record [fact/high]");
+    assert(cmd == "note");
+    ciel::Agent::describe_tool_call("memory_record", "{}", &desc, &cmd);
+    assert(desc == "Memory: record [fact/normal]");
+
+    // Other tools show the bare name; malformed args fall back gracefully.
+    ciel::Agent::describe_tool_call("file_read", R"({"path":"x"})", &desc, &cmd);
+    assert(desc == "file_read");
+    assert(cmd.empty());
+    ciel::Agent::describe_tool_call("python_shell", "{not json", &desc, &cmd);
+    assert(desc == "python_shell");
+    assert(cmd.empty());
+    ciel::Agent::describe_tool_call("", "", &desc, &cmd);
+    assert(desc == "Tool call");
+}
+
+void test_compaction_marker_layout() {
+    ciel::DisplayBlock b;
+    b.kind = ciel::BlockKind::CompactionMarker;
+    b.compaction_summary = "First line of summary.\nSecond line that is quite long and should wrap when expanded at narrow widths.";
+    b.compaction_reason = "idle efficiency (>50% context)";
+    b.covered_count = 84;
+    b.compacted_at = "2026-12-20T12:00:00Z";
+    b.expanded = false;
+
+    auto lines = ciel::Tui::layout_block(b, 100);
+    assert(lines.size() == 2);
+    assert(lines[0].is_compaction_divider);
+    assert(lines[0].prefix == "\xe2\x94\x9c"); // ├
+    assert(lines[0].text.find("Compacted 84 messages") != std::string::npos);
+    assert(lines[0].text.find("idle efficiency (>50% context)") != std::string::npos);
+    assert(lines[0].text.find("\xe2\x95\xbc") != std::string::npos); // ╌ fill
+    assert(lines[1].is_compaction_meta);
+    assert(lines[1].prefix == "    \xe2\x94\x94 "); //     └
+    assert(lines[1].text.find("2026-12-20T12:00:00Z") != std::string::npos);
+    // Collapsed shows only the first line of the summary as a snippet.
+    assert(lines[1].text.find("First line of summary.") != std::string::npos);
+    assert(lines[1].text.find("Second line") == std::string::npos);
+
+    // Singular grammar + expanded mode wraps the full summary.
+    b.covered_count = 1;
+    b.expanded = true;
+    auto lines2 = ciel::Tui::layout_block(b, 60);
+    assert(lines2[0].text.find("Compacted 1 message \xc2\xb7") != std::string::npos ||
+           lines2[0].text.find("Compacted 1 message ") != std::string::npos);
+    bool saw_second_line = false;
+    for (size_t i = 2; i < lines2.size(); ++i) {
+        assert(lines2[i].prefix == "      ");
+        if (lines2[i].text.find("Second line") != std::string::npos) saw_second_line = true;
+    }
+    assert(saw_second_line);
+    assert(lines2.size() > 2);
+
+    // Empty reason and timestamp degrade gracefully.
+    ciel::DisplayBlock bare;
+    bare.kind = ciel::BlockKind::CompactionMarker;
+    auto bare_lines = ciel::Tui::layout_block(bare, 80);
+    assert(bare_lines.size() == 2);
+    assert(bare_lines[0].text.find("Compacted 0 messages") != std::string::npos);
+    assert(bare_lines[1].text == "compacted");
+}
+
+void test_compaction_marks_persistence() {
+    fs::path tmp_dir = fs::temp_directory_path() / ("ciel_marks_" + std::to_string(::getpid()));
+    fs::remove_all(tmp_dir);
+    fs::create_directories(tmp_dir / "threads");
+
+    nlohmann::json msgs = nlohmann::json::array();
+    for (int i = 0; i < 10; ++i) {
+        msgs.push_back({{"role", i % 2 == 0 ? "user" : "assistant"}, {"content", "m" + std::to_string(i)}});
+    }
+    auto make_mark = [](const std::string& summary, int covered) {
+        nlohmann::json cp;
+        cp["summary"] = summary;
+        cp["reason"] = "manual";
+        cp["covered_count"] = covered;
+        cp["compacted_at"] = "2026-12-20T12:00:0" + std::to_string(covered % 10) + "Z";
+        return cp;
+    };
+    nlohmann::json m1 = make_mark("first summary", 4);
+    nlohmann::json m2 = make_mark("second summary", 9);
+    nlohmann::json latest = m2;
+
+    {
+        ciel::MemoryStore store(tmp_dir.string());
+        std::string path = store.save_thread("marks_test", "2026-12-20T11:00:00Z", msgs,
+                                              "test-model", "", nlohmann::json(), "", {m1, m2});
+        assert(!path.empty());
+
+        nlohmann::json doc;
+        assert(store.load_thread("marks_test", doc));
+        assert(doc.contains("compactions") && doc["compactions"].is_array());
+        assert(doc["compactions"].size() == 2);
+        assert(doc["compactions"][0]["summary"] == "first summary");
+        assert(doc["compactions"][1]["summary"] == "second summary");
+        // Legacy mirror: "compaction" holds the latest checkpoint.
+        assert(doc.contains("compaction"));
+        assert(doc["compaction"]["summary"] == "second summary");
+
+        // Invalid marks are filtered out at write time.
+        nlohmann::json bad = {{"reason", "no summary"}};
+        std::string p2 = store.save_thread("marks_bad", "2026-12-20T11:00:00Z", msgs,
+                                           "test-model", "", nlohmann::json(), "", {bad, m1});
+        assert(!p2.empty());
+        nlohmann::json doc2;
+        assert(store.load_thread("marks_bad", doc2));
+        assert(doc2["compactions"].size() == 1);
+        assert(doc2["compaction"]["summary"] == "first summary");
+
+        // Legacy-only document (no marks array) still round-trips.
+        std::string p3 = store.save_thread("marks_legacy", "2026-12-20T11:00:00Z", msgs,
+                                           "test-model", "", m1, "");
+        assert(!p3.empty());
+        nlohmann::json doc3;
+        assert(store.load_thread("marks_legacy", doc3));
+        assert(!doc3.contains("compactions"));
+        assert(doc3["compaction"]["summary"] == "first summary");
+    }
+    fs::remove_all(tmp_dir);
+}
+
 void test_tui_bracketed_paste() {
     ciel::Tui tui;
     std::vector<ciel::UserInput> submitted;
@@ -5384,6 +5527,9 @@ int main() {
     test_server_error_reflection();
     test_python_shell_isolated_venv_and_state();
     test_partial_json_extraction();
+    test_describe_tool_call();
+    test_compaction_marker_layout();
+    test_compaction_marks_persistence();
     test_tui_bracketed_paste();
     test_python_shell_images_and_multimodal_tool_msg();
     test_python_shell_jobs_registry_and_helper();

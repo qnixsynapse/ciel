@@ -19,6 +19,7 @@ enum class BlockKind {
     UserMessage,
     AgentProse,
     ToolAction,
+    CompactionMarker,
     Notice,
     Warning,
     Error
@@ -52,6 +53,8 @@ struct VisualLine {
     bool is_header = false;
     bool is_last_tool_line = false;
     bool is_command_line = false;
+    bool is_compaction_divider = false;
+    bool is_compaction_meta = false;
     DiffStyle diff_style = DiffStyle::None;
 };
 
@@ -62,6 +65,10 @@ struct DisplayBlock {
     std::string command;          // ToolAction
     std::string output;           // ToolAction realtime output
     std::vector<FileDiff> file_diffs; // ToolAction file changes
+    std::string compaction_summary;   // CompactionMarker
+    std::string compaction_reason;    // CompactionMarker
+    std::string compacted_at;         // CompactionMarker
+    int covered_count = 0;            // CompactionMarker
     bool tool_running = false;
     bool tool_ok = true;
     bool expanded = false;
@@ -129,6 +136,8 @@ public:
     void set_tool_diffs(size_t block_idx, const std::vector<FileDiff>& diffs);
     void finish_tool_action(size_t block_idx, bool ok);
     void add_notice(const std::string& text);
+    size_t add_compaction_marker(const std::string& summary, const std::string& reason,
+                                 int covered_count, const std::string& compacted_at);
     void add_warning(const std::string& text);
     void add_error(const std::string& text);
     void clear_blocks();

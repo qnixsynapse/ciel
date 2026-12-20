@@ -179,7 +179,8 @@ public:
         const std::string& model = "",
         const std::string& workspace_dir = "",
         const nlohmann::json& compaction = nlohmann::json(),
-        const std::string& session_start_time = ""
+        const std::string& session_start_time = "",
+        const std::vector<nlohmann::json>& compaction_marks = {}
     );
     bool load_thread(const std::string& thread_id_or_filename, nlohmann::json& out_thread);
     std::vector<ThreadInfo> list_threads();
