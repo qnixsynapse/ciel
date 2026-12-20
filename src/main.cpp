@@ -540,6 +540,14 @@ int main(int argc, char** argv) {
         tui.clear_transient_reasoning();
     };
     cbs.on_tool_start = [&](size_t call_idx, const std::string& desc, const std::string& cmd) {
+        if (dreaming_active.load()) {
+            // Dreaming is a separate agent: no transcript blocks. Its activity
+            // stays transient on the metrics line; header keeps "Dreaming".
+            tui.set_transient_status(desc);
+            std::lock_guard<std::mutex> lock(status_mutex);
+            ++active_tool_count;
+            return;
+        }
         tui.clear_transient_status();
         {
             std::lock_guard<std::mutex> lock(cb_mutex);
@@ -556,12 +564,14 @@ int main(int argc, char** argv) {
         update_header("Tool");
     };
     cbs.on_tool_update = [&](size_t call_idx, const std::string& desc, const std::string& cmd) {
+        if (dreaming_active.load()) return; // dream tools have no transcript block
         std::lock_guard<std::mutex> lock(cb_mutex);
         if (call_idx < tool_block_indices.size()) {
             tui.update_tool_action(tool_block_indices[call_idx], desc, cmd);
         }
     };
     cbs.on_tool_output = [&](size_t call_idx, const std::string& chunk) {
+        if (dreaming_active.load()) return; // dream tools have no transcript block
         std::lock_guard<std::mutex> lock(cb_mutex);
         if (call_idx < tool_block_indices.size()) {
             tui.append_tool_output(tool_block_indices[call_idx], chunk);
@@ -574,7 +584,7 @@ int main(int argc, char** argv) {
         }
     };
     cbs.on_tool_end = [&](size_t call_idx, bool ok) {
-        {
+        if (!dreaming_active.load()) {
             std::lock_guard<std::mutex> lock(cb_mutex);
             if (call_idx < tool_block_indices.size()) {
                 tui.finish_tool_action(tool_block_indices[call_idx], ok);
