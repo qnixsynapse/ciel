@@ -829,16 +829,18 @@ void AgentBridge::drainAndRunPendingSystemEvents() {
 
     const bool cancelled = agent_->is_cancelled();
     const QString notification_body = formatNotificationBody(last_turn_prose_);
-    auto threads = loadThreadSummaries();
     const double tps = agent_->context_stats().predicted_tps;
 
     busy_.store(false);
     agent_->register_session("studio", false, outbox_polling_enabled_);
+    // Refresh the thread list only after the turn is reported finished, so
+    // list I/O never delays busy_=false / turnFinished.
+    auto threads = loadThreadSummaries();
     QMetaObject::invokeMethod(this, [this, threads = std::move(threads), tps, cancelled, notification_body]() {
+        emit turnFinished(tps);
         if (noteThreadsIfChanged(threads)) {
             emit threadsRefreshed(threads);
         }
-        emit turnFinished(tps);
         if (!cancelled) {
             emit turnNotificationRequested(notification_body);
         }
@@ -897,17 +899,19 @@ void AgentBridge::runUserTurnImpl(std::optional<size_t> rewind_user_turn_idx,
         drainTurnQueues();
         const bool cancelled = agent_->is_cancelled();
         const QString notification_body = formatNotificationBody(last_turn_prose_);
-        auto threads = loadThreadSummaries();
         const double tps = agent_->context_stats().predicted_tps;
 
         busy_.store(false);
         agent_->register_session("studio", false, outbox_polling_enabled_);
+        // Refresh the thread list only after the turn is reported finished, so
+        // list I/O never delays busy_=false / turnFinished.
+        auto threads = loadThreadSummaries();
         QMetaObject::invokeMethod(this, [this, threads = std::move(threads), tps, cancelled, notification_body]() {
             touchActivity();
+            emit turnFinished(tps);
             if (noteThreadsIfChanged(threads)) {
                 emit threadsRefreshed(threads);
             }
-            emit turnFinished(tps);
             if (!cancelled) {
                 emit turnNotificationRequested(notification_body);
             }
