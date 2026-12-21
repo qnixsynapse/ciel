@@ -543,7 +543,7 @@ int main(int argc, char** argv) {
     cbs.on_tool_start = [&](size_t call_idx, const std::string& desc, const std::string& cmd) {
         if (dreaming_active.load()) {
             // Dreaming is a separate agent: no transcript blocks. Its activity
-            // stays transient on the metrics line; header keeps "Dreaming".
+            // rides the header metrics slot; status word stays "Dreaming".
             tui.set_transient_status(desc);
             std::lock_guard<std::mutex> lock(status_mutex);
             ++active_tool_count;

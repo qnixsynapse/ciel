@@ -386,7 +386,7 @@ std::string Tui::compose_metrics_line(bool busy, const std::string& transient_st
     if (!transient_status.empty()) return transient_status;
     if (!busy || live_tps <= 0.1) return "";
     std::ostringstream oss;
-    oss << "tg " << std::fixed << std::setprecision(1) << live_tps << " t/s";
+    oss << std::fixed << std::setprecision(1) << live_tps << " t/s";
     if (reasoning_chunks > 0) oss << " · reason " << reasoning_chunks;
     return oss.str();
 }
@@ -1095,10 +1095,9 @@ void Tui::render_visible() {
     // Row rows_: Input field
     std::vector<std::string> reasoning_lines = layout_transient_reasoning(transient_reasoning_, cols_);
     const int reasoning_rows = static_cast<int>(reasoning_lines.size());
-    // Metrics line: progress status while present, else live tg speed estimate.
+    // Metrics slot content for the header: progress status while present, else live speed.
     const std::string metrics_line = compose_metrics_line(header_.busy, transient_status_, live_tps_.tps(), reasoning_chunks_);
-    const int status_rows = metrics_line.empty() ? 0 : 1;
-    const int viewport_rows = std::max(1, rows_ - 3 - reasoning_rows - status_rows);
+    const int viewport_rows = std::max(1, rows_ - 3 - reasoning_rows);
 
     // Ensure cached layout per block for current width, and count total lines
     int total_lines = 0;
@@ -1127,7 +1126,8 @@ void Tui::render_visible() {
     frame << "\x1b[?2026h\x1b[?25l"; // begin synchronized update, hide cursor
 
     // 1. Header bar (Row 1)
-    // The top bar shows the live agent state: Idle / Working / Reading / Reasoning / Responding / Tool / Compacting / Dreaming / Event.
+    // The top bar shows the live agent state: Idle / Working / Reading / Reasoning / Responding / Tool / Compacting / Dreaming / Event,
+    // with the activity metrics in parens beside the status word.
     int pct = header_.max_tokens > 0
         ? static_cast<int>(static_cast<double>(header_.used_tokens) * 100.0 / header_.max_tokens)
         : 0;
@@ -1153,29 +1153,43 @@ void Tui::render_visible() {
     }
     std::string prefix = model_str +
         " · ctx " + std::to_string(pct) + "% (" +
-        std::to_string(header_.used_tokens) + "/" + std::to_string(header_.max_tokens) + ")" +
-        " · mem:" + (header_.memory_reachable ? "on" : "off");
-    // Keep the state word visible: truncate only the prefix, never the status.
-    int max_prefix = cols_ - utf8_cols(" · " + hdr_status);
+        std::to_string(header_.used_tokens) + "/" + std::to_string(header_.max_tokens) + ")";
+    // Metrics slot rides in parens beside the status word. Truncation priority:
+    // status word > metrics slot > prefix (the prefix shrinks first).
+    std::string metrics_slot = metrics_line.empty() ? "" : " (" + metrics_line + ")";
+    int fixed_cols = utf8_cols(" · " + hdr_status);
     bool status_visible = true;
-    if (max_prefix >= 8) {
-        if (utf8_cols(prefix) > max_prefix) {
-            prefix = truncate_command(prefix, max_prefix);
-        }
-    } else {
-        // Extremely narrow terminal: not enough room for prefix + status.
+    if (fixed_cols >= cols_) {
+        // Extremely narrow terminal: not enough room for the status word itself.
         prefix.clear();
+        metrics_slot.clear();
         status_visible = false;
+    } else {
+        int max_prefix = cols_ - fixed_cols - utf8_cols(metrics_slot);
+        if (max_prefix < 0) {
+            // Status + metrics alone do not fit: the metrics slot yields.
+            metrics_slot.clear();
+            max_prefix = cols_ - fixed_cols;
+        }
+        if (max_prefix >= 8) {
+            if (utf8_cols(prefix) > max_prefix) {
+                prefix = truncate_command(prefix, max_prefix);
+            }
+        } else {
+            // Too little room left for a readable prefix: drop it.
+            prefix.clear();
+        }
     }
-    std::string hdr_plain = prefix.empty() ? hdr_status : prefix + " · " + hdr_status;
-    if (utf8_cols(hdr_plain) > cols_) {
-        status_visible = false;
+    std::string hdr_plain = prefix.empty()
+        ? hdr_status + metrics_slot
+        : prefix + " · " + hdr_status + metrics_slot;
+    if (!status_visible && utf8_cols(hdr_plain) > cols_) {
         hdr_plain = truncate_command(hdr_plain, cols_);
     }
     frame << "\x1b[1;1H\x1b[48;5;236m\x1b[97m";
     if (status_visible) {
         if (!prefix.empty()) frame << prefix << " · ";
-        frame << status_color << hdr_status << "\x1b[48;5;236m\x1b[97m";
+        frame << status_color << hdr_status << "\x1b[90m" << metrics_slot << "\x1b[48;5;236m\x1b[97m";
     } else {
         frame << hdr_plain;
     }
@@ -1319,13 +1333,6 @@ void Tui::render_visible() {
     for (size_t ri = 0; ri < reasoning_lines.size(); ++ri) {
         frame << "\x1b[" << screen_row << ";1H\x1b[2K\x1b[90m\x1b[3m"
               << (ri == 0 ? "◌ " : "  ") << reasoning_lines[ri] << "\x1b[0m";
-        ++screen_row;
-    }
-
-    // 2c. Metrics row (cyan): prefill/compaction progress or live tg speed
-    if (!metrics_line.empty()) {
-        std::string st = truncate_command(metrics_line, std::max(10, cols_ - 4));
-        frame << "\x1b[" << screen_row << ";1H\x1b[2K\x1b[36m◌ \x1b[90m" << st << "\x1b[0m";
         ++screen_row;
     }
 

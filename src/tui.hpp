@@ -45,7 +45,7 @@ struct BgJobBadgeCounts {
     int warnings = 0;
 };
 
-// Live decode-speed estimate (chunk-rate EMA) for the activity metrics line.
+// Live decode-speed estimate (chunk-rate EMA) for the header metrics slot.
 // SSE servers stream roughly one token per chunk, so chunk intervals stand in
 // for per-token latency. Mirrors the studio orb's throughput tracker.
 struct LiveTpsTracker {
@@ -160,9 +160,9 @@ public:
 
     void append_transient_reasoning(const std::string& delta);
     void clear_transient_reasoning();
-    // Feeds the live decode-speed metrics line; call once per streamed token chunk.
+    // Feeds the header metrics slot's live speed; call once per streamed token chunk.
     void record_stream_chunk();
-    // Counts reasoning chunks separately; accumulated per turn, shown on the metrics line.
+    // Counts reasoning chunks separately; accumulated per turn, shown beside the status word.
     void record_reasoning_chunk();
     void set_transient_status(const std::string& text);
     void clear_transient_status();
