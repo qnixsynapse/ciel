@@ -226,9 +226,6 @@ public:
     static std::vector<VisualLine> layout_block(const DisplayBlock& b, int width);
     static std::vector<std::string> layout_transient_reasoning(const std::string& text, int width);
     static std::string resolve_header_status(const TuiHeaderState& header, bool has_transient_reasoning = false);
-    // Reasoning stream is only rendered in the expanded state (Ctrl+O); the
-    // collapsed state shows the metrics line alone.
-    static std::vector<std::string> visible_reasoning_lines(const std::string& text, int width, bool expanded);
     [[nodiscard]] static std::string compose_metrics_line(bool busy, const std::string& transient_status, double live_tps, uint64_t reasoning_chunks = 0);
     [[nodiscard]] static BgJobsBadge format_bg_jobs_badge(const BgJobBadgeCounts& counts);
     [[nodiscard]] static std::string format_jobs_overlay_row(const BgJobSnapshot& jb, bool selected);

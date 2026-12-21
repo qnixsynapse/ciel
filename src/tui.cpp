@@ -381,11 +381,6 @@ std::vector<std::string> Tui::layout_transient_reasoning(const std::string& text
     return wrapped;
 }
 
-std::vector<std::string> Tui::visible_reasoning_lines(const std::string& text, int width, bool expanded) {
-    if (!expanded) return {};
-    return layout_transient_reasoning(text, width);
-}
-
 std::string Tui::compose_metrics_line(bool busy, const std::string& transient_status, double live_tps, uint64_t reasoning_chunks) {
     // Explicit statuses (prefill progress, compaction) take precedence over speed.
     if (!transient_status.empty()) return transient_status;
@@ -1098,8 +1093,7 @@ void Tui::render_visible() {
     // Rows 2 .. rows_-2: Virtualized viewport (minus transient reasoning rows if active)
     // Row rows_-1: Separator / status hint
     // Row rows_: Input field
-    // Reasoning stream is expanded-state content; collapsed shows metrics only.
-    std::vector<std::string> reasoning_lines = visible_reasoning_lines(transient_reasoning_, cols_, tools_expanded_default_);
+    std::vector<std::string> reasoning_lines = layout_transient_reasoning(transient_reasoning_, cols_);
     const int reasoning_rows = static_cast<int>(reasoning_lines.size());
     // Metrics line: progress status while present, else live tg speed estimate.
     const std::string metrics_line = compose_metrics_line(header_.busy, transient_status_, live_tps_.tps(), reasoning_chunks_);
