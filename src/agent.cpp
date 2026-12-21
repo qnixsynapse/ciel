@@ -319,27 +319,27 @@ json Agent::build_compaction_request(
 static std::string build_python_shell_description(const ModelInputModalities& modalities) {
     std::string desc =
         "Stateful Python REPL (CodeAct) in an isolated virtual environment; variables, functions, and imports persist across calls. "
-        "Use it to perform calculations, inspect or edit files, and launch or manage long-running work. "
-        "Prefer native Python and the preloaded `file` helper over shell/bash commands: "
-        "`file.read(path, start_line=1, end_line=None, numbered=True)` for line-numbered file reads (returns unnumbered slice `str` or `''` on empty/EOF without printing; auto-displays numbered view when it is the last expression of a cell; default cap 400 lines, max 800 per call), "
-        "`file.edit(path, old_string, new_string, replace_all=False)` / `file.edits(path, [(old, new), ...], replace_all=False)` for exact anchor-based replacements (errors on 0 or >1 matches, atomic write, returns single-line edit summary), "
-        "and `file.write(path, content, overwrite=False, force=False)` for full-file writes (refuses implicit clobbers or empty/truncated payloads unless explicit, snapshots previous bytes on overwrite, returns single-line write summary). "
-        "Avoid `subprocess` and bash overuse; when a shell command is genuinely needed (e.g. builds, tests, git, `pip`), prefer `!cmd` lines for short foreground commands. "
-        "Calls with `timeout=0` or that exceed `timeout` continue running in the background; "
-        "manage them with the preloaded `jobs` helper (`jobs.list()`, `jobs.get(id)`, `jobs.kill(id, escalate=False)`, "
-        "`jobs.tail(id, n)`, `jobs.spawn(cmd, task=..., cwd=None, env=None, shell=None)`). "
-        "For long-running work, either pass call-level `timeout=0` on `python_shell` with a plain blocking inner call/`!cmd` "
-        "(detaches the worker), or call `jobs.spawn(cmd, task=...)` (spawns a managed background job without detaching the REPL); "
-        "never pass `timeout<=0` to inner `subprocess` (blocked; CPython would kill the child with `TimeoutExpired`). "
-        "Job IDs persist across context compaction—call `jobs.list()` to re-orient. "
-        "Standing monitors run in `ciel-watch` (injecting `[SYSTEM EVENT]` messages; inspect or configure them here), while ephemeral "
-        "watches can be launched as background jobs (`timeout=0`) that tee output to a log and exit on a wake condition. "
-        "Long-term memory is accessed via the preloaded `memory` helper (core `memory.md` is already in the system prompt): "
-        "`memory.search(query)` searches across topic pages, active journal notes, and past conversation threads; "
-        "`memory.read_topic(filename, start_line=1, end_line=None)` reads a topic page from `topics/`; "
-        "`memory.record_note(content, category='fact', importance='normal')` records an enduring fact, preference, project detail, instruction, or insight (`importance`: `'normal'|'high'|'critical'`) to the episodic journal for future dream consolidation; "
-        "`memory.search_threads(query='', limit=10)` lists recent threads or searches past conversation threads by keyword (returning thread IDs and matching `[#msg]` indices); "
-        "and `memory.read_thread(id, section=None)` returns a compact, agent-friendly formatted thread (`section`: `None`/`'overview'` for a bounded outline, `'head'`, `'tail'`, `'compaction'`, `'<start>-<end>'`, or `'<idx>'` for a single message).";
+        "Use it to perform calculations, inspect or edit files, and launch or manage long-running work.\n"
+        "\n"
+        "Prefer native Python and the preloaded globals below (`file`, `jobs`, `memory`; already available, no import needed) over shell/bash commands:\n"
+        "- `file.read(path, start_line=1, end_line=None, numbered=True)`: line-numbered file read; returns an unnumbered slice `str` or `''` on empty/EOF without printing; auto-displays a numbered view when it is the last expression of a cell; default cap 400 lines, max 800 per call.\n"
+        "- `file.edit(path, old_string, new_string, replace_all=False)` / `file.edits(path, [(old, new), ...], replace_all=False)`: exact anchor-based replacements (errors on 0 or >1 matches, atomic write, returns a single-line edit summary).\n"
+        "- `file.write(path, content, overwrite=False, force=False)`: full-file writes (refuses implicit clobbers and empty/truncated payloads unless explicit; snapshots previous bytes on overwrite, returns a single-line write summary).\n"
+        "\n"
+        "Shell and background jobs:\n"
+        "- Avoid `subprocess` and bash overuse; when a shell command is genuinely needed (e.g. builds, tests, git, `pip`), prefer `!cmd` lines for short foreground commands.\n"
+        "- Calls with `timeout=0` or that exceed `timeout` continue running in the background; manage them with the preloaded `jobs` helper: `jobs.list()`, `jobs.get(id)`, `jobs.kill(id, escalate=False)`, `jobs.tail(id, n)`.\n"
+        "- Job IDs persist across context compaction; call `jobs.list()` to re-orient.\n"
+        "- For long-running work, either pass call-level `timeout=0` on `python_shell` with a plain blocking inner call/`!cmd` (detaches the worker), or call `jobs.spawn(cmd, task=..., cwd=None, env=None, shell=None)` (spawns a managed background job without detaching the REPL).\n"
+        "- Never pass `timeout<=0` to an inner `subprocess` (blocked; CPython would kill the child with `TimeoutExpired`).\n"
+        "- Standing monitors run in `ciel-watch` (injecting `[SYSTEM EVENT]` messages; inspect or configure them here); ephemeral watches can be launched as background jobs (`timeout=0`) that tee output to a log and exit on a wake condition.\n"
+        "\n"
+        "Long-term memory is accessed via the preloaded `memory` helper (core `memory.md` is already in the system prompt):\n"
+        "- `memory.search(query)`: searches across topic pages, active journal notes, and past conversation threads.\n"
+        "- `memory.read_topic(filename, start_line=1, end_line=None)`: reads a topic page from `topics/`.\n"
+        "- `memory.record_note(content, category='fact', importance='normal')`: records an enduring fact, preference, project detail, instruction, or insight (`importance`: `'normal'|'high'|'critical'`) to the episodic journal for future dream consolidation.\n"
+        "- `memory.search_threads(query='', limit=10)`: lists recent threads or searches past conversation threads by keyword (returning thread IDs and matching `[#msg]` indices).\n"
+        "- `memory.read_thread(id, section=None)`: returns a compact, agent-friendly formatted thread (`section`: `None`/`'overview'` for a bounded outline, `'head'`, `'tail'`, `'compaction'`, `'<start>-<end>'`, or `'<idx>'` for a single message).";
 
     std::vector<std::string> supported;
     const bool has_image = modalities.supports(AttachmentModality::Image);
@@ -357,14 +357,14 @@ static std::string build_python_shell_description(const ModelInputModalities& mo
             }
             list += supported[i];
         }
-        desc += " Native media attachment is supported by the active model (" + list + "): "
+        desc += "\nNative media attachment is supported by the active model (" + list + "): "
                 "call `attach_media(path_or_bytes, mime=None)` to attach " + list + " to the tool result";
         if (has_image) {
             desc += " (`display_image(...)`, `_repr_png_()`/`_repr_jpeg_()`, and `matplotlib.pyplot.show()` also attach images)";
         }
         desc += ".";
     } else if (modalities.known) {
-        desc += " Native media attachments are not supported by the active model.";
+        desc += "\nNative media attachments are not supported by the active model.";
     }
     return desc;
 }
@@ -389,7 +389,7 @@ json Agent::build_tool_schema(const ModelInputModalities& modalities) {
                         }},
                         {"timeout", {
                             {"type", "number"},
-                            {"description", "Seconds to wait before backgrounding the python_shell call (default 120; 0 backgrounds immediately—use with a plain blocking inner call, not inner subprocess timeout=0)."}
+                            {"description", "Seconds to wait before backgrounding the python_shell call (default 120; 0 backgrounds immediately. Use with a plain blocking inner call, not inner subprocess timeout=0)."}
                         }}
                     }},
                     {"required", json::array({"brief", "code"})}
