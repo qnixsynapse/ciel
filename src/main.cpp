@@ -738,7 +738,33 @@ int main(int argc, char** argv) {
         q_cv.notify_one();
     };
 
-    auto dispatch_system_event = [&](const std::string& ev) -> std::string {
+    ciel::watch::WatchConfig initial_watch_cfg;
+    (void)ciel::watch::load_watch_config(initial_watch_cfg);
+    std::atomic<int> system_event_drain_idle_sec{initial_watch_cfg.agent_drain_idle_sec};
+    std::atomic<int64_t> last_activity_sec{
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count()
+    };
+    std::atomic<int> explicit_wake_pending{0};
+    auto touch_activity = [&]() {
+        last_activity_sec.store(
+            std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+    };
+    auto system_event_drain_allowed = [&]() -> bool {
+        const int idle_req = system_event_drain_idle_sec.load();
+        if (idle_req <= 0) return true;
+        if (explicit_wake_pending.load() > 0) return true;
+        const int64_t now_sec = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        return (now_sec - last_activity_sec.load()) >= idle_req;
+    };
+    agent.set_system_event_drain_guard(system_event_drain_allowed);
+
+    auto dispatch_system_event = [&](const std::string& ev, bool explicit_wake = false) -> std::string {
+        if (explicit_wake) {
+            explicit_wake_pending.fetch_add(1);
+        }
         std::lock_guard<std::mutex> lock(q_mutex);
         if (busy.load() && running_user_turn.load()) {
             agent.enqueue_system_event(ev);
@@ -801,7 +827,7 @@ int main(int argc, char** argv) {
             update_bg_hint();
             tui.ring_bell();
             tui.refresh_jobs_view();
-            dispatch_system_event(ev);
+            dispatch_system_event(ev, /*explicit_wake=*/true);
         },
         [&]() {
             update_bg_hint();
@@ -814,7 +840,7 @@ int main(int argc, char** argv) {
             }
             update_bg_hint();
             tui.add_warning("⚠ " + message);
-            dispatch_system_event(ciel::format_bg_job_watchdog_event(job, message));
+            dispatch_system_event(ciel::format_bg_job_watchdog_event(job, message), /*explicit_wake=*/true);
         }
     );
 
@@ -894,6 +920,7 @@ int main(int argc, char** argv) {
                 if (t.type == Task::UserPrompt) {
                     agent.run_user_turn(t.payload, t.images);
                 } else {
+                    explicit_wake_pending.store(0);
                     agent.run_system_event(t.payload);
                 }
                 while (!agent.is_cancelled() && (agent.has_pending_steering() || agent.has_pending_system_events())) {
@@ -906,8 +933,10 @@ int main(int argc, char** argv) {
                         }
                     }
                     if (agent.has_pending_system_events()) {
+                        if (!system_event_drain_allowed()) break;
                         std::string sys_ev = agent.drain_system_events_combined();
                         if (!sys_ev.empty()) {
+                            explicit_wake_pending.store(0);
                             agent.run_system_event(sys_ev);
                         }
                     }
@@ -915,9 +944,11 @@ int main(int argc, char** argv) {
                 {
                     std::lock_guard<std::mutex> lock(q_mutex);
                     running_user_turn.store(false);
-                    if (!agent.is_cancelled() && agent.has_pending_system_events()) {
+                    touch_activity();
+                    if (!agent.is_cancelled() && agent.has_pending_system_events() && system_event_drain_allowed()) {
                         std::string sys_ev = agent.drain_system_events_combined();
                         if (!sys_ev.empty()) {
+                            explicit_wake_pending.store(0);
                             task_queue.push(Task{Task::SystemEvent, std::move(sys_ev), {}});
                         }
                     }
@@ -1217,7 +1248,7 @@ int main(int argc, char** argv) {
                 if (input.text.rfind("/event ", 0) == 0) {
                     std::string ev = input.text.substr(7);
                     if (!ev.empty()) {
-                        std::string how = dispatch_system_event(ev);
+                        std::string how = dispatch_system_event(ev, /*explicit_wake=*/true);
                         if (how == "queued") {
                             tui.add_notice("System event queued (will be injected with next tool result).");
                         } else if (how == "paused_dream") {
@@ -1253,15 +1284,18 @@ int main(int argc, char** argv) {
             clear_bg_badge();
             if (busy.load()) {
                 if (running_user_turn.load()) {
+                    touch_activity();
                     tui.add_user_message(input.display);
                     agent.enqueue_steering(input.text, input.images);
                     tui.add_notice("Steering message queued (will be sent with next tool result).");
                 } else if (dreaming_active.load()) {
+                    touch_activity();
                     tui.add_user_message(input.display);
                     enqueue(Task::UserPrompt, input.text, input.images);
                     agent.request_cancel();
                     tui.add_notice("Paused background dreaming to handle your message.");
                 } else {
+                    touch_activity();
                     tui.add_user_message(input.display);
                     enqueue(Task::UserPrompt, input.text, input.images);
                     tui.add_notice("Message queued after current background task.");
@@ -1269,6 +1303,7 @@ int main(int argc, char** argv) {
                 return;
             }
             sync_settings_if_changed();
+            touch_activity();
             busy.store(true);
             running_user_turn.store(true);
             compacted_this_idle.store(false);
@@ -1282,16 +1317,18 @@ int main(int argc, char** argv) {
         [&](int idle_seconds) {
             if (busy.load()) return;
             sync_settings_if_changed();
-            if (agent.has_pending_system_events()) {
+            if (system_event_drain_allowed() && agent.has_pending_system_events()) {
                 std::string sys_ev = agent.drain_system_events_combined();
                 if (!sys_ev.empty()) {
+                    explicit_wake_pending.store(0);
                     dispatch_system_event(sys_ev);
                     return;
                 }
             }
-            {
+            if (system_event_drain_allowed()) {
                 ciel::watch::WatchConfig watch_cfg;
                 (void)ciel::watch::load_watch_config(watch_cfg);
+                system_event_drain_idle_sec.store(watch_cfg.agent_drain_idle_sec);
                 const std::string outbox_path = watch_cfg.outbox_events_path();
                 const std::string cursor_path =
                     (std::filesystem::path(watch_cfg.state_dir()) / "cli_outbox_cursor.json").string();

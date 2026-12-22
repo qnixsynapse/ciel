@@ -5181,6 +5181,31 @@ void test_provider_slots_and_thread_inbox() {
         assert(saw_injected_system.load());
     }
 
+    // When drain guard blocks draining, mid-turn watch events stay queued.
+    {
+        const std::string base_url = "http://127.0.0.1:" + std::to_string(port);
+        ciel::Config gcfg;
+        gcfg.llama_url = base_url;
+        gcfg.memory_dir = (tmp_dir / "guarded_agent_mem").string();
+        gcfg.venv_dir = (tmp_dir / "venv").string();
+        saw_injected_system.store(false);
+        chat_step.store(0);
+        std::string g_tid;
+        ciel::AgentCallbacks guarded_cbs;
+        guarded_cbs.on_tool_end = [&](size_t, bool) {
+            ciel::MemoryStore ms(gcfg.memory_dir);
+            assert(ms.enqueue_thread_system_event(g_tid, "mid-turn watch alert"));
+        };
+        ciel::Agent guarded_agent(gcfg, guarded_cbs);
+        guarded_agent.initialize();
+        g_tid = guarded_agent.current_thread_id();
+        guarded_agent.set_system_event_drain_guard([]() { return false; });
+        guarded_agent.run_user_turn("Run a guarded check");
+        assert(!saw_injected_system.load());
+        assert(guarded_agent.has_pending_system_events());
+        assert(guarded_agent.drain_system_events_combined().find("mid-turn watch alert") != std::string::npos);
+    }
+
     stop_srv.store(true);
     srv_thread.join();
     ::close(srv_fd);

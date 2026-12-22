@@ -1659,6 +1659,20 @@ void Agent::clear_system_events() {
     }
 }
 
+void Agent::set_system_event_drain_guard(std::function<bool()> guard) {
+    std::lock_guard<std::mutex> lock(system_event_mutex_);
+    system_event_drain_guard_ = std::move(guard);
+}
+
+bool Agent::can_drain_system_events() const {
+    std::function<bool()> guard;
+    {
+        std::lock_guard<std::mutex> lock(system_event_mutex_);
+        guard = system_event_drain_guard_;
+    }
+    return !guard || guard();
+}
+
 void Agent::register_session(const std::string& client_id, bool busy, bool outbox_capable) {
     ActiveSessionInfo info;
     info.pid = static_cast<long>(::getpid());
@@ -2444,7 +2458,9 @@ void Agent::run_turn_with_message(json initial_message) {
             std::string sys_events;
             if (!is_cancelled()) {
                 steering = drain_steering_combined(steering_images);
-                sys_events = drain_system_events_combined();
+                if (can_drain_system_events()) {
+                    sys_events = drain_system_events_combined();
+                }
             }
             {
                 std::lock_guard<std::mutex> lock(state_mutex_);
@@ -2809,7 +2825,10 @@ void Agent::run_turn_with_message(json initial_message) {
         if (!is_cancelled()) {
             std::vector<std::string> steering_images;
             std::string steering = drain_steering_combined(steering_images);
-            std::string sys_events = drain_system_events_combined();
+            std::string sys_events;
+            if (can_drain_system_events()) {
+                sys_events = drain_system_events_combined();
+            }
             if (!steering.empty() || !steering_images.empty() || !sys_events.empty()) {
                 {
                     std::lock_guard<std::mutex> lock(state_mutex_);

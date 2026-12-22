@@ -111,6 +111,8 @@ public:
     bool has_pending_system_events() const;
     std::string drain_system_events_combined();
     void clear_system_events();
+    void set_system_event_drain_guard(std::function<bool()> guard);
+    bool can_drain_system_events() const;
     bool system_events_supported() const { return system_events_supported_.load(); }
 
     std::string active_model() const;
@@ -354,6 +356,7 @@ private:
     std::vector<SteeringItem> steering_queue_;
     mutable std::mutex system_event_mutex_;
     std::vector<std::string> system_event_queue_;
+    std::function<bool()> system_event_drain_guard_;
 
     mutable std::mutex slot_mu_;
     std::condition_variable slot_cv_;

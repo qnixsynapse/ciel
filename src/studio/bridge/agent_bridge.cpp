@@ -415,6 +415,9 @@ void AgentBridge::createAgent() {
     }
 
     agent_ = std::make_unique<ciel::Agent>(cfg_copy, std::move(cb));
+    agent_->set_system_event_drain_guard([this]() {
+        return systemEventDrainAllowed();
+    });
     agent_->set_bg_callbacks(
         [this](const ciel::BgJobSnapshot& job) {
             dispatchSystemEvent(ciel::format_bg_job_completion_event(job), /*explicit_wake=*/true);
