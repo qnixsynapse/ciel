@@ -108,6 +108,20 @@ int append_sv_bool(sd_bus_message* m, const char* key, int val) {
     return sd_bus_message_close_container(m);
 }
 
+int append_sv_u32(sd_bus_message* m, const char* key, uint32_t val) {
+    int r = sd_bus_message_open_container(m, 'r', "sv");
+    if (r < 0) return r;
+    r = sd_bus_message_append(m, "s", key);
+    if (r < 0) return r;
+    r = sd_bus_message_open_container(m, 'v', "u");
+    if (r < 0) return r;
+    r = sd_bus_message_append(m, "u", val);
+    if (r < 0) return r;
+    r = sd_bus_message_close_container(m);
+    if (r < 0) return r;
+    return sd_bus_message_close_container(m);
+}
+
 int append_sv_u64(sd_bus_message* m, const char* key, uint64_t val) {
     int r = sd_bus_message_open_container(m, 'r', "sv");
     if (r < 0) return r;
@@ -188,20 +202,40 @@ bool query_systemd_scope_oom(const std::string& unit_name) {
 
 } // namespace
 
+uint64_t read_mem_available_bytes() {
+#ifdef __linux__
+    std::ifstream f("/proc/meminfo");
+    if (!f.is_open()) return 0;
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("MemAvailable:", 0) == 0) {
+            std::istringstream iss(line.substr(13));
+            uint64_t value_kb = 0;
+            if (iss >> value_kb) {
+                return value_kb * 1024ULL;
+            }
+            return 0;
+        }
+    }
+#endif
+    return 0;
+}
+
 uint64_t default_job_memory_limit_bytes() {
+    constexpr uint64_t kMinBytes = 512ULL * 1024ULL * 1024ULL;
+    const uint64_t avail = read_mem_available_bytes();
+    if (avail > 0) {
+        const uint64_t limit = (avail * 20ULL) / 100ULL;
+        return limit < kMinBytes ? kMinBytes : limit;
+    }
     long pages = sysconf(_SC_PHYS_PAGES);
     long page_size = sysconf(_SC_PAGESIZE);
     if (pages <= 0 || page_size <= 0) {
         return 2ULL * 1024ULL * 1024ULL * 1024ULL;
     }
-    uint64_t total = static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_size);
-    uint64_t half = total / 2;
-    constexpr uint64_t kMinBytes = 512ULL * 1024ULL * 1024ULL;
-    constexpr uint64_t kHostReserve = 2ULL * 1024ULL * 1024ULL * 1024ULL;
-    if (total > 4ULL * 1024ULL * 1024ULL * 1024ULL && half > total - kHostReserve) {
-        half = total - kHostReserve;
-    }
-    return half < kMinBytes ? kMinBytes : half;
+    const uint64_t total = static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_size);
+    const uint64_t limit = (total * 20ULL) / 100ULL;
+    return limit < kMinBytes ? kMinBytes : limit;
 }
 
 std::string format_bytes_human(uint64_t bytes) {
@@ -310,9 +344,13 @@ bool JobSandbox::attach_pid(int pid, const JobResourceLimits& limits, const std:
     if (r >= 0) r = append_sv_bool(m, "TasksAccounting", 1);
     if (r >= 0 && mem_max != kJobMemoryUnlimited && mem_max > 0) {
         const uint64_t mem_high = (mem_max * 85ULL) / 100ULL;
+        constexpr uint32_t kOomdPressureLimit50Pct =
+            static_cast<uint32_t>((static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) * 50ULL) / 100ULL);
         r = append_sv_u64(m, "MemoryMax", mem_max);
         if (r >= 0 && mem_high > 0) r = append_sv_u64(m, "MemoryHigh", mem_high);
         if (r >= 0) r = append_sv_u64(m, "MemorySwapMax", limits.memory_swap_max_bytes);
+        if (r >= 0) r = append_sv_string(m, "ManagedOOMMemoryPressure", "kill");
+        if (r >= 0) r = append_sv_u32(m, "ManagedOOMMemoryPressureLimit", kOomdPressureLimit50Pct);
     }
     if (r >= 0 && limits.tasks_max > 0) {
         r = append_sv_u64(m, "TasksMax", limits.tasks_max);

@@ -9,7 +9,8 @@ namespace ciel {
 inline constexpr uint64_t kJobMemoryUnlimited = (std::numeric_limits<uint64_t>::max)();
 
 struct JobResourceLimits {
-    // 0 = auto (50% of physical RAM, clamped); kJobMemoryUnlimited = no cgroup memory cap.
+    // 0 = auto (20% of available physical RAM, clamped);
+    // kJobMemoryUnlimited = no cgroup memory cap.
     uint64_t memory_max_bytes = 0;
     // 0 = disable swap for isolated jobs so runaway allocations trigger cgroup OOM cleanly
     // instead of thrashing the host.
@@ -18,7 +19,7 @@ struct JobResourceLimits {
     uint64_t tasks_max = 256;
 };
 
-// Computes the default per-job memory cap from host physical RAM (50%, min 512 MiB).
+// Computes the default per-job memory cap as 20% of available physical RAM (min 512 MiB).
 [[nodiscard]] uint64_t default_job_memory_limit_bytes();
 
 // Formats a byte count into a compact human-readable string (e.g., "64 MiB", "8.0 GiB").
