@@ -88,6 +88,7 @@ struct DisplayBlock {
     bool tool_ok = true;
     bool expanded = false;
     bool meta_collapsible = false; // Notice: hidden while collapsed (dream/meta events)
+    bool is_system_event = false;  // Notice: styled system event banner line
 
     int cached_width = -1;
     std::vector<VisualLine> cached_lines;
@@ -152,6 +153,8 @@ public:
     void set_tool_diffs(size_t block_idx, const std::vector<FileDiff>& diffs);
     void finish_tool_action(size_t block_idx, bool ok);
     void add_notice(const std::string& text);
+    // System event notice: styled with a distinct violet badge line.
+    void add_system_event_notice(const std::string& text);
     // Dream/meta event notice: hidden in collapsed state, shown (styled)
     // only while expanded; follows the Ctrl+O toggle like tool blocks.
     void add_meta_notice(const std::string& text);
@@ -181,6 +184,11 @@ public:
     void close_model_picker();
     bool is_model_picker_open() const;
     static std::vector<ModelPickerRow> build_model_picker_rows(const std::vector<ModelPickerItem>& items);
+
+    // Parked steering queue banner (single row directly above separator/input)
+    void enqueue_steering_preview(const std::string& display);
+    std::vector<std::string> take_queued_steering_previews();
+    void clear_queued_steering();
 
     // Background jobs hint (line above input) & live /jobs overlay
     void set_bg_jobs_hint(const std::string& hint);
@@ -233,6 +241,8 @@ public:
     [[nodiscard]] static std::string compose_metrics_line(bool busy, const std::string& transient_status, double live_tps, uint64_t reasoning_chunks = 0);
     [[nodiscard]] static BgJobsBadge format_bg_jobs_badge(const BgJobBadgeCounts& counts);
     [[nodiscard]] static std::string format_jobs_overlay_row(const BgJobSnapshot& jb, bool selected);
+    [[nodiscard]] static bool is_system_event_notice_text(const std::string& text);
+    [[nodiscard]] static std::string format_queued_steering_banner(const std::vector<std::string>& previews, int max_width);
     static std::string truncate_command(const std::string& cmd, int max_chars);
     static std::string base64_encode(const std::string& raw);
     static std::optional<AttachmentModality> classify_media_extension(const std::string& path);
@@ -313,6 +323,7 @@ private:
     uint64_t reasoning_chunks_ = 0;
     std::chrono::steady_clock::time_point last_render_tp_{};
     BgJobsBadge bg_jobs_badge_;
+    std::vector<std::string> queued_steering_previews_;
     int anim_frame_ = 0;
 
     bool jobs_view_open_ = false;

@@ -241,7 +241,49 @@ void test_tui_meta_notices_and_bg_note() {
     rn.text = "Resumed session abc";
     auto rnl = ciel::Tui::layout_block(rn, 80);
     assert(rnl.size() == 1);
-    assert(rnl[0].prefix == "\u2514 "); // └
+    assert(rnl[0].prefix == "\xc2\xb7 "); // ·
+
+    // System event notice classification and styled layout prefix.
+    assert(ciel::Tui::is_system_event_notice_text("System event queued (will be injected with next tool result)."));
+    assert(ciel::Tui::is_system_event_notice_text("Applied queued steering and system event(s)."));
+    assert(ciel::Tui::is_system_event_notice_text("Injected queued system event(s) with tool results."));
+    assert(ciel::Tui::is_system_event_notice_text("Background job #2 watchdog notice: stalled"));
+    assert(!ciel::Tui::is_system_event_notice_text("Resumed session abc"));
+    assert(!ciel::Tui::is_system_event_notice_text("Conversation cleared."));
+
+    ciel::DisplayBlock sn;
+    sn.kind = ciel::BlockKind::Notice;
+    sn.is_system_event = true;
+    sn.text = "Applied queued system event(s).";
+    auto snl = ciel::Tui::layout_block(sn, 80);
+    assert(snl.size() == 1);
+    assert(snl[0].prefix == "\xe2\x97\x86 event \xc2\xb7 "); // ◆ event · 
+    assert(snl[0].is_header);
+
+    // Parked queued steering banner formatting (whitespace collapse + count + truncation).
+    assert(ciel::Tui::format_queued_steering_banner({}, 60).empty());
+    assert(ciel::Tui::format_queued_steering_banner({"  first   line\nsecond\tline  "}, 60)
+           == "Queued steering (1): first line second line");
+    std::string multi = ciel::Tui::format_queued_steering_banner({"alpha", "beta"}, 60);
+    assert(multi == "Queued steering (2): beta");
+    std::string clipped = ciel::Tui::format_queued_steering_banner(
+        {"a very long steering message that should be truncated to fit width"}, 36);
+    assert(clipped.find("Queued steering (1): ") == 0);
+    assert(clipped.size() <= 40); // allow UTF-8 ellipsis bytes
+
+    // Queue/take/clear lifecycle on Tui instance.
+    ciel::Tui tui;
+    assert(tui.take_queued_steering_previews().empty());
+    tui.enqueue_steering_preview("hold on");
+    tui.enqueue_steering_preview("also check tests");
+    auto taken = tui.take_queued_steering_previews();
+    assert(taken.size() == 2);
+    assert(taken[0] == "hold on");
+    assert(taken[1] == "also check tests");
+    assert(tui.take_queued_steering_previews().empty());
+    tui.enqueue_steering_preview("cancel me");
+    tui.clear_queued_steering();
+    assert(tui.take_queued_steering_previews().empty());
 
     // Collapsed tool blocks keep single-line output previews, except the
     // harness backgrounded-job note (expanded-only).
@@ -1863,7 +1905,7 @@ void test_tui_expanded_python_code_formatting() {
     err.text = "LLM HTTP 500: Internal server error while processing a very long error message that must wrap cleanly";
     auto err_lines = ciel::Tui::layout_block(err, 50);
     assert(err_lines.size() >= 2);
-    assert(err_lines[0].prefix == "└ [err] ");
+    assert(err_lines[0].prefix == "\xe2\x9c\x96 [err] ");
     assert(err_lines[1].prefix == "        ");
     for (const auto& vl : err_lines) {
         (void)vl;
@@ -6492,7 +6534,7 @@ int main() {
             wb.text = "⚠ Job #7 stalled";
             auto lines = ciel::Tui::layout_block(wb, 60);
             assert(!lines.empty());
-            assert(lines[0].prefix == "└ ");
+            assert(lines[0].prefix == "\xe2\x96\xb2 ");
             assert(lines[0].text == "⚠ Job #7 stalled");
         }
 

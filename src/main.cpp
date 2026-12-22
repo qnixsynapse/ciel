@@ -600,6 +600,24 @@ int main(int argc, char** argv) {
     cbs.on_confirm_outside_workspace = [&](const std::string& action, const std::string& path, const std::string& workspace) -> ciel::OutsideWorkspaceDecision {
         return tui.confirm_outside_workspace(action, path, workspace);
     };
+    cbs.on_steering_applied = [&](const std::string& text, const std::vector<std::string>& images) {
+        auto parked = tui.take_queued_steering_previews();
+        if (!parked.empty()) {
+            std::string combined;
+            for (const auto& p : parked) {
+                if (!combined.empty()) combined += "\n\n";
+                combined += p;
+            }
+            tui.add_user_message(combined);
+        } else if (!text.empty() || !images.empty()) {
+            std::string display = text;
+            if (!images.empty()) {
+                if (!display.empty()) display += " ";
+                display += "[" + std::to_string(images.size()) + " image(s)]";
+            }
+            tui.add_user_message(display);
+        }
+    };
     cbs.on_notice = [&](const std::string& msg) {
         tui.add_notice(msg);
     };
@@ -936,6 +954,17 @@ int main(int argc, char** argv) {
                         std::vector<std::string> leftover_images;
                         std::string leftover = agent.drain_steering_combined(leftover_images);
                         if (!leftover.empty() || !leftover_images.empty()) {
+                            auto parked = tui.take_queued_steering_previews();
+                            if (!parked.empty()) {
+                                std::string combined;
+                                for (const auto& p : parked) {
+                                    if (!combined.empty()) combined += "\n\n";
+                                    combined += p;
+                                }
+                                tui.add_user_message(combined);
+                            } else {
+                                tui.add_user_message(leftover);
+                            }
                             agent.run_user_turn(leftover, leftover_images);
                             continue;
                         }
@@ -1258,11 +1287,11 @@ int main(int argc, char** argv) {
                     if (!ev.empty()) {
                         std::string how = dispatch_system_event(ev, /*explicit_wake=*/true);
                         if (how == "queued") {
-                            tui.add_notice("System event queued (will be injected with next tool result).");
+                            tui.add_system_event_notice("System event queued (will be injected with next tool result).");
                         } else if (how == "paused_dream") {
-                            tui.add_notice("Paused background dreaming to handle system event.");
+                            tui.add_system_event_notice("Paused background dreaming to handle system event.");
                         } else if (how == "after_bg") {
-                            tui.add_notice("System event queued after current background task.");
+                            tui.add_system_event_notice("System event queued after current background task.");
                         }
                     }
                     return;
@@ -1293,9 +1322,8 @@ int main(int argc, char** argv) {
             if (busy.load()) {
                 if (running_user_turn.load()) {
                     touch_activity();
-                    tui.add_user_message(input.display);
+                    tui.enqueue_steering_preview(input.display);
                     agent.enqueue_steering(input.text, input.images);
-                    tui.add_notice("Steering message queued (will be sent with next tool result).");
                 } else if (dreaming_active.load()) {
                     touch_activity();
                     tui.add_user_message(input.display);
@@ -1320,6 +1348,7 @@ int main(int argc, char** argv) {
             enqueue(Task::UserPrompt, input.text, input.images);
         },
         [&]() {
+            tui.clear_queued_steering();
             agent.request_cancel();
         },
         [&](int idle_seconds) {

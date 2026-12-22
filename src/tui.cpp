@@ -756,8 +756,16 @@ std::vector<VisualLine> Tui::layout_block(const DisplayBlock& b, int width) {
         case BlockKind::Notice: {
             // Meta/dream events stay out of the collapsed transcript entirely.
             if (b.meta_collapsible && !b.expanded) break;
+            if (b.is_system_event) {
+                int sys_width = std::max(10, width - 10);
+                auto wrapped = wrap_text(b.text, sys_width);
+                for (size_t i = 0; i < wrapped.size(); ++i) {
+                    lines.push_back(VisualLine{i == 0 ? "\xe2\x97\x86 event \xc2\xb7 " : "          ", wrapped[i], i == 0, false});
+                }
+                break;
+            }
             auto wrapped = wrap_text(b.text, body_width);
-            const char* mark = b.meta_collapsible ? "☾ " : "└ ";
+            const char* mark = b.meta_collapsible ? "☾ " : "\xc2\xb7 ";
             for (size_t i = 0; i < wrapped.size(); ++i) {
                 lines.push_back(VisualLine{i == 0 ? mark : "  ", wrapped[i], i == 0, false});
             }
@@ -766,7 +774,7 @@ std::vector<VisualLine> Tui::layout_block(const DisplayBlock& b, int width) {
         case BlockKind::Warning: {
             auto wrapped = wrap_text(b.text, body_width);
             for (size_t i = 0; i < wrapped.size(); ++i) {
-                lines.push_back(VisualLine{i == 0 ? "└ " : "  ", wrapped[i], i == 0, false});
+                lines.push_back(VisualLine{i == 0 ? "\xe2\x96\xb2 " : "  ", wrapped[i], i == 0, false});
             }
             break;
         }
@@ -774,7 +782,7 @@ std::vector<VisualLine> Tui::layout_block(const DisplayBlock& b, int width) {
             int err_width = std::max(10, width - 9);
             auto wrapped = wrap_text(b.text, err_width);
             for (size_t i = 0; i < wrapped.size(); ++i) {
-                lines.push_back(VisualLine{i == 0 ? "└ [err] " : "        ", wrapped[i], i == 0, false});
+                lines.push_back(VisualLine{i == 0 ? "\xe2\x9c\x96 [err] " : "        ", wrapped[i], i == 0, false});
             }
             break;
         }
@@ -889,13 +897,98 @@ void Tui::finish_tool_action(size_t block_idx, bool ok) {
     notify_redraw();
 }
 
+bool Tui::is_system_event_notice_text(const std::string& text) {
+    std::string lower;
+    lower.reserve(text.size());
+    for (unsigned char c : text) {
+        lower.push_back(static_cast<char>(std::tolower(c)));
+    }
+    return lower.find("system event") != std::string::npos ||
+           lower.find("watchdog notice") != std::string::npos;
+}
+
+std::string Tui::format_queued_steering_banner(const std::vector<std::string>& previews, int max_width) {
+    if (previews.empty() || max_width <= 0) return "";
+    // Collapse whitespace into a single readable preview line (mirrors ChatView::queueSteeringMessage).
+    std::string latest;
+    const std::string& raw = previews.back();
+    latest.reserve(raw.size());
+    bool in_ws = false;
+    for (unsigned char c : raw) {
+        if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+            if (!latest.empty()) in_ws = true;
+        } else {
+            if (in_ws) {
+                latest.push_back(' ');
+                in_ws = false;
+            }
+            latest.push_back(static_cast<char>(c));
+        }
+    }
+    if (latest.empty()) {
+        latest = "Message queued";
+    }
+    std::string prefix = "Queued steering (" + std::to_string(previews.size()) + "): ";
+    int avail = max_width - utf8_cols(prefix);
+    if (avail <= 0) {
+        return truncate_command(prefix, max_width);
+    }
+    if (utf8_cols(latest) > avail) {
+        latest = truncate_command(latest, avail);
+    }
+    return prefix + latest;
+}
+
 void Tui::add_notice(const std::string& text) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         DisplayBlock b;
         b.kind = BlockKind::Notice;
         b.text = text;
+        b.is_system_event = is_system_event_notice_text(text);
         blocks_.push_back(std::move(b));
+    }
+    notify_redraw();
+}
+
+void Tui::add_system_event_notice(const std::string& text) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        DisplayBlock b;
+        b.kind = BlockKind::Notice;
+        b.text = text;
+        b.is_system_event = true;
+        blocks_.push_back(std::move(b));
+        last_activity_ = std::chrono::steady_clock::now();
+    }
+    notify_redraw();
+}
+
+void Tui::enqueue_steering_preview(const std::string& display) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        queued_steering_previews_.push_back(display);
+        last_activity_ = std::chrono::steady_clock::now();
+    }
+    notify_redraw();
+}
+
+std::vector<std::string> Tui::take_queued_steering_previews() {
+    std::vector<std::string> out;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (queued_steering_previews_.empty()) return out;
+        out.swap(queued_steering_previews_);
+    }
+    notify_redraw();
+    return out;
+}
+
+void Tui::clear_queued_steering() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (queued_steering_previews_.empty()) return;
+        queued_steering_previews_.clear();
     }
     notify_redraw();
 }
@@ -961,6 +1054,7 @@ void Tui::clear_blocks() {
         std::lock_guard<std::mutex> lock(mutex_);
         blocks_.clear();
         transient_reasoning_.clear();
+        queued_steering_previews_.clear();
         scroll_from_bottom_ = 0;
     }
     notify_redraw();
@@ -1111,14 +1205,16 @@ void Tui::render_visible() {
 
     // Layout:
     // Row 1: Header bar
-    // Rows 2 .. rows_-2: Virtualized viewport (minus transient reasoning rows if active)
+    // Rows 2 .. rows_-2: Virtualized viewport (minus transient reasoning and parked steering banner)
+    // Optional row above separator: Parked queued steering banner
     // Row rows_-1: Separator / status hint
     // Row rows_: Input field
     std::vector<std::string> reasoning_lines = layout_transient_reasoning(transient_reasoning_, cols_);
     const int reasoning_rows = static_cast<int>(reasoning_lines.size());
+    const int steering_rows = (queued_steering_previews_.empty() || rows_ < 6) ? 0 : 1;
     // Metrics slot content for the header: progress status while present, else live speed.
     const std::string metrics_line = compose_metrics_line(header_.busy, transient_status_, live_tps_.tps(), reasoning_chunks_);
-    const int viewport_rows = std::max(1, rows_ - 3 - reasoning_rows);
+    const int viewport_rows = std::max(1, rows_ - 3 - reasoning_rows - steering_rows);
 
     // Ensure cached layout per block for current width before computing offsets
     // so spacer checks never read stale cached_lines from a not-yet-relayouted next block.
@@ -1325,6 +1421,15 @@ void Tui::render_visible() {
                 case BlockKind::Notice: {
                     if (b.meta_collapsible) {
                         frame << "\x1b[38;5;141m" << vl.prefix << vl.text << "\x1b[0m";
+                    } else if (b.is_system_event) {
+                        frame << "\x1b[48;5;235m";
+                        if (vl.is_header) {
+                            frame << "\x1b[38;5;141m\xe2\x97\x86 \x1b[1;38;5;177mevent\x1b[22;38;5;242m \xc2\xb7 \x1b[38;5;251m"
+                                  << vl.text;
+                        } else {
+                            frame << vl.prefix << "\x1b[38;5;251m" << vl.text;
+                        }
+                        frame << pad_spaces(cols_ - content_cols) << "\x1b[0m";
                     } else {
                         frame << "\x1b[90m" << vl.prefix << vl.text << "\x1b[0m";
                     }
@@ -1365,6 +1470,25 @@ void Tui::render_visible() {
         frame << "\x1b[" << screen_row << ";1H\x1b[2K\x1b[90m\x1b[3m"
               << (ri == 0 ? "◌ " : "  ") << reasoning_lines[ri] << "\x1b[0m";
         ++screen_row;
+    }
+
+    // 2c. Parked queued steering banner (directly above separator/input, mirrors Studio)
+    if (steering_rows > 0) {
+        const std::string hint = " [Ctrl+C cancels] ";
+        const int hint_cols = utf8_cols(hint);
+        const int icon_cols = 2; // "▸ "
+        const bool show_hint = cols_ >= 44;
+        const int text_budget = std::max(8, cols_ - icon_cols - (show_hint ? hint_cols : 0) - 1);
+        const std::string banner = format_queued_steering_banner(queued_steering_previews_, text_budget);
+        const int used = icon_cols + utf8_cols(banner) + (show_hint ? hint_cols : 0);
+        const int pad = std::max(0, cols_ - used);
+        frame << "\x1b[" << (rows_ - 2) << ";1H\x1b[2K\x1b[48;5;236m"
+              << "\x1b[38;5;117m\xe2\x96\xb8 \x1b[38;5;252m" << banner
+              << pad_spaces(pad);
+        if (show_hint) {
+            frame << "\x1b[38;5;244m" << hint;
+        }
+        frame << "\x1b[0m";
     }
 
     // 3. Separator row (rows_ - 1)
