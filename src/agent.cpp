@@ -3112,15 +3112,17 @@ bool Agent::run_compaction(const std::string& reason, bool clear_cancel_flag) {
     if (callbacks_.on_compact_end) {
         callbacks_.on_compact_end();
     }
-    int old_pct = max_tok > 0 ? (prev_used * 100 / max_tok) : 0;
-    if (callbacks_.on_notice) {
+    const bool marker_emitted = callbacks_.on_compacted && checkpointed;
+    if (marker_emitted) {
+        callbacks_.on_compacted(cp_summary, cp_reason, cp_covered, cp_at);
+    } else if (callbacks_.on_notice) {
+        // Legacy notice: only when no compaction marker was emitted
+        // (temporary sessions), so the same event is never shown twice.
+        int old_pct = max_tok > 0 ? (prev_used * 100 / max_tok) : 0;
         callbacks_.on_notice(
             "Context compacted (" + reason + "): " + format_context_bar(new_used, max_tok) +
             " (was " + std::to_string(old_pct) + "% / " + std::to_string(prev_used) + ")"
         );
-    }
-    if (callbacks_.on_compacted && checkpointed) {
-        callbacks_.on_compacted(cp_summary, cp_reason, cp_covered, cp_at);
     }
     if (callbacks_.on_stats_updated) {
         callbacks_.on_stats_updated();
