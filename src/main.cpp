@@ -634,9 +634,17 @@ int main(int argc, char** argv) {
         }
         if (!agent_ptr) return;
         std::string st = agent_ptr->provider().format_prefill_status(processed, total, cache);
-        if (!st.empty()) {
-            tui.set_transient_status(st);
+        if (st.empty()) {
+            // llama-server emits prompt_progress even when using the default "openai" provider.
+            int pct = processed * 100 / total;
+            st = "prefill " + std::to_string(pct) + "% (" +
+                 std::to_string(processed) + "/" + std::to_string(total);
+            if (cache > 0) {
+                st += ", kv:" + std::to_string(cache);
+            }
+            st += ")";
         }
+        tui.set_transient_status(st);
         bool should_set_reading = false;
         {
             std::lock_guard<std::mutex> lock(status_mutex);
