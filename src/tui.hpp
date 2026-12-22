@@ -87,6 +87,7 @@ struct DisplayBlock {
     bool tool_running = false;
     bool tool_ok = true;
     bool expanded = false;
+    bool meta_collapsible = false; // Notice: hidden while collapsed (dream/meta events)
 
     int cached_width = -1;
     std::vector<VisualLine> cached_lines;
@@ -151,6 +152,9 @@ public:
     void set_tool_diffs(size_t block_idx, const std::vector<FileDiff>& diffs);
     void finish_tool_action(size_t block_idx, bool ok);
     void add_notice(const std::string& text);
+    // Dream/meta event notice: hidden in collapsed state, shown (styled)
+    // only while expanded; follows the Ctrl+O toggle like tool blocks.
+    void add_meta_notice(const std::string& text);
     size_t add_compaction_marker(const std::string& summary, const std::string& reason,
                                  int covered_count, const std::string& compacted_at);
     void add_warning(const std::string& text);

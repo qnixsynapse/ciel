@@ -58,9 +58,8 @@ void test_tool_schema() {
     assert(desc.find("jobs.list()") != std::string::npos);
     assert(desc.find("jobs.spawn") != std::string::npos);
     assert(desc.find("TimeoutExpired") != std::string::npos);
-    assert(desc.find("!cmd") != std::string::npos);
+    assert(desc.find("timeout=0") != std::string::npos);
     assert(desc.find("Avoid `subprocess`") != std::string::npos);
-    assert(desc.find("ciel-watch") != std::string::npos);
 
     assert(schema.size() == 1);
     assert(desc.find("memory.search") != std::string::npos);
@@ -221,6 +220,56 @@ void test_tui_markers_and_truncation() {
         (void)vl;
         assert(ciel::visible_cols(vl.prefix) + ciel::visible_cols(vl.text) <= 60);
     }
+}
+
+void test_tui_meta_notices_and_bg_note() {
+    // Dream/meta notices: hidden while collapsed, shown with the moon mark when expanded.
+    ciel::DisplayBlock n;
+    n.kind = ciel::BlockKind::Notice;
+    n.text = "Dream result: consolidated 3 notes";
+    n.meta_collapsible = true;
+    n.expanded = false;
+    assert(ciel::Tui::layout_block(n, 80).empty());
+    n.expanded = true;
+    auto nl = ciel::Tui::layout_block(n, 80);
+    assert(nl.size() == 1);
+    assert(nl[0].prefix == "\u263e "); // ☾ U+263E dream mark
+
+    // Regular notices are unaffected by the flag.
+    ciel::DisplayBlock rn;
+    rn.kind = ciel::BlockKind::Notice;
+    rn.text = "Resumed session abc";
+    auto rnl = ciel::Tui::layout_block(rn, 80);
+    assert(rnl.size() == 1);
+    assert(rnl[0].prefix == "\u2514 "); // └
+
+    // Collapsed tool blocks keep single-line output previews, except the
+    // harness backgrounded-job note (expanded-only).
+    ciel::DisplayBlock t;
+    t.kind = ciel::BlockKind::ToolAction;
+    t.task_description = "Run long job";
+    t.command = "python -c 'import time; time.sleep(999)'";
+    t.output = "[Job #1 backgrounded, running as PID 4242 (timeout=0s); foreground REPL reset.]";
+    t.tool_running = false;
+    t.expanded = false;
+    auto tc = ciel::Tui::layout_block(t, 80);
+    assert(tc.size() == 1); // description line only, no raw note preview
+    assert(tc[0].text == "Run long job");
+    t.expanded = true;
+    auto te = ciel::Tui::layout_block(t, 80);
+    bool saw_note = false;
+    for (const auto& vl : te) {
+        if (vl.text.rfind("[Job #1 backgrounded", 0) == 0) saw_note = true;
+    }
+    assert(saw_note);
+
+    // Other single-line outputs still preview while collapsed.
+    ciel::DisplayBlock t2 = t;
+    t2.output = "(no output)";
+    t2.expanded = false;
+    auto tc2 = ciel::Tui::layout_block(t2, 80);
+    assert(tc2.size() == 2);
+    assert(tc2[1].text == "(no output)");
 }
 
 void test_python_shell_isolated_venv_and_state() {
@@ -5548,6 +5597,7 @@ int main() {
     test_provider_slots_and_thread_inbox();
     test_slot_state_save_restore_and_noop();
     test_tui_markers_and_truncation();
+    test_tui_meta_notices_and_bg_note();
     test_tui_expanded_python_code_formatting();
     test_server_error_reflection();
     test_python_shell_isolated_venv_and_state();

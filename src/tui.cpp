@@ -616,7 +616,10 @@ std::vector<VisualLine> Tui::layout_block(const DisplayBlock& b, int width) {
                     }
                 } else if (!b.output.empty()) {
                     std::string norm_out = normalize_multiline(b.output);
-                    if (!norm_out.empty() && norm_out.find('\n') == std::string::npos) {
+                    // The harness backgrounded-job note is meta chatter: keep it
+                    // out of the collapsed brief (visible when expanded).
+                    bool bg_meta_note = norm_out.rfind("[Job #", 0) == 0;
+                    if (!norm_out.empty() && norm_out.find('\n') == std::string::npos && !bg_meta_note) {
                         int out_width = std::max(10, width - 6);
                         auto out_wrapped = wrap_text(norm_out, out_width);
                         for (size_t i = 0; i < out_wrapped.size(); ++i) {
@@ -708,7 +711,7 @@ std::vector<VisualLine> Tui::layout_block(const DisplayBlock& b, int width) {
                     ++col;
                     pos = nxt;
                 }
-                out.push_back('\xe2\x80\xa6');
+                out.append("\xe2\x80\xa6");
                 return out;
             };
             std::string head = " Compacted " + std::to_string(b.covered_count)
@@ -751,9 +754,12 @@ std::vector<VisualLine> Tui::layout_block(const DisplayBlock& b, int width) {
             break;
         }
         case BlockKind::Notice: {
+            // Meta/dream events stay out of the collapsed transcript entirely.
+            if (b.meta_collapsible && !b.expanded) break;
             auto wrapped = wrap_text(b.text, body_width);
+            const char* mark = b.meta_collapsible ? "☾ " : "└ ";
             for (size_t i = 0; i < wrapped.size(); ++i) {
-                lines.push_back(VisualLine{i == 0 ? "└ " : "  ", wrapped[i], i == 0, false});
+                lines.push_back(VisualLine{i == 0 ? mark : "  ", wrapped[i], i == 0, false});
             }
             break;
         }
@@ -894,6 +900,20 @@ void Tui::add_notice(const std::string& text) {
     notify_redraw();
 }
 
+void Tui::add_meta_notice(const std::string& text) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        DisplayBlock b;
+        b.kind = BlockKind::Notice;
+        b.text = text;
+        b.meta_collapsible = true;
+        b.expanded = tools_expanded_default_;
+        blocks_.push_back(std::move(b));
+        last_activity_ = std::chrono::steady_clock::now();
+    }
+    notify_redraw();
+}
+
 size_t Tui::add_compaction_marker(const std::string& summary, const std::string& reason,
                                   int covered_count, const std::string& compacted_at) {
     size_t idx = 0;
@@ -951,7 +971,8 @@ void Tui::toggle_expand_tools() {
         std::lock_guard<std::mutex> lock(mutex_);
         tools_expanded_default_ = !tools_expanded_default_;
         for (auto& b : blocks_) {
-            if (b.kind == BlockKind::ToolAction || b.kind == BlockKind::CompactionMarker) {
+            if (b.kind == BlockKind::ToolAction || b.kind == BlockKind::CompactionMarker
+                || (b.kind == BlockKind::Notice && b.meta_collapsible)) {
                 b.expanded = tools_expanded_default_;
                 b.cached_width = -1;
             }
@@ -1110,8 +1131,9 @@ void Tui::render_visible() {
         }
         block_starts.push_back(total_lines);
         total_lines += static_cast<int>(blocks_[i].cached_lines.size());
-        if (i + 1 < blocks_.size()) {
-            total_lines += 1; // 1 blank spacer line between blocks
+        if (i + 1 < blocks_.size()
+            && !blocks_[i].cached_lines.empty() && !blocks_[i + 1].cached_lines.empty()) {
+            total_lines += 1; // 1 blank spacer line between visible blocks
         }
     }
 
@@ -1298,7 +1320,11 @@ void Tui::render_visible() {
                     break;
                 }
                 case BlockKind::Notice: {
-                    frame << "\x1b[90m" << vl.prefix << vl.text << "\x1b[0m";
+                    if (b.meta_collapsible) {
+                        frame << "\x1b[38;5;141m" << vl.prefix << vl.text << "\x1b[0m";
+                    } else {
+                        frame << "\x1b[90m" << vl.prefix << vl.text << "\x1b[0m";
+                    }
                     break;
                 }
                 case BlockKind::Warning: {
@@ -1313,10 +1339,12 @@ void Tui::render_visible() {
             ++screen_row;
             ++cur_line;
         } else if (cur_line == b_end && bi + 1 < blocks_.size()) {
-            // Spacer line between blocks
-            frame << "\x1b[" << screen_row << ";1H\x1b[2K";
-            ++screen_row;
-            ++cur_line;
+            // Spacer line between visible blocks only (hidden blocks take none)
+            if (b_len > 0 && !blocks_[bi + 1].cached_lines.empty()) {
+                frame << "\x1b[" << screen_row << ";1H\x1b[2K";
+                ++screen_row;
+                ++cur_line;
+            }
             ++bi;
         } else {
             ++bi;

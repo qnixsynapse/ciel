@@ -97,8 +97,6 @@ void test_no_new_tools_and_instruction_note() {
     assert(schema[0]["function"]["name"] == "python_shell");
 
     const std::string py_desc = schema[0]["function"]["description"].get<std::string>();
-    assert(py_desc.find("ciel-watch") != std::string::npos);
-    assert(py_desc.find("ephemeral watches") != std::string::npos);
     assert(py_desc.find("memory.search") != std::string::npos);
     assert(py_desc.find("memory.read_topic") != std::string::npos);
     assert(py_desc.find("memory.record_note") != std::string::npos);

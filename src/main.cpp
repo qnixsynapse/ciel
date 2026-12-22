@@ -937,12 +937,12 @@ int main(int argc, char** argv) {
                 dreaming_active.store(false);
                 if (is_force) {
                     if (dr.status != "cancelled") {
-                        tui.add_notice("Dream result: " + res);
+                        tui.add_meta_notice("Dream result: " + res);
                     }
                 } else {
                     auto_dream_queued.store(false);
                     if (dr.status == "success" || dr.status == "partial") {
-                        tui.add_notice("Scheduled dream: " + res);
+                        tui.add_meta_notice("Scheduled dream: " + res);
                     }
                 }
             }
