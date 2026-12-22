@@ -1232,15 +1232,11 @@ void ComposerBar::rebuildModelPopover() {
                     selected ? QStringLiteral("600") : QStringLiteral("400"),
                     pal.hoverBg.name()
                 ));
-                connect(btn, &QPushButton::clicked, this, [this, id = m.id, lp = m.localPath, mp = m.mmprojPath]() {
+                connect(btn, &QPushButton::clicked, this, [this, id = m.id]() {
                     setActiveModel(id);
                     model_popover_->hide();
                     focusInput();
-                    if (!lp.isEmpty()) {
-                        emit localModelLoadRequested(lp, mp);
-                    } else {
-                        emit modelSelected(id);
-                    }
+                    emit modelSelected(id);
                 });
                 row_l->addWidget(btn, 1);
 
@@ -1283,15 +1279,12 @@ void ComposerBar::rebuildModelPopover() {
                         pal.borderSubtle.name()
                     ));
                     const bool do_unload = m.isLoaded;
-                    connect(act_btn, &QPushButton::clicked, this, [this, id = m.id, lp = m.localPath, mp = m.mmprojPath, do_unload]() {
+                    connect(act_btn, &QPushButton::clicked, this, [this, id = m.id, do_unload]() {
                         pending_model_actions_[id] = do_unload ? QStringLiteral("unload") : QStringLiteral("load");
                         setActiveModel(active_model_);
                         rebuildModelPopover();
                         if (do_unload) {
                             emit unloadModelRequested(id);
-                        } else if (!lp.isEmpty()) {
-                            model_popover_->hide();
-                            emit localModelLoadRequested(lp, mp);
                         } else {
                             emit loadModelRequested(id);
                         }

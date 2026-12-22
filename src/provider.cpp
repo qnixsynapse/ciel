@@ -1,5 +1,7 @@
 #include "provider.hpp"
+#include "provider/anthropic-provider.hpp"
 #include "provider/llama-provider.hpp"
+#include "provider/openai-responses-provider.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -54,6 +56,11 @@ Provider::Provider(std::string base_url)
 
 void Provider::set_base_url(std::string url) {
     base_url_ = normalize_base_url(std::move(url));
+}
+
+void Provider::configure_auth(HttpClient& http, const std::string& api_key) const {
+    http.set_bearer_token(api_key);
+    http.set_extra_headers({});
 }
 
 ProviderCapabilities Provider::capabilities() const {
@@ -761,6 +768,12 @@ std::unique_ptr<Provider> Provider::create(
     const std::string& provider_name
 ) {
     std::string lower = to_lower_copy(provider_name);
+    if (lower == "openai-responses" || lower == "openai_responses" || lower == "responses") {
+        return std::make_unique<OpenAIResponsesProvider>(base_url);
+    }
+    if (lower == "anthropic" || lower == "anthropic-messages" || lower == "anthropic_messages" || lower == "claude") {
+        return std::make_unique<AnthropicProvider>(base_url);
+    }
     if (lower.empty() || lower == "auto" || lower == "llama" || lower == "llama-cpp" || lower == "llamacpp" || lower == "llama-server" ||
         lower == "llama-remote" || lower == "llama_remote") {
         return std::make_unique<LlamaProvider>(base_url);

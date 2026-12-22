@@ -9,17 +9,12 @@ namespace ciel {
 
 struct Config {
     std::string llama_url = "http://127.0.0.1:8912";
-    std::string provider = "llama"; // "llama", "llama-remote", or "openai"
+    std::string provider = "openai"; // "openai" (remote OpenAI-compatible API), "llama-remote", or legacy "llama"
     std::string api_key = "";       // optional Bearer token (or CIEL_API_KEY / OPENAI_API_KEY)
     std::string memory_dir = ""; // empty = $XDG_DATA_HOME/ciel/memories
     bool auto_dream_enabled = true;
     std::vector<std::string> dream_times = {"03:00"}; // HH:MM local time
     std::string model = "";
-    std::string models_dir = "";  // empty = $XDG_DATA_HOME/ciel/models
-    std::string llama_env_path = "";    // optional ~/.config/llama-server.env
-    std::string llama_preset_path = ""; // optional ~/.config/model_def.ini
-    bool override_auto_fit_with_llama_configs = false;
-    std::string hf_token = "";    // optional Hugging Face token (or HF_TOKEN env var)
     double sampler_temperature = 0.7;
     double sampler_top_p = 0.9;
     int sampler_top_k = 40;
@@ -27,7 +22,6 @@ struct Config {
     double sampler_repeat_penalty = 1.05;
     bool telemetry_logprobs_enabled = true;
     int telemetry_top_logprobs = 5;
-    bool allow_logprobs_with_tools = false; // enabled automatically for patched ciel-llama-host
     std::string reasoning_effort = ""; // empty = server default; e.g. none, minimal, low, medium, high, xhigh, max
     std::string settings_path = "";    // empty = $XDG_CONFIG_HOME/ciel/settings.json
     std::string user_profile_path = ""; // empty = $XDG_CONFIG_HOME/ciel/user_profile.json (not persisted to settings)
@@ -80,7 +74,6 @@ std::string default_settings_path();
 [[nodiscard]] std::string default_user_profile_path();
 [[nodiscard]] std::string default_onboarding_flag_path();
 std::string default_memory_dir();
-[[nodiscard]] std::string default_models_dir();
 bool load_settings(Config& cfg, const std::string& path = "");
 bool save_settings(const Config& cfg, const std::string& path = "");
 [[nodiscard]] std::optional<std::filesystem::file_time_type> settings_mtime(

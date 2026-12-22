@@ -176,6 +176,7 @@ public:
 
     const std::string& base_url() const { return base_url_; }
     void set_base_url(std::string url);
+    virtual void configure_auth(HttpClient& http, const std::string& api_key) const;
 
     virtual std::string name() const { return "openai"; }
     virtual ProviderCapabilities capabilities() const;

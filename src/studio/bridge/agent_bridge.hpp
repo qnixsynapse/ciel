@@ -144,7 +144,6 @@ public:
     void deleteThread(const QString& thread_id);
     void refreshThreads();
     void refreshModels();
-    void reloadRouterPresets();
     void loadModel(const QString& model);
     void unloadModel(const QString& model);
     void onRouterModelStatusEvent(const QString& modelId, const QString& status, double loadProgress);

@@ -29,7 +29,7 @@ void print_usage(const char* prog) {
               << "  --resume <id>              Resume a specific conversation session by ID\n"
               << "  open-thread <id>           Open a specific thread ID or ciel://thread/<id> URI\n"
               << "  --llama-url <url>          Provider base URL (default: http://127.0.0.1:8912)\n"
-              << "  --provider <name>          Provider backend: llama, openai (default: llama)\n"
+              << "  --provider <name>          Provider: openai, openai-responses, anthropic, llama-remote (default: openai)\n"
               << "  --memory-dir <path>        Memory directory (default: ~/.local/share/ciel/memories)\n"
               << "  --dream                    Run memory consolidation (dreaming) non-interactively and exit\n"
               << "  --jobs                     List background job registry contents and exit\n"

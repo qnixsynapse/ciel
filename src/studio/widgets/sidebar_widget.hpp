@@ -36,8 +36,6 @@ signals:
     void threadSelected(const QString& thread_id);
     void threadDeleteRequested(const QString& thread_id);
     void settingsRequested();
-    void modelHubRequested();
-    void modelSettingsRequested();
     void jobsPanelRequested();
     void themeToggleRequested();
     void quitRequested();
@@ -60,11 +58,6 @@ private:
     QPushButton* telemetry_btn_ = nullptr;
     QLabel* telemetry_badge_ = nullptr;
     QLabel* telemetry_shortcut_ = nullptr;
-
-    QPushButton* model_hub_btn_ = nullptr;
-    QLabel* model_hub_badge_ = nullptr;
-    QPushButton* model_settings_btn_ = nullptr;
-    QLabel* model_settings_badge_ = nullptr;
 
     QLabel* model_icon_ = nullptr;
     QLabel* model_label_ = nullptr;

@@ -74,7 +74,6 @@ signals:
     void modelSelected(const QString& model);
     void refreshModelsRequested();
     void loadModelRequested(const QString& model);
-    void localModelLoadRequested(const QString& modelPath, const QString& mmprojPath);
     void unloadModelRequested(const QString& model);
     void effortSelected(const QString& effort);
     void dreamRequested();

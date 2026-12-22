@@ -119,9 +119,9 @@ public:
     void set_provider(const std::string& provider_name);
     void apply_runtime_config(const Config& cfg);
 
-    // Endpoint resolution per provider mode: "llama" uses the in-house fields
-    // (llama_url/api_key/context_length); external modes ("openai", "llama-remote")
-    // use remote_* and fall back to the legacy shared fields when unset.
+    // Endpoint resolution per provider mode: remote modes ("openai", "llama-remote")
+    // use remote_* and fall back to the legacy shared fields (llama_url/api_key) when unset.
+    // Legacy "llama" mode uses llama_url/api_key/context_length directly.
     static std::string resolve_endpoint_url(const Config& cfg) {
         if (cfg.provider == "llama") return cfg.llama_url;
         return cfg.remote_url.empty() ? cfg.llama_url : cfg.remote_url;

@@ -173,42 +173,6 @@ SidebarWidget::SidebarWidget(ThemeManager* theme, QWidget* parent)
     connect(telemetry_btn_, &QPushButton::toggled, this, &SidebarWidget::telemetryToggled);
     root->addWidget(telemetry_btn_);
 
-    auto makeNavButton = [&](const QString& iconChar, const QString& labelText, const QString& tip, QLabel*& outBadge) -> QPushButton* {
-        auto* btn = new QPushButton(this);
-        btn->setCursor(Qt::PointingHandCursor);
-        btn->setFixedHeight(32);
-        btn->setToolTip(tip);
-        auto* lay = new QHBoxLayout(btn);
-        lay->setContentsMargins(8, 4, 8, 4);
-        lay->setSpacing(9);
-
-        outBadge = new QLabel(iconChar, btn);
-        outBadge->setFixedSize(22, 22);
-        outBadge->setAlignment(Qt::AlignCenter);
-
-        auto* txt = new QLabel(labelText, btn);
-        txt->setStyleSheet(QStringLiteral("background: transparent; font-size: 13px; font-weight: 500;"));
-
-        lay->addWidget(outBadge);
-        lay->addWidget(txt, 1);
-        root->addWidget(btn);
-        return btn;
-    };
-
-    model_hub_btn_ = makeNavButton(
-        QStringLiteral("\u2B07"), // ⬇
-        QStringLiteral("HF Model Hub"),
-        QStringLiteral("Browse and download Hugging Face GGUF models & quantizations"),
-        model_hub_badge_);
-    connect(model_hub_btn_, &QPushButton::clicked, this, &SidebarWidget::modelHubRequested);
-
-    model_settings_btn_ = makeNavButton(
-        QStringLiteral("\u2699"), // ⚙
-        QStringLiteral("Model Settings"),
-        QStringLiteral("Per-model KV cache, fit context (-fitc), load mode & MoE cache"),
-        model_settings_badge_);
-    connect(model_settings_btn_, &QPushButton::clicked, this, &SidebarWidget::modelSettingsRequested);
-
     // Session card: model + context usage
     auto* session_card = new QFrame(this);
     session_card->setObjectName(QStringLiteral("sessionCard"));
@@ -781,22 +745,6 @@ void SidebarWidget::applyTheme() {
     )").arg(pal.hoverBg.name(), ThemeManager::withAlpha(pal.accent, 0.14).name(QColor::HexArgb)));
     telemetry_badge_->setStyleSheet(icon_css);
     telemetry_shortcut_->setStyleSheet(shortcut_css);
-
-    const QString nav_btn_css = QStringLiteral(R"(
-        QPushButton {
-            background-color: transparent;
-            border: none;
-            border-radius: 10px;
-            text-align: left;
-        }
-        QPushButton:hover {
-            background-color: %1;
-        }
-    )").arg(pal.hoverBg.name());
-    model_hub_btn_->setStyleSheet(nav_btn_css);
-    model_hub_badge_->setStyleSheet(icon_css);
-    model_settings_btn_->setStyleSheet(nav_btn_css);
-    model_settings_badge_->setStyleSheet(icon_css);
 
     settings_icon_->setStyleSheet(icon_css);
 

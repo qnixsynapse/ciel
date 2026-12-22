@@ -1,5 +1,4 @@
 #include "bridge/agent_bridge.hpp"
-#include "engine/hf_hub.hpp"
 #include "tts.hpp"
 #include "watch/notifier.hpp"
 #include "watch/watch_config.hpp"
@@ -1381,62 +1380,8 @@ static QVector<ModelItem> toModelItems(
     return models;
 }
 
-static void appendLocalGgufItems(QVector<ModelItem>& models, const std::string& models_dir_cfg) {
-    const std::string dir = models_dir_cfg.empty() ? ciel::default_models_dir() : models_dir_cfg;
-    const auto local_ggufs = ciel::engine::scan_local_gguf_models(dir);
-    for (const auto& g : local_ggufs) {
-        const QString fname = QString::fromStdString(g.filename);
-        if (isAuxiliaryNonChatModel(fname)) continue;
-        QString display;
-        if (!g.repo_hint.empty()) {
-            display = QString::fromStdString(g.repo_hint);
-            display.replace(QLatin1Char('\\'), QLatin1Char('/'));
-            const qsizetype slash = display.indexOf(QLatin1Char('/'));
-            if (slash > 0) {
-                display = display.left(slash);
-            }
-        } else {
-            display = fname;
-            if (display.endsWith(QStringLiteral(".gguf"), Qt::CaseInsensitive)) {
-                display.chop(5);
-            }
-        }
-        const QString gpath = QString::fromStdString(g.path);
-        bool already_present = false;
-        for (const auto& existing : models) {
-            const QString existing_base = QFileInfo(existing.id).fileName();
-            if (existing.id == display || existing.id == gpath ||
-                existing.localPath == gpath || (!existing_base.isEmpty() && existing_base == fname)) {
-                already_present = true;
-                break;
-            }
-        }
-        if (already_present) continue;
-        models.push_back({
-            display,
-            0,
-            false,
-            true,
-            true,
-            QStringLiteral("unloaded"),
-            false,
-            false,
-            false,
-            false,
-            false,
-            QString(),
-            QStringLiteral("Built-in Ciel Host (Local GGUF)"),
-            gpath,
-            QString::fromStdString(g.mmproj_path),
-            -1.0,
-            display
-        });
-    }
-}
-
 static QVector<ModelItem> fetchModelItems(
     Agent* agent,
-    const std::string& models_dir,
     const std::string& provider_mode,
     QString* out_err,
     std::vector<ProviderModelInfo>* out_infos = nullptr
@@ -1445,18 +1390,17 @@ static QVector<ModelItem> fetchModelItems(
     const auto infos = agent->available_model_infos(&err);
     const bool can_manage = agent->provider().capabilities().supports_model_management;
     QString group;
-    if (provider_mode == "openai") {
-        group = QStringLiteral("External OpenAI-Compatible");
-    } else if (provider_mode == "llama-remote") {
+    if (provider_mode == "llama-remote" || provider_mode == "llama") {
         group = QStringLiteral("Remote llama.cpp Server");
+    } else if (provider_mode == "openai-responses" || provider_mode == "openai_responses" || provider_mode == "responses") {
+        group = QStringLiteral("OpenAI Responses API");
+    } else if (provider_mode == "anthropic" || provider_mode == "anthropic-messages" || provider_mode == "anthropic_messages" || provider_mode == "claude") {
+        group = QStringLiteral("Anthropic Messages API");
     } else {
-        group = QStringLiteral("Built-in Ciel Host (Active)");
+        group = QStringLiteral("Remote OpenAI-Compatible API");
     }
     if (out_err) *out_err = QString::fromStdString(err);
     auto items = toModelItems(infos, can_manage, group);
-    if (items.isEmpty()) {
-        appendLocalGgufItems(items, models_dir);
-    }
     if (out_infos) *out_infos = infos;
     return items;
 }
@@ -1505,9 +1449,9 @@ void AgentBridge::requestTtsSynthesis(quint64 request_id, const QString& markdow
     std::string api_key;
     {
         std::lock_guard<std::mutex> lock(config_mutex_);
-        url = config_.llama_url;
+        url = Agent::resolve_endpoint_url(config_);
         prov_name = config_.provider;
-        api_key = config_.api_key;
+        api_key = Agent::resolve_endpoint_api_key(config_);
     }
 
     bool supported = false;
@@ -1629,9 +1573,9 @@ void AgentBridge::requestSttTranscription(quint64 request_id, const QByteArray& 
     std::string api_key;
     {
         std::lock_guard<std::mutex> lock(config_mutex_);
-        url = config_.llama_url;
+        url = Agent::resolve_endpoint_url(config_);
         prov_name = config_.provider;
-        api_key = config_.api_key;
+        api_key = Agent::resolve_endpoint_api_key(config_);
     }
 
     bool supported = false;
@@ -1707,15 +1651,18 @@ void AgentBridge::refreshModels() {
         // out-of-band with an isolated HttpClient so the composer selector refreshes immediately.
         std::string url;
         std::string prov_name;
+        std::string api_key;
         {
             std::lock_guard<std::mutex> lock(config_mutex_);
-            url = config_.llama_url;
+            url = Agent::resolve_endpoint_url(config_);
             prov_name = config_.provider;
+            api_key = Agent::resolve_endpoint_api_key(config_);
         }
         QPointer<AgentBridge> guard(this);
-        std::thread([guard, url = std::move(url), prov_name = std::move(prov_name)]() {
+        std::thread([guard, url = std::move(url), prov_name = std::move(prov_name), api_key = std::move(api_key)]() {
             auto prov = Provider::create(url, prov_name);
             HttpClient local_http;
+            prov->configure_auth(local_http, api_key);
             std::string err;
             const auto infos = prov->list_models(local_http, 3000, &err);
             const bool can_manage = prov->capabilities().supports_model_management;
@@ -1734,7 +1681,7 @@ void AgentBridge::refreshModels() {
     enqueueTask([this]() {
         QString qerr;
         std::vector<ProviderModelInfo> infos;
-        QVector<ModelItem> models = fetchModelItems(agent_.get(), config().models_dir, config().provider, &qerr, &infos);
+        QVector<ModelItem> models = fetchModelItems(agent_.get(), config().provider, &qerr, &infos);
         updateTtsAvailability(infos);
         updateSttAvailability(infos);
         const QString active = QString::fromStdString(agent_->active_model());
@@ -1746,33 +1693,6 @@ void AgentBridge::refreshModels() {
     });
 }
 
-void AgentBridge::reloadRouterPresets() {
-    std::string url;
-    std::string key;
-    {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        url = config_.llama_url;
-        key = config_.api_key;
-    }
-    if (url.empty()) {
-        refreshModels();
-        return;
-    }
-    QPointer<AgentBridge> guard(this);
-    std::thread([guard, url = std::move(url), key = std::move(key)]() {
-        HttpClient local_http;
-        if (!key.empty()) {
-            local_http.set_bearer_token(key);
-        }
-        (void)local_http.get(url + "/v1/models?reload=1", 5000);
-        if (!guard) return;
-        QMetaObject::invokeMethod(guard, [guard]() {
-            if (!guard) return;
-            guard->refreshModels();
-        }, Qt::QueuedConnection);
-    }).detach();
-}
-
 void AgentBridge::loadModel(const QString& model) {
     active_transitions_[model] = true;
     const std::string m = model.toStdString();
@@ -1780,7 +1700,7 @@ void AgentBridge::loadModel(const QString& model) {
         std::string err;
         const bool ok = agent_->load_model(m, &err);
         QString list_err;
-        QVector<ModelItem> models = fetchModelItems(agent_.get(), config().models_dir, config().provider, &list_err);
+        QVector<ModelItem> models = fetchModelItems(agent_.get(), config().provider, &list_err);
         const QString active = QString::fromStdString(agent_->active_model());
         const auto mods = agent_->active_model_modalities();
         bool needs_poll = false;
@@ -1821,7 +1741,7 @@ void AgentBridge::unloadModel(const QString& model) {
         std::string err;
         const bool ok = agent_->unload_model(m, &err);
         QString list_err;
-        QVector<ModelItem> models = fetchModelItems(agent_.get(), config().models_dir, config().provider, &list_err);
+        QVector<ModelItem> models = fetchModelItems(agent_.get(), config().provider, &list_err);
         const QString active = QString::fromStdString(agent_->active_model());
         const auto mods = agent_->active_model_modalities();
         bool needs_poll = false;
@@ -1900,7 +1820,7 @@ void AgentBridge::pollModelTransition(const QString& model, bool expect_loaded, 
     }
     enqueueTask([this, model, expect_loaded, attempts_left]() {
         QString list_err;
-        QVector<ModelItem> models = fetchModelItems(agent_.get(), config().models_dir, config().provider, &list_err);
+        QVector<ModelItem> models = fetchModelItems(agent_.get(), config().provider, &list_err);
         const QString active = QString::fromStdString(agent_->active_model());
         const auto mods = agent_->active_model_modalities();
         bool done = true;

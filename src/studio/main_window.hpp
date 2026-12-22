@@ -1,15 +1,12 @@
 #pragma once
 
 #include "bridge/agent_bridge.hpp"
-#include "service/llama_host_manager.hpp"
 #include "service/tray_fallback_controller.hpp"
 #include "service/watch_service.hpp"
 #include "ui/theme_manager.hpp"
 #include "widgets/chat_view.hpp"
 #include "widgets/diff_sidebar_widget.hpp"
 #include "widgets/dream_view.hpp"
-#include "widgets/model_hub_page.hpp"
-#include "widgets/model_settings_page.hpp"
 #include "widgets/settings_page.hpp"
 #include "widgets/sidebar_widget.hpp"
 #include "widgets/telemetry_dashboard.hpp"
@@ -52,8 +49,6 @@ protected:
 private slots:
     void handleNewChat();
     void handleOpenSettings();
-    void handleOpenModelHub();
-    void handleOpenModelSettings();
     void handleBackFromSettings();
     void handleToggleSidebar();
     void handleConfigApplied(const ciel::Config& cfg);
@@ -68,8 +63,6 @@ private:
     void updateTrayActivity(OrbState state, const QString& label, const QString& detail = QString());
     void updateModelLoadedState(bool loaded);
     void recomputeSelectedModelLoaded();
-    void ensureLlamaRouterStarted(const ciel::Config& cfg);
-    void loadLocalModelInRouter(const QString& modelPath);
     void runFirstLaunchOnboardingIfNeeded();
     void showToast(const QString& text, int duration_ms = 3500);
     void repositionToast();
@@ -79,7 +72,6 @@ private:
     ThemeManager* theme_ = nullptr;
     AgentBridge* bridge_ = nullptr;
     WatchService* watch_service_ = nullptr;
-    LlamaHostManager* llama_host_ = nullptr;
     QtTrayFallbackBackend* tray_backend_ = nullptr;
     TrayFallbackController* tray_fallback_ctrl_ = nullptr;
     bool watch_daemon_enabled_ = false;
@@ -104,8 +96,6 @@ private:
     QStackedWidget* stack_ = nullptr;
     ChatView* chat_view_ = nullptr;
     SettingsPage* settings_page_ = nullptr;
-    ModelHubPage* model_hub_page_ = nullptr;
-    ModelSettingsPage* model_settings_page_ = nullptr;
 
     QWidget* toast_layer_ = nullptr;
     QVBoxLayout* toast_layout_ = nullptr;
@@ -117,7 +107,6 @@ private:
 
     bool user_collapsed_sidebar_ = false;
     bool auto_collapsed_ = false;
-    QString pending_router_load_model_;
     bool force_quit_ = false;
 };
 

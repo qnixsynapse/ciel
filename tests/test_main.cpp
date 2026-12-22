@@ -1,8 +1,8 @@
 #include "agent.hpp"
-#include "engine/fit_planner.hpp"
-#include "engine/hf_hub.hpp"
 #include "engine/hw_probe.hpp"
+#include "provider/anthropic-provider.hpp"
 #include "provider/llama-provider.hpp"
+#include "provider/openai-responses-provider.hpp"
 #include "http_client.hpp"
 #include "markdown.hpp"
 #include "memory.hpp"
@@ -6729,129 +6729,20 @@ int main() {
         assert(ciel::select_stt_model_id(models, "Gemma-4-12B") == "Gemma-4-12B");
     }
 
-    // Hardware probe & FitPlanner tests
+    // Hardware probe test
     {
         const auto hw = ciel::engine::probe_hardware("/");
         assert(hw.ram_total_bytes > 0);
         assert(hw.cpu_logical_cores >= 1);
         assert(hw.cpu_physical_cores >= 1);
         assert(hw.disk_total_bytes > 0);
-
-        constexpr uint64_t kMiB = 1024ULL * 1024ULL;
-        constexpr uint64_t kGiB = 1024ULL * kMiB;
-
-        ciel::engine::HardwareSnapshot gpu16;
-        gpu16.has_gpu = true;
-        gpu16.vram_total_bytes = 16ULL * kGiB;
-        gpu16.vram_free_bytes = 15ULL * kGiB;
-        gpu16.ram_total_bytes = 64ULL * kGiB;
-        gpu16.ram_available_bytes = 48ULL * kGiB;
-        gpu16.cpu_physical_cores = 8;
-        gpu16.cpu_logical_cores = 16;
-
-        // 1) Small dense model fits completely in 16 GiB VRAM
-        ciel::engine::ModelMemoryProfile dense;
-        dense.arch = "llama";
-        dense.n_layers = 32;
-        dense.n_ctx_train = 32768;
-        dense.shared_non_layer_bytes = 512ULL * kMiB;
-        dense.per_layer_dense_bytes = 150ULL * kMiB;
-        dense.kv_bytes_per_token_f16 = 128ULL * 1024ULL;
-        dense.total_model_bytes = dense.shared_non_layer_bytes + 32ULL * dense.per_layer_dense_bytes;
-        const auto dense_plan = ciel::engine::compute_fit_plan(gpu16, dense);
-        assert(dense_plan.n_gpu_layers == 32);
-        assert(dense_plan.n_cpu_moe_layers == 0);
-        assert(!dense_plan.ple_on_cpu_mmap);
-        assert(dense_plan.mode_label == "Full GPU");
-
-        // 2) Large Qwen4-style MoE + PLE model: dense attention on GPU, partial MoE + PLE mmap on CPU
-        ciel::engine::ModelMemoryProfile qwen4;
-        qwen4.arch = "qwen4moe";
-        qwen4.n_layers = 32;
-        qwen4.n_expert = 128;
-        qwen4.n_expert_used = 8;
-        qwen4.n_ctx_train = 65536;
-        qwen4.shared_non_layer_bytes = 600ULL * kMiB;
-        qwen4.ple_bytes = 4ULL * kGiB;
-        qwen4.per_layer_dense_bytes = 64ULL * kMiB;
-        qwen4.per_layer_moe_exps_bytes = 800ULL * kMiB;
-        qwen4.kv_bytes_per_token_f16 = 64ULL * 1024ULL;
-        qwen4.total_model_bytes = qwen4.shared_non_layer_bytes + qwen4.ple_bytes +
-                                  32ULL * (qwen4.per_layer_dense_bytes + qwen4.per_layer_moe_exps_bytes);
-        const auto moe_plan = ciel::engine::compute_fit_plan(gpu16, qwen4);
-        assert(moe_plan.n_gpu_layers == 32);
-        assert(moe_plan.cpu_moe_all);
-        assert(moe_plan.moe_cache_mib > 0);
-        assert(moe_plan.ple_on_cpu_mmap);
-        assert(moe_plan.mode_label == "GPU Attention + CPU MoE Cache");
-
-        // 3) Extreme VRAM pressure falls back cleanly to CPU + mmap
-        ciel::engine::HardwareSnapshot tiny_vram = gpu16;
-        tiny_vram.vram_free_bytes = 768ULL * kMiB;
-        const auto fallback_plan = ciel::engine::compute_fit_plan(tiny_vram, qwen4);
-        assert(fallback_plan.n_gpu_layers == 0);
-        assert(fallback_plan.cpu_moe_all);
-        assert(fallback_plan.ple_on_cpu_mmap);
-        assert(fallback_plan.mode_label == "CPU + mmap Fallback");
-
-        // 4) MoE with -cmoe + --moe-cache-mib + explicit KV types and fit_target_mib
-        assert(ciel::engine::supported_kv_cache_types().size() == 10);
-        assert(ciel::engine::parse_kv_cache_type("f8_e4m3") == ciel::engine::KvCacheQuant::F8_E4M3);
-        assert(ciel::engine::parse_kv_cache_type("iq4_nl") == ciel::engine::KvCacheQuant::IQ4_NL);
-
-        ciel::engine::FitPreferences cmoe_prefs;
-        cmoe_prefs.prefer_cmoe_cache = true;
-        cmoe_prefs.fit_target_mib = 500;
-        cmoe_prefs.min_n_ctx = 8192;
-        cmoe_prefs.kv_type_k = ciel::engine::KvCacheQuant::BF16;
-        cmoe_prefs.kv_type_v = ciel::engine::KvCacheQuant::Q8_0;
-        cmoe_prefs.load_mode = "none";
-        const auto cmoe_plan = ciel::engine::compute_fit_plan(gpu16, qwen4, cmoe_prefs);
-        assert(cmoe_plan.n_gpu_layers == 32);
-        assert(cmoe_plan.cpu_moe_all);
-        assert(cmoe_plan.moe_cache_mib > 0);
-        assert(cmoe_plan.kv_type_k == ciel::engine::KvCacheQuant::BF16);
-        assert(cmoe_plan.kv_type_v == ciel::engine::KvCacheQuant::Q8_0);
-        assert(cmoe_plan.load_mode == "none");
-        assert(cmoe_plan.n_ctx >= 8192);
-
-        // 5) Small PLE and token_embd always reside in RAM (lazy mmap for PLE), never VRAM
-        ciel::engine::ModelMemoryProfile ple_dense = dense;
-        ple_dense.token_embd_bytes = 1ULL * kGiB;
-        ple_dense.ple_bytes = 512ULL * kMiB;
-        ple_dense.total_model_bytes += ple_dense.token_embd_bytes + ple_dense.ple_bytes;
-        const auto ple_dense_plan = ciel::engine::compute_fit_plan(gpu16, ple_dense);
-        assert(ple_dense_plan.ple_on_cpu_mmap);
-        assert(ple_dense_plan.mode_label == "Full GPU (PLE mmap)");
-        assert(ple_dense_plan.estimated_ram_bytes == ple_dense.token_embd_bytes + ple_dense.ple_bytes);
-        assert(ple_dense_plan.estimated_mmap_bytes == ple_dense.token_embd_bytes + ple_dense.ple_bytes);
-        assert(ple_dense_plan.estimated_vram_bytes < dense_plan.estimated_vram_bytes + 1ULL * kGiB);
     }
 
-    // HF Hub local GGUF scanner & Config sampler/models_dir roundtrip
+    // Config sampler roundtrip
     {
-        assert(ciel::engine::extract_quant_hint("Qwen3-30B-A3B-Q4_K_M.gguf") == "Q4_K_M");
-        assert(ciel::engine::extract_quant_hint("model-IQ4_XS-00001-of-00002.gguf") == "IQ4_XS");
-
-        const auto tmp_dir = std::filesystem::temp_directory_path() / "ciel_test_models_scan";
-        std::filesystem::remove_all(tmp_dir);
-        std::filesystem::create_directories(tmp_dir / "org" / "repo");
-        {
-            std::ofstream(tmp_dir / "org" / "repo" / "mmproj-model-f16.gguf") << "mm";
-            std::ofstream(tmp_dir / "org" / "repo" / "model-Q4_K_M-00001-of-00002.gguf") << "1234";
-            std::ofstream(tmp_dir / "org" / "repo" / "model-Q4_K_M-00002-of-00002.gguf") << "56789";
-        }
-        const auto scanned = ciel::engine::scan_local_gguf_models(tmp_dir.string());
-        assert(scanned.size() == 1);
-        assert(scanned[0].quant_hint == "Q4_K_M");
-        assert(scanned[0].size_bytes == 9);
-        assert(!scanned[0].mmproj_path.empty());
-        std::filesystem::remove_all(tmp_dir);
-
         const auto cfg_path = (std::filesystem::temp_directory_path() / "ciel_test_settings_p3.json").string();
         std::filesystem::remove(cfg_path);
         ciel::Config wcfg;
-        wcfg.models_dir = "/tmp/my_ggufs";
         wcfg.sampler_temperature = 0.42;
         wcfg.sampler_top_p = 0.85;
         wcfg.sampler_top_k = 24;
@@ -6861,7 +6752,6 @@ int main() {
 
         ciel::Config rcfg;
         assert(ciel::load_settings(rcfg, cfg_path));
-        assert(rcfg.models_dir == "/tmp/my_ggufs");
         assert(std::abs(rcfg.sampler_temperature - 0.42) < 1e-6);
         assert(std::abs(rcfg.sampler_top_p - 0.85) < 1e-6);
         assert(rcfg.sampler_top_k == 24);
@@ -7070,6 +6960,218 @@ int main() {
 
         shell.shutdown();
         fs::remove_all(tmp_dir);
+    }
+
+    // OpenAI Responses API provider tests
+    {
+        auto prov = ciel::Provider::create("https://api.openai.com/v1", "openai-responses");
+        assert(prov->name() == "openai-responses");
+        assert(prov->capabilities().supports_reasoning_effort);
+
+        std::vector<nlohmann::json> msgs = {
+            {{"role", "system"}, {"content", "Be concise."}},
+            {{"role", "user"}, {"content", nlohmann::json::array({
+                {{"type", "text"}, {"text", "What is in this image?"}},
+                {{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,AAAA"}}}}
+            })}},
+            {{"role", "assistant"}, {"content", "Let me check."}, {"tool_calls", nlohmann::json::array({
+                {{"id", "call_1"}, {"type", "function"}, {"function", {{"name", "bash"}, {"arguments", "{\"cmd\":\"ls\"}"}}}}
+            })}},
+            {{"role", "tool"}, {"tool_call_id", "call_1"}, {"content", "README.md"}}
+        };
+        nlohmann::json tools = nlohmann::json::array({
+            {{"type", "function"}, {"function", {
+                {"name", "bash"},
+                {"description", "Run shell command"},
+                {"parameters", {{"type", "object"}, {"properties", {{"cmd", {{"type", "string"}}}}}}}
+            }}}
+        });
+
+        const auto req = prov->build_chat_request(msgs, tools, "gpt-4.1", "high");
+        assert(req["model"] == "gpt-4.1");
+        assert(req["stream"] == true);
+        assert(req["instructions"] == "Be concise.");
+        assert(req["reasoning"]["effort"] == "high");
+        assert(req["tools"].size() == 1);
+        assert(req["tools"][0]["type"] == "function");
+        assert(req["tools"][0]["name"] == "bash");
+        assert(req["input"].size() == 4);
+        assert(req["input"][0]["content"][0]["type"] == "input_text");
+        assert(req["input"][0]["content"][1]["type"] == "input_image");
+        assert(req["input"][1]["role"] == "assistant");
+        assert(req["input"][2]["type"] == "function_call");
+        assert(req["input"][2]["call_id"] == "call_1");
+        assert(req["input"][3]["type"] == "function_call_output");
+        assert(req["input"][3]["call_id"] == "call_1");
+
+        const auto comp_req = prov->build_compaction_request(msgs, tools, "gpt-4.1", "none");
+        assert(comp_req["tool_choice"] == "none");
+        assert(!comp_req.contains("reasoning"));
+
+        std::string content_acc;
+        std::string reasoning_acc;
+        std::string tool_id;
+        std::string tool_name;
+        std::string tool_args;
+        ciel::ProviderStreamCallbacks cbs;
+        cbs.on_content_delta = [&](const std::string& d) { content_acc += d; };
+        cbs.on_reasoning_delta = [&](const std::string&, const std::string& d) { reasoning_acc += d; };
+        cbs.on_tool_call_delta = [&](size_t, const std::string& id, const std::string& name, const std::string& args) {
+            if (!id.empty()) tool_id = id;
+            if (!name.empty()) tool_name = name;
+            tool_args += args;
+        };
+
+        ciel::ChatStreamResult res;
+        std::vector<std::string> item_ids;
+        bool saw_fc = false;
+        ciel::OpenAIResponsesProvider::parse_responses_event(
+            {{"type", "response.reasoning_summary_text.delta"}, {"delta", "thinking..."}},
+            cbs, res, item_ids, saw_fc);
+        ciel::OpenAIResponsesProvider::parse_responses_event(
+            {{"type", "response.output_text.delta"}, {"delta", "Hello "}},
+            cbs, res, item_ids, saw_fc);
+        ciel::OpenAIResponsesProvider::parse_responses_event(
+            {{"type", "response.output_item.added"}, {"item", {
+                {"type", "function_call"}, {"id", "fc_1"}, {"call_id", "call_99"}, {"name", "bash"}
+            }}},
+            cbs, res, item_ids, saw_fc);
+        ciel::OpenAIResponsesProvider::parse_responses_event(
+            {{"type", "response.function_call_arguments.delta"}, {"item_id", "fc_1"}, {"delta", "{\"cmd\":"}},
+            cbs, res, item_ids, saw_fc);
+        ciel::OpenAIResponsesProvider::parse_responses_event(
+            {{"type", "response.function_call_arguments.delta"}, {"item_id", "fc_1"}, {"delta", "\"pwd\"}"}},
+            cbs, res, item_ids, saw_fc);
+        ciel::OpenAIResponsesProvider::parse_responses_event(
+            {{"type", "response.completed"}, {"response", {
+                {"usage", {{"input_tokens", 120}, {"output_tokens", 45}, {"input_tokens_details", {{"cached_tokens", 30}}}}}
+            }}},
+            cbs, res, item_ids, saw_fc);
+
+        assert(reasoning_acc == "thinking...");
+        assert(content_acc == "Hello ");
+        assert(tool_id == "call_99");
+        assert(tool_name == "bash");
+        assert(tool_args == "{\"cmd\":\"pwd\"}");
+        assert(res.received_done);
+        assert(res.finish_reason == "tool_calls");
+        assert(res.prompt_tokens == 120);
+        assert(res.completion_tokens == 45);
+        assert(res.cache_tokens == 30);
+    }
+
+    // Anthropic Messages API provider tests
+    {
+        auto prov = ciel::Provider::create("https://api.anthropic.com", "anthropic");
+        assert(prov->name() == "anthropic");
+        assert(!prov->capabilities().supports_mid_system_role);
+
+        std::vector<nlohmann::json> msgs = {
+            {{"role", "system"}, {"content", "System rules."}},
+            {{"role", "user"}, {"content", nlohmann::json::array({
+                {{"type", "text"}, {"text", "Inspect this"}},
+                {{"type", "image_url"}, {"image_url", {{"url", "data:image/jpeg;base64,BBBB"}}}}
+            })}},
+            {{"role", "assistant"}, {"content", "Calling tools."}, {"tool_calls", nlohmann::json::array({
+                {{"id", "tu_1"}, {"type", "function"}, {"function", {{"name", "bash"}, {"arguments", "{\"cmd\":\"date\"}"}}}},
+                {{"id", "tu_2"}, {"type", "function"}, {"function", {{"name", "bash"}, {"arguments", "{\"cmd\":\"whoami\"}"}}}}
+            })}},
+            {{"role", "tool"}, {"tool_call_id", "tu_1"}, {"content", "2026"}},
+            {{"role", "tool"}, {"tool_call_id", "tu_2"}, {"content", "alice"}}
+        };
+        nlohmann::json tools = nlohmann::json::array({
+            {{"type", "function"}, {"function", {
+                {"name", "bash"},
+                {"description", "Run shell command"},
+                {"parameters", {{"type", "object"}, {"properties", {{"cmd", {{"type", "string"}}}}}}}
+            }}}
+        });
+
+        const auto req = prov->build_chat_request(msgs, tools, "claude-sonnet-4-20250514", "medium");
+        assert(req["model"] == "claude-sonnet-4-20250514");
+        assert(req["stream"] == true);
+        assert(req["system"] == "System rules.");
+        assert(req["thinking"]["type"] == "enabled");
+        assert(req["thinking"]["budget_tokens"] == 8192);
+        assert(req["max_tokens"].get<int>() > 8192);
+        assert(req["tools"].size() == 1);
+        assert(req["tools"][0]["name"] == "bash");
+        assert(req["tools"][0].contains("input_schema"));
+        // Consecutive tool results must be merged into a single user message
+        assert(req["messages"].size() == 3);
+        assert(req["messages"][0]["content"][1]["type"] == "image");
+        assert(req["messages"][0]["content"][1]["source"]["type"] == "base64");
+        assert(req["messages"][0]["content"][1]["source"]["media_type"] == "image/jpeg");
+        assert(req["messages"][1]["content"][1]["type"] == "tool_use");
+        assert(req["messages"][1]["content"][1]["input"]["cmd"] == "date");
+        assert(req["messages"][2]["role"] == "user");
+        assert(req["messages"][2]["content"].size() == 2);
+        assert(req["messages"][2]["content"][0]["type"] == "tool_result");
+        assert(req["messages"][2]["content"][0]["tool_use_id"] == "tu_1");
+        assert(req["messages"][2]["content"][1]["tool_use_id"] == "tu_2");
+
+        const auto comp_req = prov->build_compaction_request(msgs, tools, "claude-sonnet-4-20250514", "none");
+        assert(comp_req["tool_choice"]["type"] == "none");
+        assert(!comp_req.contains("thinking"));
+
+        std::string content_acc;
+        std::string thinking_acc;
+        std::string tool_id;
+        std::string tool_name;
+        std::string tool_args;
+        ciel::ProviderStreamCallbacks cbs;
+        cbs.on_content_delta = [&](const std::string& d) { content_acc += d; };
+        cbs.on_reasoning_delta = [&](const std::string&, const std::string& d) { thinking_acc += d; };
+        cbs.on_tool_call_delta = [&](size_t, const std::string& id, const std::string& name, const std::string& args) {
+            if (!id.empty()) tool_id = id;
+            if (!name.empty()) tool_name = name;
+            tool_args += args;
+        };
+
+        ciel::ChatStreamResult res;
+        ciel::AnthropicProvider::StreamState st;
+        ciel::AnthropicProvider::parse_anthropic_event(
+            {{"type", "message_start"}, {"message", {{"usage", {{"input_tokens", 200}, {"cache_read_input_tokens", 50}}}}}},
+            cbs, res, st);
+        ciel::AnthropicProvider::parse_anthropic_event(
+            {{"type", "content_block_start"}, {"index", 0}, {"content_block", {{"type", "thinking"}}}},
+            cbs, res, st);
+        ciel::AnthropicProvider::parse_anthropic_event(
+            {{"type", "content_block_delta"}, {"index", 0}, {"delta", {{"type", "thinking_delta"}, {"thinking", "Let me plan."}}}},
+            cbs, res, st);
+        ciel::AnthropicProvider::parse_anthropic_event(
+            {{"type", "content_block_start"}, {"index", 1}, {"content_block", {{"type", "text"}}}},
+            cbs, res, st);
+        ciel::AnthropicProvider::parse_anthropic_event(
+            {{"type", "content_block_delta"}, {"index", 1}, {"delta", {{"type", "text_delta"}, {"text", "Sure!"}}}},
+            cbs, res, st);
+        ciel::AnthropicProvider::parse_anthropic_event(
+            {{"type", "content_block_start"}, {"index", 2}, {"content_block", {
+                {"type", "tool_use"}, {"id", "toolu_42"}, {"name", "bash"}
+            }}},
+            cbs, res, st);
+        ciel::AnthropicProvider::parse_anthropic_event(
+            {{"type", "content_block_delta"}, {"index", 2}, {"delta", {
+                {"type", "input_json_delta"}, {"partial_json", "{\"cmd\":\"echo hi\"}"}
+            }}},
+            cbs, res, st);
+        ciel::AnthropicProvider::parse_anthropic_event(
+            {{"type", "message_delta"}, {"delta", {{"stop_reason", "tool_use"}}}, {"usage", {{"output_tokens", 88}}}},
+            cbs, res, st);
+        ciel::AnthropicProvider::parse_anthropic_event(
+            {{"type", "message_stop"}},
+            cbs, res, st);
+
+        assert(thinking_acc == "Let me plan.");
+        assert(content_acc == "Sure!");
+        assert(tool_id == "toolu_42");
+        assert(tool_name == "bash");
+        assert(tool_args == "{\"cmd\":\"echo hi\"}");
+        assert(res.received_done);
+        assert(res.finish_reason == "tool_calls");
+        assert(res.prompt_tokens == 200);
+        assert(res.cache_tokens == 50);
+        assert(res.completion_tokens == 88);
     }
 
     std::cout << "All ciel tests passed!\n";

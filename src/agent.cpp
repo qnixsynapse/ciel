@@ -176,19 +176,25 @@ Agent::Agent(Config config, AgentCallbacks callbacks)
         config_.remote_url.pop_back();
     }
     if (config_.api_key.empty()) {
-        if (const char* k = std::getenv("CIEL_API_KEY"); k && *k) {
-            config_.api_key = k;
-        } else if (const char* k2 = std::getenv("OPENAI_API_KEY"); k2 && *k2) {
-            config_.api_key = k2;
+        if (config_.provider == "anthropic" || config_.provider == "anthropic-messages" ||
+            config_.provider == "anthropic_messages" || config_.provider == "claude") {
+            if (const char* ka = std::getenv("ANTHROPIC_API_KEY"); ka && *ka) {
+                config_.api_key = ka;
+            }
+        }
+        if (config_.api_key.empty()) {
+            if (const char* k = std::getenv("CIEL_API_KEY"); k && *k) {
+                config_.api_key = k;
+            } else if (const char* k2 = std::getenv("OPENAI_API_KEY"); k2 && *k2) {
+                config_.api_key = k2;
+            }
         }
     }
     const std::string eff_url = resolve_endpoint_url(config_);
     const std::string eff_key = resolve_endpoint_api_key(config_);
-    if (!eff_key.empty()) {
-        http_.set_bearer_token(eff_key);
-        slot_http_.set_bearer_token(eff_key);
-    }
     provider_->set_base_url(eff_url);
+    provider_->configure_auth(http_, eff_key);
+    provider_->configure_auth(slot_http_, eff_key);
     memory_.set_llama_url(eff_url);
     memory_.store().set_retention_policy(
         config_.threads_archive_after_days,
@@ -1714,12 +1720,16 @@ void Agent::set_model(const std::string& model) {
 
 void Agent::set_provider(const std::string& provider_name) {
     std::string prev_provider;
+    std::string eff_key;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         prev_provider = provider_ ? provider_->name() : "";
         config_.provider = provider_name;
         provider_ = Provider::create(resolve_endpoint_url(config_), provider_name);
+        eff_key = resolve_endpoint_api_key(config_);
     }
+    provider_->configure_auth(http_, eff_key);
+    provider_->configure_auth(slot_http_, eff_key);
     const std::string new_provider = provider_->name();
     if (new_provider != prev_provider) {
         cancel_and_wait_idle_slot_save();
@@ -1786,7 +1796,6 @@ void Agent::apply_runtime_config(const Config& cfg) {
         config_.sampler_repeat_penalty = cfg.sampler_repeat_penalty;
         config_.telemetry_logprobs_enabled = cfg.telemetry_logprobs_enabled;
         config_.telemetry_top_logprobs = cfg.telemetry_top_logprobs;
-        config_.allow_logprobs_with_tools = cfg.allow_logprobs_with_tools;
     }
 
     const bool endpoint_changed = (prev_provider != cfg.provider || prev_url != eff_url);
@@ -1804,8 +1813,8 @@ void Agent::apply_runtime_config(const Config& cfg) {
         slot_support_checked_url_.clear();
     }
 
-    http_.set_bearer_token(eff_key);
-    slot_http_.set_bearer_token(eff_key);
+    provider_->configure_auth(http_, eff_key);
+    provider_->configure_auth(slot_http_, eff_key);
     runtime_disable_logprobs_.store(false, std::memory_order_release);
 
     if (endpoint_changed) {
