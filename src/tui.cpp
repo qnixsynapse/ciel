@@ -1120,15 +1120,18 @@ void Tui::render_visible() {
     const std::string metrics_line = compose_metrics_line(header_.busy, transient_status_, live_tps_.tps(), reasoning_chunks_);
     const int viewport_rows = std::max(1, rows_ - 3 - reasoning_rows);
 
-    // Ensure cached layout per block for current width, and count total lines
+    // Ensure cached layout per block for current width before computing offsets
+    // so spacer checks never read stale cached_lines from a not-yet-relayouted next block.
+    for (auto& b : blocks_) {
+        if (b.cached_width != cols_) {
+            b.cached_lines = layout_block(b, cols_);
+            b.cached_width = cols_;
+        }
+    }
     int total_lines = 0;
     std::vector<int> block_starts;
     block_starts.reserve(blocks_.size());
     for (size_t i = 0; i < blocks_.size(); ++i) {
-        if (blocks_[i].cached_width != cols_) {
-            blocks_[i].cached_lines = layout_block(blocks_[i], cols_);
-            blocks_[i].cached_width = cols_;
-        }
         block_starts.push_back(total_lines);
         total_lines += static_cast<int>(blocks_[i].cached_lines.size());
         if (i + 1 < blocks_.size()
@@ -1236,7 +1239,7 @@ void Tui::render_visible() {
         int b_len = static_cast<int>(b.cached_lines.size());
         int b_end = b_start + b_len;
 
-        if (cur_line < b_end) {
+        if (cur_line >= b_start && cur_line < b_end) {
             int local_idx = cur_line - b_start;
             const auto& vl = b.cached_lines[static_cast<size_t>(local_idx)];
             frame << "\x1b[" << screen_row << ";1H\x1b[2K";
