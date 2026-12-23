@@ -11,6 +11,7 @@
 #include <QPushButton>
 #include <QString>
 #include <QTextBrowser>
+#include <QTimer>
 #include <QWidget>
 
 namespace ciel::studio {
@@ -64,6 +65,8 @@ private slots:
 private:
     void updateSendButton();
     void updateCaptureButton();
+    void setInputEnabled(bool enabled);
+    void renderAnswerMarkdown();
     void positionOnActiveScreen();
     void setAnswerVisible(bool visible);
     void syncHeightToContent();
@@ -101,6 +104,7 @@ private:
     QString screenshot_data_uri_;
     QString last_screenshot_data_uri_;
     QString response_buffer_;
+    QTimer render_timer_;
 };
 
 } // namespace ciel::studio

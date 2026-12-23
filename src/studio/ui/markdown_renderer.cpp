@@ -555,4 +555,126 @@ QString MarkdownRenderer::toHtml(const QString& markdown, const ThemePalette& pa
         .arg(pal.textPrimary.name(), toHtmlFragment(markdown, false));
 }
 
+QString MarkdownRenderer::buildRichTextCss(const ThemePalette& pal) {
+    const QString link_color = (pal.mode == ThemeMode::Dark ? pal.accent.lighter(125) : pal.accent.darker(115)).name();
+    return QStringLiteral(R"(
+        body {
+            color: %1;
+            font-family: "Inter", "Noto Sans", "Segoe UI", sans-serif;
+            font-size: 13px;
+        }
+        p { margin: 5px 0; }
+        h1, h2, h3, h4, h5, h6 {
+            color: %1;
+            font-weight: 600;
+            margin: 10px 0 4px 0;
+        }
+        h1 { font-size: 18px; }
+        h2 { font-size: 16px; }
+        h3 { font-size: 14px; }
+        h4, h5, h6 { font-size: 13px; }
+        a { color: %2; text-decoration: none; }
+        ul, ol { margin: 4px 0 6px 0; }
+        li { margin: 2px 0; }
+        code {
+            background-color: %4;
+            color: %1;
+            font-family: "JetBrains Mono", "Fira Code", monospace;
+            font-size: 12px;
+        }
+        pre {
+            margin: 0;
+            font-family: "JetBrains Mono", "Fira Code", monospace;
+            font-size: 12px;
+            color: %1;
+        }
+        del, s {
+            text-decoration: line-through;
+            color: %3;
+        }
+        table {
+            border-collapse: collapse;
+            margin: 6px 0;
+        }
+        th {
+            font-weight: 600;
+            text-align: left;
+            padding: 4px 8px;
+            border-bottom: 1px solid %6;
+            color: %1;
+        }
+        td {
+            padding: 4px 8px;
+            border-bottom: 1px solid %5;
+            color: %1;
+        }
+        hr {
+            border: none;
+            border-top: 1px solid %5;
+            margin: 8px 0;
+        }
+    )").arg(
+        pal.textPrimary.name(),
+        link_color,
+        pal.textSecondary.name(),
+        pal.surfaceBg.name(),
+        pal.borderSubtle.name(),
+        pal.border.name()
+    );
+}
+
+QString MarkdownRenderer::toRichTextHtml(const QString& markdown, const ThemePalette& pal) {
+    QString html = toHtmlFragment(markdown, false);
+
+    // Wrap fenced <pre> blocks in a styled single-cell table so QTextBrowser draws
+    // a clean padded background box with a subtle border.
+    const QString code_box_bg = pal.surfaceBg.name();
+    const QString code_box_border = pal.borderSubtle.name();
+    static const QRegularExpression re_pre(
+        QStringLiteral(R"(<pre>(.*?)</pre>)"),
+        QRegularExpression::DotMatchesEverythingOption
+    );
+    html.replace(re_pre,
+        QStringLiteral(
+            "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"8\" "
+            "style=\"background-color:%1; border:1px solid %2; margin:6px 0;\">"
+            "<tr><td style=\"border:none; padding:6px 10px;\"><pre>\\1</pre></td></tr></table>"
+        ).arg(code_box_bg, code_box_border));
+
+    // Wrap <blockquote> in a two-column table so QTextBrowser renders a crisp left accent bar.
+    static const QRegularExpression re_bq(
+        QStringLiteral(R"(<blockquote>(.*?)</blockquote>)"),
+        QRegularExpression::DotMatchesEverythingOption
+    );
+    html.replace(re_bq,
+        QStringLiteral(
+            "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" style=\"margin:5px 0;\">"
+            "<tr><td width=\"3\" style=\"background-color:%1; border:none; padding:0;\"></td>"
+            "<td style=\"border:none; padding:2px 0 2px 10px; color:%2;\">\\1</td></tr></table>"
+        ).arg(pal.accent.name(), pal.textSecondary.name()));
+
+    // Make <x-equation> spans legible in QTextBrowser (no JS/KaTeX).
+    static const QRegularExpression re_eq_display(
+        QStringLiteral(R"(<x-equation type="display">(.*?)</x-equation>)"),
+        QRegularExpression::DotMatchesEverythingOption
+    );
+    html.replace(re_eq_display,
+        QStringLiteral(
+            "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"6\" "
+            "style=\"background-color:%1; margin:5px 0;\">"
+            "<tr><td style=\"border:none; font-family:'JetBrains Mono','Fira Code',monospace; "
+            "font-size:12px; color:%2;\">\\1</td></tr></table>"
+        ).arg(code_box_bg, pal.textPrimary.name()));
+
+    static const QRegularExpression re_eq_inline(
+        QStringLiteral(R"(<x-equation>(.*?)</x-equation>)"),
+        QRegularExpression::DotMatchesEverythingOption
+    );
+    html.replace(re_eq_inline,
+        QStringLiteral("<code style=\"font-style:italic;\">\\1</code>"));
+
+    return QStringLiteral("<html><head><style>%1</style></head><body>%2</body></html>")
+        .arg(buildRichTextCss(pal), html);
+}
+
 } // namespace ciel::studio

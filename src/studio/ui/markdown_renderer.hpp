@@ -19,8 +19,10 @@ public:
     [[nodiscard]] static QVector<MarkdownSegment> splitBlocks(const QString& markdown);
     [[nodiscard]] static QString toHtmlFragment(const QString& markdown, bool withStreamingCursor = false);
     [[nodiscard]] static QString toHtml(const QString& markdown, const ThemePalette& pal);
+    [[nodiscard]] static QString toRichTextHtml(const QString& markdown, const ThemePalette& pal);
     [[nodiscard]] static QString buildDocumentShell(const ThemePalette& pal);
     [[nodiscard]] static QString buildThemeCss(const ThemePalette& pal);
+    [[nodiscard]] static QString buildRichTextCss(const ThemePalette& pal);
     [[nodiscard]] static QUrl katexBaseUrl();
 };
 

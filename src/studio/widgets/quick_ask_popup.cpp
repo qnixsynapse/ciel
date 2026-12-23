@@ -1,4 +1,5 @@
 #include "widgets/quick_ask_popup.hpp"
+#include "ui/markdown_renderer.hpp"
 
 #include <QApplication>
 #include <QClipboard>
@@ -14,6 +15,7 @@
 #include <QTimer>
 #include <QVBoxLayout>
 #include <algorithm>
+#include <cmath>
 
 namespace ciel::studio {
 
@@ -52,7 +54,7 @@ QuickAskPopup::QuickAskPopup(ThemeManager* theme, QWidget* parent)
     top_row->addWidget(orb_slot_, 0, Qt::AlignTop);
 
     input_ = new QPlainTextEdit(this);
-    input_->setPlaceholderText(QStringLiteral("Ask Ciel anything…"));
+    input_->setPlaceholderText(QStringLiteral("Ask anything…"));
     input_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     input_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     input_->setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
@@ -169,6 +171,12 @@ QuickAskPopup::QuickAskPopup(ThemeManager* theme, QWidget* parent)
     connect(open_thread_btn_, &QPushButton::clicked, this, &QuickAskPopup::handleOpenInThread);
     connect(close_btn_, &QPushButton::clicked, this, &QuickAskPopup::dismiss);
 
+    render_timer_.setSingleShot(true);
+    render_timer_.setInterval(32);
+    connect(&render_timer_, &QTimer::timeout, this, [this]() {
+        renderAnswerMarkdown();
+    });
+
     if (theme_) {
         connect(theme_, &ThemeManager::themeChanged, this, &QuickAskPopup::applyTheme);
     }
@@ -260,12 +268,10 @@ void QuickAskPopup::onQuickAskDelta(quint64 request_id, const QString& delta) {
     }
     orb_->onTokenChunk();
     response_buffer_ += delta;
-    answer_view_->setPlainText(response_buffer_);
     setAnswerVisible(true);
-    if (QScrollBar* sb = answer_view_->verticalScrollBar()) {
-        sb->setValue(sb->maximum());
+    if (!render_timer_.isActive()) {
+        render_timer_.start();
     }
-    syncHeightToContent();
 }
 
 void QuickAskPopup::onQuickAskStatus(quint64 request_id, const QString& status) {
@@ -286,11 +292,16 @@ void QuickAskPopup::onQuickAskFinished(quint64 request_id) {
     if (request_id != current_request_id_) {
         return;
     }
+    render_timer_.stop();
     generating_ = false;
     orb_->setState(OrbState::Resting);
     setStatusText(QString());
-    updateSendButton();
+    if (!response_buffer_.isEmpty()) {
+        renderAnswerMarkdown();
+    }
     setAnswerVisible(!response_buffer_.isEmpty());
+    setInputEnabled(true);
+    updateSendButton();
     syncHeightToContent();
 }
 
@@ -298,8 +309,10 @@ void QuickAskPopup::onQuickAskFailed(quint64 request_id, const QString& error) {
     if (request_id != current_request_id_) {
         return;
     }
+    render_timer_.stop();
     generating_ = false;
     orb_->setState(OrbState::Resting);
+    setInputEnabled(true);
     updateSendButton();
     setErrorText(error);
 }
@@ -307,10 +320,12 @@ void QuickAskPopup::onQuickAskFailed(quint64 request_id, const QString& error) {
 void QuickAskPopup::presentCentered(bool auto_attach_screen) {
     suppress_focus_dismiss_ = false;
     if (!generating_) {
+        render_timer_.stop();
         response_buffer_.clear();
         answer_view_->clear();
         setAnswerVisible(false);
         setStatusText(QString());
+        setInputEnabled(true);
     }
     positionOnActiveScreen();
     if (auto_attach_screen && capture_supported_ && image_supported_ && !hasScreenshot()) {
@@ -324,15 +339,21 @@ void QuickAskPopup::presentCentered(bool auto_attach_screen) {
     show();
     raise();
     activateWindow();
-    input_->setFocus(Qt::ShortcutFocusReason);
+    if (input_->isEnabled()) {
+        input_->setFocus(Qt::ShortcutFocusReason);
+    } else if (send_btn_->isEnabled()) {
+        send_btn_->setFocus(Qt::ShortcutFocusReason);
+    }
     syncHeightToContent();
 }
 
 void QuickAskPopup::dismiss() {
     suppress_focus_dismiss_ = false;
+    render_timer_.stop();
     if (generating_) {
         emit cancelRequested(current_request_id_);
         generating_ = false;
+        setInputEnabled(true);
         updateSendButton();
     }
     hide();
@@ -414,8 +435,9 @@ void QuickAskPopup::applyTheme() {
         : QStringLiteral("rgba(0,0,0,22)");
 
     input_->setStyleSheet(QStringLiteral(
-        "QPlainTextEdit { background: transparent; color: %1; font-size: 15px; border: none; padding-top: 5px; }")
-        .arg(text_col));
+        "QPlainTextEdit { background: transparent; color: %1; font-size: 15px; border: none; padding-top: 5px; }"
+        "QPlainTextEdit:disabled { color: %2; }")
+        .arg(text_col, muted_col));
 
     const QString pill_style = QStringLiteral(
         "QPushButton { background: %1; color: %2; border: 1px solid %3; border-radius: 9px; padding: 0 10px; font-size: 12px; }"
@@ -439,8 +461,11 @@ void QuickAskPopup::applyTheme() {
     thumb_meta_->setStyleSheet(QStringLiteral("color: %1; font-size: 12px;").arg(muted_col));
     answer_divider_->setStyleSheet(QStringLiteral("background: %1; border: none;").arg(border_col));
     answer_view_->setStyleSheet(QStringLiteral(
-        "QTextBrowser { background: transparent; color: %1; font-size: 13.5px; line-height: 1.45; border: none; }")
+        "QTextBrowser { background: transparent; color: %1; font-size: 13px; border: none; }")
         .arg(text_col));
+    if (!response_buffer_.isEmpty()) {
+        renderAnswerMarkdown();
+    }
 
     updateSendButton();
     update();
@@ -461,10 +486,12 @@ void QuickAskPopup::adjustInputHeight() {
 
 void QuickAskPopup::handleSubmitOrCancel() {
     if (generating_) {
+        render_timer_.stop();
         emit cancelRequested(current_request_id_);
         generating_ = false;
         orb_->setState(OrbState::Resting);
         setStatusText(QStringLiteral("Cancelled."));
+        setInputEnabled(true);
         updateSendButton();
         return;
     }
@@ -474,6 +501,7 @@ void QuickAskPopup::handleSubmitOrCancel() {
         return;
     }
 
+    render_timer_.stop();
     current_request_id_ = next_request_id_++;
     last_prompt_ = prompt.isEmpty() ? QStringLiteral("Describe what is on this screen.") : prompt;
     last_screenshot_data_uri_ = screenshot_data_uri_;
@@ -485,6 +513,7 @@ void QuickAskPopup::handleSubmitOrCancel() {
     generating_ = true;
     orb_->setState(OrbState::Prefill);
     updateSendButton();
+    setInputEnabled(false);
 
     input_->clear();
     clearAttachedScreenshot();
@@ -534,7 +563,10 @@ void QuickAskPopup::updateSendButton() {
 }
 
 void QuickAskPopup::updateCaptureButton() {
-    if (!capture_supported_) {
+    if (generating_) {
+        capture_btn_->setEnabled(false);
+        capture_btn_->setToolTip(QStringLiteral("Waiting for current response to finish."));
+    } else if (!capture_supported_) {
         capture_btn_->setEnabled(false);
         capture_btn_->setToolTip(QStringLiteral("Screen capture is not supported or not implemented on this OS."));
     } else if (!image_supported_) {
@@ -543,6 +575,36 @@ void QuickAskPopup::updateCaptureButton() {
     } else {
         capture_btn_->setEnabled(true);
         capture_btn_->setToolTip(QStringLiteral("Attach current screen screenshot"));
+    }
+}
+
+void QuickAskPopup::setInputEnabled(bool enabled) {
+    input_->setEnabled(enabled);
+    input_->setPlaceholderText(enabled
+        ? QStringLiteral("Ask anything…")
+        : QStringLiteral("Waiting for response…"));
+    if (enabled) {
+        if (isVisible()) {
+            input_->setFocus(Qt::OtherFocusReason);
+        }
+    } else if (send_btn_->isEnabled()) {
+        send_btn_->setFocus(Qt::OtherFocusReason);
+    }
+    updateCaptureButton();
+}
+
+void QuickAskPopup::renderAnswerMarkdown() {
+    QScrollBar* sb = answer_view_->verticalScrollBar();
+    const bool at_bottom = !sb || (sb->value() >= sb->maximum() - 12);
+    const int prev_scroll = sb ? sb->value() : 0;
+
+    const ThemePalette pal = theme_ ? theme_->palette() : ThemePalette{};
+    answer_view_->setHtml(MarkdownRenderer::toRichTextHtml(response_buffer_, pal));
+
+    syncHeightToContent();
+
+    if (sb) {
+        sb->setValue(at_bottom ? sb->maximum() : std::min(prev_scroll, sb->maximum()));
     }
 }
 
@@ -567,6 +629,15 @@ void QuickAskPopup::setAnswerVisible(bool visible) {
 }
 
 void QuickAskPopup::syncHeightToContent() {
+    if (answer_panel_->isVisible()) {
+        const int content_w = std::max(120, kPopupWidth - 28 - 4);
+        answer_view_->document()->setTextWidth(content_w);
+        const int doc_h = static_cast<int>(std::ceil(answer_view_->document()->size().height()));
+        const int view_h = std::clamp(doc_h + 10, 60, 340);
+        if (answer_view_->height() != view_h) {
+            answer_view_->setFixedHeight(view_h);
+        }
+    }
     layout()->activate();
     const int desired_h = std::min(560, layout()->sizeHint().height());
     setFixedHeight(std::max(84, desired_h));
