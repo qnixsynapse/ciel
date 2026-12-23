@@ -2496,6 +2496,9 @@ void Agent::run_turn_with_message(json initial_message) {
                 if ((!steering.empty() || !steering_images.empty()) && callbacks_.on_steering_applied) {
                     callbacks_.on_steering_applied(steering, steering_images);
                 }
+                if (!sys_events.empty() && callbacks_.on_system_event_applied) {
+                    callbacks_.on_system_event_applied(sys_events);
+                }
                 if (callbacks_.on_notice) {
                     if (!steering.empty() && !sys_events.empty()) {
                         callbacks_.on_notice("Applied queued steering and system event(s).");
@@ -2853,6 +2856,9 @@ void Agent::run_turn_with_message(json initial_message) {
                 persist_thread_throttled(kMidTurnPersistIntervalMs);
                 if ((!steering.empty() || !steering_images.empty()) && callbacks_.on_steering_applied) {
                     callbacks_.on_steering_applied(steering, steering_images);
+                }
+                if (!sys_events.empty() && callbacks_.on_system_event_applied) {
+                    callbacks_.on_system_event_applied(sys_events);
                 }
                 if (callbacks_.on_notice) {
                     if (!steering.empty() && !sys_events.empty()) {

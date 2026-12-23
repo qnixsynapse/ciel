@@ -216,6 +216,7 @@ public:
     void onDreamToken();
     void onDreamEnd();
     void onErrorNotice(const QString& text);
+    void onSystemEvent(const QString& text, const QString& timestamp = QString());
     void relayoutAfterWindowChange();
     void setTtsSupported(bool supported);
     void onTtsAudioReady(quint64 request_id, const QByteArray& wav_data);
@@ -279,6 +280,7 @@ private:
     AssistantTurnWidgets appendAssistantBlock(const QString& summary_event, size_t user_turn_idx, const QString& user_text, const QStringList& user_images);
     void appendAssistantSegment(AssistantTurnWidgets& turn, const QString& summary_event);
     QWidget* appendCompactionDivider(const QString& summary, const QString& reason, int covered_count, const QString& compacted_at);
+    QWidget* appendSystemEventRow(const QString& text, const QString& timestamp = QString());
     void finalizeActiveSegmentProse();
     void finalizeActiveTurnVisuals(double tps, bool show_action_bar);
     void startNewSegmentIfNeeded();
@@ -305,6 +307,7 @@ private:
     QLabel* queued_steering_label_ = nullptr;
     QPushButton* queued_steering_cancel_btn_ = nullptr;
     QStringList queued_steering_previews_;
+    QStringList queued_steering_files_;
 
     ComposerBar* composer_ = nullptr;
     TransformerOrbWidget* orb_ = nullptr;

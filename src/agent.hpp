@@ -48,6 +48,7 @@ struct AgentCallbacks {
     // Fired after a successful compaction with the checkpoint data (for TUI markers).
     std::function<void(const std::string& summary, const std::string& reason, int covered_count, const std::string& compacted_at)> on_compacted;
     std::function<void(const std::string& text, const std::vector<std::string>& images)> on_steering_applied;
+    std::function<void(const std::string& text)> on_system_event_applied;
     std::function<void()> on_dream_start;
     std::function<void(const std::string& status)> on_dream_status;
     std::function<void()> on_dream_token;

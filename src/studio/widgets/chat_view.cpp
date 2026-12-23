@@ -388,6 +388,183 @@ private:
     ThemeManager* theme_ = nullptr;
 };
 
+class SystemEventRow final : public QWidget {
+public:
+    SystemEventRow(ThemeManager* theme, const QString& text, const QString& timestamp, QWidget* parent = nullptr)
+        : QWidget(parent)
+        , theme_(theme)
+        , full_text_(text.trimmed())
+        , timestamp_(timestamp.trimmed()) {
+        setAttribute(Qt::WA_StyledBackground, false);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+
+        auto* outer = new QVBoxLayout(this);
+        outer->setContentsMargins(24, 2, 4, 2);
+        outer->setSpacing(2);
+
+        header_btn_ = new QPushButton(this);
+        header_btn_->setFlat(true);
+        header_btn_->setCursor(Qt::PointingHandCursor);
+        header_btn_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+
+        auto* h = new QHBoxLayout(header_btn_);
+        h->setContentsMargins(6, 3, 6, 3);
+        h->setSpacing(8);
+
+        badge_lbl_ = new QLabel(QStringLiteral("SYSTEM EVENT"), header_btn_);
+        h->addWidget(badge_lbl_, 0, Qt::AlignVCenter);
+
+        if (!timestamp_.isEmpty()) {
+            time_lbl_ = new QLabel(timestamp_, header_btn_);
+            h->addWidget(time_lbl_, 0, Qt::AlignVCenter);
+        }
+
+        const QString flat = full_text_.simplified();
+        QString preview = flat;
+        if (preview.size() > 110) {
+            preview = preview.left(109) + QStringLiteral("…");
+        }
+        expandable_ = (full_text_.contains(QLatin1Char('\n')) || flat.size() > 110);
+
+        preview_lbl_ = new QLabel(preview, header_btn_);
+        preview_lbl_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        preview_lbl_->setMinimumWidth(0);
+        h->addWidget(preview_lbl_, 1, Qt::AlignVCenter);
+
+        chevron_lbl_ = new QLabel(QStringLiteral("▸"), header_btn_);
+        chevron_lbl_->setVisible(expandable_);
+        h->addWidget(chevron_lbl_, 0, Qt::AlignVCenter);
+
+        header_btn_->setFixedHeight(24);
+        outer->addWidget(header_btn_);
+
+        body_lbl_ = new QLabel(full_text_, this);
+        body_lbl_->setWordWrap(true);
+        body_lbl_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        body_lbl_->setContentsMargins(8, 2, 8, 6);
+        body_lbl_->hide();
+        outer->addWidget(body_lbl_);
+
+        if (expandable_) {
+            connect(header_btn_, &QPushButton::clicked, this, [this]() {
+                expanded_ = !expanded_;
+                if (body_lbl_) body_lbl_->setVisible(expanded_);
+                if (preview_lbl_) preview_lbl_->setVisible(!expanded_);
+                if (chevron_lbl_) {
+                    chevron_lbl_->setText(expanded_ ? QStringLiteral("▾") : QStringLiteral("▸"));
+                }
+                update();
+            });
+        } else {
+            header_btn_->setCursor(Qt::ArrowCursor);
+        }
+
+        if (theme_) {
+            connect(theme_, &ThemeManager::themeChanged, this, &SystemEventRow::applyTheme);
+        }
+        applyTheme();
+    }
+
+protected:
+    void paintEvent(QPaintEvent* event) override {
+        QWidget::paintEvent(event);
+        if (!theme_) return;
+        const auto& pal = theme_->palette();
+        const bool is_dark = theme_->isDark();
+
+        const QColor node_col = ThemeManager::lerpColor(pal.dreamColor, pal.accentFg, 0.25);
+        const QColor line_col = ThemeManager::withAlpha(node_col, is_dark ? 0.36 : 0.32);
+
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+
+        const qreal gx = 11.0;
+        const qreal cy = 14.0;
+
+        // Top stub of dotted gutter
+        QPen dot_pen(line_col, 1.4, Qt::DotLine, Qt::RoundCap);
+        dot_pen.setDashPattern({0.1, 3.8});
+        p.setPen(dot_pen);
+        if (cy - 7.0 > 1.0) {
+            p.drawLine(QPointF(gx, 1.0), QPointF(gx, cy - 7.0));
+        }
+        // Bottom dotted gutter extending down the full height of the event row
+        const qreal bottom = height() - 1.0;
+        if (bottom > cy + 7.0) {
+            p.drawLine(QPointF(gx, cy + 7.0), QPointF(gx, bottom));
+        }
+
+        // Subtle outer halo ring + crisp inner dot
+        p.setPen(QPen(ThemeManager::withAlpha(node_col, is_dark ? 0.40 : 0.35), 1.1));
+        p.setBrush(ThemeManager::withAlpha(node_col, is_dark ? 0.14 : 0.10));
+        p.drawEllipse(QPointF(gx, cy), 4.6, 4.6);
+
+        p.setPen(Qt::NoPen);
+        p.setBrush(node_col);
+        p.drawEllipse(QPointF(gx, cy), 2.1, 2.1);
+    }
+
+private:
+    void applyTheme() {
+        if (!theme_) return;
+        const auto& pal = theme_->palette();
+        const bool is_dark = theme_->isDark();
+        const QColor tint = ThemeManager::lerpColor(pal.dreamColor, pal.accentFg, 0.25);
+        const QColor hover_bg = ThemeManager::withAlpha(tint, is_dark ? 0.08 : 0.06);
+
+        if (header_btn_) {
+            header_btn_->setStyleSheet(QStringLiteral(
+                "QPushButton { background: transparent; border: none; border-radius: 6px; text-align: left; }"
+                "QPushButton:hover { background: %1; }"
+            ).arg(expandable_ ? hover_bg.name(QColor::HexArgb) : QStringLiteral("transparent")));
+        }
+        if (badge_lbl_) {
+            badge_lbl_->setStyleSheet(QStringLiteral(
+                "QLabel { background: %1; color: %2; border: 1px solid %3; border-radius: 4px; "
+                "padding: 1px 5px; font-family: monospace; font-size: 9.5px; font-weight: 600; "
+                "letter-spacing: 0.4px; }"
+            ).arg(ThemeManager::withAlpha(tint, is_dark ? 0.14 : 0.10).name(QColor::HexArgb),
+                  tint.name(),
+                  ThemeManager::withAlpha(tint, is_dark ? 0.30 : 0.26).name(QColor::HexArgb)));
+        }
+        if (time_lbl_) {
+            time_lbl_->setStyleSheet(QStringLiteral(
+                "QLabel { background: transparent; color: %1; font-family: monospace; font-size: 10px; }"
+            ).arg(pal.textMuted.name()));
+        }
+        if (preview_lbl_) {
+            preview_lbl_->setStyleSheet(QStringLiteral(
+                "QLabel { background: transparent; color: %1; font-size: 12px; }"
+            ).arg(pal.textSecondary.name()));
+        }
+        if (chevron_lbl_) {
+            chevron_lbl_->setStyleSheet(QStringLiteral(
+                "QLabel { background: transparent; color: %1; font-size: 11px; }"
+            ).arg(pal.textMuted.name()));
+        }
+        if (body_lbl_) {
+            body_lbl_->setStyleSheet(QStringLiteral(
+                "QLabel { background: %1; color: %2; border-radius: 6px; font-family: monospace; "
+                "font-size: 11.5px; }"
+            ).arg(ThemeManager::withAlpha(tint, is_dark ? 0.06 : 0.045).name(QColor::HexArgb),
+                  pal.textSecondary.name()));
+        }
+        update();
+    }
+
+    ThemeManager* theme_ = nullptr;
+    QString full_text_;
+    QString timestamp_;
+    bool expandable_ = false;
+    bool expanded_ = false;
+    QPushButton* header_btn_ = nullptr;
+    QLabel* badge_lbl_ = nullptr;
+    QLabel* time_lbl_ = nullptr;
+    QLabel* preview_lbl_ = nullptr;
+    QLabel* chevron_lbl_ = nullptr;
+    QLabel* body_lbl_ = nullptr;
+};
+
 class ExternalLinkWebPage final : public QWebEnginePage {
 public:
     explicit ExternalLinkWebPage(QObject* parent = nullptr)
@@ -1422,6 +1599,7 @@ ChatView::ChatView(ThemeManager* theme, QWidget* parent)
     queued_steering_cancel_btn_->setToolTip(QStringLiteral("Cancel queued steering message(s)"));
     connect(queued_steering_cancel_btn_, &QPushButton::clicked, this, [this]() {
         queued_steering_previews_.clear();
+        queued_steering_files_.clear();
         if (queued_steering_banner_) {
             queued_steering_banner_->hide();
         }
@@ -1545,6 +1723,14 @@ void ChatView::loadMessages(const QVector<ChatMessageItem>& messages) {
             appendCompactionDivider(m.text, m.summaryEvent, m.coveredCount, m.compactedAt);
             continue;
         }
+        if (m.role == QStringLiteral("system_event")) {
+            has_open_turn = false;
+            open_turn = {};
+            open_turn_raw.clear();
+            open_turn_tps = 0.0;
+            appendSystemEventRow(m.text, m.summaryEvent);
+            continue;
+        }
         if (m.role == QStringLiteral("user")) {
             has_open_turn = false;
             open_turn = {};
@@ -1641,6 +1827,7 @@ void ChatView::clearThread() {
     scroll_pos_ = 0.0;
     is_generating_ = false;
     queued_steering_previews_.clear();
+    queued_steering_files_.clear();
     if (queued_steering_banner_) {
         queued_steering_banner_->hide();
     }
@@ -1657,6 +1844,12 @@ void ChatView::clearThread() {
     compact_dot_.clear();
     compact_strip_.clear();
     compact_time_.clear();
+    dream_row_.clear();
+    dream_orb_anchor_.clear();
+    dream_dot_.clear();
+    dream_strip_.clear();
+    dream_time_.clear();
+    is_dreaming_ = false;
     while (thread_layout_->count() > 1) {
         QLayoutItem* item = thread_layout_->takeAt(0);
         if (item->widget()) {
@@ -2251,6 +2444,11 @@ void ChatView::queueSteeringMessage(const QString& user_text,
     if (!preview.isEmpty()) {
         queued_steering_previews_.push_back(preview);
     }
+    for (const QString& f : attached_files) {
+        if (!f.isEmpty() && !queued_steering_files_.contains(f)) {
+            queued_steering_files_.push_back(f);
+        }
+    }
     if (queued_steering_banner_ && queued_steering_label_) {
         const QString latest = queued_steering_previews_.isEmpty()
             ? QStringLiteral("Message queued")
@@ -2266,19 +2464,46 @@ void ChatView::queueSteeringMessage(const QString& user_text,
 
 void ChatView::onSteeringApplied(const QString& user_text,
                                  const QStringList& image_data_uris) {
+    const QStringList files = queued_steering_files_;
     queued_steering_previews_.clear();
+    queued_steering_files_.clear();
     if (queued_steering_banner_) {
         queued_steering_banner_->hide();
     }
     if (is_empty_mode_) {
         setLayoutEmptyMode(false);
     }
+    render_throttle_.stop();
+    render_dirty_ = false;
+    reasoning_render_throttle_.stop();
+    active_tools_.clear();
+
     if (active_turn_.container) {
-        finalizeActiveTurnVisuals(0.0, false);
+        const bool empty_turn = !has_emitted_prose_
+            && active_prose_raw_.isEmpty()
+            && full_turn_prose_raw_.isEmpty()
+            && reasoning_ms_ == 0
+            && !in_reasoning_
+            && tool_call_count_ == 0
+            && !active_turn_.active_reasoning_label;
+        if (empty_turn) {
+            QWidget* orphan = active_turn_.container.data();
+            thread_layout_->removeWidget(orphan);
+            orphan->hide();
+            orphan->deleteLater();
+            active_turn_ = {};
+        } else {
+            finalizeActiveTurnVisuals(0.0, false);
+        }
     }
+
     const size_t uidx = next_user_turn_idx_++;
-    appendUserBubble(user_text, image_data_uris, uidx, {});
+    appendUserBubble(user_text, image_data_uris, uidx, files);
     beginAssistantTurnOnly(uidx, user_text, image_data_uris);
+    if (composer_) {
+        composer_->setGenerating(true);
+    }
+    scrollToBottom(true);
 }
 
 void ChatView::beginAssistantTurnOnly(size_t user_turn_idx, const QString& user_text, const QStringList& user_images) {
@@ -2640,6 +2865,7 @@ void ChatView::onTurnFinished(double tps) {
     denyPendingConfirmCards();
     is_generating_ = false;
     queued_steering_previews_.clear();
+    queued_steering_files_.clear();
     if (queued_steering_banner_) {
         queued_steering_banner_->hide();
     }
@@ -2653,6 +2879,15 @@ void ChatView::onCompactStart(const QString& reason) {
     if (is_empty_mode_) return;
     if (active_turn_.container) {
         finalizeActiveTurnVisuals(0.0, false);
+    }
+    if (compact_row_) {
+        compact_row_->hide();
+        compact_row_->deleteLater();
+        compact_row_.clear();
+        compact_orb_anchor_.clear();
+        compact_dot_.clear();
+        compact_strip_.clear();
+        compact_time_.clear();
     }
     const auto& pal = theme_->palette();
 
@@ -2796,6 +3031,20 @@ void ChatView::onCompacted(const QString& summary, const QString& reason, int co
     if (active_turn_.container) {
         finalizeActiveTurnVisuals(0.0, false);
     }
+    // Replace the transient "Compacting / Compacted context · Xs" row so we
+    // never show two stacked compaction notices for the same compaction event.
+    if (compact_row_) {
+        if (thread_layout_) {
+            thread_layout_->removeWidget(compact_row_);
+        }
+        compact_row_->hide();
+        compact_row_->deleteLater();
+        compact_row_.clear();
+        compact_orb_anchor_.clear();
+        compact_dot_.clear();
+        compact_strip_.clear();
+        compact_time_.clear();
+    }
     appendCompactionDivider(summary, reason, covered_count, compacted_at);
     scrollToBottom();
 }
@@ -2807,7 +3056,46 @@ void ChatView::onErrorNotice(const QString& text) {
     }
 }
 
+QWidget* ChatView::appendSystemEventRow(const QString& text, const QString& timestamp) {
+    if (!thread_layout_ || text.trimmed().isEmpty()) return nullptr;
+    auto* row = new SystemEventRow(theme_, text, timestamp, thread_container_);
+    thread_layout_->insertWidget(thread_layout_->count() - 1, row);
+    return row;
+}
+
+void ChatView::onSystemEvent(const QString& text, const QString& timestamp) {
+    if (text.trimmed().isEmpty()) return;
+    if (is_empty_mode_) {
+        setLayoutEmptyMode(false);
+    }
+    if (active_turn_.container) {
+        finalizeActiveTurnVisuals(0.0, false);
+        active_turn_ = {};
+    }
+    const QString ts = timestamp.trimmed().isEmpty()
+        ? QTime::currentTime().toString(QStringLiteral("HH:mm:ss"))
+        : timestamp.trimmed();
+    appendSystemEventRow(text, ts);
+    scrollToBottom(true);
+}
+
 void ChatView::onDreamStart() {
+    if (is_dreaming_ && dream_row_) {
+        dream_timer_.restart();
+        if (dream_strip_) {
+            dream_strip_->setText(QStringLiteral("Dreaming..."));
+            static_cast<ShimmerStripButton*>(dream_strip_.data())->setShimmerActive(true);
+        }
+        if (dream_dot_) dream_dot_->hide();
+        if (dream_orb_anchor_) dream_orb_anchor_->show();
+        if (dream_time_) {
+            dream_time_->setText(QTime::currentTime().toString(QStringLiteral("HH:mm:ss")));
+        }
+        orb_->setState(OrbState::Dreaming);
+        QTimer::singleShot(10, this, &ChatView::syncOrbPosition);
+        return;
+    }
+
     is_dreaming_ = true;
     dream_timer_.restart();
 
@@ -2815,6 +3103,21 @@ void ChatView::onDreamStart() {
         orb_->setState(OrbState::Dreaming);
         QTimer::singleShot(10, this, &ChatView::syncOrbPosition);
         return;
+    }
+
+    // Collapse consecutive back-to-back dream rows into a single notice.
+    if (dream_row_ && thread_layout_ && thread_layout_->count() >= 2) {
+        QWidget* last_w = thread_layout_->itemAt(thread_layout_->count() - 2)->widget();
+        if (last_w == dream_row_.data()) {
+            thread_layout_->removeWidget(dream_row_);
+            dream_row_->hide();
+            dream_row_->deleteLater();
+            dream_row_.clear();
+            dream_orb_anchor_.clear();
+            dream_dot_.clear();
+            dream_strip_.clear();
+            dream_time_.clear();
+        }
     }
 
     const auto& pal = theme_->palette();

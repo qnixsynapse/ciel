@@ -132,7 +132,7 @@ public:
 
     void start();
     void sendUserTurn(const QString& text, const QStringList& image_data_uris = {}, const QStringList& attached_files = {});
-    void steerUserTurn(const QString& text, const QStringList& image_data_uris = {}, const QStringList& attached_files = {});
+    bool steerUserTurn(const QString& text, const QStringList& image_data_uris = {}, const QStringList& attached_files = {});
     void rewindAndSendUserTurn(size_t user_turn_idx, const QString& text, const QStringList& image_data_uris = {});
     void setWorkingDirectory(const QString& dir);
     [[nodiscard]] QString defaultWorkspaceDir() const;
@@ -195,6 +195,7 @@ signals:
     void compactEnded();
     void compacted(const QString& summary, const QString& reason, int covered_count, const QString& compacted_at);
     void steeringApplied(const QString& text, const QStringList& image_data_uris);
+    void systemEventReceived(const QString& text, const QString& timestamp);
     void dreamStarted();
     void dreamStatus(const QString& status);
     void dreamToken();

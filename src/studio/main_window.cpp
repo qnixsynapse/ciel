@@ -555,8 +555,12 @@ void MainWindow::wireSignals() {
     });
     connect(composer, &ComposerBar::steerMessage, this,
             [this](const QString& text, const QStringList& image_uris, const QStringList& file_paths) {
-        chat_view_->queueSteeringMessage(text, image_uris, file_paths);
-        bridge_->steerUserTurn(text, image_uris, file_paths);
+        if (bridge_->steerUserTurn(text, image_uris, file_paths)) {
+            chat_view_->queueSteeringMessage(text, image_uris, file_paths);
+        } else {
+            chat_view_->beginUserAndAssistantTurn(text, image_uris, file_paths);
+            chat_view_->composer()->setGenerating(true);
+        }
     });
     connect(composer, &ComposerBar::workingDirectoryChanged, bridge_, &AgentBridge::setWorkingDirectory);
     connect(composer, &ComposerBar::cancelRequested, bridge_, &AgentBridge::cancelTurn);
@@ -748,6 +752,7 @@ void MainWindow::wireSignals() {
         chat_view_->onCompacted(summary, reason, covered_count, compacted_at);
     });
     connect(bridge_, &AgentBridge::steeringApplied, chat_view_, &ChatView::onSteeringApplied);
+    connect(bridge_, &AgentBridge::systemEventReceived, chat_view_, &ChatView::onSystemEvent);
     connect(bridge_, &AgentBridge::dreamStarted, this, [this]() {
         chat_view_->onDreamStart();
         if (dream_view_) {

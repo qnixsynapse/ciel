@@ -364,6 +364,24 @@ void AgentBridge::createAgent() {
             emit steeringApplied(qt, qimgs);
         }, Qt::QueuedConnection);
     };
+    cb.on_system_event_applied = [this](const std::string& text) {
+        QString body = QString::fromStdString(text).trimmed();
+        QString ts;
+        if (body.startsWith(QLatin1String("[SYSTEM EVENT]"))) {
+            body = body.mid(14).trimmed();
+        }
+        if (body.startsWith(QLatin1String("[Event @ "))) {
+            const qsizetype close = body.indexOf(QLatin1Char(']'));
+            if (close > 9) {
+                ts = body.mid(9, close - 9).trimmed();
+                body = body.mid(close + 1).trimmed();
+            }
+        }
+        if (body.isEmpty()) return;
+        QMetaObject::invokeMethod(this, [this, body = std::move(body), ts = std::move(ts)]() {
+            emit systemEventReceived(body, ts);
+        }, Qt::QueuedConnection);
+    };
     cb.on_dream_start = [this]() {
         dreaming_.store(true);
         dream_cancel_noted_.store(false);
@@ -730,12 +748,12 @@ void AgentBridge::requestDreamViewCheck() {
     });
 }
 
-void AgentBridge::steerUserTurn(const QString& text, const QStringList& image_data_uris, const QStringList& attached_files) {
+bool AgentBridge::steerUserTurn(const QString& text, const QStringList& image_data_uris, const QStringList& attached_files) {
     touchActivity();
-    if (!agent_) return;
+    if (!agent_) return false;
     if (!busy_.load()) {
         sendUserTurn(text, image_data_uris, attached_files);
-        return;
+        return false;
     }
     const std::string tid = agent_->current_thread_id();
     if (!attached_files.isEmpty()) {
@@ -747,6 +765,7 @@ void AgentBridge::steerUserTurn(const QString& text, const QStringList& image_da
         images.push_back(uri.toStdString());
     }
     agent_->enqueue_steering(text.toStdString(), images);
+    return true;
 }
 
 void AgentBridge::rewindAndSendUserTurn(size_t user_turn_idx, const QString& text, const QStringList& image_data_uris) {
@@ -808,6 +827,23 @@ void AgentBridge::drainTurnQueues() {
             std::string sys_ev = agent_->drain_system_events_combined();
             if (!sys_ev.empty()) {
                 explicit_wake_pending_.store(0);
+                QString body = QString::fromStdString(sys_ev).trimmed();
+                QString ts;
+                if (body.startsWith(QLatin1String("[SYSTEM EVENT]"))) {
+                    body = body.mid(14).trimmed();
+                }
+                if (body.startsWith(QLatin1String("[Event @ "))) {
+                    const qsizetype close = body.indexOf(QLatin1Char(']'));
+                    if (close > 9) {
+                        ts = body.mid(9, close - 9).trimmed();
+                        body = body.mid(close + 1).trimmed();
+                    }
+                }
+                if (!body.isEmpty()) {
+                    QMetaObject::invokeMethod(this, [this, body = std::move(body), ts = std::move(ts)]() {
+                        emit systemEventReceived(body, ts);
+                    }, Qt::QueuedConnection);
+                }
                 agent_->run_system_event(sys_ev);
             }
         }
@@ -834,7 +870,26 @@ void AgentBridge::drainAndRunPendingSystemEvents() {
     last_turn_prose_.clear();
     syncSettingsIfChanged();
     agent_->register_session("studio", true, outbox_polling_enabled_);
-    QMetaObject::invokeMethod(this, [this]() { emit turnStarted(); }, Qt::QueuedConnection);
+    {
+        QString body = QString::fromStdString(sys_ev).trimmed();
+        QString ts;
+        if (body.startsWith(QLatin1String("[SYSTEM EVENT]"))) {
+            body = body.mid(14).trimmed();
+        }
+        if (body.startsWith(QLatin1String("[Event @ "))) {
+            const qsizetype close = body.indexOf(QLatin1Char(']'));
+            if (close > 9) {
+                ts = body.mid(9, close - 9).trimmed();
+                body = body.mid(close + 1).trimmed();
+            }
+        }
+        QMetaObject::invokeMethod(this, [this, body = std::move(body), ts = std::move(ts)]() {
+            if (!body.isEmpty()) {
+                emit systemEventReceived(body, ts);
+            }
+            emit turnStarted();
+        }, Qt::QueuedConnection);
+    }
 
     agent_->run_system_event(sys_ev);
     drainTurnQueues();
@@ -1115,9 +1170,57 @@ void AgentBridge::resumeThread(const QString& thread_id) {
             ++raw_idx;
             flush_marks_upto(raw_idx);
             const std::string role = m.value("role", "");
+            if (role == "system" && raw_idx > 0) {
+                QString body = extractMessageText(m).trimmed();
+                QString ts = formatHhMmSs(m.value("timestamp", ""));
+                if (body.startsWith(QLatin1String("[SYSTEM EVENT]"))) {
+                    body = body.mid(14).trimmed();
+                }
+                if (body.startsWith(QLatin1String("[Event @ "))) {
+                    const qsizetype close = body.indexOf(QLatin1Char(']'));
+                    if (close > 9) {
+                        ts = body.mid(9, close - 9).trimmed();
+                        body = body.mid(close + 1).trimmed();
+                    }
+                }
+                if (body.isEmpty()) continue;
+                pending_react.clear();
+                had_thought = false;
+                tool_count = 0;
+                ChatMessageItem item;
+                item.role = QStringLiteral("system_event");
+                item.text = body;
+                item.summaryEvent = ts;
+                items.push_back(std::move(item));
+                continue;
+            }
             if (role == "user") {
                 QString content = extractMessageText(m).trimmed();
-                if (content.startsWith(QStringLiteral("[System Event"))) {
+                if (content.startsWith(QLatin1String("[SYSTEM EVENT]")) ||
+                    content.startsWith(QLatin1String("[System Event")) ||
+                    content.startsWith(QLatin1String("[Event @ "))) {
+                    QString body = content;
+                    QString ts = formatHhMmSs(m.value("timestamp", ""));
+                    if (body.startsWith(QLatin1String("[SYSTEM EVENT]"))) {
+                        body = body.mid(14).trimmed();
+                    }
+                    if (body.startsWith(QLatin1String("[Event @ "))) {
+                        const qsizetype close = body.indexOf(QLatin1Char(']'));
+                        if (close > 9) {
+                            ts = body.mid(9, close - 9).trimmed();
+                            body = body.mid(close + 1).trimmed();
+                        }
+                    }
+                    if (!body.isEmpty()) {
+                        pending_react.clear();
+                        had_thought = false;
+                        tool_count = 0;
+                        ChatMessageItem item;
+                        item.role = QStringLiteral("system_event");
+                        item.text = body;
+                        item.summaryEvent = ts;
+                        items.push_back(std::move(item));
+                    }
                     continue;
                 }
                 QStringList imgs;

@@ -618,6 +618,57 @@ int main(int argc, char** argv) {
             tui.add_user_message(display);
         }
     };
+    auto format_system_event_summary = [](const std::string& raw) -> std::string {
+        size_t pos = 0;
+        auto skip_ws = [&]() {
+            while (pos < raw.size() && (raw[pos] == ' ' || raw[pos] == '\t' || raw[pos] == '\r' || raw[pos] == '\n')) {
+                ++pos;
+            }
+        };
+        skip_ws();
+        constexpr std::string_view kSysPrefix = "[SYSTEM EVENT]";
+        if (raw.compare(pos, kSysPrefix.size(), kSysPrefix) == 0) {
+            pos += kSysPrefix.size();
+            skip_ws();
+        }
+        constexpr std::string_view kEventPrefix = "[Event @ ";
+        if (raw.compare(pos, kEventPrefix.size(), kEventPrefix) == 0) {
+            size_t close = raw.find(']', pos + kEventPrefix.size());
+            if (close != std::string::npos) {
+                pos = close + 1;
+                skip_ws();
+            }
+        }
+        std::string line;
+        bool in_ws = false;
+        while (pos < raw.size()) {
+            char c = raw[pos++];
+            if (c == '\r' || c == '\n') {
+                if (!line.empty()) break;
+                continue;
+            }
+            if (c == ' ' || c == '\t') {
+                if (!line.empty()) in_ws = true;
+                continue;
+            }
+            if (in_ws) {
+                line.push_back(' ');
+                in_ws = false;
+            }
+            line.push_back(c);
+            if (line.size() >= 120) {
+                line += "...";
+                break;
+            }
+        }
+        return line;
+    };
+    cbs.on_system_event_applied = [&](const std::string& text) {
+        std::string summary = format_system_event_summary(text);
+        if (!summary.empty()) {
+            tui.add_system_event_notice(summary);
+        }
+    };
     cbs.on_notice = [&](const std::string& msg) {
         tui.add_notice(msg);
     };
@@ -947,6 +998,10 @@ int main(int argc, char** argv) {
                     agent.run_user_turn(t.payload, t.images);
                 } else {
                     explicit_wake_pending.store(0);
+                    std::string summary = format_system_event_summary(t.payload);
+                    if (!summary.empty()) {
+                        tui.add_system_event_notice(summary);
+                    }
                     agent.run_system_event(t.payload);
                 }
                 while (!agent.is_cancelled() && (agent.has_pending_steering() || agent.has_pending_system_events())) {
@@ -974,6 +1029,10 @@ int main(int argc, char** argv) {
                         std::string sys_ev = agent.drain_system_events_combined();
                         if (!sys_ev.empty()) {
                             explicit_wake_pending.store(0);
+                            std::string summary = format_system_event_summary(sys_ev);
+                            if (!summary.empty()) {
+                                tui.add_system_event_notice(summary);
+                            }
                             agent.run_system_event(sys_ev);
                         }
                     }
