@@ -55,6 +55,9 @@ private:
     bool shell_loaded_ = false;
     bool has_pending_ = false;
     bool suspended_ = false;
+    bool render_in_flight_ = false;
+    bool render_queued_after_flight_ = false;
+    bool forwarding_wheel_ = false;
     int last_synced_width_ = -1;
     int sync_retry_count_ = 0;
     QString pending_markdown_;
@@ -62,6 +65,7 @@ private:
     bool pending_streaming_ = false;
     QPointF last_cursor_pos_;
     bool has_cursor_pos_ = false;
+    QElapsedTimer orb_pulse_timer_;
     QTimer resize_sync_timer_;
 };
 
@@ -106,6 +110,7 @@ private:
     bool expanded_ = false;
     bool finished_ = false;
     bool ok_ = true;
+    bool detail_dirty_ = false;
     void refreshDetailText();
     void syncDetailHeight();
     void rebuildDiffWidgets();
@@ -238,24 +243,25 @@ private slots:
 
 private:
     struct AssistantTurnWidgets {
-        QWidget* container = nullptr;
+        QPointer<QWidget> container;
         QVBoxLayout* segments_layout = nullptr;
-        QWidget* event_row = nullptr;
-        QWidget* event_orb_anchor = nullptr;
-        QPushButton* event_strip = nullptr;
-        QLabel* event_chevron = nullptr;
-        QFrame* react_drawer = nullptr;
+        QPointer<QWidget> event_row;
+        QPointer<QWidget> event_orb_anchor;
+        QPointer<QPushButton> event_strip;
+        QPointer<QLabel> event_chevron;
+        QPointer<QFrame> react_drawer;
         QVBoxLayout* timeline_layout = nullptr;
-        QLabel* active_reasoning_label = nullptr;
+        QPointer<QLabel> active_reasoning_label;
         QString active_reasoning_text;
+        bool reasoning_dirty = false;
         QVBoxLayout* confirm_layout = nullptr;
         QVBoxLayout* content_layout = nullptr;
-        AutoHeightProseBrowser* prose = nullptr;
-        QWidget* action_bar = nullptr;
-        QPushButton* copy_btn = nullptr;
-        QPushButton* retry_btn = nullptr;
-        QPushButton* tts_btn = nullptr;
-        QLabel* speed_label = nullptr;
+        QPointer<AutoHeightProseBrowser> prose;
+        QPointer<QWidget> action_bar;
+        QPointer<QPushButton> copy_btn;
+        QPointer<QPushButton> retry_btn;
+        QPointer<QPushButton> tts_btn;
+        QPointer<QLabel> speed_label;
         QString raw_text;
         size_t user_turn_idx = 0;
         QString user_text;
@@ -278,7 +284,7 @@ private:
     void startNewSegmentIfNeeded();
     void beginAssistantTurnOnly(size_t user_turn_idx, const QString& user_text, const QStringList& user_images);
     QLabel* appendThoughtTimelineNode(QWidget* drawer, QVBoxLayout* timeline_layout, const QString& title, const QString& text);
-    void populateMarkdownSegments(QVBoxLayout* target_layout, QWidget* parent, const QString& markdown);
+    void populateMarkdownSegments(QVBoxLayout* target_layout, QWidget* parent, const QString& markdown, AutoHeightProseBrowser* existing_prose = nullptr);
     void scheduleOrbSync(bool snap = false);
     void setLayoutEmptyMode(bool empty);
     void scrollToBottom(bool smooth = true);
@@ -306,7 +312,7 @@ private:
 
     bool is_empty_mode_ = true;
     AssistantTurnWidgets active_turn_;
-    QMap<qulonglong, ToolCallCard*> active_tools_;
+    QMap<qulonglong, QPointer<ToolCallCard>> active_tools_;
     QMap<quint64, QPointer<OutsideWorkspaceConfirmCard>> pending_confirm_cards_;
     QString active_prose_raw_;
     QString full_turn_prose_raw_;
@@ -316,6 +322,7 @@ private:
     bool reasoning_segment_ended_ = false;
     QTimer render_throttle_;
     bool render_dirty_ = false;
+    QTimer reasoning_render_throttle_;
     QTimer orb_sync_timer_;
     bool orb_sync_snap_ = false;
     QTimer relayout_timer_;

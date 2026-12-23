@@ -855,7 +855,8 @@ void MainWindow::wireSignals() {
         updateTrayActivity(OrbState::Resting, QStringLiteral("Idle"));
     });
     connect(bridge_, &AgentBridge::turnNotificationRequested, this, [this](const QString& body) {
-        QApplication::beep();
+        // Defer system bell so platform audio wake-up never stalls the final render frame.
+        QTimer::singleShot(0, this, []() { QApplication::beep(); });
         if (!isActiveWindow()) {
             QApplication::alert(this, 0);
             const QString notify_bin = QStandardPaths::findExecutable(QStringLiteral("notify-send"));

@@ -67,6 +67,8 @@ private:
     QPushButton* copy_btn_ = nullptr;
     QPlainTextEdit* editor_ = nullptr;
     CodeSyntaxHighlighter* highlighter_ = nullptr;
+    bool last_is_dark_ = true;
+    bool highlighter_initialized_ = false;
     bool syncing_height_ = false;
     bool height_sync_queued_ = false;
 };

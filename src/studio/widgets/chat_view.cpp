@@ -450,7 +450,7 @@ AutoHeightProseBrowser::AutoHeightProseBrowser(QWidget* parent)
 void AutoHeightProseBrowser::setThemePalette(const ThemePalette& pal) {
     pending_pal_ = pal;
     if (!shell_loaded_) return;
-    if (page_ready_) {
+    if (page_ready_ && page()) {
         const QString css = MarkdownRenderer::buildThemeCss(pal);
         const QString js_arg = QString::fromUtf8(QJsonDocument(QJsonArray{css}).toJson(QJsonDocument::Compact));
         page()->runJavaScript(QStringLiteral("window.setCielThemeCss(%1[0]); if(window.setCielOrbTheme) window.setCielOrbTheme('%2', %3);")
@@ -459,11 +459,17 @@ void AutoHeightProseBrowser::setThemePalette(const ThemePalette& pal) {
 }
 
 void AutoHeightProseBrowser::pulseStreamingOrb() {
-    if (!page_ready_) return;
+    if (!page_ready_ || suspended_ || !page()) return;
+    if (orb_pulse_timer_.isValid() && orb_pulse_timer_.elapsed() < 65) return;
+    orb_pulse_timer_.restart();
     page()->runJavaScript(QStringLiteral("if(window.cielOrbPulse)window.cielOrbPulse();"));
 }
 
 void AutoHeightProseBrowser::setMarkdownContent(const QString& markdown, const ThemePalette& pal, bool streaming) {
+    if (shell_loaded_ && !suspended_ && !has_pending_ &&
+        markdown == pending_markdown_ && streaming == pending_streaming_) {
+        return;
+    }
     pending_markdown_ = markdown;
     pending_pal_ = pal;
     pending_streaming_ = streaming;
@@ -500,7 +506,14 @@ void AutoHeightProseBrowser::setSuspended(bool suspended) {
 }
 
 void AutoHeightProseBrowser::applyPendingContent() {
-    if (!has_pending_ || !page_ready_ || suspended_) return;
+    if (!has_pending_ || !page_ready_ || suspended_ || !page()) return;
+    if (render_in_flight_) {
+        render_queued_after_flight_ = true;
+        return;
+    }
+    render_in_flight_ = true;
+    render_queued_after_flight_ = false;
+    has_pending_ = false;
     const QString frag = MarkdownRenderer::toHtmlFragment(pending_markdown_, pending_streaming_);
     const QString js_arg = QString::fromUtf8(QJsonDocument(QJsonArray{frag}).toJson(QJsonDocument::Compact));
     QPointer<AutoHeightProseBrowser> self(this);
@@ -508,6 +521,7 @@ void AutoHeightProseBrowser::applyPendingContent() {
         QStringLiteral("(function(){ var r = window.renderCielContent(%1[0]); if (!r) return null; r.vw = document.documentElement.clientWidth; return r; })();").arg(js_arg),
         [self](const QVariant& res) {
             if (!self) return;
+            self->render_in_flight_ = false;
             const QVariantMap m = res.toMap();
             const int vw = m.value(QStringLiteral("vw"), 0).toInt();
             const int w = self->width();
@@ -535,12 +549,15 @@ void AutoHeightProseBrowser::applyPendingContent() {
                 self->has_cursor_pos_ = false;
             }
             emit self->contentLayoutUpdated();
+            if (self->render_queued_after_flight_ && self->has_pending_ && !self->suspended_) {
+                self->applyPendingContent();
+            }
         }
     );
 }
 
 void AutoHeightProseBrowser::syncHeight() {
-    if (!page_ready_ || suspended_ || !isVisible() || width() <= 32) return;
+    if (!page_ready_ || suspended_ || !isVisible() || width() <= 32 || !page()) return;
     QPointer<AutoHeightProseBrowser> self(this);
     page()->runJavaScript(
         QStringLiteral("(function(){ var el = document.getElementById('content'); return { h: el ? Math.ceil(el.getBoundingClientRect().height) : 26, vw: document.documentElement.clientWidth }; })();"),
@@ -589,13 +606,16 @@ void AutoHeightProseBrowser::wheelEvent(QWheelEvent* event) {
 }
 
 bool AutoHeightProseBrowser::eventFilter(QObject* watched, QEvent* event) {
-    if (event->type() == QEvent::Wheel && parentWidget()) {
+    if (!event) return QWebEngineView::eventFilter(watched, event);
+    if (event->type() == QEvent::Wheel && parentWidget() && !forwarding_wheel_) {
+        forwarding_wheel_ = true;
         QCoreApplication::sendEvent(parentWidget(), event);
+        forwarding_wheel_ = false;
         return true;
     }
     if (event->type() == QEvent::ChildAdded) {
         auto* ce = static_cast<QChildEvent*>(event);
-        if (ce->child()) {
+        if (ce->child() && ce->child()->isWidgetType()) {
             ce->child()->installEventFilter(this);
         }
     }
@@ -748,7 +768,12 @@ void ToolCallCard::updateMeta(const QString& description, const QString& command
 void ToolCallCard::appendOutput(const QString& chunk) {
     if (chunk.isEmpty()) return;
     output_text_ += chunk;
-    refreshDetailText();
+    if (expanded_) {
+        detail_dirty_ = false;
+        refreshDetailText();
+    } else {
+        detail_dirty_ = true;
+    }
 }
 
 void ToolCallCard::setDiffs(const QVector<ToolDiffItem>& diffs) {
@@ -902,6 +927,10 @@ void ToolCallCard::setFinished(bool ok) {
 
 void ToolCallCard::toggleExpanded() {
     expanded_ = !expanded_;
+    if (expanded_ && detail_dirty_) {
+        detail_dirty_ = false;
+        refreshDetailText();
+    }
     body_widget_->setVisible(expanded_);
     if (expanded_) {
         syncDetailHeight();
@@ -1245,9 +1274,18 @@ ChatView::ChatView(ThemeManager* theme, QWidget* parent)
     , theme_(theme) {
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
 
-    render_throttle_.setInterval(32); // ~30 Hz markdown re-render during fast token bursts
+    render_throttle_.setInterval(36); // Adaptive markdown re-render during fast token bursts
     render_throttle_.setSingleShot(true);
     connect(&render_throttle_, &QTimer::timeout, this, &ChatView::flushMarkdownRender);
+
+    reasoning_render_throttle_.setInterval(85);
+    reasoning_render_throttle_.setSingleShot(true);
+    connect(&reasoning_render_throttle_, &QTimer::timeout, this, [this]() {
+        if (!active_turn_.reasoning_dirty || !active_turn_.active_reasoning_label) return;
+        if (!active_turn_.react_drawer || !active_turn_.react_drawer->isVisible()) return;
+        active_turn_.reasoning_dirty = false;
+        active_turn_.active_reasoning_label->setText(active_turn_.active_reasoning_text.trimmed());
+    });
 
     orb_sync_timer_.setSingleShot(true);
     orb_sync_timer_.setInterval(0);
@@ -1552,10 +1590,9 @@ void ChatView::loadMessages(const QVector<ChatMessageItem>& messages) {
                 }
             }
             if (m.text.contains(QStringLiteral("```"))) {
-                open_turn.prose->hide();
-                open_turn.prose->deleteLater();
+                AutoHeightProseBrowser* existing = open_turn.prose.data();
                 open_turn.prose = nullptr;
-                populateMarkdownSegments(open_turn.content_layout, open_turn.container, m.text);
+                populateMarkdownSegments(open_turn.content_layout, open_turn.container, m.text, existing);
             } else if (!m.text.isEmpty()) {
                 open_turn.prose->setMarkdownContent(m.text, pal);
             } else {
@@ -2076,9 +2113,14 @@ void ChatView::appendAssistantSegment(AssistantTurnWidgets& turn, const QString&
     content_layout->addWidget(prose);
     lay->addLayout(content_layout);
 
-    connect(strip, &QPushButton::clicked, seg, [react_drawer, chevron, timeline_layout]() {
+    connect(strip, &QPushButton::clicked, seg, [this, react_drawer, chevron, timeline_layout]() {
         if (timeline_layout->count() == 0) return;
         const bool next = !react_drawer->isVisible();
+        if (next && active_turn_.react_drawer == react_drawer &&
+            active_turn_.reasoning_dirty && active_turn_.active_reasoning_label) {
+            active_turn_.reasoning_dirty = false;
+            active_turn_.active_reasoning_label->setText(active_turn_.active_reasoning_text.trimmed());
+        }
         react_drawer->setVisible(next);
         chevron->setText(next ? QStringLiteral("⌄") : QStringLiteral("›"));
     });
@@ -2100,16 +2142,13 @@ void ChatView::appendAssistantSegment(AssistantTurnWidgets& turn, const QString&
 
 void ChatView::finalizeActiveSegmentProse() {
     render_throttle_.stop();
-    if (render_dirty_ && active_turn_.prose) {
-        render_dirty_ = false;
-        active_turn_.prose->setMarkdownContent(active_prose_raw_, theme_->palette(), false);
-    }
+    reasoning_render_throttle_.stop();
+    render_dirty_ = false;
     if (active_turn_.prose && active_turn_.content_layout) {
         if (active_prose_raw_.contains(QStringLiteral("```"))) {
-            active_turn_.prose->hide();
-            active_turn_.prose->deleteLater();
+            AutoHeightProseBrowser* existing = active_turn_.prose.data();
             active_turn_.prose = nullptr;
-            populateMarkdownSegments(active_turn_.content_layout, active_turn_.container, active_prose_raw_);
+            populateMarkdownSegments(active_turn_.content_layout, active_turn_.container, active_prose_raw_, existing);
         } else if (active_prose_raw_.isEmpty()) {
             active_turn_.prose->hide();
         } else {
@@ -2142,13 +2181,22 @@ void ChatView::startNewSegmentIfNeeded() {
     QTimer::singleShot(0, this, &ChatView::syncOrbPosition);
 }
 
-void ChatView::populateMarkdownSegments(QVBoxLayout* target_layout, QWidget* parent, const QString& markdown) {
+void ChatView::populateMarkdownSegments(QVBoxLayout* target_layout, QWidget* parent, const QString& markdown, AutoHeightProseBrowser* existing_prose) {
     const auto& pal = theme_->palette();
     const auto segments = MarkdownRenderer::splitBlocks(markdown);
+    bool reused_existing = false;
+    if (existing_prose && target_layout) {
+        target_layout->removeWidget(existing_prose);
+    }
     for (const auto& seg : segments) {
         if (seg.isCode) {
             auto* code_card = new CodeBlockWidget(seg.language, seg.content, theme_, parent);
             target_layout->addWidget(code_card);
+        } else if (existing_prose && !reused_existing) {
+            reused_existing = true;
+            existing_prose->show();
+            existing_prose->setMarkdownContent(seg.content, pal, false);
+            target_layout->addWidget(existing_prose);
         } else {
             auto* prose = new AutoHeightProseBrowser(parent);
             connect(theme_, &ThemeManager::themeChanged, prose, [this, prose]() {
@@ -2157,6 +2205,10 @@ void ChatView::populateMarkdownSegments(QVBoxLayout* target_layout, QWidget* par
             prose->setMarkdownContent(seg.content, pal, false);
             target_layout->addWidget(prose);
         }
+    }
+    if (existing_prose && !reused_existing) {
+        existing_prose->hide();
+        existing_prose->deleteLater();
     }
 }
 
@@ -2254,7 +2306,7 @@ void ChatView::beginAssistantTurnOnly(size_t user_turn_idx, const QString& user_
 
 void ChatView::onPromptProgress(int processed, int total, int cache) {
     if (!active_turn_.event_strip) return;
-    static_cast<ShimmerStripButton*>(active_turn_.event_strip)->setShimmerActive(false);
+    static_cast<ShimmerStripButton*>(active_turn_.event_strip.data())->setShimmerActive(false);
     if (total > 0 && processed < total) {
         const int pct = std::clamp(processed * 100 / total, 0, 100);
         QString metrix = QStringLiteral("%1% (%2/%3").arg(pct).arg(processed).arg(total);
@@ -2283,7 +2335,7 @@ void ChatView::onReasoningCleared() {
 void ChatView::onReasoningDelta(const QString& delta) {
     if (!active_turn_.event_strip) return;
     startNewSegmentIfNeeded();
-    static_cast<ShimmerStripButton*>(active_turn_.event_strip)->setShimmerActive(false);
+    static_cast<ShimmerStripButton*>(active_turn_.event_strip.data())->setShimmerActive(false);
     if (!in_reasoning_) {
         in_reasoning_ = true;
         reasoning_timer_.restart();
@@ -2301,10 +2353,20 @@ void ChatView::onReasoningDelta(const QString& delta) {
     }
 
     active_turn_.active_reasoning_text += delta;
-    active_turn_.active_reasoning_label->setText(active_turn_.active_reasoning_text.trimmed());
+    if (active_turn_.react_drawer && active_turn_.react_drawer->isVisible()) {
+        active_turn_.reasoning_dirty = true;
+        if (!reasoning_render_throttle_.isActive()) {
+            active_turn_.reasoning_dirty = false;
+            active_turn_.active_reasoning_label->setText(active_turn_.active_reasoning_text.trimmed());
+            reasoning_render_throttle_.start();
+        }
+    } else {
+        active_turn_.reasoning_dirty = true;
+    }
 
-    // One-line streaming reasoning tail on the top header
-    QString one_line = active_turn_.active_reasoning_text;
+    // One-line streaming reasoning tail on the top header (only scan tail to stay O(1))
+    const qsizetype tail_len = std::min<qsizetype>(240, active_turn_.active_reasoning_text.size());
+    QString one_line = active_turn_.active_reasoning_text.right(tail_len);
     one_line.replace(QLatin1Char('\n'), QLatin1Char(' '));
     one_line.replace(QLatin1Char('\r'), QLatin1Char(' '));
     one_line = one_line.simplified();
@@ -2335,6 +2397,11 @@ void ChatView::onToolStart(qulonglong call_idx, const QString& description, cons
         reasoning_ms_ += reasoning_timer_.elapsed();
         in_reasoning_ = false;
     }
+    if (active_turn_.active_reasoning_label && active_turn_.reasoning_dirty) {
+        active_turn_.reasoning_dirty = false;
+        active_turn_.active_reasoning_label->setText(active_turn_.active_reasoning_text.trimmed());
+    }
+    reasoning_render_throttle_.stop();
     // Close current reasoning node so subsequent reasoning after this tool creates a new timeline entry
     active_turn_.active_reasoning_label = nullptr;
     active_turn_.active_reasoning_text.clear();
@@ -2350,7 +2417,7 @@ void ChatView::onToolStart(qulonglong call_idx, const QString& description, cons
 
     const QString label = !description.trimmed().isEmpty() ? description.trimmed() : command.simplified().left(48);
     active_turn_.event_strip->setText(label);
-    static_cast<ShimmerStripButton*>(active_turn_.event_strip)->setShimmerActive(true);
+    static_cast<ShimmerStripButton*>(active_turn_.event_strip.data())->setShimmerActive(true);
     active_turn_.event_row->show();
     active_turn_.event_orb_anchor->show();
 
@@ -2369,7 +2436,7 @@ void ChatView::onToolStart(qulonglong call_idx, const QString& description, cons
 }
 
 void ChatView::onToolUpdate(qulonglong call_idx, const QString& description, const QString& command) {
-    if (auto* card = active_tools_.value(call_idx, nullptr)) {
+    if (auto card = active_tools_.value(call_idx)) {
         card->updateMeta(description, command);
     }
     if (active_turn_.event_strip && orb_->state() == OrbState::ToolCalling) {
@@ -2382,19 +2449,19 @@ void ChatView::onToolUpdate(qulonglong call_idx, const QString& description, con
 }
 
 void ChatView::onToolOutput(qulonglong call_idx, const QString& chunk) {
-    if (auto* card = active_tools_.value(call_idx, nullptr)) {
+    if (auto card = active_tools_.value(call_idx)) {
         card->appendOutput(chunk);
     }
 }
 
 void ChatView::onToolDiffs(qulonglong call_idx, const QVector<ToolDiffItem>& diffs) {
-    if (auto* card = active_tools_.value(call_idx, nullptr)) {
+    if (auto card = active_tools_.value(call_idx)) {
         card->setDiffs(diffs);
     }
 }
 
 void ChatView::onToolEnd(qulonglong call_idx, bool ok) {
-    if (auto* card = active_tools_.value(call_idx, nullptr)) {
+    if (auto card = active_tools_.value(call_idx)) {
         card->setFinished(ok);
     }
     if (active_turn_.event_strip) {
@@ -2409,7 +2476,7 @@ void ChatView::onOutsideWorkspaceConfirmRequested(quint64 request_id,
     if (is_empty_mode_) {
         setLayoutEmptyMode(false);
     }
-    QWidget* parent_w = active_turn_.container ? active_turn_.container : thread_container_;
+    QWidget* parent_w = active_turn_.container ? active_turn_.container.data() : thread_container_;
     auto* card = new OutsideWorkspaceConfirmCard(theme_, request_id, action, path, workspace, parent_w);
     pending_confirm_cards_.insert(request_id, card);
     connect(card, &OutsideWorkspaceConfirmCard::decisionMade, this,
@@ -2417,7 +2484,7 @@ void ChatView::onOutsideWorkspaceConfirmRequested(quint64 request_id,
         pending_confirm_cards_.remove(rid);
         if (approved && active_turn_.event_strip && is_generating_) {
             active_turn_.event_strip->setText(QStringLiteral("Running tool..."));
-            static_cast<ShimmerStripButton*>(active_turn_.event_strip)->setShimmerActive(true);
+            static_cast<ShimmerStripButton*>(active_turn_.event_strip.data())->setShimmerActive(true);
         }
         emit outsideWorkspaceConfirmResolved(rid, approved, allow_in_thread);
     });
@@ -2429,7 +2496,7 @@ void ChatView::onOutsideWorkspaceConfirmRequested(quint64 request_id,
     }
 
     if (active_turn_.event_strip) {
-        static_cast<ShimmerStripButton*>(active_turn_.event_strip)->setShimmerActive(false);
+        static_cast<ShimmerStripButton*>(active_turn_.event_strip.data())->setShimmerActive(false);
         active_turn_.event_strip->setText(QStringLiteral("Waiting for confirmation..."));
         active_turn_.event_row->show();
     }
@@ -2444,8 +2511,13 @@ void ChatView::onProseStart() {
         in_reasoning_ = false;
     }
     if (active_turn_.event_strip) {
-        static_cast<ShimmerStripButton*>(active_turn_.event_strip)->setShimmerActive(false);
+        static_cast<ShimmerStripButton*>(active_turn_.event_strip.data())->setShimmerActive(false);
         active_turn_.event_orb_anchor->hide();
+        if (active_turn_.active_reasoning_label && active_turn_.reasoning_dirty) {
+            active_turn_.reasoning_dirty = false;
+            active_turn_.active_reasoning_label->setText(active_turn_.active_reasoning_text.trimmed());
+        }
+        reasoning_render_throttle_.stop();
         active_turn_.active_reasoning_label = nullptr;
         active_turn_.active_reasoning_text.clear();
         if (active_turn_.react_drawer) {
@@ -2483,6 +2555,12 @@ void ChatView::onProseDelta(const QString& delta) {
     has_emitted_prose_ = true;
     active_prose_raw_ += delta;
     render_dirty_ = true;
+    // Scale render throttle with document length so long responses never stall Chromium.
+    const qsizetype len = active_prose_raw_.size();
+    const int interval = (len > 12000) ? 110 : ((len > 4000) ? 65 : 36);
+    if (render_throttle_.interval() != interval) {
+        render_throttle_.setInterval(interval);
+    }
     if (!render_throttle_.isActive()) {
         flushMarkdownRender();
         render_throttle_.start();
@@ -2494,16 +2572,16 @@ void ChatView::flushMarkdownRender() {
     if (!render_dirty_ || !active_turn_.prose) return;
     render_dirty_ = false;
     active_turn_.prose->setMarkdownContent(active_prose_raw_, theme_->palette(), true);
-    syncOrbPosition();
+    if (orb_ && orb_->state() != OrbState::Vanished) {
+        syncOrbPosition();
+    }
 }
 
 void ChatView::onProseEnd() {
     prose_streaming_active_ = false;
     render_throttle_.stop();
-    if (render_dirty_) {
-        render_dirty_ = false;
-    }
-    if (active_turn_.prose) {
+    render_dirty_ = false;
+    if (active_turn_.prose && !active_prose_raw_.contains(QStringLiteral("```"))) {
         active_turn_.prose->setMarkdownContent(active_prose_raw_, theme_->palette(), false);
     }
 }
@@ -2515,8 +2593,13 @@ void ChatView::finalizeActiveTurnVisuals(double tps, bool show_action_bar) {
         in_reasoning_ = false;
     }
     if (active_turn_.event_strip) {
-        static_cast<ShimmerStripButton*>(active_turn_.event_strip)->setShimmerActive(false);
+        static_cast<ShimmerStripButton*>(active_turn_.event_strip.data())->setShimmerActive(false);
         active_turn_.event_orb_anchor->hide();
+        if (active_turn_.active_reasoning_label && active_turn_.reasoning_dirty) {
+            active_turn_.reasoning_dirty = false;
+            active_turn_.active_reasoning_label->setText(active_turn_.active_reasoning_text.trimmed());
+        }
+        reasoning_render_throttle_.stop();
         active_turn_.active_reasoning_label = nullptr;
         active_turn_.active_reasoning_text.clear();
         if (active_turn_.react_drawer) {
@@ -2573,7 +2656,7 @@ void ChatView::onCompactStart(const QString& reason) {
     }
     const auto& pal = theme_->palette();
 
-    QWidget* parent_w = active_turn_.container ? active_turn_.container : thread_container_;
+    QWidget* parent_w = active_turn_.container ? active_turn_.container.data() : thread_container_;
     auto* row = new QWidget(parent_w);
     auto* h = new QHBoxLayout(row);
     h->setContentsMargins(0, 2, 4, 2);

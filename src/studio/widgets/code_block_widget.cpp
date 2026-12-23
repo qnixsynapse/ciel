@@ -103,22 +103,16 @@ void CodeSyntaxHighlighter::rebuildRules() {
                     QStringLiteral("virtual"), QStringLiteral("void"), QStringLiteral("while")
                 });
 
-        for (const QString& kw : kws) {
-            rules_.push_back({QRegularExpression(QStringLiteral(R"(\b%1\b)").arg(kw)), kw_fmt});
-        }
+        rules_.push_back({QRegularExpression(QStringLiteral(R"(\b(?:%1)\b)").arg(kws.join(QLatin1Char('|')))), kw_fmt});
     }
 
     // Types / PascalCase identifiers
     rules_.push_back({QRegularExpression(QStringLiteral(R"(\b[A-Z][A-Za-z0-9_]*\b)")), type_fmt});
     if (!is_py && !is_sh && !is_json) {
-        for (const QString& t : {
-                QStringLiteral("int"), QStringLiteral("long"), QStringLiteral("short"), QStringLiteral("char"),
-                QStringLiteral("bool"), QStringLiteral("double"), QStringLiteral("float"), QStringLiteral("size_t"),
-                QStringLiteral("uint8_t"), QStringLiteral("uint16_t"), QStringLiteral("uint32_t"), QStringLiteral("uint64_t"),
-                QStringLiteral("int32_t"), QStringLiteral("int64_t"), QStringLiteral("string")
-            }) {
-            rules_.push_back({QRegularExpression(QStringLiteral(R"(\b%1\b)").arg(t)), type_fmt});
-        }
+        static const QString kCTypes = QStringLiteral(
+            R"(\b(?:int|long|short|char|bool|double|float|size_t|uint8_t|uint16_t|uint32_t|uint64_t|int32_t|int64_t|string)\b)"
+        );
+        rules_.push_back({QRegularExpression(kCTypes), type_fmt});
     }
 
     // Function calls
@@ -223,16 +217,17 @@ CodeBlockWidget::CodeBlockWidget(const QString& language, const QString& code, T
 
     if (auto* doc_layout = editor_->document()->documentLayout()) {
         connect(doc_layout, &QAbstractTextDocumentLayout::documentSizeChanged,
-                this, [this](const QSizeF&) { syncHeight(); });
+                this, [this](const QSizeF&) { scheduleSyncHeight(); });
     }
 
     highlighter_ = new CodeSyntaxHighlighter(language_, theme_, editor_->document());
+    last_is_dark_ = theme_ ? theme_->isDark() : true;
+    highlighter_initialized_ = true;
 
     root->addWidget(editor_);
 
     connect(theme_, &ThemeManager::themeChanged, this, &CodeBlockWidget::applyTheme);
     applyTheme();
-    syncHeight();
 }
 
 void CodeBlockWidget::copyCode() {
@@ -379,8 +374,13 @@ void CodeBlockWidget::applyTheme() {
     )").arg(pal.textPrimary.name(), ThemeManager::withAlpha(pal.accent, 0.35).name(QColor::HexArgb)));
 
     if (highlighter_) {
-        highlighter_->rebuildRules();
-        highlighter_->rehighlight();
+        const bool is_dark = theme_ ? theme_->isDark() : true;
+        if (!highlighter_initialized_ || is_dark != last_is_dark_) {
+            last_is_dark_ = is_dark;
+            highlighter_initialized_ = true;
+            highlighter_->rebuildRules();
+            highlighter_->rehighlight();
+        }
     }
     scheduleSyncHeight();
 }
