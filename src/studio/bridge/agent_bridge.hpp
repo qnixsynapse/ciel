@@ -149,7 +149,10 @@ public:
     void cancelTtsSynthesis(quint64 request_id = 0);
     void requestSttTranscription(quint64 request_id, const QByteArray& wav_data);
     void cancelSttTranscription(quint64 request_id = 0);
-    void requestQuickAsk(quint64 request_id, const QString& prompt, const QString& image_data_uri = QString());
+    void requestQuickAsk(quint64 request_id,
+                         const QString& prompt,
+                         const QStringList& image_data_uris = {},
+                         const QStringList& attached_files = {});
     void cancelQuickAsk(quint64 request_id = 0);
     void suppressQuickAskAutoResume();
 

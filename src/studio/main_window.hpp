@@ -58,7 +58,10 @@ private slots:
     void handleConfigApplied(const ciel::Config& cfg);
     void applyWatchDaemonSetting(bool enabled);
     void applyQuickAskSettings(const ciel::Config& cfg);
-    void openQuickAskInThread(const QString& prompt, const QString& image_data_uri, const QString& response_text);
+    void openQuickAskInThread(const QString& prompt,
+                              const QStringList& image_data_uris,
+                              const QStringList& attached_files,
+                              const QString& response_text);
     void handleQuitRequested();
     void applyTheme();
     void enterDreamView(bool trigger_if_due = false);

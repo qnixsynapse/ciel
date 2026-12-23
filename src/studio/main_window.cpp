@@ -1024,19 +1024,16 @@ void MainWindow::toggleQuickAsk() {
 }
 
 void MainWindow::openQuickAskInThread(const QString& prompt,
-                                      const QString& image_data_uri,
+                                      const QStringList& image_data_uris,
+                                      const QStringList& attached_files,
                                       const QString& /*response_text*/) {
     if (bridge_) {
         bridge_->suppressQuickAskAutoResume();
     }
     raiseAndActivate();
     handleNewChat();
-    QStringList images;
-    if (!image_data_uri.trimmed().isEmpty()) {
-        images.push_back(image_data_uri.trimmed());
-    }
-    if (!prompt.trimmed().isEmpty() || !images.isEmpty()) {
-        bridge_->sendUserTurn(prompt.trimmed(), images);
+    if (!prompt.trimmed().isEmpty() || !image_data_uris.isEmpty() || !attached_files.isEmpty()) {
+        bridge_->sendUserTurn(prompt.trimmed(), image_data_uris, attached_files);
     }
 }
 

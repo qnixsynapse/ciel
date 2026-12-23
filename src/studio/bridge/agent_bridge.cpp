@@ -1649,7 +1649,10 @@ void AgentBridge::resumeBackgroundAfterQuickAsk() {
     });
 }
 
-void AgentBridge::requestQuickAsk(quint64 request_id, const QString& prompt, const QString& image_data_uri) {
+void AgentBridge::requestQuickAsk(quint64 request_id,
+                                  const QString& prompt,
+                                  const QStringList& image_data_uris,
+                                  const QStringList& attached_files) {
     ciel::Config cfg_snapshot;
     {
         std::lock_guard<std::mutex> lock(config_mutex_);
@@ -1671,7 +1674,22 @@ void AgentBridge::requestQuickAsk(quint64 request_id, const QString& prompt, con
 
     const bool should_pause_bg = busy_.load() && mainTurnSupportsSlotPause();
     const std::string prompt_str = prompt.trimmed().toStdString();
-    const std::string img_str = image_data_uri.trimmed().toStdString();
+    std::vector<std::string> images;
+    images.reserve(static_cast<size_t>(image_data_uris.size()));
+    for (const QString& uri : image_data_uris) {
+        const QString trimmed = uri.trimmed();
+        if (!trimmed.isEmpty()) {
+            images.push_back(trimmed.toStdString());
+        }
+    }
+    QStringList files_clean;
+    files_clean.reserve(attached_files.size());
+    for (const QString& path : attached_files) {
+        const QString trimmed = path.trimmed();
+        if (!trimmed.isEmpty()) {
+            files_clean.push_back(trimmed);
+        }
+    }
     QPointer<AgentBridge> guard(this);
 
     std::thread([guard,
@@ -1679,7 +1697,8 @@ void AgentBridge::requestQuickAsk(quint64 request_id, const QString& prompt, con
                  should_pause_bg,
                  cfg_snapshot = std::move(cfg_snapshot),
                  prompt_str,
-                 img_str,
+                 images = std::move(images),
+                 files_clean = std::move(files_clean),
                  cancel_flag = std::move(cancel_flag)]() {
         struct ResumeGuard {
             QPointer<AgentBridge> guard;
@@ -1823,13 +1842,28 @@ void AgentBridge::requestQuickAsk(quint64 request_id, const QString& prompt, con
             return;
         }
 
-        std::vector<std::string> images;
-        if (!img_str.empty()) {
-            images.push_back(img_str);
+        if (!files_clean.isEmpty()) {
+            QStringList notices;
+            notices.reserve(files_clean.size());
+            for (const QString& path : files_clean) {
+                const QFileInfo fi(path);
+                notices.push_back(QStringLiteral(
+                    "Attached file '%1' is available at '%2'. You can read or operate on it directly.")
+                    .arg(fi.fileName(), path));
+            }
+            qa_agent->inject_system_notice(notices.join(QLatin1Char('\n')).toStdString());
         }
-        const std::string effective_prompt = prompt_str.empty()
-            ? "Describe what is on this screen."
-            : prompt_str;
+
+        std::string effective_prompt = prompt_str;
+        if (effective_prompt.empty()) {
+            if (!images.empty() && !files_clean.isEmpty()) {
+                effective_prompt = "Analyze the attached image(s) and file(s).";
+            } else if (!files_clean.isEmpty()) {
+                effective_prompt = "Analyze the attached file(s).";
+            } else {
+                effective_prompt = "Describe what is on this screen.";
+            }
+        }
 
         qa_agent->run_user_turn(effective_prompt, images);
 

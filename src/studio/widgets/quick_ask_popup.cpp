@@ -1,21 +1,34 @@
 #include "widgets/quick_ask_popup.hpp"
+#include "tui.hpp"
 #include "ui/markdown_renderer.hpp"
 
 #include <QApplication>
+#include <QBuffer>
 #include <QClipboard>
 #include <QCursor>
+#include <QDir>
+#include <QDragEnterEvent>
+#include <QDropEvent>
 #include <QEvent>
+#include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
 #include <QHBoxLayout>
+#include <QImage>
 #include <QKeyEvent>
+#include <QMenu>
+#include <QMimeData>
 #include <QPainter>
 #include <QPainterPath>
 #include <QScreen>
 #include <QScrollBar>
 #include <QTextDocument>
 #include <QTimer>
+#include <QUrl>
 #include <QVBoxLayout>
 #include <algorithm>
 #include <cmath>
+#include <functional>
 
 namespace ciel::studio {
 
@@ -24,8 +37,79 @@ namespace {
 constexpr int kPopupWidth = 620;
 constexpr int kOuterMargin = 14; // breathing room for soft drop shadow
 constexpr int kCornerRadius = 18;
+constexpr qint64 kMaxImageBytes = 10LL * 1024 * 1024;
+constexpr int kChipThumbW = 36;
+constexpr int kChipThumbH = 22;
+
+QPixmap makePreviewThumb(const QImage& img) {
+    if (img.isNull()) {
+        return {};
+    }
+    return QPixmap::fromImage(
+        img.scaled(kChipThumbW * 2, kChipThumbH * 2, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation));
+}
 
 } // namespace
+
+QuickAskInputEdit::QuickAskInputEdit(QWidget* parent)
+    : QPlainTextEdit(parent) {}
+
+bool QuickAskInputEdit::canInsertFromMimeData(const QMimeData* source) const {
+    if (source && (source->hasImage() || source->hasUrls())) {
+        return true;
+    }
+    return QPlainTextEdit::canInsertFromMimeData(source);
+}
+
+void QuickAskInputEdit::insertFromMimeData(const QMimeData* source) {
+    if (!source) {
+        return;
+    }
+
+    if (source->hasImage()) {
+        if (!image_supported_) {
+            emit attachmentRejected(QStringLiteral("%1 does not support image inputs.")
+                .arg(model_name_.isEmpty() ? QStringLiteral("Active model") : model_name_));
+            return;
+        }
+        const QImage img = qvariant_cast<QImage>(source->imageData());
+        if (!img.isNull()) {
+            QByteArray bytes;
+            QBuffer buf(&bytes);
+            buf.open(QIODevice::WriteOnly);
+            if (img.save(&buf, "PNG")) {
+                if (bytes.size() > kMaxImageBytes) {
+                    emit attachmentRejected(QStringLiteral("Pasted image exceeds 10 MB attachment limit."));
+                    return;
+                }
+                const QString uri = QStringLiteral("data:image/png;base64,%1")
+                    .arg(QString::fromLatin1(bytes.toBase64()));
+                emit imagePasted(QStringLiteral("pasted.png"), uri, makePreviewThumb(img), img.width(), img.height());
+                return;
+            }
+        }
+    }
+
+    if (source->hasUrls()) {
+        bool handled_any = false;
+        for (const QUrl& url : source->urls()) {
+            if (!url.isLocalFile()) {
+                continue;
+            }
+            const QString path = url.toLocalFile();
+            if (path.isEmpty() || !QFileInfo(path).isFile()) {
+                continue;
+            }
+            handled_any = true;
+            emit filePasted(path);
+        }
+        if (handled_any && !source->hasText()) {
+            return;
+        }
+    }
+
+    QPlainTextEdit::insertFromMimeData(source);
+}
 
 QuickAskPopup::QuickAskPopup(ThemeManager* theme, QWidget* parent)
     : QWidget(parent)
@@ -33,6 +117,7 @@ QuickAskPopup::QuickAskPopup(ThemeManager* theme, QWidget* parent)
     setWindowFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
     setAttribute(Qt::WA_TranslucentBackground, true);
     setAttribute(Qt::WA_DeleteOnClose, false);
+    setAcceptDrops(true);
     setFixedWidth(kPopupWidth + kOuterMargin * 2);
 
     auto* outer = new QVBoxLayout(this);
@@ -42,7 +127,7 @@ QuickAskPopup::QuickAskPopup(ThemeManager* theme, QWidget* parent)
     // Top input row
     auto* top_row = new QHBoxLayout();
     top_row->setContentsMargins(0, 0, 0, 0);
-    top_row->setSpacing(10);
+    top_row->setSpacing(8);
 
     orb_slot_ = new QWidget(this);
     orb_slot_->setFixedSize(36, 36);
@@ -53,7 +138,7 @@ QuickAskPopup::QuickAskPopup(ThemeManager* theme, QWidget* parent)
     orb_->setState(OrbState::Resting);
     top_row->addWidget(orb_slot_, 0, Qt::AlignTop);
 
-    input_ = new QPlainTextEdit(this);
+    input_ = new QuickAskInputEdit(this);
     input_->setPlaceholderText(QStringLiteral("Ask anything…"));
     input_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     input_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -63,6 +148,12 @@ QuickAskPopup::QuickAskPopup(ThemeManager* theme, QWidget* parent)
     input_->setFixedHeight(34);
     input_->installEventFilter(this);
     top_row->addWidget(input_, 1, Qt::AlignVCenter);
+
+    attach_btn_ = new QPushButton(QStringLiteral("+"), this);
+    attach_btn_->setCursor(Qt::PointingHandCursor);
+    attach_btn_->setFixedSize(30, 30);
+    attach_btn_->setToolTip(QStringLiteral("Attach image or file (or paste / drop)"));
+    top_row->addWidget(attach_btn_, 0, Qt::AlignTop);
 
     capture_btn_ = new QPushButton(QStringLiteral("Screen"), this);
     capture_btn_->setCursor(Qt::PointingHandCursor);
@@ -78,32 +169,30 @@ QuickAskPopup::QuickAskPopup(ThemeManager* theme, QWidget* parent)
 
     outer->addLayout(top_row);
 
-    // Screenshot attachment chip row
-    chip_row_ = new QWidget(this);
-    auto* chip_layout = new QHBoxLayout(chip_row_);
-    chip_layout->setContentsMargins(46, 0, 0, 0);
-    chip_layout->setSpacing(8);
+    // Horizontally scrollable attachment chip strip (images + files)
+    chip_scroll_ = new QScrollArea(this);
+    chip_scroll_->setFrameShape(QFrame::NoFrame);
+    chip_scroll_->setWidgetResizable(true);
+    chip_scroll_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    chip_scroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    chip_scroll_->setFixedHeight(34);
+    chip_scroll_->setStyleSheet(QStringLiteral("QScrollArea { background: transparent; border: none; }"));
+    chip_scroll_->viewport()->setAutoFillBackground(false);
 
-    thumb_label_ = new QLabel(chip_row_);
-    thumb_label_->setFixedSize(64, 38);
-    thumb_label_->setScaledContents(true);
-    chip_layout->addWidget(thumb_label_, 0);
-
-    thumb_meta_ = new QLabel(chip_row_);
-    chip_layout->addWidget(thumb_meta_, 0);
-
-    detach_btn_ = new QPushButton(QStringLiteral("×"), chip_row_);
-    detach_btn_->setCursor(Qt::PointingHandCursor);
-    detach_btn_->setFixedSize(22, 22);
-    detach_btn_->setToolTip(QStringLiteral("Remove screenshot"));
-    chip_layout->addWidget(detach_btn_, 0);
-    chip_layout->addStretch(1);
-    chip_row_->hide();
-    outer->addWidget(chip_row_);
+    chip_row_ = new QWidget(chip_scroll_);
+    chip_row_->setAutoFillBackground(false);
+    chip_row_->setStyleSheet(QStringLiteral("background: transparent;"));
+    chip_layout_ = new QHBoxLayout(chip_row_);
+    chip_layout_->setContentsMargins(44, 0, 0, 0);
+    chip_layout_->setSpacing(6);
+    chip_layout_->addStretch(1);
+    chip_scroll_->setWidget(chip_row_);
+    chip_scroll_->hide();
+    outer->addWidget(chip_scroll_);
 
     // Single-line ephemeral status / error strip
     status_label_ = new QLabel(this);
-    status_label_->setContentsMargins(46, 0, 0, 0);
+    status_label_->setContentsMargins(44, 0, 0, 0);
     status_label_->setWordWrap(true);
     status_label_->hide();
     outer->addWidget(status_label_);
@@ -155,6 +244,32 @@ QuickAskPopup::QuickAskPopup(ThemeManager* theme, QWidget* parent)
         adjustInputHeight();
         updateSendButton();
     });
+    connect(input_, &QuickAskInputEdit::imagePasted, this,
+            [this](const QString& name, const QString& data_uri, const QPixmap& preview, int width, int height) {
+        if (generating_) {
+            return;
+        }
+        attached_images_.push_back(AttachedImage{name, data_uri, preview, width, height, false});
+        if (status_label_->isVisible()) {
+            setStatusText(QString());
+        }
+        rebuildAttachmentChips();
+    });
+    connect(input_, &QuickAskInputEdit::filePasted, this, [this](const QString& path) {
+        if (generating_) {
+            return;
+        }
+        const auto mod = ciel::Tui::classify_media_extension(path.toStdString());
+        if (mod.has_value() && *mod == ciel::AttachmentModality::Image) {
+            addLocalImageFile(path);
+        } else {
+            addLocalFile(path);
+        }
+        rebuildAttachmentChips();
+    });
+    connect(input_, &QuickAskInputEdit::attachmentRejected, this, &QuickAskPopup::setErrorText);
+
+    connect(attach_btn_, &QPushButton::clicked, this, &QuickAskPopup::showAttachMenu);
     connect(send_btn_, &QPushButton::clicked, this, &QuickAskPopup::handleSubmitOrCancel);
     connect(capture_btn_, &QPushButton::clicked, this, [this]() {
         if (!capture_supported_ || !image_supported_) {
@@ -166,7 +281,6 @@ QuickAskPopup::QuickAskPopup(ThemeManager* theme, QWidget* parent)
             emit captureScreenRequested();
         });
     });
-    connect(detach_btn_, &QPushButton::clicked, this, &QuickAskPopup::clearAttachedScreenshot);
     connect(copy_btn_, &QPushButton::clicked, this, &QuickAskPopup::handleCopyResponse);
     connect(open_thread_btn_, &QPushButton::clicked, this, &QuickAskPopup::handleOpenInThread);
     connect(close_btn_, &QPushButton::clicked, this, &QuickAskPopup::dismiss);
@@ -181,9 +295,19 @@ QuickAskPopup::QuickAskPopup(ThemeManager* theme, QWidget* parent)
         connect(theme_, &ThemeManager::themeChanged, this, &QuickAskPopup::applyTheme);
     }
     applyTheme();
+    updateAttachButton();
     updateCaptureButton();
     updateSendButton();
     syncHeightToContent();
+}
+
+bool QuickAskPopup::hasScreenshot() const noexcept {
+    return std::any_of(attached_images_.begin(), attached_images_.end(),
+                       [](const AttachedImage& img) { return img.isScreenshot; });
+}
+
+bool QuickAskPopup::hasAttachments() const noexcept {
+    return !attached_images_.isEmpty() || !attached_files_.isEmpty();
 }
 
 void QuickAskPopup::setScreenCaptureSupported(bool supported) {
@@ -193,11 +317,14 @@ void QuickAskPopup::setScreenCaptureSupported(bool supported) {
 
 void QuickAskPopup::setInputModalities(const ciel::ModelInputModalities& modalities, const QString& model_name) {
     model_name_ = model_name;
-    // Only disable image capture when we know for sure the active model rejects images.
+    // Only disable image attachments when we know for sure the active model rejects images.
     image_supported_ = !modalities.known || modalities.image;
+    input_->setImageSupported(image_supported_);
+    input_->setModelName(model_name_);
     updateCaptureButton();
-    if (!image_supported_ && hasScreenshot()) {
-        clearAttachedScreenshot();
+    if (!image_supported_ && !attached_images_.isEmpty()) {
+        attached_images_.clear();
+        rebuildAttachmentChips();
         setErrorText(QStringLiteral("%1 does not support image inputs.")
                          .arg(model_name_.isEmpty() ? QStringLiteral("Active model") : model_name_));
     }
@@ -205,27 +332,39 @@ void QuickAskPopup::setInputModalities(const ciel::ModelInputModalities& modalit
 
 void QuickAskPopup::setAttachedScreenshot(const CapturedScreenImage& image) {
     suppress_focus_dismiss_ = false;
-    screenshot_data_uri_ = image.dataUri;
-    thumb_label_->setPixmap(image.preview);
-    thumb_meta_->setText(QStringLiteral("Screen attached (%1×%2)").arg(image.width).arg(image.height));
-    chip_row_->show();
-    if (!isVisible()) {
-        positionOnActiveScreen();
-        show();
+    AttachedImage entry;
+    entry.name = QStringLiteral("Screen %1×%2").arg(image.width).arg(image.height);
+    entry.dataUri = image.dataUri;
+    entry.preview = image.preview;
+    entry.width = image.width;
+    entry.height = image.height;
+    entry.isScreenshot = true;
+
+    auto it = std::find_if(attached_images_.begin(), attached_images_.end(),
+                           [](const AttachedImage& img) { return img.isScreenshot; });
+    if (it != attached_images_.end()) {
+        *it = std::move(entry);
+    } else {
+        attached_images_.prepend(std::move(entry));
     }
-    raise();
-    activateWindow();
-    input_->setFocus(Qt::ShortcutFocusReason);
-    updateSendButton();
-    syncHeightToContent();
+
+    rebuildAttachmentChips();
+    reactivatePopup();
 }
 
 void QuickAskPopup::clearAttachedScreenshot() {
-    screenshot_data_uri_.clear();
-    thumb_label_->clear();
-    chip_row_->hide();
-    updateSendButton();
-    syncHeightToContent();
+    auto it = std::remove_if(attached_images_.begin(), attached_images_.end(),
+                             [](const AttachedImage& img) { return img.isScreenshot; });
+    if (it != attached_images_.end()) {
+        attached_images_.erase(it, attached_images_.end());
+        rebuildAttachmentChips();
+    }
+}
+
+void QuickAskPopup::clearAttachments() {
+    attached_images_.clear();
+    attached_files_.clear();
+    rebuildAttachmentChips();
 }
 
 void QuickAskPopup::setStatusText(const QString& text) {
@@ -466,6 +605,49 @@ void QuickAskPopup::keyPressEvent(QKeyEvent* event) {
     QWidget::keyPressEvent(event);
 }
 
+void QuickAskPopup::dragEnterEvent(QDragEnterEvent* event) {
+    if (!generating_ && event->mimeData() && event->mimeData()->hasUrls()) {
+        for (const QUrl& url : event->mimeData()->urls()) {
+            if (url.isLocalFile() && QFileInfo(url.toLocalFile()).isFile()) {
+                event->acceptProposedAction();
+                return;
+            }
+        }
+    }
+    event->ignore();
+}
+
+void QuickAskPopup::dropEvent(QDropEvent* event) {
+    if (generating_ || !event->mimeData() || !event->mimeData()->hasUrls()) {
+        event->ignore();
+        return;
+    }
+    bool added_any = false;
+    for (const QUrl& url : event->mimeData()->urls()) {
+        if (!url.isLocalFile()) {
+            continue;
+        }
+        const QString path = url.toLocalFile();
+        if (path.isEmpty() || !QFileInfo(path).isFile()) {
+            continue;
+        }
+        const auto mod = ciel::Tui::classify_media_extension(path.toStdString());
+        if (mod.has_value() && *mod == ciel::AttachmentModality::Image) {
+            addLocalImageFile(path);
+        } else {
+            addLocalFile(path);
+        }
+        added_any = true;
+    }
+    if (added_any) {
+        rebuildAttachmentChips();
+        reactivatePopup();
+        event->acceptProposedAction();
+    } else {
+        event->ignore();
+    }
+}
+
 void QuickAskPopup::applyTheme() {
     const ThemePalette pal = theme_ ? theme_->palette() : ThemePalette{};
     const QString text_col = pal.textPrimary.name();
@@ -491,20 +673,21 @@ void QuickAskPopup::applyTheme() {
         "QPushButton:disabled { color: %5; opacity: 0.55; }")
         .arg(subtle_bg, text_col, border_col, subtle_hover, muted_col);
 
+    attach_btn_->setStyleSheet(QStringLiteral(
+        "QPushButton { background: %1; color: %2; border: 1px solid %3; border-radius: 9px; font-size: 15px; font-weight: 500; }"
+        "QPushButton:hover { background: %4; }"
+        "QPushButton:disabled { color: %5; opacity: 0.55; }")
+        .arg(subtle_bg, text_col, border_col, subtle_hover, muted_col));
+
     capture_btn_->setStyleSheet(pill_style);
     copy_btn_->setStyleSheet(pill_style);
     close_btn_->setStyleSheet(pill_style);
-    detach_btn_->setStyleSheet(QStringLiteral(
-        "QPushButton { background: %1; color: %2; border: none; border-radius: 11px; font-size: 13px; }"
-        "QPushButton:hover { background: %3; }")
-        .arg(subtle_bg, text_col, subtle_hover));
 
     open_thread_btn_->setStyleSheet(QStringLiteral(
         "QPushButton { background: %1; color: %2; border: none; border-radius: 9px; padding: 0 12px; font-size: 12px; font-weight: 600; }"
         "QPushButton:hover { background: %3; }")
         .arg(pal.accent.name(), pal.accentFg.name(), pal.accentHover.name()));
 
-    thumb_meta_->setStyleSheet(QStringLiteral("color: %1; font-size: 12px;").arg(muted_col));
     answer_divider_->setStyleSheet(QStringLiteral("background: %1; border: none;").arg(border_col));
     answer_view_->setStyleSheet(QStringLiteral(
         "QTextBrowser { background: transparent; color: %1; font-size: 13px; border: none; }")
@@ -513,6 +696,7 @@ void QuickAskPopup::applyTheme() {
         renderAnswerMarkdown();
     }
 
+    rebuildAttachmentChips();
     updateSendButton();
     update();
 }
@@ -530,6 +714,231 @@ void QuickAskPopup::adjustInputHeight() {
     }
 }
 
+void QuickAskPopup::showAttachMenu() {
+    if (generating_) {
+        return;
+    }
+    const ThemePalette pal = theme_ ? theme_->palette() : ThemePalette{};
+    QMenu menu(this);
+    menu.setToolTipsVisible(true);
+    menu.setStyleSheet(QStringLiteral(
+        "QMenu { background-color: %1; color: %2; border: 1px solid %3; border-radius: 10px; padding: 4px; }"
+        "QMenu::item { padding: 6px 14px; border-radius: 6px; font-size: 12.5px; }"
+        "QMenu::item:selected { background-color: %4; }"
+        "QMenu::item:disabled { color: %5; }")
+        .arg(pal.elevatedBg.name(), pal.textPrimary.name(), pal.border.name(), pal.hoverBg.name(), pal.textMuted.name()));
+
+    QString img_label = QStringLiteral("Attach Image…");
+    if (!image_supported_) {
+        img_label = QStringLiteral("Attach Image… (not supported)");
+    }
+    QAction* img_act = menu.addAction(img_label);
+    img_act->setEnabled(image_supported_);
+    if (!image_supported_) {
+        img_act->setToolTip(QStringLiteral("%1 does not support image inputs.")
+            .arg(model_name_.isEmpty() ? QStringLiteral("Active model") : model_name_));
+    }
+    QAction* file_act = menu.addAction(QStringLiteral("Attach File…"));
+
+    suppress_focus_dismiss_ = true;
+    const QPoint pos = attach_btn_->mapToGlobal(QPoint(0, attach_btn_->height() + 6));
+    QAction* chosen = menu.exec(pos);
+    if (chosen == img_act) {
+        attachImagesFromDialog();
+    } else if (chosen == file_act) {
+        attachFilesFromDialog();
+    }
+    suppress_focus_dismiss_ = false;
+    reactivatePopup();
+}
+
+void QuickAskPopup::attachImagesFromDialog() {
+    if (!image_supported_) {
+        setErrorText(QStringLiteral("%1 does not support image inputs.")
+            .arg(model_name_.isEmpty() ? QStringLiteral("Active model") : model_name_));
+        return;
+    }
+    suppress_focus_dismiss_ = true;
+    const QStringList paths = QFileDialog::getOpenFileNames(
+        this,
+        QStringLiteral("Attach Images"),
+        QString(),
+        QStringLiteral("Images (*.png *.jpg *.jpeg *.webp *.gif)"));
+    suppress_focus_dismiss_ = false;
+    for (const QString& path : paths) {
+        addLocalImageFile(path);
+    }
+    rebuildAttachmentChips();
+}
+
+void QuickAskPopup::attachFilesFromDialog() {
+    suppress_focus_dismiss_ = true;
+    const QStringList paths = QFileDialog::getOpenFileNames(
+        this,
+        QStringLiteral("Attach Files"),
+        QString());
+    suppress_focus_dismiss_ = false;
+    for (const QString& path : paths) {
+        const auto mod = ciel::Tui::classify_media_extension(path.toStdString());
+        if (mod.has_value() && *mod == ciel::AttachmentModality::Image) {
+            addLocalImageFile(path);
+        } else {
+            addLocalFile(path);
+        }
+    }
+    rebuildAttachmentChips();
+}
+
+void QuickAskPopup::addLocalImageFile(const QString& path) {
+    if (!image_supported_) {
+        setErrorText(QStringLiteral("%1 does not support image inputs.")
+            .arg(model_name_.isEmpty() ? QStringLiteral("Active model") : model_name_));
+        return;
+    }
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        setErrorText(QStringLiteral("Could not read image: %1").arg(QFileInfo(path).fileName()));
+        return;
+    }
+    if (f.size() > kMaxImageBytes) {
+        setErrorText(QStringLiteral("%1 exceeds 10 MB attachment limit.").arg(QFileInfo(path).fileName()));
+        return;
+    }
+    const QByteArray raw = f.readAll();
+    ciel::AttachmentModality detected = ciel::AttachmentModality::Image;
+    const std::string mime = ciel::Tui::infer_media_mime(
+        std::string(raw.constData(), static_cast<size_t>(raw.size())),
+        path.toStdString(),
+        &detected);
+    if (mime.empty() || detected != ciel::AttachmentModality::Image) {
+        setErrorText(QStringLiteral("Unsupported image format: %1").arg(QFileInfo(path).fileName()));
+        return;
+    }
+    QImage img;
+    img.loadFromData(raw);
+    const QString uri = QStringLiteral("data:%1;base64,%2")
+        .arg(QString::fromStdString(mime), QString::fromLatin1(raw.toBase64()));
+    AttachedImage entry;
+    entry.name = QFileInfo(path).fileName();
+    entry.dataUri = uri;
+    entry.preview = makePreviewThumb(img);
+    entry.width = img.width();
+    entry.height = img.height();
+    entry.isScreenshot = false;
+    attached_images_.push_back(std::move(entry));
+    if (status_label_->isVisible()) {
+        setStatusText(QString());
+    }
+}
+
+void QuickAskPopup::addLocalFile(const QString& path) {
+    const QString clean = QDir::cleanPath(path);
+    if (clean.isEmpty() || !QFileInfo(clean).isFile()) {
+        return;
+    }
+    if (!attached_files_.contains(clean)) {
+        attached_files_.push_back(clean);
+    }
+    if (status_label_->isVisible()) {
+        setStatusText(QString());
+    }
+}
+
+void QuickAskPopup::rebuildAttachmentChips() {
+    while (chip_layout_->count() > 1) {
+        QLayoutItem* item = chip_layout_->takeAt(0);
+        if (item->widget()) {
+            item->widget()->deleteLater();
+        }
+        delete item;
+    }
+
+    const ThemePalette pal = theme_ ? theme_->palette() : ThemePalette{};
+    const QString chip_bg = pal.mode == ThemeMode::Dark
+        ? QStringLiteral("rgba(255,255,255,18)")
+        : QStringLiteral("rgba(0,0,0,12)");
+    const QString chip_border = pal.mode == ThemeMode::Dark
+        ? QStringLiteral("rgba(255,255,255,26)")
+        : QStringLiteral("rgba(0,0,0,20)");
+    const QString text_col = pal.textSecondary.name();
+    const QString rm_col = pal.textMuted.name();
+    const QString rm_hover = pal.textPrimary.name();
+
+    auto makeChip = [&](const QPixmap& thumb,
+                        const QString& label,
+                        const QString& tooltip,
+                        std::function<void()> on_remove) {
+        auto* chip = new QFrame(chip_row_);
+        chip->setToolTip(tooltip);
+        chip->setStyleSheet(QStringLiteral(
+            "QFrame { background-color: %1; border: 1px solid %2; border-radius: 8px; }")
+            .arg(chip_bg, chip_border));
+        auto* h = new QHBoxLayout(chip);
+        h->setContentsMargins(thumb.isNull() ? 8 : 4, 3, 5, 3);
+        h->setSpacing(5);
+
+        if (!thumb.isNull()) {
+            auto* thumb_lbl = new QLabel(chip);
+            thumb_lbl->setFixedSize(kChipThumbW, kChipThumbH);
+            thumb_lbl->setScaledContents(true);
+            thumb_lbl->setPixmap(thumb);
+            thumb_lbl->setStyleSheet(QStringLiteral("border: none; border-radius: 4px; background: transparent;"));
+            h->addWidget(thumb_lbl, 0, Qt::AlignVCenter);
+        }
+
+        auto* txt = new QLabel(label, chip);
+        txt->setStyleSheet(QStringLiteral(
+            "background: transparent; border: none; font-size: 11.5px; color: %1;").arg(text_col));
+        h->addWidget(txt, 0, Qt::AlignVCenter);
+
+        auto* rm = new QPushButton(QStringLiteral("×"), chip);
+        rm->setCursor(Qt::PointingHandCursor);
+        rm->setFixedSize(16, 16);
+        rm->setToolTip(QStringLiteral("Remove"));
+        rm->setStyleSheet(QStringLiteral(
+            "QPushButton { background: transparent; border: none; font-size: 13px; color: %1; }"
+            "QPushButton:hover { color: %2; }")
+            .arg(rm_col, rm_hover));
+        connect(rm, &QPushButton::clicked, this, std::move(on_remove));
+        h->addWidget(rm, 0, Qt::AlignVCenter);
+        return chip;
+    };
+
+    for (qsizetype i = 0; i < attached_images_.size(); ++i) {
+        const auto& img = attached_images_[i];
+        const QString tip = (img.width > 0 && img.height > 0)
+            ? QStringLiteral("%1 (%2×%3)").arg(img.name).arg(img.width).arg(img.height)
+            : img.name;
+        const QString label = img.preview.isNull() ? QStringLiteral("🖼 %1").arg(img.name) : img.name;
+        auto* chip = makeChip(img.preview, label, tip, [this, i]() {
+            if (i < attached_images_.size()) {
+                attached_images_.removeAt(i);
+                rebuildAttachmentChips();
+            }
+        });
+        chip_layout_->insertWidget(chip_layout_->count() - 1, chip);
+    }
+
+    for (qsizetype i = 0; i < attached_files_.size(); ++i) {
+        const QString path = attached_files_[i];
+        auto* chip = makeChip(QPixmap(),
+                              QStringLiteral("📄 %1").arg(QFileInfo(path).fileName()),
+                              path,
+                              [this, i]() {
+            if (i < attached_files_.size()) {
+                attached_files_.removeAt(i);
+                rebuildAttachmentChips();
+            }
+        });
+        chip_layout_->insertWidget(chip_layout_->count() - 1, chip);
+    }
+
+    const bool any = hasAttachments();
+    chip_scroll_->setVisible(any);
+    updateSendButton();
+    syncHeightToContent();
+}
+
 void QuickAskPopup::handleSubmitOrCancel() {
     if (generating_) {
         render_timer_.stop();
@@ -543,14 +952,37 @@ void QuickAskPopup::handleSubmitOrCancel() {
     }
 
     const QString prompt = input_->toPlainText().trimmed();
-    if (prompt.isEmpty() && screenshot_data_uri_.isEmpty()) {
+    if (prompt.isEmpty() && !hasAttachments()) {
         return;
+    }
+
+    QStringList image_uris;
+    image_uris.reserve(attached_images_.size());
+    for (const auto& img : attached_images_) {
+        if (!img.dataUri.isEmpty()) {
+            image_uris.push_back(img.dataUri);
+        }
+    }
+    const QStringList files = attached_files_;
+
+    QString effective_prompt = prompt;
+    if (effective_prompt.isEmpty()) {
+        if (!image_uris.isEmpty() && !files.isEmpty()) {
+            effective_prompt = QStringLiteral("Analyze the attached image(s) and file(s).");
+        } else if (!files.isEmpty()) {
+            effective_prompt = QStringLiteral("Analyze the attached file(s).");
+        } else if (image_uris.size() == 1 && attached_images_.first().isScreenshot) {
+            effective_prompt = QStringLiteral("Describe what is on this screen.");
+        } else {
+            effective_prompt = QStringLiteral("Describe the attached image(s).");
+        }
     }
 
     render_timer_.stop();
     current_request_id_ = next_request_id_++;
-    last_prompt_ = prompt.isEmpty() ? QStringLiteral("Describe what is on this screen.") : prompt;
-    last_screenshot_data_uri_ = screenshot_data_uri_;
+    last_prompt_ = effective_prompt;
+    last_image_data_uris_ = image_uris;
+    last_attached_files_ = files;
     response_buffer_.clear();
     answer_view_->clear();
     setAnswerVisible(false);
@@ -562,8 +994,8 @@ void QuickAskPopup::handleSubmitOrCancel() {
     setInputEnabled(false);
 
     input_->clear();
-    clearAttachedScreenshot();
-    emit submitRequested(current_request_id_, last_prompt_, last_screenshot_data_uri_);
+    clearAttachments();
+    emit submitRequested(current_request_id_, last_prompt_, last_image_data_uris_, last_attached_files_);
 }
 
 void QuickAskPopup::handleCopyResponse() {
@@ -575,10 +1007,11 @@ void QuickAskPopup::handleCopyResponse() {
 
 void QuickAskPopup::handleOpenInThread() {
     const QString prompt = last_prompt_;
-    const QString img = last_screenshot_data_uri_;
+    const QStringList imgs = last_image_data_uris_;
+    const QStringList files = last_attached_files_;
     const QString resp = response_buffer_;
     dismiss();
-    emit openInThreadRequested(prompt, img, resp);
+    emit openInThreadRequested(prompt, imgs, files, resp);
 }
 
 void QuickAskPopup::updateSendButton() {
@@ -592,7 +1025,7 @@ void QuickAskPopup::updateSendButton() {
             "QPushButton:hover { background: %3; }")
             .arg(pal.accent.name(), pal.accentFg.name(), pal.accentHover.name()));
     } else {
-        const bool has_content = !input_->toPlainText().trimmed().isEmpty() || !screenshot_data_uri_.isEmpty();
+        const bool has_content = !input_->toPlainText().trimmed().isEmpty() || hasAttachments();
         send_btn_->setText(QStringLiteral("↑"));
         send_btn_->setToolTip(QStringLiteral("Send (Enter)"));
         send_btn_->setEnabled(has_content);
@@ -624,6 +1057,13 @@ void QuickAskPopup::updateCaptureButton() {
     }
 }
 
+void QuickAskPopup::updateAttachButton() {
+    attach_btn_->setEnabled(!generating_);
+    attach_btn_->setToolTip(generating_
+        ? QStringLiteral("Waiting for current response to finish.")
+        : QStringLiteral("Attach image or file (or paste / drop)"));
+}
+
 void QuickAskPopup::setInputEnabled(bool enabled) {
     input_->setEnabled(enabled);
     input_->setPlaceholderText(enabled
@@ -636,6 +1076,7 @@ void QuickAskPopup::setInputEnabled(bool enabled) {
     } else if (send_btn_->isEnabled()) {
         send_btn_->setFocus(Qt::OtherFocusReason);
     }
+    updateAttachButton();
     updateCaptureButton();
 }
 
@@ -666,6 +1107,19 @@ void QuickAskPopup::positionOnActiveScreen() {
     const int x = avail.x() + (avail.width() - width()) / 2;
     const int y = avail.y() + std::max(60, avail.height() / 5);
     move(x, y);
+}
+
+void QuickAskPopup::reactivatePopup() {
+    if (!isVisible()) {
+        positionOnActiveScreen();
+        show();
+    }
+    raise();
+    activateWindow();
+    if (input_->isEnabled()) {
+        input_->setFocus(Qt::ShortcutFocusReason);
+    }
+    syncHeightToContent();
 }
 
 void QuickAskPopup::setAnswerVisible(bool visible) {
