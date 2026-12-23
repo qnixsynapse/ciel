@@ -1014,6 +1014,9 @@ void MainWindow::toggleQuickAsk() {
 void MainWindow::openQuickAskInThread(const QString& prompt,
                                       const QString& image_data_uri,
                                       const QString& /*response_text*/) {
+    if (bridge_) {
+        bridge_->suppressQuickAskAutoResume();
+    }
     raiseAndActivate();
     handleNewChat();
     QStringList images;

@@ -164,6 +164,7 @@ public:
     void cancelSttTranscription(quint64 request_id = 0);
     void requestQuickAsk(quint64 request_id, const QString& prompt, const QString& image_data_uri = QString());
     void cancelQuickAsk(quint64 request_id = 0);
+    void suppressQuickAskAutoResume();
 
 signals:
     void initialized(const QString& active_model, const QString& effort, int used_tokens, int max_tokens, double tps);
@@ -342,6 +343,9 @@ private:
     quint64 active_quick_ask_request_id_ = 0;
     std::shared_ptr<std::atomic<bool>> active_quick_ask_cancel_;
     std::shared_ptr<ciel::Agent> active_quick_ask_agent_;
+    std::atomic<bool> paused_bg_for_quick_ask_{false};
+    [[nodiscard]] bool mainTurnSupportsSlotPause() const;
+    void resumeBackgroundAfterQuickAsk();
 
     QMap<QString, bool> active_transitions_; // model id -> expect_loaded
     void touchActivity();

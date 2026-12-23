@@ -1529,6 +1529,38 @@ void AgentBridge::cancelTtsSynthesis(quint64 request_id) {
     }
 }
 
+bool AgentBridge::mainTurnSupportsSlotPause() const {
+    if (!agent_) {
+        return false;
+    }
+    bool slot_save_enabled = false;
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        slot_save_enabled = config_.slot_save_enabled;
+    }
+    return slot_save_enabled && agent_->provider().capabilities().supports_slots;
+}
+
+void AgentBridge::suppressQuickAskAutoResume() {
+    paused_bg_for_quick_ask_.store(false);
+}
+
+void AgentBridge::resumeBackgroundAfterQuickAsk() {
+    QPointer<AgentBridge> guard(this);
+    enqueueTask([guard]() {
+        if (!guard || !guard->agent_) return;
+        guard->busy_.store(true);
+        emit guard->turnStarted();
+        guard->agent_->clear_cancel();
+        guard->agent_->run_system_event(
+            "Quick Ask completed. Your previous background turn was paused and its KV slot was saved. "
+            "Resume where you left off.");
+        const auto stats = guard->agent_->context_stats();
+        guard->busy_.store(false);
+        emit guard->turnFinished(stats.predicted_tps);
+    });
+}
+
 void AgentBridge::requestQuickAsk(quint64 request_id, const QString& prompt, const QString& image_data_uri) {
     ciel::Config cfg_snapshot;
     {
@@ -1549,16 +1581,59 @@ void AgentBridge::requestQuickAsk(quint64 request_id, const QString& prompt, con
         active_quick_ask_cancel_ = cancel_flag;
     }
 
+    const bool should_pause_bg = busy_.load() && mainTurnSupportsSlotPause();
     const std::string prompt_str = prompt.trimmed().toStdString();
     const std::string img_str = image_data_uri.trimmed().toStdString();
     QPointer<AgentBridge> guard(this);
 
     std::thread([guard,
                  request_id,
+                 should_pause_bg,
                  cfg_snapshot = std::move(cfg_snapshot),
                  prompt_str,
                  img_str,
                  cancel_flag = std::move(cancel_flag)]() {
+        struct ResumeGuard {
+            QPointer<AgentBridge> guard;
+            bool active = false;
+            ~ResumeGuard() {
+                if (active && guard && guard->paused_bg_for_quick_ask_.exchange(false)) {
+                    QPointer<AgentBridge> g = guard;
+                    QMetaObject::invokeMethod(g, [g]() {
+                        if (!g) return;
+                        g->resumeBackgroundAfterQuickAsk();
+                    }, Qt::QueuedConnection);
+                }
+            }
+        } resume_guard{guard, false};
+
+        if (should_pause_bg && guard && guard->agent_) {
+            guard->paused_bg_for_quick_ask_.store(true);
+            resume_guard.active = true;
+            QMetaObject::invokeMethod(guard, [guard, request_id]() {
+                if (!guard) return;
+                emit guard->quickAskStatus(request_id, QStringLiteral("Pausing background work (saving slot)…"));
+            }, Qt::QueuedConnection);
+
+            guard->agent_->request_cancel();
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (guard && guard->busy_.load() && !cancel_flag->load()
+                   && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            if (cancel_flag->load() || !guard) {
+                return;
+            }
+            if (!guard->busy_.load()) {
+                guard->agent_->schedule_idle_slot_save();
+                (void)guard->agent_->wait_for_idle_slot_save(4000);
+            }
+        }
+
+        if (cancel_flag->load() || !guard) {
+            return;
+        }
+
         auto last_error = std::make_shared<std::string>();
         auto error_mutex = std::make_shared<std::mutex>();
         auto reasoning_emitted = std::make_shared<std::atomic<bool>>(false);
