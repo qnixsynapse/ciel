@@ -364,7 +364,14 @@ void test_simulated_log_triage_instant_vs_digest_and_quiet_hours() {
         cfg.event_toast_enabled = true;
         cfg.agent_llama_url = "http://127.0.0.1:1";
         cfg.triage_llama_url = "http://127.0.0.1:1";
-        cfg.custom_log_files.push_back({"simlog", sim_log.string(), "ERROR", "error", 30});
+        cfg.custom_log_files.push_back(ciel::watch::CustomLogWatchConfig{
+            .source = "simlog",
+            .path = sim_log.string(),
+            .pattern = "ERROR",
+            .severity = "error",
+            .debounce_sec = 30,
+            .start_from_end = false
+        });
 
         auto sink = std::make_unique<RecordingNotifySink>();
         auto* sink_ptr = sink.get();
@@ -403,7 +410,14 @@ void test_simulated_log_triage_instant_vs_digest_and_quiet_hours() {
         cfg.event_toast_enabled = true;
         cfg.agent_llama_url = "http://127.0.0.1:1";
         cfg.triage_llama_url = "http://127.0.0.1:1";
-        cfg.custom_log_files.push_back({"simlog", sim_log.string(), "ERROR", "error", 30});
+        cfg.custom_log_files.push_back(ciel::watch::CustomLogWatchConfig{
+            .source = "simlog",
+            .path = sim_log.string(),
+            .pattern = "ERROR",
+            .severity = "error",
+            .debounce_sec = 30,
+            .start_from_end = false
+        });
 
         auto sink = std::make_unique<RecordingNotifySink>();
         auto* sink_ptr = sink.get();
@@ -1671,6 +1685,284 @@ void test_delivery_backend_settings_isolation_and_fail_fast() {
     fs::remove_all(tmp);
 }
 
+std::string raw_http_request(int port, const std::string& req) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    const int rc = ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    assert(rc == 0);
+    size_t sent = 0;
+    while (sent < req.size()) {
+        const ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, 0);
+        assert(n > 0);
+        sent += static_cast<size_t>(n);
+    }
+    std::string resp;
+    char buf[2048];
+    while (true) {
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        resp.append(buf, static_cast<size_t>(n));
+    }
+    ::close(fd);
+    return resp;
+}
+
+void test_no_hardcoded_watchers_and_per_model_config_persistence() {
+    const fs::path tmp = make_temp_dir("ciel_watch_cfg_new");
+    ciel::watch::WatchConfig defaults;
+    assert(!defaults.journal_enabled);
+    assert(!defaults.systemd_units_enabled);
+    assert(defaults.systemd_watch_units.empty());
+    assert(!defaults.engine_health_enabled);
+    assert(defaults.engine_health_url.empty());
+    assert(defaults.calendar_enabled);
+    assert(!defaults.webhook_enabled);
+
+    ciel::watch::CustomLogWatchConfig cl;
+    cl.id = "log_err";
+    cl.enabled = true;
+    cl.source = "app_log";
+    cl.path = "/tmp/app.log";
+    cl.pattern = "FATAL|OOM";
+    cl.match_mode = "regex";
+    cl.severity = "critical";
+    cl.debounce_sec = 10;
+    cl.start_from_end = false;
+    cl.prompt = "Summarize crash cause";
+    cl.model = "qwen3-coder";
+    defaults.custom_log_files.push_back(cl);
+
+    ciel::watch::WebhookRouteConfig wh;
+    wh.id = "wh_ci";
+    wh.enabled = true;
+    wh.path = "/hooks/ci";
+    wh.source = "ci";
+    wh.secret = "s3cr3t";
+    wh.severity = "warn";
+    wh.debounce_sec = 3;
+    wh.prompt = "Check failed workflow";
+    wh.model = "gemma-4";
+    defaults.webhook_enabled = true;
+    defaults.webhook_port = 9123;
+    defaults.webhooks.push_back(wh);
+
+    const std::string cfg_path = (tmp / "watch.json").string();
+    assert(ciel::watch::save_watch_config(defaults, cfg_path));
+
+    ciel::watch::WatchConfig loaded;
+    assert(ciel::watch::load_watch_config(loaded, cfg_path));
+    assert(loaded.custom_log_files.size() == 1);
+    assert(loaded.custom_log_files[0].id == "log_err");
+    assert(loaded.custom_log_files[0].match_mode == "regex");
+    assert(loaded.custom_log_files[0].start_from_end == false);
+    assert(loaded.custom_log_files[0].prompt == "Summarize crash cause");
+    assert(loaded.custom_log_files[0].model == "qwen3-coder");
+
+    assert(loaded.webhook_enabled);
+    assert(loaded.webhook_port == 9123);
+    assert(loaded.webhooks.size() == 1);
+    assert(loaded.webhooks[0].id == "wh_ci");
+    assert(loaded.webhooks[0].path == "/hooks/ci");
+    assert(loaded.webhooks[0].secret == "s3cr3t");
+    assert(loaded.webhooks[0].model == "gemma-4");
+    fs::remove_all(tmp);
+}
+
+void test_custom_log_condition_match_and_model_metadata() {
+    const fs::path tmp = make_temp_dir("ciel_watch_log_cond");
+    const fs::path log_file = tmp / "service.log";
+    {
+        std::ofstream ofs(log_file);
+        ofs << "OLD ERROR before monitor started\n";
+    }
+
+    ciel::watch::CustomLogWatchConfig cl;
+    cl.id = "mon1";
+    cl.source = "svc";
+    cl.path = log_file.string();
+    cl.pattern = "timeout=[0-9]+";
+    cl.match_mode = "regex";
+    cl.severity = "error";
+    cl.start_from_end = true;
+    cl.prompt = "Investigate timeout";
+    cl.model = "fast-model";
+
+    ciel::watch::FileLogSource src(cl, (tmp / "offset.json").string());
+    std::vector<ciel::watch::WatchEvent> evs;
+    src.poll(1000, evs);
+    // start_from_end skips pre-existing lines on baseline poll
+    assert(evs.empty());
+
+    {
+        std::ofstream ofs(log_file, std::ios::app);
+        ofs << "INFO healthy\n";
+        ofs << "ERROR upstream timeout=5000ms\n";
+    }
+    src.poll(1005, evs);
+    assert(evs.size() == 1);
+    assert(evs[0].source == "svc");
+    assert(evs[0].text.find("timeout=5000ms") != std::string::npos);
+    assert(evs[0].text.find("Investigate timeout") != std::string::npos);
+    assert(evs[0].metadata.value("model", "") == "fast-model");
+    assert(evs[0].metadata.value("monitor_id", "") == "mon1");
+    fs::remove_all(tmp);
+}
+
+void test_calendar_reminders_and_recurrence() {
+    const fs::path tmp = make_temp_dir("ciel_watch_cal");
+    const fs::path cal_path = tmp / "calendar.json";
+    const int64_t now = 1700000000;
+    const std::string soon_iso = ciel::watch::format_epoch_iso(now + 600); // 10 min from now
+
+    {
+        nlohmann::json cal = nlohmann::json::array({
+            {
+                {"id", "standup"},
+                {"title", "Daily standup"},
+                {"description", "Sync with team"},
+                {"start_at", soon_iso},
+                {"reminder_minutes_before", 15},
+                {"repeat", "daily"},
+                {"status", "scheduled"},
+                {"notify", true},
+                {"prompt", "Draft status bullets"},
+                {"model", "calendar-model"}
+            },
+            {
+                {"id", "oneshot"},
+                {"title", "Pay rent"},
+                {"start_at", ciel::watch::format_epoch_iso(now - 10)},
+                {"repeat", "none"},
+                {"status", "scheduled"}
+            }
+        });
+        std::ofstream ofs(cal_path);
+        ofs << cal.dump(2) << "\n";
+    }
+
+    ciel::watch::CalendarSource src(cal_path.string(), (tmp / "cal_seen.json").string());
+    std::vector<ciel::watch::WatchEvent> evs;
+    src.poll(now, evs);
+    assert(evs.size() == 2);
+    assert(evs[0].source == "calendar");
+    assert(evs[0].metadata.value("title", "") == "Daily standup");
+    assert(evs[0].metadata.value("model", "") == "calendar-model");
+    assert(evs[0].metadata.value("prompt", "") == "Draft status bullets");
+    assert(evs[0].text.find("Starts in 15 min") != std::string::npos);
+
+    // Polling again immediately does not duplicate
+    evs.clear();
+    src.poll(now + 5, evs);
+    assert(evs.empty());
+
+    // Verify daily event advanced and one-shot marked fired
+    std::ifstream ifs(cal_path);
+    const auto updated = nlohmann::json::parse(ifs);
+    assert(updated[0]["status"] == "scheduled");
+    assert(ciel::watch::parse_iso_timestamp_epoch(updated[0]["start_at"].get<std::string>()) == now + 600 + 86400);
+    assert(updated[1]["status"] == "fired");
+    fs::remove_all(tmp);
+}
+
+void test_webhook_server_auth_and_event_dispatch() {
+    std::mutex mu;
+    std::vector<ciel::watch::WatchEvent> received;
+    ciel::watch::WebhookServer server([&](ciel::watch::WatchEvent ev) {
+        std::lock_guard<std::mutex> lock(mu);
+        received.push_back(std::move(ev));
+    });
+
+    ciel::watch::WebhookRouteConfig route;
+    route.id = "deploy";
+    route.enabled = true;
+    route.path = "/hooks/deploy";
+    route.source = "deploy_hook";
+    route.secret = "topsecret";
+    route.severity = "warn";
+    route.prompt = "Verify rollout health";
+    route.model = "ops-model";
+
+    std::string err;
+    assert(server.start_or_update("127.0.0.1", 0, {route}, &err));
+    const int port = server.bound_port();
+    assert(port > 0);
+
+    const std::string health = raw_http_request(
+        port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    assert(health.find("200 OK") != std::string::npos);
+
+    const std::string unauth = raw_http_request(
+        port,
+        "POST /hooks/deploy HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+        "Content-Length: 15\r\nConnection: close\r\n\r\n{\"msg\":\"hello\"}");
+    assert(unauth.find("401 Unauthorized") != std::string::npos);
+
+    const std::string body = R"({"message":"deploy v2.1 done"})";
+    const std::string ok_resp = raw_http_request(
+        port,
+        "POST /hooks/deploy HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+        "X-Webhook-Secret: topsecret\r\nContent-Length: " + std::to_string(body.size()) +
+        "\r\nConnection: close\r\n\r\n" + body);
+    assert(ok_resp.find("202 Accepted") != std::string::npos);
+
+    const std::string not_found = raw_http_request(
+        port,
+        "POST /hooks/missing HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    assert(not_found.find("404 Not Found") != std::string::npos);
+
+    server.stop();
+    std::lock_guard<std::mutex> lock(mu);
+    assert(received.size() == 1);
+    assert(received[0].source == "deploy_hook");
+    assert(received[0].text.find("deploy v2.1 done") != std::string::npos);
+    assert(received[0].text.find("Verify rollout health") != std::string::npos);
+    assert(received[0].metadata.value("model", "") == "ops-model");
+}
+
+void test_daemon_hot_reloads_watch_config() {
+    const fs::path tmp = make_temp_dir("ciel_watch_hotreload");
+    const fs::path cfg_path = tmp / "watch.json";
+    const fs::path log_file = tmp / "hot.log";
+    {
+        std::ofstream ofs(log_file);
+        ofs << "line0\n";
+    }
+
+    ciel::watch::WatchConfig cfg;
+    cfg.config_path = cfg_path.string();
+    cfg.data_dir = (tmp / "wdata").string();
+    cfg.memory_dir = (tmp / "memories").string();
+    cfg.reminders_enabled = false;
+    cfg.calendar_enabled = false;
+    cfg.jobs_enabled = false;
+    cfg.agent_delivery_enabled = false;
+    assert(ciel::watch::save_watch_config(cfg, cfg_path.string()));
+
+    auto sink = std::make_unique<RecordingNotifySink>();
+    ciel::watch::WatchDaemon daemon(
+        cfg, std::move(sink), nullptr, {}, true, make_isolated_delivery_backend());
+    auto rep1 = daemon.run_once(1700000000);
+    assert(rep1.polled_events == 0);
+
+    // Update config on disk to add a log monitor with start_from_end=false
+    ciel::watch::CustomLogWatchConfig cl;
+    cl.id = "hot_mon";
+    cl.source = "hot";
+    cl.path = log_file.string();
+    cl.pattern = "line0";
+    cl.start_from_end = false;
+    cfg.custom_log_files.push_back(cl);
+    assert(ciel::watch::save_watch_config(cfg, cfg_path.string()));
+
+    auto rep2 = daemon.run_once(1700000005);
+    assert(rep2.polled_events == 1);
+    fs::remove_all(tmp);
+}
+
 } // namespace
 
 int main() {
@@ -1688,6 +1980,11 @@ int main() {
     test_daemon_pidfile_and_spawn_decision_and_escalation();
     test_event_toast_restriction_routes_to_agent_only();
     test_delivery_backend_settings_isolation_and_fail_fast();
+    test_no_hardcoded_watchers_and_per_model_config_persistence();
+    test_custom_log_condition_match_and_model_metadata();
+    test_calendar_reminders_and_recurrence();
+    test_webhook_server_auth_and_event_dispatch();
+    test_daemon_hot_reloads_watch_config();
 
     std::cout << "All ciel_watch tests passed!\n";
     return 0;

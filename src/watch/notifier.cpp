@@ -586,7 +586,7 @@ void Notifier::update_config(const WatchConfig& cfg) {
 NotificationPayload Notifier::build_toast_payload(const TriagedEvent& item) const {
     NotificationPayload p;
     const auto& ev = item.event;
-    if (ev.source == "reminders") {
+    if (ev.source == "reminders" || ev.source == "calendar") {
         p.title = ev.metadata.value("title", std::string("Ciel Reminder"));
         p.body = ev.metadata.value("body", ev.text);
     } else {
@@ -618,7 +618,11 @@ NotificationPayload Notifier::build_toast_payload(const TriagedEvent& item) cons
 }
 
 bool Notifier::should_toast_event(const TriagedEvent& item) const {
-    return cfg_.event_toast_enabled || item.event.source == "reminders";
+    if (item.event.source == "reminders") return true;
+    if (item.event.source == "calendar") {
+        return item.event.metadata.value("notify", true);
+    }
+    return cfg_.event_toast_enabled;
 }
 
 void Notifier::deliver(const TriagedEvent& item, int64_t now_epoch) {

@@ -791,6 +791,285 @@ class _Memory:
 
 memory = _Memory()
 
+class _Watch:
+    """Watcher configuration helper backed by watch.json (auto hot-reloaded by ciel-watch)."""
+
+    @staticmethod
+    def _config_path() -> str:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+        return os.path.join(base, "ciel", "watch.json")
+
+    @classmethod
+    def _load(cls) -> dict:
+        p = cls._config_path()
+        if not os.path.exists(p):
+            return {}
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    @classmethod
+    def _save(cls, cfg: dict) -> None:
+        p = cls._config_path()
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, p)
+
+    @staticmethod
+    def _new_id(prefix: str) -> str:
+        import uuid
+        return f"{prefix}_{uuid.uuid4().hex[:8]}"
+
+    @classmethod
+    def list(cls) -> dict:
+        cfg = cls._load()
+        return {
+            "enabled": cfg.get("enabled", True),
+            "agent_model": cfg.get("agent_model", ""),
+            "log_monitors": cfg.get("custom_log_files", []),
+            "webhook_server": {
+                "enabled": cfg.get("webhook_enabled", False),
+                "host": cfg.get("webhook_host", "127.0.0.1"),
+                "port": cfg.get("webhook_port", 8940),
+            },
+            "webhooks": cfg.get("webhooks", []),
+            "calendar_enabled": cfg.get("calendar_enabled", True),
+            "journal_enabled": cfg.get("journal_enabled", False),
+            "systemd_units_enabled": cfg.get("systemd_units_enabled", False),
+            "systemd_watch_units": cfg.get("systemd_watch_units", []),
+            "engine_health_enabled": cfg.get("engine_health_enabled", False),
+            "engine_health_url": cfg.get("engine_health_url", ""),
+        }
+
+    @classmethod
+    def add_log_monitor(
+        cls,
+        path: str,
+        pattern: str = "",
+        match_mode: str = "contains",
+        source: str = "log",
+        severity: str = "warn",
+        debounce_sec: int = 30,
+        start_from_end: bool = True,
+        prompt: str = "",
+        model: str = "",
+        id: str = None,
+    ) -> dict:
+        if not path or not isinstance(path, str):
+            raise ValueError("'path' must be a non-empty string")
+        cfg = cls._load()
+        items = cfg.get("custom_log_files")
+        if not isinstance(items, list):
+            items = []
+        entry = {
+            "id": id or cls._new_id("log"),
+            "enabled": True,
+            "source": str(source or "log"),
+            "path": os.path.expanduser(path),
+            "pattern": str(pattern or ""),
+            "match_mode": str(match_mode or "contains"),
+            "severity": str(severity or "warn"),
+            "debounce_sec": max(0, int(debounce_sec)),
+            "start_from_end": bool(start_from_end),
+            "prompt": str(prompt or ""),
+            "model": str(model or ""),
+        }
+        items = [x for x in items if not (isinstance(x, dict) and x.get("id") == entry["id"])]
+        items.append(entry)
+        cfg["custom_log_files"] = items
+        cls._save(cfg)
+        return entry
+
+    @classmethod
+    def remove_log_monitor(cls, id_or_path: str) -> bool:
+        cfg = cls._load()
+        items = cfg.get("custom_log_files", [])
+        if not isinstance(items, list):
+            return False
+        target = os.path.expanduser(str(id_or_path))
+        new_items = [x for x in items if not (isinstance(x, dict) and (x.get("id") == id_or_path or x.get("path") == target))]
+        if len(new_items) == len(items):
+            return False
+        cfg["custom_log_files"] = new_items
+        cls._save(cfg)
+        return True
+
+    @classmethod
+    def add_webhook(
+        cls,
+        path: str,
+        source: str = "webhook",
+        secret: str = "",
+        severity: str = "info",
+        debounce_sec: int = 5,
+        prompt: str = "",
+        model: str = "",
+        id: str = None,
+    ) -> dict:
+        if not path or not isinstance(path, str):
+            raise ValueError("'path' must be a non-empty string")
+        norm = path.strip()
+        if not norm.startswith("/"):
+            norm = "/" + norm
+        cfg = cls._load()
+        items = cfg.get("webhooks")
+        if not isinstance(items, list):
+            items = []
+        entry = {
+            "id": id or cls._new_id("wh"),
+            "enabled": True,
+            "path": norm,
+            "source": str(source or "webhook"),
+            "secret": str(secret or ""),
+            "severity": str(severity or "info"),
+            "debounce_sec": max(0, int(debounce_sec)),
+            "prompt": str(prompt or ""),
+            "model": str(model or ""),
+        }
+        items = [x for x in items if not (isinstance(x, dict) and (x.get("id") == entry["id"] or x.get("path") == norm))]
+        items.append(entry)
+        cfg["webhooks"] = items
+        cfg["webhook_enabled"] = True
+        cfg.setdefault("webhook_host", "127.0.0.1")
+        cfg.setdefault("webhook_port", 8940)
+        cls._save(cfg)
+        return entry
+
+    @classmethod
+    def remove_webhook(cls, id_or_path: str) -> bool:
+        cfg = cls._load()
+        items = cfg.get("webhooks", [])
+        if not isinstance(items, list):
+            return False
+        norm = str(id_or_path).strip()
+        if norm and not norm.startswith("/"):
+            alt = "/" + norm
+        else:
+            alt = norm
+        new_items = [x for x in items if not (isinstance(x, dict) and (x.get("id") == id_or_path or x.get("path") in (norm, alt)))]
+        if len(new_items) == len(items):
+            return False
+        cfg["webhooks"] = new_items
+        cls._save(cfg)
+        return True
+
+    @classmethod
+    def configure(cls, **kwargs) -> dict:
+        cfg = cls._load()
+        for k, v in kwargs.items():
+            cfg[k] = v
+        cls._save(cfg)
+        return cls.list()
+
+watch = _Watch()
+
+class _Calendar:
+    """Calendar & scheduled reminders helper backed by calendar.json (polled by ciel-watch)."""
+
+    @staticmethod
+    def _calendar_path() -> str:
+        base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
+        return os.path.join(base, "ciel", "calendar.json")
+
+    @classmethod
+    def _load(cls) -> list:
+        p = cls._calendar_path()
+        if not os.path.exists(p):
+            return []
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    @classmethod
+    def _save(cls, items: list) -> None:
+        p = cls._calendar_path()
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(items, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, p)
+
+    @classmethod
+    def list(cls, include_past: bool = False) -> list:
+        items = cls._load()
+        if not include_past:
+            items = [x for x in items if isinstance(x, dict) and x.get("status", "scheduled") in ("scheduled", "pending", "armed")]
+        items.sort(key=lambda x: str(x.get("start_at", "")))
+        return items
+
+    @classmethod
+    def add(
+        cls,
+        title: str,
+        start_at: str,
+        description: str = "",
+        end_at: str = "",
+        location: str = "",
+        category: str = "schedule",
+        reminder_minutes_before: int = 0,
+        repeat: str = "none",
+        notify: bool = True,
+        prompt: str = "",
+        model: str = "",
+        id: str = None,
+    ) -> dict:
+        if not title or not isinstance(title, str):
+            raise ValueError("'title' must be a non-empty string")
+        if not start_at or not isinstance(start_at, str):
+            raise ValueError("'start_at' must be an ISO-8601 timestamp string")
+        import uuid
+        items = cls._load()
+        entry = {
+            "id": id or f"cal_{uuid.uuid4().hex[:8]}",
+            "title": title,
+            "description": str(description or ""),
+            "start_at": start_at,
+            "end_at": str(end_at or ""),
+            "location": str(location or ""),
+            "category": str(category or "schedule"),
+            "reminder_minutes_before": max(0, int(reminder_minutes_before)),
+            "repeat": str(repeat or "none"),
+            "status": "scheduled",
+            "notify": bool(notify),
+            "prompt": str(prompt or ""),
+            "model": str(model or ""),
+        }
+        items = [x for x in items if not (isinstance(x, dict) and x.get("id") == entry["id"])]
+        items.append(entry)
+        cls._save(items)
+        return entry
+
+    @classmethod
+    def update(cls, event_id: str, **kwargs) -> dict:
+        items = cls._load()
+        for item in items:
+            if isinstance(item, dict) and item.get("id") == event_id:
+                item.update(kwargs)
+                cls._save(items)
+                return item
+        raise KeyError(f"calendar event not found: {event_id}")
+
+    @classmethod
+    def remove(cls, event_id: str) -> bool:
+        items = cls._load()
+        new_items = [x for x in items if not (isinstance(x, dict) and x.get("id") == event_id)]
+        if len(new_items) == len(items):
+            return False
+        cls._save(new_items)
+        return True
+
+calendar = _Calendar()
+
 class _FileReadStr(str):
     """str subclass returned by file.read() carrying its formatted view for bare REPL display."""
 

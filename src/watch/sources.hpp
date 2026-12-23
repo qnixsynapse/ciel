@@ -41,6 +41,23 @@ private:
     std::unordered_set<std::string> seen_fired_ids_;
 };
 
+/// Watches ~/.local/share/ciel/calendar.json for scheduled events with reminders and recurrence.
+class CalendarSource final : public ISourceAdapter {
+public:
+    CalendarSource(std::string calendar_path, std::string state_path);
+
+    [[nodiscard]] std::string name() const override { return "calendar"; }
+    void poll(int64_t now_epoch, std::vector<WatchEvent>& out_events) override;
+
+private:
+    void load_seen();
+    void save_seen() const;
+
+    std::string calendar_path_;
+    std::string state_path_;
+    std::unordered_set<std::string> seen_occurrence_keys_;
+};
+
 /// Watches $XDG_DATA_HOME/ciel/jobs/*.json for background job completions/failures.
 class JobsSource final : public ISourceAdapter {
 public:

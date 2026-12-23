@@ -316,10 +316,10 @@ std::optional<TriageDecision> TriageEngine::rule_pre_filter(const WatchEvent& ev
         return std::nullopt;
     }
 
-    if (ev.source == "reminders") {
+    if (ev.source == "reminders" || ev.source == "calendar") {
         return TriageDecision{
             TriageAction::InterruptNow,
-            "Reminder due/fired requires immediate notification",
+            "Scheduled reminder due/fired requires immediate notification",
             "rule",
             ev.text,
             "open"

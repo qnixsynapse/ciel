@@ -9,6 +9,7 @@
 #include "watch/triage.hpp"
 #include "watch/watch_config.hpp"
 #include "watch/watch_event.hpp"
+#include "watch/webhook_server.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -106,12 +107,21 @@ public:
     [[nodiscard]] RotatingLog& audit_log() noexcept { return audit_log_; }
     [[nodiscard]] RotatingLog& daemon_log() noexcept { return daemon_log_; }
     [[nodiscard]] AgentEventDispatcher& agent_dispatcher() noexcept { return agent_dispatcher_; }
+    [[nodiscard]] WebhookServer* webhook_server() noexcept { return webhook_server_.get(); }
     bool wait_for_agent_delivery(int timeout_ms = 5000) { return agent_dispatcher_.wait_for_idle(timeout_ms); }
 
 private:
     void publish_state(TrayState st, const std::string& detail, StatusNotifierTray* tray = nullptr);
+    void apply_source_debounces();
+    void sync_webhook_server();
+    void reload_config_if_changed();
+    void record_config_stamp();
 
     WatchConfig cfg_;
+    bool use_default_sources_ = true;
+    int64_t config_mtime_ns_ = 0;
+    uintmax_t config_file_size_ = 0;
+    bool config_stamp_valid_ = false;
     RotatingLog daemon_log_;
     RotatingLog audit_log_;
     DebouncedEventQueue queue_;
@@ -121,7 +131,9 @@ private:
     TriageEngine triage_;
     Notifier notifier_;
     AgentEventDispatcher agent_dispatcher_;
-    std::vector<std::unique_ptr<ISourceAdapter>> sources_;
+    std::unique_ptr<WebhookServer> webhook_server_;
+    std::vector<std::unique_ptr<ISourceAdapter>> default_sources_;
+    std::vector<std::unique_ptr<ISourceAdapter>> custom_sources_;
     StateObserver state_observer_;
     int64_t alert_until_epoch_ = 0;
 };

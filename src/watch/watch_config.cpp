@@ -49,6 +49,10 @@ std::string default_reminders_path() {
     return (fs::path(xdg_data_base()) / "ciel" / "reminders.json").string();
 }
 
+std::string default_calendar_path() {
+    return (fs::path(xdg_data_base()) / "ciel" / "calendar.json").string();
+}
+
 const char* interrupt_mode_to_string(InterruptMode mode) noexcept {
     switch (mode) {
         case InterruptMode::Instant: return "instant";
@@ -82,8 +86,16 @@ std::string WatchConfig::resolved_data_dir() const {
     return data_dir.empty() ? default_watch_data_dir() : data_dir;
 }
 
+std::string WatchConfig::resolved_config_path() const {
+    return config_path.empty() ? default_watch_config_path() : config_path;
+}
+
 std::string WatchConfig::resolved_reminders_path() const {
     return reminders_path.empty() ? default_reminders_path() : reminders_path;
+}
+
+std::string WatchConfig::resolved_calendar_path() const {
+    return calendar_path.empty() ? default_calendar_path() : calendar_path;
 }
 
 std::string WatchConfig::resolved_jobs_registry_dir() const {
@@ -220,6 +232,12 @@ bool load_watch_config(WatchConfig& cfg, const std::string& path) {
         if (j.contains("reminders_path") && j["reminders_path"].is_string()) {
             cfg.reminders_path = j["reminders_path"].get<std::string>();
         }
+        if (j.contains("calendar_enabled") && j["calendar_enabled"].is_boolean()) {
+            cfg.calendar_enabled = j["calendar_enabled"].get<bool>();
+        }
+        if (j.contains("calendar_path") && j["calendar_path"].is_string()) {
+            cfg.calendar_path = j["calendar_path"].get<std::string>();
+        }
         if (j.contains("journal_enabled") && j["journal_enabled"].is_boolean()) {
             cfg.journal_enabled = j["journal_enabled"].get<bool>();
         }
@@ -262,13 +280,50 @@ bool load_watch_config(WatchConfig& cfg, const std::string& path) {
             for (const auto& item : j["custom_log_files"]) {
                 if (!item.is_object()) continue;
                 CustomLogWatchConfig cl;
+                cl.id = item.value("id", "");
+                cl.enabled = item.value("enabled", true);
                 cl.source = item.value("source", "log");
                 cl.path = item.value("path", "");
                 cl.pattern = item.value("pattern", "");
+                cl.match_mode = item.value("match_mode", "contains");
                 cl.severity = item.value("severity", "warn");
                 cl.debounce_sec = std::max(0, item.value("debounce_sec", 30));
+                cl.start_from_end = item.value("start_from_end", true);
+                cl.prompt = item.value("prompt", "");
+                cl.model = item.value("model", "");
                 if (!cl.path.empty()) {
                     cfg.custom_log_files.push_back(std::move(cl));
+                }
+            }
+        }
+        if (j.contains("webhook_enabled") && j["webhook_enabled"].is_boolean()) {
+            cfg.webhook_enabled = j["webhook_enabled"].get<bool>();
+        }
+        if (j.contains("webhook_host") && j["webhook_host"].is_string()) {
+            cfg.webhook_host = j["webhook_host"].get<std::string>();
+        }
+        if (j.contains("webhook_port") && j["webhook_port"].is_number_integer()) {
+            cfg.webhook_port = std::clamp(j["webhook_port"].get<int>(), 1, 65535);
+        }
+        if (j.contains("webhooks") && j["webhooks"].is_array()) {
+            cfg.webhooks.clear();
+            for (const auto& item : j["webhooks"]) {
+                if (!item.is_object()) continue;
+                WebhookRouteConfig wh;
+                wh.id = item.value("id", "");
+                wh.enabled = item.value("enabled", true);
+                wh.path = item.value("path", "");
+                if (!wh.path.empty() && wh.path[0] != '/') {
+                    wh.path = "/" + wh.path;
+                }
+                wh.source = item.value("source", "webhook");
+                wh.secret = item.value("secret", "");
+                wh.severity = item.value("severity", "info");
+                wh.debounce_sec = std::max(0, item.value("debounce_sec", 5));
+                wh.prompt = item.value("prompt", "");
+                wh.model = item.value("model", "");
+                if (!wh.path.empty()) {
+                    cfg.webhooks.push_back(std::move(wh));
                 }
             }
         }
@@ -308,11 +363,31 @@ bool save_watch_config(const WatchConfig& cfg, const std::string& path) {
         nlohmann::json custom_logs = nlohmann::json::array();
         for (const auto& cl : cfg.custom_log_files) {
             custom_logs.push_back({
+                {"id", cl.id},
+                {"enabled", cl.enabled},
                 {"source", cl.source},
                 {"path", cl.path},
                 {"pattern", cl.pattern},
+                {"match_mode", cl.match_mode},
                 {"severity", cl.severity},
-                {"debounce_sec", cl.debounce_sec}
+                {"debounce_sec", cl.debounce_sec},
+                {"start_from_end", cl.start_from_end},
+                {"prompt", cl.prompt},
+                {"model", cl.model}
+            });
+        }
+        nlohmann::json webhooks = nlohmann::json::array();
+        for (const auto& wh : cfg.webhooks) {
+            webhooks.push_back({
+                {"id", wh.id},
+                {"enabled", wh.enabled},
+                {"path", wh.path},
+                {"source", wh.source},
+                {"secret", wh.secret},
+                {"severity", wh.severity},
+                {"debounce_sec", wh.debounce_sec},
+                {"prompt", wh.prompt},
+                {"model", wh.model}
             });
         }
         nlohmann::json j = {
@@ -341,6 +416,8 @@ bool save_watch_config(const WatchConfig& cfg, const std::string& path) {
             {"event_toast_enabled", cfg.event_toast_enabled},
             {"reminders_enabled", cfg.reminders_enabled},
             {"reminders_path", cfg.reminders_path},
+            {"calendar_enabled", cfg.calendar_enabled},
+            {"calendar_path", cfg.calendar_path},
             {"journal_enabled", cfg.journal_enabled},
             {"journal_units", cfg.journal_units},
             {"systemd_units_enabled", cfg.systemd_units_enabled},
@@ -351,6 +428,10 @@ bool save_watch_config(const WatchConfig& cfg, const std::string& path) {
             {"jobs_enabled", cfg.jobs_enabled},
             {"jobs_registry_dir", cfg.jobs_registry_dir},
             {"custom_log_files", std::move(custom_logs)},
+            {"webhook_enabled", cfg.webhook_enabled},
+            {"webhook_host", cfg.webhook_host},
+            {"webhook_port", cfg.webhook_port},
+            {"webhooks", std::move(webhooks)},
             {"data_dir", cfg.data_dir},
             {"memory_dir", cfg.memory_dir},
             {"max_log_bytes", cfg.max_log_bytes},

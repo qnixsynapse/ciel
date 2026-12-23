@@ -210,7 +210,7 @@ bool CielAgentDeliveryBackend::append_to_active_thread(
 
 AgentTurnResult CielAgentDeliveryBackend::run_new_thread_turn(
     const WatchConfig& cfg,
-    const TriagedEvent& /*item*/,
+    const TriagedEvent& item,
     const std::string& formatted_event,
     const std::atomic<bool>& cancel_flag,
     const std::function<void(std::function<void()>)>& register_cancel
@@ -229,7 +229,12 @@ AgentTurnResult CielAgentDeliveryBackend::run_new_thread_turn(
     // provider-mode resolution (remote_url priority) can redirect it elsewhere.
     agent_cfg.llama_url = pinned_url;
     agent_cfg.remote_url = pinned_url;
-    if (!cfg.agent_model.empty()) {
+    const std::string event_model = item.event.metadata.is_object()
+        ? item.event.metadata.value("model", std::string{})
+        : std::string{};
+    if (!event_model.empty()) {
+        agent_cfg.model = event_model;
+    } else if (!cfg.agent_model.empty()) {
         agent_cfg.model = cfg.agent_model;
     }
     agent_cfg.max_tool_iterations = std::max(1, cfg.agent_max_tool_iterations);

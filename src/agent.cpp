@@ -343,7 +343,13 @@ static std::string build_python_shell_description(const ModelInputModalities& mo
         "- `memory.read_topic(filename, start_line=1, end_line=None)`: reads a topic page from `topics/`.\n"
         "- `memory.record_note(content, category='fact', importance='normal')`: records an enduring fact, preference, project detail, instruction, or insight (`importance`: `'normal'|'high'|'critical'`) to the episodic journal for future dream consolidation.\n"
         "- `memory.search_threads(query='', limit=10)`: lists recent threads or searches past conversation threads by keyword (returning thread IDs and matching `[#msg]` indices).\n"
-        "- `memory.read_thread(id, section=None)`: returns a compact, agent-friendly formatted thread (`section`: `None`/`'overview'` for a bounded outline, `'head'`, `'tail'`, `'compaction'`, `'<start>-<end>'`, or `'<idx>'` for a single message).";
+        "- `memory.read_thread(id, section=None)`: returns a compact, agent-friendly formatted thread (`section`: `None`/`'overview'` for a bounded outline, `'head'`, `'tail'`, `'compaction'`, `'<start>-<end>'`, or `'<idx>'` for a single message).\n"
+        "\n"
+        "Proactive watcher & calendar helpers (`watch`, `calendar`; auto hot-reloaded by `ciel-watch`, optional per-monitor `model` override):\n"
+        "- `watch.list()`, `watch.configure(...)`\n"
+        "- `watch.add_log_monitor(path, pattern='', match_mode='contains', source='log', severity='warn', debounce_sec=30, start_from_end=True, prompt='', model='')` / `watch.remove_log_monitor(id_or_path)` (`match_mode`: `'contains'|'icase'|'regex'`)\n"
+        "- `watch.add_webhook(path, source='webhook', secret='', severity='info', debounce_sec=5, prompt='', model='')` / `watch.remove_webhook(id_or_path)`\n"
+        "- `calendar.list(include_past=False)`, `calendar.add(title, start_at, description='', end_at='', location='', category='schedule', reminder_minutes_before=0, repeat='none', notify=True, prompt='', model='')`, `calendar.update(id, ...)`, `calendar.remove(id)` (`repeat`: `'none'|'daily'|'weekly'|'monthly'`).";
 
     std::vector<std::string> supported;
     const bool has_image = modalities.supports(AttachmentModality::Image);

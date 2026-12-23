@@ -205,6 +205,7 @@ WatchDaemon::WatchDaemon(
     std::unique_ptr<IAgentDeliveryBackend> agent_backend
 )
     : cfg_(std::move(cfg))
+    , use_default_sources_(use_default_sources)
     , daemon_log_(cfg_.daemon_log_path(), cfg_.max_log_bytes, cfg_.max_log_rotations)
     , audit_log_(cfg_.audit_log_path(), cfg_.max_log_bytes, cfg_.max_log_rotations)
     , queue_(cfg_.queue_path(), cfg_.default_debounce_sec)
@@ -224,17 +225,109 @@ WatchDaemon::WatchDaemon(
           }
       ) {
     notifier_.set_agent_dispatcher(&agent_dispatcher_);
-    if (use_default_sources) {
-        sources_ = build_default_sources(cfg_);
+    if (use_default_sources_) {
+        default_sources_ = build_default_sources(cfg_);
     }
     for (auto& s : custom_sources) {
-        if (s) sources_.push_back(std::move(s));
+        if (s) custom_sources_.push_back(std::move(s));
     }
+    apply_source_debounces();
+    record_config_stamp();
+    sync_webhook_server();
+}
+
+void WatchDaemon::apply_source_debounces() {
     for (const auto& cl : cfg_.custom_log_files) {
         if (!cl.source.empty()) {
             queue_.set_source_debounce_sec(cl.source, cl.debounce_sec);
         }
     }
+    for (const auto& wh : cfg_.webhooks) {
+        if (!wh.source.empty()) {
+            queue_.set_source_debounce_sec(wh.source, wh.debounce_sec);
+        }
+    }
+}
+
+void WatchDaemon::record_config_stamp() {
+    const std::string path = cfg_.resolved_config_path();
+    std::error_code ec;
+    if (path.empty() || !fs::exists(path, ec)) {
+        config_stamp_valid_ = false;
+        config_mtime_ns_ = 0;
+        config_file_size_ = 0;
+        return;
+    }
+    const auto ftime = fs::last_write_time(path, ec);
+    if (ec) {
+        config_stamp_valid_ = false;
+        return;
+    }
+    config_mtime_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        ftime.time_since_epoch()).count();
+    config_file_size_ = fs::file_size(path, ec);
+    config_stamp_valid_ = !ec;
+}
+
+void WatchDaemon::sync_webhook_server() {
+    const bool want_running = cfg_.webhook_enabled && use_default_sources_;
+    if (!want_running) {
+        if (webhook_server_) {
+            webhook_server_->stop();
+        }
+        return;
+    }
+    if (!webhook_server_) {
+        webhook_server_ = std::make_unique<WebhookServer>([this](WatchEvent ev) {
+            (void)submit_event(std::move(ev));
+        });
+    }
+    std::string err;
+    if (!webhook_server_->start_or_update(cfg_.webhook_host, cfg_.webhook_port, cfg_.webhooks, &err)) {
+        daemon_log_.append_line(
+            "[" + format_epoch_iso(current_epoch_sec()) + "] webhook server error: " + err
+        );
+    }
+}
+
+void WatchDaemon::reload_config_if_changed() {
+    if (!use_default_sources_) return;
+    const std::string path = cfg_.resolved_config_path();
+    if (path.empty()) return;
+
+    std::error_code ec;
+    if (!fs::exists(path, ec)) return;
+    const auto ftime = fs::last_write_time(path, ec);
+    if (ec) return;
+    const int64_t mtime_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        ftime.time_since_epoch()).count();
+    const uintmax_t fsize = fs::file_size(path, ec);
+    if (ec) return;
+
+    if (config_stamp_valid_ && mtime_ns == config_mtime_ns_ && fsize == config_file_size_) {
+        return;
+    }
+
+    WatchConfig next_cfg = cfg_;
+    next_cfg.config_path = path;
+    if (!load_watch_config(next_cfg, path)) {
+        return;
+    }
+    cfg_ = std::move(next_cfg);
+    config_mtime_ns_ = mtime_ns;
+    config_file_size_ = fsize;
+    config_stamp_valid_ = true;
+
+    default_sources_ = build_default_sources(cfg_);
+    queue_.set_default_debounce_sec(cfg_.default_debounce_sec);
+    apply_source_debounces();
+    notifier_.update_config(cfg_);
+    sync_webhook_server();
+    daemon_log_.append_line(
+        "[" + format_epoch_iso(current_epoch_sec()) + "] reloaded watch config (" +
+        std::to_string(cfg_.custom_log_files.size()) + " log monitor(s), " +
+        std::to_string(cfg_.webhooks.size()) + " webhook(s))"
+    );
 }
 
 void WatchDaemon::set_state_observer(StateObserver obs) {
@@ -263,6 +356,7 @@ WatchStepReport WatchDaemon::run_once(int64_t now_epoch) {
     if (now_epoch <= 0) now_epoch = current_epoch_sec();
     WatchStepReport report;
 
+    reload_config_if_changed();
     if (!cfg_.enabled) {
         return report;
     }
@@ -270,7 +364,11 @@ WatchStepReport WatchDaemon::run_once(int64_t now_epoch) {
     publish_state(TrayState::Listening, "Polling configured event sources");
 
     std::vector<WatchEvent> polled;
-    for (auto& src : sources_) {
+    for (auto& src : default_sources_) {
+        if (!src) continue;
+        src->poll(now_epoch, polled);
+    }
+    for (auto& src : custom_sources_) {
         if (!src) continue;
         src->poll(now_epoch, polled);
     }
@@ -337,7 +435,8 @@ WatchStepReport WatchDaemon::run_once(int64_t now_epoch) {
             "Idle · digest pending: " + std::to_string(digest_batcher_.pending_count())
         );
     } else {
-        publish_state(TrayState::Idle, "Idle · watching " + std::to_string(sources_.size()) + " sources");
+        const size_t total_sources = default_sources_.size() + custom_sources_.size();
+        publish_state(TrayState::Idle, "Idle · watching " + std::to_string(total_sources) + " sources");
     }
 
     return report;

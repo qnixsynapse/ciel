@@ -18,11 +18,29 @@ enum class TriageMode {
 };
 
 struct CustomLogWatchConfig {
+    std::string id;
+    bool enabled = true;
     std::string source = "log";
     std::string path;
-    std::string pattern;        // optional substring filter (empty = all new lines)
+    std::string pattern;              // string/regex condition (empty = all new lines)
+    std::string match_mode = "contains"; // "contains" | "icase" | "regex"
     std::string severity = "warn";
     int debounce_sec = 30;
+    bool start_from_end = true;       // avoid replaying old log history on new monitor
+    std::string prompt;               // optional agent instruction attached on match
+    std::string model;                // optional per-monitor model override for agent delivery
+};
+
+struct WebhookRouteConfig {
+    std::string id;
+    bool enabled = true;
+    std::string path;                 // e.g. "/hooks/deploy"
+    std::string source = "webhook";
+    std::string secret;               // optional Bearer / X-Webhook-Secret
+    std::string severity = "info";
+    int debounce_sec = 5;
+    std::string prompt;               // optional agent instruction attached on hit
+    std::string model;                // optional per-webhook model override for agent delivery
 };
 
 struct WatchConfig {
@@ -62,19 +80,28 @@ struct WatchConfig {
     // toasts. Reminder toasts always fire regardless of this flag.
     bool event_toast_enabled = false;
 
-    // Source adapter configuration
+    // Source adapter configuration (no hardcoded system watchers by default;
+    // agent configures custom log monitors, webhooks, and calendar entries).
     bool reminders_enabled = true;
     std::string reminders_path; // empty = $XDG_DATA_HOME/ciel/reminders.json
-    bool journal_enabled = true;
+    bool calendar_enabled = true;
+    std::string calendar_path;  // empty = $XDG_DATA_HOME/ciel/calendar.json
+    bool journal_enabled = false;
     std::vector<std::string> journal_units;
-    bool systemd_units_enabled = true;
-    std::vector<std::string> systemd_watch_units = {"llamacpp-router.service"};
-    bool engine_health_enabled = true;
-    std::string engine_health_url = "http://127.0.0.1:8912/health";
+    bool systemd_units_enabled = false;
+    std::vector<std::string> systemd_watch_units;
+    bool engine_health_enabled = false;
+    std::string engine_health_url;
     int engine_poll_sec = 15;
     bool jobs_enabled = true;
     std::string jobs_registry_dir; // empty = $XDG_DATA_HOME/ciel/jobs
     std::vector<CustomLogWatchConfig> custom_log_files;
+
+    // Inbound HTTP webhook listener (loopback by default)
+    bool webhook_enabled = false;
+    std::string webhook_host = "127.0.0.1";
+    int webhook_port = 8940;
+    std::vector<WebhookRouteConfig> webhooks;
 
     // Storage & size-capped logs
     std::string data_dir;            // empty = $XDG_DATA_HOME/ciel/watch
@@ -86,7 +113,9 @@ struct WatchConfig {
     std::string studio_command = "ciel-studio";
 
     [[nodiscard]] std::string resolved_data_dir() const;
+    [[nodiscard]] std::string resolved_config_path() const;
     [[nodiscard]] std::string resolved_reminders_path() const;
+    [[nodiscard]] std::string resolved_calendar_path() const;
     [[nodiscard]] std::string resolved_jobs_registry_dir() const;
     [[nodiscard]] std::string resolved_memory_dir() const;
     [[nodiscard]] std::string queue_path() const;
@@ -103,6 +132,7 @@ struct WatchConfig {
 [[nodiscard]] std::string default_watch_config_path();
 [[nodiscard]] std::string default_watch_data_dir();
 [[nodiscard]] std::string default_reminders_path();
+[[nodiscard]] std::string default_calendar_path();
 [[nodiscard]] const char* interrupt_mode_to_string(InterruptMode mode) noexcept;
 [[nodiscard]] InterruptMode interrupt_mode_from_string(const std::string& raw) noexcept;
 [[nodiscard]] const char* triage_mode_to_string(TriageMode mode) noexcept;

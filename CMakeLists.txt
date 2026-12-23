@@ -48,6 +48,7 @@ add_library(ciel_core STATIC
     src/watch/watch_event.cpp
     src/watch/watch_config.cpp
     src/watch/sources.cpp
+    src/watch/webhook_server.cpp
     src/watch/feedback.cpp
     src/watch/triage.cpp
     src/watch/notifier.cpp

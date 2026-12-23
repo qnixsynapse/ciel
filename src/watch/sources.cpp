@@ -4,9 +4,11 @@
 #include <array>
 #include <cctype>
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
+#include <regex>
 #include <sstream>
 #include <sys/stat.h>
 #include <system_error>
@@ -241,6 +243,197 @@ void RemindersSource::poll(int64_t now_epoch, std::vector<WatchEvent>& out_event
     }
     if (reminders_modified) {
         (void)write_json_file_atomic(reminders_path_, doc);
+    }
+    if (seen_modified) {
+        save_seen();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CalendarSource
+// ---------------------------------------------------------------------------
+
+namespace {
+
+int64_t advance_recurrence_epoch(int64_t start_epoch, const std::string& repeat) {
+    if (repeat == "daily") {
+        return start_epoch + 86400;
+    }
+    if (repeat == "weekly") {
+        return start_epoch + 7 * 86400;
+    }
+    if (repeat == "monthly") {
+        std::time_t tt = static_cast<std::time_t>(start_epoch);
+        std::tm tm_utc {};
+        gmtime_r(&tt, &tm_utc);
+        tm_utc.tm_mon += 1;
+        return static_cast<int64_t>(timegm(&tm_utc));
+    }
+    return 0;
+}
+
+bool match_log_condition(const std::string& line, const std::string& pattern, const std::string& match_mode) {
+    if (pattern.empty()) return true;
+    if (match_mode == "regex") {
+        try {
+            const std::regex re(pattern, std::regex::ECMAScript | std::regex::optimize);
+            return std::regex_search(line, re);
+        } catch (...) {
+            return line.find(pattern) != std::string::npos;
+        }
+    }
+    if (match_mode == "icase") {
+        std::string lower_line = line;
+        std::string lower_pat = pattern;
+        std::transform(lower_line.begin(), lower_line.end(), lower_line.begin(),
+            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        std::transform(lower_pat.begin(), lower_pat.end(), lower_pat.begin(),
+            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return lower_line.find(lower_pat) != std::string::npos;
+    }
+    return line.find(pattern) != std::string::npos;
+}
+
+} // namespace
+
+CalendarSource::CalendarSource(std::string calendar_path, std::string state_path)
+    : calendar_path_(std::move(calendar_path))
+    , state_path_(std::move(state_path)) {
+    load_seen();
+}
+
+void CalendarSource::load_seen() {
+    if (state_path_.empty()) return;
+    std::ifstream ifs(state_path_);
+    if (!ifs.is_open()) return;
+    try {
+        nlohmann::json j = nlohmann::json::parse(ifs);
+        if (j.is_object() && j.contains("seen_occurrences") && j["seen_occurrences"].is_array()) {
+            seen_occurrence_keys_.clear();
+            for (const auto& item : j["seen_occurrences"]) {
+                if (item.is_string()) {
+                    seen_occurrence_keys_.insert(item.get<std::string>());
+                }
+            }
+        }
+    } catch (...) {}
+}
+
+void CalendarSource::save_seen() const {
+    if (state_path_.empty()) return;
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& key : seen_occurrence_keys_) {
+        arr.push_back(key);
+    }
+    nlohmann::json j = {{"seen_occurrences", std::move(arr)}};
+    (void)write_json_file_atomic(state_path_, j);
+}
+
+void CalendarSource::poll(int64_t now_epoch, std::vector<WatchEvent>& out_events) {
+    if (calendar_path_.empty()) return;
+    std::ifstream ifs(calendar_path_);
+    if (!ifs.is_open()) return;
+
+    nlohmann::json doc;
+    try {
+        doc = nlohmann::json::parse(ifs);
+    } catch (...) {
+        return;
+    }
+    ifs.close();
+    if (!doc.is_array()) return;
+
+    bool modified = false;
+    bool seen_modified = false;
+
+    for (auto& item : doc) {
+        if (!item.is_object()) continue;
+        const std::string id = item.value("id", "");
+        if (id.empty()) continue;
+
+        const std::string status = item.value("status", "scheduled");
+        if (status != "scheduled" && status != "pending" && status != "armed") {
+            continue;
+        }
+
+        const std::string start_at_str = item.value("start_at", item.value("fire_at", ""));
+        const int64_t start_epoch = parse_iso_timestamp_epoch(start_at_str);
+        if (start_epoch <= 0) continue;
+
+        const int lead_min = std::max(0, item.value("reminder_minutes_before", 0));
+        const int64_t remind_epoch = start_epoch - static_cast<int64_t>(lead_min) * 60;
+        if (remind_epoch > now_epoch) continue;
+
+        const std::string occ_key = id + "@" + start_at_str;
+        const std::string title = item.value("title", "Scheduled Event");
+        const std::string desc = item.value("description", item.value("body", ""));
+        const std::string location = item.value("location", "");
+        const std::string category = item.value("category", "schedule");
+        const std::string repeat = item.value("repeat", "none");
+        const std::string prompt = item.value("prompt", "");
+        const std::string model = item.value("model", "");
+        const bool notify = item.value("notify", true);
+
+        if (seen_occurrence_keys_.insert(occ_key).second) {
+            seen_modified = true;
+            std::string body_text = desc;
+            if (!location.empty()) {
+                body_text = body_text.empty() ? ("Location: " + location) : (body_text + " · Location: " + location);
+            }
+            if (lead_min > 0) {
+                const std::string lead_note = "Starts in " + std::to_string(lead_min) + " min (" + start_at_str + ")";
+                body_text = body_text.empty() ? lead_note : (lead_note + " — " + body_text);
+            }
+            std::string ev_text = body_text.empty() ? title : (title + ": " + body_text);
+            if (!prompt.empty()) {
+                ev_text += "\nInstruction: " + prompt;
+            }
+
+            WatchEvent ev;
+            ev.source = "calendar";
+            ev.severity_hint = SeverityHint::Warn;
+            ev.text = std::move(ev_text);
+            ev.ts = now_epoch;
+            ev.dedup_key = "calendar:" + occ_key;
+            ev.metadata = {
+                {"calendar_id", id},
+                {"title", title},
+                {"body", body_text},
+                {"start_at", start_at_str},
+                {"end_at", item.value("end_at", "")},
+                {"location", location},
+                {"category", category},
+                {"repeat", repeat},
+                {"reminder_minutes_before", lead_min},
+                {"notify", notify},
+                {"prompt", prompt},
+                {"model", model}
+            };
+            out_events.push_back(std::move(ev));
+        }
+
+        const int64_t next_epoch = advance_recurrence_epoch(start_epoch, repeat);
+        if (next_epoch > start_epoch) {
+            int64_t advanced = next_epoch;
+            int guard = 0;
+            while (advanced - static_cast<int64_t>(lead_min) * 60 <= now_epoch && guard < 366) {
+                const int64_t step = advance_recurrence_epoch(advanced, repeat);
+                if (step <= advanced) break;
+                advanced = step;
+                ++guard;
+            }
+            item["start_at"] = format_epoch_iso(advanced);
+            item["last_fired_at"] = format_epoch_iso(now_epoch);
+            item["status"] = "scheduled";
+        } else {
+            item["status"] = "fired";
+            item["fired_at"] = format_epoch_iso(now_epoch);
+        }
+        modified = true;
+    }
+
+    if (modified) {
+        (void)write_json_file_atomic(calendar_path_, doc);
     }
     if (seen_modified) {
         save_seen();
@@ -699,7 +892,7 @@ void FileLogSource::save_offset() const {
 }
 
 void FileLogSource::poll(int64_t now_epoch, std::vector<WatchEvent>& out_events) {
-    if (cfg_.path.empty()) return;
+    if (!cfg_.enabled || cfg_.path.empty()) return;
     struct stat st {};
     if (stat(cfg_.path.c_str(), &st) != 0) return;
 
@@ -708,8 +901,12 @@ void FileLogSource::poll(int64_t now_epoch, std::vector<WatchEvent>& out_events)
 
     if (!offset_loaded_) {
         last_inode_ = cur_inode;
-        last_offset_ = 0; // Start from 0 for newly watched log files
+        last_offset_ = cfg_.start_from_end ? cur_size : 0;
         offset_loaded_ = true;
+        save_offset();
+        if (cfg_.start_from_end) {
+            return;
+        }
     } else if (cur_inode != last_inode_ || cur_size < last_offset_) {
         last_inode_ = cur_inode;
         last_offset_ = 0;
@@ -731,16 +928,26 @@ void FileLogSource::poll(int64_t now_epoch, std::vector<WatchEvent>& out_events)
     while (emitted < kMaxLinesPerPoll && std::getline(ifs, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty()) continue;
-        if (!cfg_.pattern.empty() && line.find(cfg_.pattern) == std::string::npos) {
+        if (!match_log_condition(line, cfg_.pattern, cfg_.match_mode)) {
             continue;
         }
         WatchEvent ev;
         ev.source = cfg_.source.empty() ? "log" : cfg_.source;
         ev.severity_hint = sev;
         ev.text = line;
+        if (!cfg_.prompt.empty()) {
+            ev.text += "\nInstruction: " + cfg_.prompt;
+        }
         ev.ts = now_epoch;
         ev.dedup_key = ev.source + ":" + line.substr(0, 64);
-        ev.metadata = {{"log_path", cfg_.path}};
+        ev.metadata = {
+            {"log_path", cfg_.path},
+            {"monitor_id", cfg_.id},
+            {"pattern", cfg_.pattern},
+            {"match_mode", cfg_.match_mode},
+            {"prompt", cfg_.prompt},
+            {"model", cfg_.model}
+        };
         out_events.push_back(std::move(ev));
         ++emitted;
     }
@@ -772,6 +979,12 @@ std::vector<std::unique_ptr<ISourceAdapter>> build_default_sources(const WatchCo
             /*mark_due_fired=*/true
         ));
     }
+    if (cfg.calendar_enabled) {
+        sources.push_back(std::make_unique<CalendarSource>(
+            cfg.resolved_calendar_path(),
+            (state_base / "calendar_seen.json").string()
+        ));
+    }
     if (cfg.jobs_enabled) {
         sources.push_back(std::make_unique<JobsSource>(
             cfg.resolved_jobs_registry_dir(),
@@ -795,9 +1008,9 @@ std::vector<std::unique_ptr<ISourceAdapter>> build_default_sources(const WatchCo
     }
     for (size_t i = 0; i < cfg.custom_log_files.size(); ++i) {
         const auto& cl = cfg.custom_log_files[i];
-        if (cl.path.empty()) continue;
-        const std::string fname = "log_offset_" + std::to_string(i) + "_" +
-            sanitize_key_filename(fs::path(cl.path).filename().string()) + ".json";
+        if (!cl.enabled || cl.path.empty()) continue;
+        const std::string key = !cl.id.empty() ? cl.id : (std::to_string(i) + "_" + fs::path(cl.path).filename().string());
+        const std::string fname = "log_offset_" + sanitize_key_filename(key) + ".json";
         sources.push_back(std::make_unique<FileLogSource>(
             cl,
             (state_base / fname).string()
