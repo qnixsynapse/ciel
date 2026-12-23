@@ -510,49 +510,6 @@ void LlamaProvider::parse_provider_chunk(
 ) const {
     // prompt_progress + timings are handled by the shared base parser.
     Provider::parse_provider_chunk(chunk, callbacks, result);
-    if (callbacks.on_token_sample &&
-        chunk.contains("choices") && chunk["choices"].is_array() && !chunk["choices"].empty()) {
-        const auto& choice = chunk["choices"][0];
-        if (choice.is_object() && choice.contains("logprobs") && choice["logprobs"].is_object()) {
-            const auto& lp = choice["logprobs"];
-            if (lp.contains("content") && lp["content"].is_array()) {
-                for (const auto& entry : lp["content"]) {
-                    if (!entry.is_object()) continue;
-                    TokenSampleEvent ev;
-                    if (entry.contains("token") && entry["token"].is_string()) {
-                        ev.chosen_token = entry["token"].get<std::string>();
-                    }
-                    if (entry.contains("prob") && entry["prob"].is_number()) {
-                        ev.chosen_prob = std::clamp(entry["prob"].get<double>(), 0.0, 1.0);
-                        ev.chosen_logprob = ev.chosen_prob > 0.0 ? std::log(ev.chosen_prob) : -100.0;
-                    } else if (entry.contains("logprob") && entry["logprob"].is_number()) {
-                        ev.chosen_logprob = entry["logprob"].get<double>();
-                        ev.chosen_prob = std::clamp(std::exp(ev.chosen_logprob), 0.0, 1.0);
-                    }
-                    const char* top_key = entry.contains("top_logprobs") ? "top_logprobs"
-                                        : (entry.contains("top_probs") ? "top_probs" : nullptr);
-                    if (top_key && entry[top_key].is_array()) {
-                        for (const auto& cand : entry[top_key]) {
-                            if (!cand.is_object()) continue;
-                            TokenCandidateProb cp;
-                            if (cand.contains("token") && cand["token"].is_string()) {
-                                cp.token = cand["token"].get<std::string>();
-                            }
-                            if (cand.contains("prob") && cand["prob"].is_number()) {
-                                cp.prob = std::clamp(cand["prob"].get<double>(), 0.0, 1.0);
-                                cp.logprob = cp.prob > 0.0 ? std::log(cp.prob) : -100.0;
-                            } else if (cand.contains("logprob") && cand["logprob"].is_number()) {
-                                cp.logprob = cand["logprob"].get<double>();
-                                cp.prob = std::clamp(std::exp(cp.logprob), 0.0, 1.0);
-                            }
-                            ev.top_candidates.push_back(std::move(cp));
-                        }
-                    }
-                    callbacks.on_token_sample(ev);
-                }
-            }
-        }
-    }
 }
 
 bool LlamaProvider::is_context_exceeded_error(const HttpResponse& resp, int* out_server_ctx) const {

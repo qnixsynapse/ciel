@@ -32,7 +32,7 @@ public:
     explicit AutoHeightProseBrowser(QWidget* parent = nullptr);
     void setMarkdownContent(const QString& markdown, const ThemePalette& pal, bool streaming = false);
     void setThemePalette(const ThemePalette& pal);
-    void pulseStreamingOrb();
+    void pulseStreamingOrb(double tpsHint = 0.0);
     [[nodiscard]] QPointF lastCursorPos() const noexcept { return last_cursor_pos_; }
     [[nodiscard]] bool hasCursorPos() const noexcept { return has_cursor_pos_; }
     [[nodiscard]] bool needsHeightSync() const noexcept { return page_ready_ && width() > 32 && last_synced_width_ != width(); }
@@ -195,6 +195,7 @@ public:
     void onSteeringApplied(const QString& user_text,
                            const QStringList& image_data_uris = {});
     void onPromptProgress(int processed, int total, int cache = 0);
+    void onTimingsUpdated(int cacheTokens, int promptTokens, double promptTps, int predictedTokens, double predictedTps);
     void onReasoningDelta(const QString& delta);
     void onReasoningCleared();
     void onToolStart(qulonglong call_idx, const QString& description, const QString& command);
@@ -323,6 +324,7 @@ private:
     bool prose_streaming_active_ = false;
     bool snap_orb_on_layout_ = false;
     bool reasoning_segment_ended_ = false;
+    double live_server_tps_ = 0.0;
     QTimer render_throttle_;
     bool render_dirty_ = false;
     QTimer reasoning_render_throttle_;

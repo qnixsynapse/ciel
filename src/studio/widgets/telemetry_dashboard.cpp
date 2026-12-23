@@ -23,22 +23,6 @@ QString formatGiB(uint64_t bytes) {
     return QString::number(static_cast<double>(bytes) / kGiB, 'f', 1);
 }
 
-QString sanitizeTokenForDisplay(const QString& tok) {
-    QString s = tok;
-    s.replace(QLatin1Char('\n'), QStringLiteral("\\n"));
-    s.replace(QLatin1Char('\r'), QStringLiteral("\\r"));
-    s.replace(QLatin1Char('\t'), QStringLiteral("\\t"));
-    if (s == QStringLiteral(" ")) return QStringLiteral("␣");
-    if (s.isEmpty()) return QStringLiteral("∅");
-    return s;
-}
-
-QColor confidenceColor(double prob) {
-    if (prob >= 0.85) return QColor(16, 185, 129);  // Emerald
-    if (prob >= 0.50) return QColor(245, 158, 11);  // Amber
-    return QColor(244, 63, 94);                     // Rose
-}
-
 } // namespace
 
 // --- SparklineWidget ---
@@ -169,14 +153,7 @@ DualRingGaugeWidget::DualRingGaugeWidget(ThemeManager* theme, QWidget* parent)
 void DualRingGaugeWidget::setCacheStats(double ratio, const QString& subtitle) {
     cache_ratio_ = std::clamp(ratio, 0.0, 1.0);
     cache_sub_ = subtitle;
-    setVisible(cache_sub_ != QStringLiteral("--") || conf_sub_ != QStringLiteral("--"));
-    update();
-}
-
-void DualRingGaugeWidget::setConfidenceStats(double ratio, const QString& subtitle) {
-    conf_ratio_ = std::clamp(ratio, 0.0, 1.0);
-    conf_sub_ = subtitle;
-    setVisible(cache_sub_ != QStringLiteral("--") || conf_sub_ != QStringLiteral("--"));
+    setVisible(cache_sub_ != QStringLiteral("--"));
     update();
 }
 
@@ -216,145 +193,14 @@ void DualRingGaugeWidget::paintEvent(QPaintEvent* /*event*/) {
         p.drawText(QRect(cx - 80, cy + r + 20, 160, 14), Qt::AlignCenter, sub);
     };
 
-    const int leftCx = width() / 4;
-    const int rightCx = (width() * 3) / 4;
+    const int cx = width() / 2;
     const int cy = 30;
 
     const QString cachePct = cache_sub_ == QStringLiteral("--")
         ? QStringLiteral("--")
         : QStringLiteral("%1%").arg(qRound(cache_ratio_ * 100.0));
-    drawRing(leftCx, cy, cache_ratio_, pal.accent, cachePct,
+    drawRing(cx, cy, cache_ratio_, pal.accent, cachePct,
              QStringLiteral("Memory Reuse"), cache_sub_);
-
-    const QString confPct = conf_sub_ == QStringLiteral("--")
-        ? QStringLiteral("--")
-        : QStringLiteral("%1%").arg(qRound(conf_ratio_ * 100.0));
-    const QColor confCol = conf_sub_ == QStringLiteral("--")
-        ? pal.textMuted
-        : confidenceColor(conf_ratio_);
-    drawRing(rightCx, cy, conf_ratio_, confCol, confPct,
-             QStringLiteral("AI Certainty"), conf_sub_);
-}
-
-// --- CandidateBarsWidget ---
-
-CandidateBarsWidget::CandidateBarsWidget(ThemeManager* theme, QWidget* parent)
-    : QWidget(parent)
-    , theme_(theme) {
-    setMinimumHeight(124);
-    setMaximumHeight(150);
-}
-
-void CandidateBarsWidget::setCandidates(
-    const QString& chosenToken, double chosenProb, const QVector<TokenCandidateItem>& candidates
-) {
-    chosen_token_ = chosenToken;
-    chosen_prob_ = std::clamp(chosenProb, 0.0, 1.0);
-    has_selection_ = true;
-    candidates_ = candidates;
-    update();
-}
-
-void CandidateBarsWidget::clear() {
-    chosen_token_.clear();
-    chosen_prob_ = 0.0;
-    has_selection_ = false;
-    candidates_.clear();
-    update();
-}
-
-void CandidateBarsWidget::paintEvent(QPaintEvent* /*event*/) {
-    QPainter p(this);
-    p.setRenderHint(QPainter::Antialiasing, true);
-    const auto& pal = theme_->palette();
-
-    p.setBrush(pal.surfaceBg);
-    p.setPen(QPen(pal.borderSubtle, 1.0));
-    p.drawRoundedRect(rect().adjusted(0, 0, -1, -1), 8, 8);
-
-    if (candidates_.isEmpty()) {
-        p.setPen(pal.textMuted);
-        QFont f = font();
-        f.setPointSize(9);
-        p.setFont(f);
-        const QString emptyMsg = has_selection_
-            ? QStringLiteral("Chosen: \"%1\" (%2%)\nNo alternative candidates returned")
-                .arg(sanitizeTokenForDisplay(chosen_token_))
-                .arg(QString::number(chosen_prob_ * 100.0, 'f', 1))
-            : QStringLiteral("Click any word above to see\nwhat else the AI considered");
-        p.drawText(rect(), Qt::AlignCenter, emptyMsg);
-        return;
-    }
-
-    // Branching tree: root dot at the sampling position fans out to candidate leaves.
-    const int n = std::min<int>(5, static_cast<int>(candidates_.size()));
-    QFont f = font();
-    f.setPointSize(9);
-    p.setFont(f);
-
-    const int padX = 12;
-    const double midY = height() / 2.0;
-    const int rootX = padX + 5;
-
-    const int rowH = 22;
-    const int labelW = std::clamp(width() / 2, 128, 196);
-    const int leafX = width() - padX - labelW - 16;
-    const int totalH = n * rowH;
-    const int startY = (height() - totalH) / 2 + 3;
-
-    // Pass 1: non-chosen branches, pass 2: chosen branch on top.
-    for (int pass = 0; pass < 2; ++pass) {
-        for (int i = 0; i < n; ++i) {
-            const auto& c = candidates_[i];
-            const bool isChosen = (c.token == chosen_token_);
-            if ((pass == 0) == isChosen) continue;
-
-            const double cy = startY + i * rowH + rowH / 2.0;
-            const double frac = std::clamp(c.prob, 0.0, 1.0);
-
-            QPainterPath path;
-            path.moveTo(rootX + 5, midY);
-            const double cx1 = rootX + (leafX - rootX) * 0.45;
-            const double cx2 = leafX - (leafX - rootX) * 0.30;
-            path.cubicTo(cx1, midY, cx2, cy, leafX - 5, cy);
-
-            QColor branchCol = isChosen ? confidenceColor(frac) : pal.textMuted;
-            if (!isChosen) {
-                QColor dim = branchCol;
-                dim.setAlphaF(0.45);
-                branchCol = dim;
-            }
-            QPen pen(branchCol, std::clamp(1.0 + frac * 6.0, 1.0, 7.0));
-            pen.setCapStyle(Qt::RoundCap);
-            p.setPen(pen);
-            p.setBrush(Qt::NoBrush);
-            p.drawPath(path);
-
-            // Leaf dot sized by probability
-            const double r = std::clamp(2.5 + frac * 3.0, 2.5, 5.5);
-            p.setPen(Qt::NoPen);
-            p.setBrush(isChosen ? confidenceColor(frac) : QColor(pal.textMuted).darker(110));
-            p.drawEllipse(QPointF(leafX, cy), r, r);
-
-            // Label: token + probability
-            const QString tokDisp = QStringLiteral("\"%1\"").arg(sanitizeTokenForDisplay(c.token));
-            QFont lf = f;
-            lf.setWeight(isChosen ? QFont::Bold : QFont::Normal);
-            p.setFont(lf);
-            p.setPen(isChosen ? pal.textPrimary : pal.textSecondary);
-            const QString pctStr = QStringLiteral("  %1%").arg(QString::number(frac * 100.0, 'f', 1));
-            const int pctW = p.fontMetrics().horizontalAdvance(pctStr);
-            const QString elidedTok = p.fontMetrics().elidedText(
-                tokDisp, Qt::ElideRight, std::max(24, labelW - pctW - 4));
-            p.drawText(QRect(leafX + 10, cy - rowH / 2.0, labelW, rowH),
-                       Qt::AlignLeft | Qt::AlignVCenter, elidedTok + pctStr);
-        }
-    }
-
-    // Root node on top of branch origins
-    p.setPen(Qt::NoPen);
-    p.setBrush(pal.accent);
-    p.drawEllipse(QPointF(rootX, midY), 5.0, 5.0);
 }
 
 // --- NeuralActivityWidget ---
@@ -705,8 +551,7 @@ void NeuralActivityWidget::paintEvent(QPaintEvent* /*event*/) {
 TelemetryDashboard::TelemetryDashboard(ThemeManager* theme, QWidget* parent)
     : QWidget(parent)
     , theme_(theme)
-    , hw_timer_(new QTimer(this))
-    , token_flush_timer_(new QTimer(this)) {
+    , hw_timer_(new QTimer(this)) {
     setMinimumWidth(340);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
 
@@ -797,38 +642,12 @@ TelemetryDashboard::TelemetryDashboard(ThemeManager* theme, QWidget* parent)
     rings_widget_ = new DualRingGaugeWidget(theme_, this);
     root->addWidget(rings_widget_);
 
-    tok_hdr_label_ = new QLabel(QStringLiteral("Words Generated (tap to inspect)"), this);
-    tok_hdr_label_->setStyleSheet(QStringLiteral("font-weight: 600; font-size: 12px;"));
-    tok_hdr_label_->hide(); // section appears with the first token sample
-    root->addWidget(tok_hdr_label_);
-
-    token_list_ = new QListWidget(this);
-    token_list_->setFixedHeight(150);
-    token_list_->hide();
-    root->addWidget(token_list_);
-
-    cand_hdr_label_ = new QLabel(QStringLiteral("Why did the AI choose this word?"), this);
-    cand_hdr_label_->setStyleSheet(QStringLiteral("font-weight: 600; font-size: 12px;"));
-    cand_hdr_label_->hide(); // appears once a generated word is selected
-    root->addWidget(cand_hdr_label_);
-
-    candidate_bars_ = new CandidateBarsWidget(theme_, this);
-    candidate_bars_->hide();
-    root->addWidget(candidate_bars_);
-
     // Absorb leftover viewport height so idle (collapsed) sections do not let
     // stretchable labels balloon into giant cards.
     root->addStretch(1);
 
-    connect(token_list_, &QListWidget::currentRowChanged,
-            this, &TelemetryDashboard::onTokenRowSelected);
-
     hw_timer_->setInterval(1000);
     connect(hw_timer_, &QTimer::timeout, this, &TelemetryDashboard::refreshHardware);
-
-    token_flush_timer_->setSingleShot(true);
-    token_flush_timer_->setInterval(60);
-    connect(token_flush_timer_, &QTimer::timeout, this, &TelemetryDashboard::flushPendingTokenSamples);
 
     if (theme_) {
         connect(theme_, &ThemeManager::themeChanged, this, &TelemetryDashboard::applyTheme);
@@ -913,18 +732,6 @@ void TelemetryDashboard::setModelLoadingState(const QString& modelName, bool loa
 }
 
 void TelemetryDashboard::resetTurn() {
-    token_flush_timer_->stop();
-    pending_samples_.clear();
-    turn_samples_.clear();
-    sum_confidence_ = 0.0;
-    total_confidence_tokens_ = 0;
-    token_list_->clear();
-    tok_hdr_label_->hide();
-    token_list_->hide();
-    candidate_bars_->clear();
-    cand_hdr_label_->hide();
-    candidate_bars_->hide();
-    rings_widget_->setConfidenceStats(0.0, QStringLiteral("--"));
     rings_widget_->setCacheStats(0.0, QStringLiteral("--"));
     if (neural_viz_) {
         neural_viz_->reset();
@@ -964,7 +771,6 @@ void TelemetryDashboard::onTokenDeltaActivity() {
 }
 
 void TelemetryDashboard::onTurnFinished(double tps) {
-    flushPendingTokenSamples();
     if (tps > 0.0) {
         last_tg_tps_ = tps;
     }
@@ -977,13 +783,12 @@ void TelemetryDashboard::onTurnFinished(double tps) {
 void TelemetryDashboard::onConfigUpdated(const ciel::Config& cfg) {
     if (!sampler_badge_label_) return;
     sampler_badge_label_->setText(QStringLiteral(
-        "Sampler: Temp %1 · Top-P %2 · Top-K %3 · Min-P %4 · Rep %5 · Logprobs %6")
+        "Sampler: Temp %1 · Top-P %2 · Top-K %3 · Min-P %4 · Rep %5")
         .arg(QString::number(cfg.sampler_temperature, 'f', 2))
         .arg(QString::number(cfg.sampler_top_p, 'f', 2))
         .arg(cfg.sampler_top_k)
         .arg(QString::number(cfg.sampler_min_p, 'f', 2))
-        .arg(QString::number(cfg.sampler_repeat_penalty, 'f', 2))
-        .arg(cfg.telemetry_logprobs_enabled ? QStringLiteral("On") : QStringLiteral("Off")));
+        .arg(QString::number(cfg.sampler_repeat_penalty, 'f', 2)));
 }
 
 void TelemetryDashboard::onFitPlanJson(const QString& json) {
@@ -1037,71 +842,6 @@ void TelemetryDashboard::onTimingsUpdated(
             : 0.0;
         rings_widget_->setCacheStats(ratio, QStringLiteral("%1 / %2 tok").arg(safeCache).arg(totalPrompt));
     }
-}
-
-void TelemetryDashboard::onTokenSample(const TokenSampleItem& sample) {
-    if (neural_viz_) {
-        neural_viz_->setPhase(NeuralActivityWidget::Phase::Streaming);
-        neural_viz_->pulseToken(sample.chosenProb, last_tg_tps_);
-    }
-
-    pending_samples_.push_back(sample);
-    if (!token_flush_timer_->isActive()) {
-        token_flush_timer_->start();
-    }
-}
-
-void TelemetryDashboard::flushPendingTokenSamples() {
-    if (pending_samples_.empty()) return;
-
-    token_list_->setUpdatesEnabled(false);
-    while (!pending_samples_.empty()) {
-        TokenSampleItem sample = std::move(pending_samples_.front());
-        pending_samples_.pop_front();
-
-        sum_confidence_ += std::clamp(sample.chosenProb, 0.0, 1.0);
-        ++total_confidence_tokens_;
-
-        turn_samples_.push_back(sample);
-        if (turn_samples_.size() > kMaxStoredTokens) {
-            turn_samples_.pop_front();
-            if (token_list_->count() > 0) {
-                delete token_list_->takeItem(0);
-            }
-        }
-
-        auto* item = new QListWidgetItem(QStringLiteral("\"%1\"  ·  %2% sure")
-            .arg(sanitizeTokenForDisplay(sample.chosenToken))
-            .arg(QString::number(std::clamp(sample.chosenProb, 0.0, 1.0) * 100.0, 'f', 0)));
-        item->setForeground(confidenceColor(sample.chosenProb));
-        token_list_->addItem(item);
-    }
-    token_list_->setUpdatesEnabled(true);
-    if (token_list_->count() > 0) {
-        tok_hdr_label_->show();
-        token_list_->show();
-    }
-    token_list_->scrollToBottom();
-
-    if (total_confidence_tokens_ > 0) {
-        const double avg = sum_confidence_ / static_cast<double>(total_confidence_tokens_);
-        const QString label = avg >= 0.85 ? QStringLiteral("High Certainty")
-                            : (avg >= 0.55 ? QStringLiteral("Moderate") : QStringLiteral("Uncertain"));
-        rings_widget_->setConfidenceStats(avg, label);
-    }
-}
-
-void TelemetryDashboard::onTokenRowSelected(int row) {
-    if (row < 0 || static_cast<size_t>(row) >= turn_samples_.size()) {
-        candidate_bars_->clear();
-        cand_hdr_label_->hide();
-        candidate_bars_->hide();
-        return;
-    }
-    const auto& s = turn_samples_[static_cast<size_t>(row)];
-    candidate_bars_->setCandidates(s.chosenToken, s.chosenProb, s.candidates);
-    cand_hdr_label_->show();
-    candidate_bars_->show();
 }
 
 void TelemetryDashboard::refreshHardware() {

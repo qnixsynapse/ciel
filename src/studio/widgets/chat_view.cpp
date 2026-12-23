@@ -635,11 +635,16 @@ void AutoHeightProseBrowser::setThemePalette(const ThemePalette& pal) {
     }
 }
 
-void AutoHeightProseBrowser::pulseStreamingOrb() {
+void AutoHeightProseBrowser::pulseStreamingOrb(double tpsHint) {
     if (!page_ready_ || suspended_ || !page()) return;
-    if (orb_pulse_timer_.isValid() && orb_pulse_timer_.elapsed() < 65) return;
+    if (orb_pulse_timer_.isValid() && orb_pulse_timer_.elapsed() < 55) return;
     orb_pulse_timer_.restart();
-    page()->runJavaScript(QStringLiteral("if(window.cielOrbPulse)window.cielOrbPulse();"));
+    if (tpsHint > 0.1) {
+        page()->runJavaScript(QStringLiteral("if(window.cielOrbPulse)window.cielOrbPulse(%1);")
+            .arg(QString::number(tpsHint, 'f', 2)));
+    } else {
+        page()->runJavaScript(QStringLiteral("if(window.cielOrbPulse)window.cielOrbPulse();"));
+    }
 }
 
 void AutoHeightProseBrowser::setMarkdownContent(const QString& markdown, const ThemePalette& pal, bool streaming) {
@@ -2523,10 +2528,20 @@ void ChatView::beginAssistantTurnOnly(size_t user_turn_idx, const QString& user_
     reasoning_ms_ = 0;
     in_reasoning_ = false;
     tool_call_count_ = 0;
+    live_server_tps_ = 0.0;
 
     orb_->setState(OrbState::Prefill);
     scrollToBottom();
     QTimer::singleShot(10, this, &ChatView::syncOrbPosition);
+}
+
+void ChatView::onTimingsUpdated(int /*cacheTokens*/, int /*promptTokens*/, double /*promptTps*/, int /*predictedTokens*/, double predictedTps) {
+    if (predictedTps > 0.0) {
+        live_server_tps_ = predictedTps;
+        if (orb_) {
+            orb_->setServerTps(predictedTps);
+        }
+    }
 }
 
 void ChatView::onPromptProgress(int processed, int total, int cache) {
@@ -2601,6 +2616,9 @@ void ChatView::onReasoningDelta(const QString& delta) {
     active_turn_.event_strip->setText(one_line);
     active_turn_.event_row->show();
     active_turn_.event_orb_anchor->show();
+    if (active_turn_.prose && active_prose_raw_.isEmpty()) {
+        active_turn_.prose->hide();
+    }
 
     if (orb_->state() != OrbState::Reasoning) {
         if (orb_->state() == OrbState::Vanished) {
@@ -2645,6 +2663,9 @@ void ChatView::onToolStart(qulonglong call_idx, const QString& description, cons
     static_cast<ShimmerStripButton*>(active_turn_.event_strip.data())->setShimmerActive(true);
     active_turn_.event_row->show();
     active_turn_.event_orb_anchor->show();
+    if (active_turn_.prose && active_prose_raw_.isEmpty()) {
+        active_turn_.prose->hide();
+    }
 
     if (orb_->state() != OrbState::ToolCalling) {
         if (orb_->state() == OrbState::Vanished) {
@@ -2751,9 +2772,12 @@ void ChatView::onProseStart() {
         if (active_turn_.event_chevron) {
             active_turn_.event_chevron->setText(QStringLiteral("›"));
         }
+        const bool has_timeline_items = active_turn_.timeline_layout && active_turn_.timeline_layout->count() > 0;
         QStringList parts;
         if (reasoning_ms_ > 300) {
             parts << QStringLiteral("Thought for %1s").arg(std::max<qint64>(1, reasoning_ms_ / 1000));
+        } else if (reasoning_ms_ > 0 || (has_timeline_items && tool_call_count_ == 0)) {
+            parts << QStringLiteral("Thought");
         }
         if (tool_call_count_ > 0) {
             parts << QStringLiteral("%1 tool %2").arg(tool_call_count_).arg(tool_call_count_ == 1 ? QStringLiteral("call") : QStringLiteral("calls"));
@@ -2766,6 +2790,9 @@ void ChatView::onProseStart() {
             if (active_turn_.event_chevron) active_turn_.event_chevron->show();
             active_turn_.event_row->show();
         }
+    }
+    if (active_turn_.prose) {
+        active_turn_.prose->show();
     }
     prose_streaming_active_ = true;
     orb_->setState(OrbState::Vanished);
@@ -2790,7 +2817,7 @@ void ChatView::onProseDelta(const QString& delta) {
         flushMarkdownRender();
         render_throttle_.start();
     }
-    active_turn_.prose->pulseStreamingOrb();
+    active_turn_.prose->pulseStreamingOrb(live_server_tps_);
 }
 
 void ChatView::flushMarkdownRender() {
@@ -2830,9 +2857,12 @@ void ChatView::finalizeActiveTurnVisuals(double tps, bool show_action_bar) {
         if (active_turn_.react_drawer) {
             active_turn_.react_drawer->hide();
         }
+        const bool has_timeline_items = active_turn_.timeline_layout && active_turn_.timeline_layout->count() > 0;
         QStringList parts;
         if (reasoning_ms_ > 300) {
             parts << QStringLiteral("Thought for %1s").arg(std::max<qint64>(1, reasoning_ms_ / 1000));
+        } else if (reasoning_ms_ > 0 || (has_timeline_items && tool_call_count_ == 0)) {
+            parts << QStringLiteral("Thought");
         }
         if (tool_call_count_ > 0) {
             parts << QStringLiteral("%1 tool %2").arg(tool_call_count_).arg(tool_call_count_ == 1 ? QStringLiteral("call") : QStringLiteral("calls"));

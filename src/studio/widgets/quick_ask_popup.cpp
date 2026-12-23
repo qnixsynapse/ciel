@@ -266,6 +266,17 @@ void QuickAskPopup::onQuickAskDelta(quint64 request_id, const QString& delta) {
     if (orb_->state() != OrbState::Streaming) {
         orb_->setState(OrbState::Streaming);
     }
+    if (status_label_->isVisible()) {
+        setStatusText(QString());
+    }
+    if (needs_paragraph_break_) {
+        needs_paragraph_break_ = false;
+        if (!response_buffer_.isEmpty() && !response_buffer_.endsWith(QLatin1String("\n\n"))) {
+            response_buffer_ += response_buffer_.endsWith(QLatin1Char('\n'))
+                ? QStringLiteral("\n")
+                : QStringLiteral("\n\n");
+        }
+    }
     orb_->onTokenChunk();
     response_buffer_ += delta;
     setAnswerVisible(true);
@@ -278,14 +289,48 @@ void QuickAskPopup::onQuickAskStatus(quint64 request_id, const QString& status) 
     if (request_id != current_request_id_) {
         return;
     }
-    if (status.startsWith(QLatin1String("Running:"))) {
+    if (status.startsWith(QLatin1String("Taking action")) ||
+        status.startsWith(QLatin1String("Taking an action")) ||
+        status.startsWith(QLatin1String("Running:"))) {
+        if (!response_buffer_.isEmpty()) needs_paragraph_break_ = true;
         orb_->setState(OrbState::ToolCalling);
-    } else if (status.startsWith(QLatin1String("Reasoning"))) {
+    } else if (status.startsWith(QLatin1String("Reasoning")) ||
+               status.startsWith(QLatin1String("Thinking")) ||
+               status.startsWith(QLatin1String("Processing"))) {
+        if (!response_buffer_.isEmpty()) needs_paragraph_break_ = true;
         orb_->setState(OrbState::Reasoning);
-    } else if (status.startsWith(QLatin1String("Prefilling"))) {
+    } else if (status.startsWith(QLatin1String("Reading")) ||
+               status.startsWith(QLatin1String("Prefilling"))) {
         orb_->setState(OrbState::Prefill);
     }
     setStatusText(status);
+}
+
+void QuickAskPopup::onQuickAskReasoningPulse(quint64 request_id) {
+    if (request_id != current_request_id_) {
+        return;
+    }
+    if (orb_->state() != OrbState::Reasoning) {
+        orb_->setState(OrbState::Reasoning);
+    }
+    orb_->onTokenChunk();
+}
+
+void QuickAskPopup::onQuickAskPrefillProgress(quint64 request_id, int processed, int total, int cache) {
+    if (request_id != current_request_id_) {
+        return;
+    }
+    if (orb_->state() != OrbState::Prefill) {
+        orb_->setState(OrbState::Prefill);
+    }
+    orb_->onPrefillProgress(processed, total, cache);
+}
+
+void QuickAskPopup::onQuickAskTimings(quint64 request_id, double predicted_tps) {
+    if (request_id != current_request_id_) {
+        return;
+    }
+    orb_->setServerTps(predicted_tps);
 }
 
 void QuickAskPopup::onQuickAskFinished(quint64 request_id) {
@@ -322,6 +367,7 @@ void QuickAskPopup::presentCentered(bool auto_attach_screen) {
     if (!generating_) {
         render_timer_.stop();
         response_buffer_.clear();
+        needs_paragraph_break_ = false;
         answer_view_->clear();
         setAnswerVisible(false);
         setStatusText(QString());

@@ -32,6 +32,7 @@ public:
     void reset() noexcept {
         has_last_chunk_ = false;
         live_tps_ema_ = 0.0;
+        server_tps_ = 0.0;
         resetPrefill();
     }
 
@@ -39,6 +40,15 @@ public:
         has_last_prefill_ = false;
         last_prefill_processed_ = -1;
         prefill_tps_ema_ = 0.0;
+    }
+
+    void setServerTps(double tps) noexcept {
+        if (tps <= 0.0) return;
+        const double clamped = std::clamp(tps, 0.5, 400.0);
+        server_tps_ = server_tps_ > 0.1
+            ? (server_tps_ * 0.65 + clamped * 0.35)
+            : clamped;
+        live_tps_ema_ = std::max(live_tps_ema_, server_tps_);
     }
 
     void recordChunk() noexcept {
@@ -52,7 +62,7 @@ public:
                 : inst_tps;
         } else {
             has_last_chunk_ = true;
-            live_tps_ema_ = 24.0;
+            live_tps_ema_ = server_tps_ > 0.1 ? server_tps_ : 24.0;
         }
         last_chunk_ = now;
     }
@@ -107,6 +117,7 @@ private:
     std::chrono::steady_clock::time_point last_chunk_{};
     bool has_last_chunk_ = false;
     double live_tps_ema_ = 0.0;
+    double server_tps_ = 0.0;
 
     std::chrono::steady_clock::time_point last_prefill_{};
     bool has_last_prefill_ = false;
@@ -131,6 +142,7 @@ public:
     [[nodiscard]] QPixmap renderPixmap(int size_px = 64) const;
     void onTokenChunk();
     void onPrefillProgress(int processed, int total, int cache);
+    void setServerTps(double tps);
 
 protected:
     void paintEvent(QPaintEvent* event) override;

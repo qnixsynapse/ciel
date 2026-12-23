@@ -91,19 +91,6 @@ struct SttResult {
     std::string error;
 };
 
-struct TokenCandidateProb {
-    std::string token;
-    double prob = 0.0;
-    double logprob = 0.0;
-};
-
-struct TokenSampleEvent {
-    std::string chosen_token;
-    double chosen_prob = 0.0;
-    double chosen_logprob = 0.0;
-    std::vector<TokenCandidateProb> top_candidates;
-};
-
 struct InferenceTimingsSnapshot {
     int cache_tokens = 0;
     int prompt_tokens = 0;
@@ -119,7 +106,6 @@ struct ProviderStreamCallbacks {
     std::function<void(int processed, int total, int cache)> on_prefill_progress;
     std::function<void(int cache_tokens, double predicted_tps, int predicted_n)> on_timings;
     std::function<void(const InferenceTimingsSnapshot& timings)> on_timings_ex;
-    std::function<void(const TokenSampleEvent& sample)> on_token_sample;
 };
 
 struct ChatStreamResult {

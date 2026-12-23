@@ -58,14 +58,13 @@ private:
     QColor custom_color_;
 };
 
-/// Dual circular donut rings for "Memory Reuse (KV Cache)" and "AI Certainty (Confidence)".
+/// Circular donut ring for "Memory Reuse (KV Cache)".
 class DualRingGaugeWidget final : public QWidget {
     Q_OBJECT
 
 public:
     explicit DualRingGaugeWidget(ThemeManager* theme, QWidget* parent = nullptr);
     void setCacheStats(double ratio, const QString& subtitle);
-    void setConfidenceStats(double ratio, const QString& subtitle);
 
 protected:
     void paintEvent(QPaintEvent* event) override;
@@ -74,28 +73,6 @@ private:
     ThemeManager* theme_ = nullptr;
     double cache_ratio_ = 0.0;
     QString cache_sub_ = QStringLiteral("--");
-    double conf_ratio_ = 0.0;
-    QString conf_sub_ = QStringLiteral("--");
-};
-
-/// Visual horizontal bar chart comparing the chosen word vs top alternatives.
-class CandidateBarsWidget final : public QWidget {
-    Q_OBJECT
-
-public:
-    explicit CandidateBarsWidget(ThemeManager* theme, QWidget* parent = nullptr);
-    void setCandidates(const QString& chosenToken, double chosenProb, const QVector<TokenCandidateItem>& candidates);
-    void clear();
-
-protected:
-    void paintEvent(QPaintEvent* event) override;
-
-private:
-    ThemeManager* theme_ = nullptr;
-    QString chosen_token_;
-    double chosen_prob_ = 0.0;
-    bool has_selection_ = false;
-    QVector<TokenCandidateItem> candidates_;
 };
 
 /// Live neural-network & Transformer Orb internal visualizer (4x4 causal attention -> Orb core -> 3->6->3 FFN).
@@ -168,7 +145,6 @@ public slots:
     void onFitPlanJson(const QString& json);
     void setModelLoadingState(const QString& modelName, bool loading, double progress = -1.0);
     void onTimingsUpdated(int cacheTokens, int promptTokens, double promptTps, int predictedTokens, double predictedTps);
-    void onTokenSample(const ciel::studio::TokenSampleItem& sample);
     void refreshHardware();
     void applyTheme();
 
@@ -176,15 +152,10 @@ protected:
     void showEvent(QShowEvent* event) override;
     void hideEvent(QHideEvent* event) override;
 
-private slots:
-    void onTokenRowSelected(int row);
-    void flushPendingTokenSamples();
-
 private:
     ThemeManager* theme_ = nullptr;
     QScrollArea* scroll_area_ = nullptr;
     QTimer* hw_timer_ = nullptr;
-    QTimer* token_flush_timer_ = nullptr;
     std::atomic<bool> hw_probe_in_flight_{false};
 
     QLabel* title_label_ = nullptr;
@@ -205,20 +176,10 @@ private:
 
     QLabel* speed_label_ = nullptr;
     SparklineWidget* tg_sparkline_ = nullptr;
-    QLabel* tok_hdr_label_ = nullptr;
-    QLabel* cand_hdr_label_ = nullptr;
     DualRingGaugeWidget* rings_widget_ = nullptr;
-
-    QListWidget* token_list_ = nullptr;
-    CandidateBarsWidget* candidate_bars_ = nullptr;
 
     double last_pp_tps_ = 0.0;
     double last_tg_tps_ = 0.0;
-    std::deque<TokenSampleItem> turn_samples_;
-    std::deque<TokenSampleItem> pending_samples_;
-    double sum_confidence_ = 0.0;
-    int total_confidence_tokens_ = 0;
-    static constexpr size_t kMaxStoredTokens = 256;
 };
 
 } // namespace ciel::studio

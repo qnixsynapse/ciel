@@ -20,8 +20,6 @@ struct Config {
     int sampler_top_k = 40;
     double sampler_min_p = 0.05;
     double sampler_repeat_penalty = 1.05;
-    bool telemetry_logprobs_enabled = true;
-    int telemetry_top_logprobs = 5;
     std::string reasoning_effort = ""; // empty = server default; e.g. none, minimal, low, medium, high, xhigh, max
     std::string settings_path = "";    // empty = $XDG_CONFIG_HOME/ciel/settings.json
     std::string user_profile_path = ""; // empty = $XDG_CONFIG_HOME/ciel/user_profile.json (not persisted to settings)

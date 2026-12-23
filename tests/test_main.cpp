@@ -6853,7 +6853,7 @@ int main() {
         assert(ciel::LlamaProvider::parse_ctx_from_args(nlohmann::json::array({"-c=16384"})) == 16384);
     }
 
-    // Telemetry timings & logprobs parsing test
+    // Telemetry timings parsing test
     {
         ciel::LlamaProvider prov("http://127.0.0.1:8912");
         ciel::ProviderStreamCallbacks cbs;
@@ -6863,28 +6863,12 @@ int main() {
             got_timings = t;
             saw_timings = true;
         };
-        std::vector<ciel::TokenSampleEvent> samples;
-        cbs.on_token_sample = [&](const ciel::TokenSampleEvent& ev) {
-            samples.push_back(ev);
-        };
         ciel::ChatStreamResult res;
         const nlohmann::json chunk = {
             {"choices", nlohmann::json::array({
                 {
                     {"index", 0},
-                    {"delta", {{"content", "Hello"}}},
-                    {"logprobs", {
-                        {"content", nlohmann::json::array({
-                            {
-                                {"token", "Hello"},
-                                {"logprob", 0.0},
-                                {"top_logprobs", nlohmann::json::array({
-                                    {{"token", "Hello"}, {"logprob", 0.0}},
-                                    {{"token", "Hi"}, {"logprob", -2.302585}}
-                                })}
-                            }
-                        })}
-                    }}
+                    {"delta", {{"content", "Hello"}}}
                 }
             })},
             {"timings", {
@@ -6902,12 +6886,6 @@ int main() {
         assert(std::abs(got_timings.prompt_tps - 412.5) < 1e-6);
         assert(got_timings.predicted_tokens == 12);
         assert(std::abs(got_timings.predicted_tps - 88.4) < 1e-6);
-        assert(samples.size() == 1);
-        assert(samples[0].chosen_token == "Hello");
-        assert(std::abs(samples[0].chosen_prob - 1.0) < 1e-6);
-        assert(samples[0].top_candidates.size() == 2);
-        assert(samples[0].top_candidates[1].token == "Hi");
-        assert(std::abs(samples[0].top_candidates[1].prob - 0.1) < 1e-3);
     }
 
     // Python memory.* helper + RPC + agent-friendly thread reading tests

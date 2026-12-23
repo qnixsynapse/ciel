@@ -321,9 +321,12 @@ window.setCielOrbTheme = function(accent, isDark) {
         ];
     }
 
-    window.cielOrbPulse = function() {
+    window.cielOrbPulse = function(tpsHint) {
         var now = performance.now();
-        if (st.lastChunkTs > 0) {
+        if (typeof tpsHint === 'number' && tpsHint > 0.1) {
+            var clampedHint = Math.min(240.0, Math.max(0.5, tpsHint));
+            st.tpsEma = st.tpsEma > 0.1 ? (st.tpsEma * 0.65 + clampedHint * 0.35) : clampedHint;
+        } else if (st.lastChunkTs > 0) {
             var dt = Math.max(0.008, (now - st.lastChunkTs) * 0.001);
             var inst = Math.min(140.0, 1.0 / dt);
             st.tpsEma = st.tpsEma * 0.72 + inst * 0.28;
@@ -369,16 +372,18 @@ window.setCielOrbTheme = function(accent, isDark) {
         }
         st.blinkAmt *= Math.exp(-18.0 * dt);
 
-        var fireRate = 1.0 + Math.min(st.tpsEma * 0.08, 3.5);
+        var fireRate = Math.min(st.tpsEma / 18.0, 4.5);
         for (var i = 0; i < st.causal.length; i++) st.causal[i] *= Math.exp(-6.0 * dt);
         for (var j = 0; j < st.ffn.length; j++) st.ffn[j] *= Math.exp(-7.5 * dt);
-        st.ffnTimer -= dt * fireRate;
-        if (st.ffnTimer <= 0) {
-            st.ffnTimer = 0.055 + Math.random() * 0.06;
-            st.causal[Math.floor(Math.random() * 10)] = 0.75 + Math.random() * 0.25;
-            st.ffn[Math.floor(Math.random() * 3)] = 0.9;
-            st.ffn[3 + Math.floor(Math.random() * 6)] = 1.0;
-            st.ffn[9 + Math.floor(Math.random() * 3)] = 0.85;
+        if (fireRate > 0.05) {
+            st.ffnTimer -= dt * fireRate;
+            if (st.ffnTimer <= 0) {
+                st.ffnTimer = 0.055 + Math.random() * 0.06;
+                st.causal[Math.floor(Math.random() * 10)] = 0.75 + Math.random() * 0.25;
+                st.ffn[Math.floor(Math.random() * 3)] = 0.9;
+                st.ffn[3 + Math.floor(Math.random() * 6)] = 1.0;
+                st.ffn[9 + Math.floor(Math.random() * 3)] = 0.85;
+            }
         }
 
         var dpr = window.devicePixelRatio || 1;

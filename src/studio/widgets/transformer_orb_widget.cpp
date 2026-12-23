@@ -196,6 +196,10 @@ void TransformerOrbWidget::onTokenChunk() {
     attn_pulses_[a_idx] = 0.9;
 }
 
+void TransformerOrbWidget::setServerTps(double tps) {
+    throughput_.setServerTps(tps);
+}
+
 void TransformerOrbWidget::onPrefillProgress(int processed, int total, int cache) {
     if (!throughput_.recordPrefillProgress(processed, total, cache)) {
         return;
@@ -282,17 +286,18 @@ void TransformerOrbWidget::advanceAnimation(double dt) {
     w_streaming_ = approach(w_streaming_, state_ == OrbState::Streaming ? 1.0 : 0.0, 11.0, dt);
 
     throughput_.decay(dt);
+    const double tps_ema = throughput_.tpsEma();
     const double tps_scale = (w_streaming_ + w_reasoning_ + w_dreaming_ + w_compacting_ + w_tool_) > 0.05
-        ? std::clamp(throughput_.tpsEma() / 22.0, 0.25, 2.4)
+        ? std::clamp(tps_ema / 22.0, 0.0, 2.8)
         : 1.0;
     const double prefill_scale = throughput_.prefillScale();
 
-    phase_ += (1.2 * (1.0 - w_prefill_)
-        + (1.4 * tps_scale) * w_reasoning_
-        + (2.0 * tps_scale) * w_streaming_
-        + (1.2 * tps_scale) * w_dreaming_
-        + (1.5 * tps_scale) * w_compacting_
-        + (1.1 * tps_scale) * w_tool_
+    phase_ += (0.35 * (1.0 - w_prefill_)
+        + (0.5 + 1.4 * tps_scale) * w_reasoning_
+        + (0.4 + 2.0 * tps_scale) * w_streaming_
+        + (0.4 + 1.2 * tps_scale) * w_dreaming_
+        + (0.4 + 1.5 * tps_scale) * w_compacting_
+        + (1.1 + 0.6 * tps_scale) * w_tool_
         + (1.3 * prefill_scale) * w_prefill_) * dt;
     token_pulse_ *= std::exp(-12.0 * dt);
 
@@ -310,12 +315,11 @@ void TransformerOrbWidget::advanceAnimation(double dt) {
             });
         }
 
-        const double fire_hz = 1.2 * (1.0 - w_prefill_)
-            + (4.8 * tps_scale) * w_reasoning_
+        const double fire_hz = (5.0 * tps_scale) * w_reasoning_
             + (4.8 * tps_scale) * w_dreaming_
-            + (4.0 * tps_scale) * w_compacting_
-            + (2.8 * tps_scale) * w_tool_
-            + (5.2 * tps_scale) * w_streaming_
+            + (4.2 * tps_scale) * w_compacting_
+            + (1.8 + 1.4 * tps_scale) * w_tool_
+            + (5.4 * tps_scale) * w_streaming_
             + (3.8 * prefill_scale) * w_prefill_;
         ffn_accum_ += fire_hz * dt;
         while (ffn_accum_ >= 1.0) {

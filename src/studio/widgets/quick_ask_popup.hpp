@@ -34,6 +34,9 @@ public:
 
     void onQuickAskDelta(quint64 request_id, const QString& delta);
     void onQuickAskStatus(quint64 request_id, const QString& status);
+    void onQuickAskReasoningPulse(quint64 request_id);
+    void onQuickAskPrefillProgress(quint64 request_id, int processed, int total, int cache);
+    void onQuickAskTimings(quint64 request_id, double predicted_tps);
     void onQuickAskFinished(quint64 request_id);
     void onQuickAskFailed(quint64 request_id, const QString& error);
 
@@ -104,6 +107,7 @@ private:
     QString screenshot_data_uri_;
     QString last_screenshot_data_uri_;
     QString response_buffer_;
+    bool needs_paragraph_break_ = false;
     QTimer render_timer_;
 };
 

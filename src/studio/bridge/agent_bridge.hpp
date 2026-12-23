@@ -95,19 +95,6 @@ struct JobSummary {
     QString outputTail;
 };
 
-struct TokenCandidateItem {
-    QString token;
-    double prob = 0.0;
-    double logprob = 0.0;
-};
-
-struct TokenSampleItem {
-    QString chosenToken;
-    double chosenProb = 0.0;
-    double chosenLogprob = 0.0;
-    QVector<TokenCandidateItem> candidates;
-};
-
 class AgentBridge final : public QObject {
     Q_OBJECT
 
@@ -189,7 +176,6 @@ signals:
 
     void promptProgress(int processed, int total, int cache);
     void telemetryTimingsUpdated(int cacheTokens, int promptTokens, double promptTps, int predictedTokens, double predictedTps);
-    void tokenSampleReceived(const ciel::studio::TokenSampleItem& sample);
     void compactStarted(const QString& reason);
     void compactToken();
     void compactEnded();
@@ -226,6 +212,9 @@ signals:
     void sttTranscriptionFailed(quint64 request_id, const QString& error);
     void quickAskDelta(quint64 request_id, const QString& delta);
     void quickAskStatus(quint64 request_id, const QString& status);
+    void quickAskReasoningPulse(quint64 request_id);
+    void quickAskPrefillProgress(quint64 request_id, int processed, int total, int cache);
+    void quickAskTimings(quint64 request_id, double predicted_tps);
     void quickAskFinished(quint64 request_id);
     void quickAskFailed(quint64 request_id, const QString& error);
 

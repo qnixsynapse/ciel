@@ -404,6 +404,12 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
             quick_ask_popup_, &QuickAskPopup::onQuickAskDelta);
     connect(bridge_, &AgentBridge::quickAskStatus,
             quick_ask_popup_, &QuickAskPopup::onQuickAskStatus);
+    connect(bridge_, &AgentBridge::quickAskReasoningPulse,
+            quick_ask_popup_, &QuickAskPopup::onQuickAskReasoningPulse);
+    connect(bridge_, &AgentBridge::quickAskPrefillProgress,
+            quick_ask_popup_, &QuickAskPopup::onQuickAskPrefillProgress);
+    connect(bridge_, &AgentBridge::quickAskTimings,
+            quick_ask_popup_, &QuickAskPopup::onQuickAskTimings);
     connect(bridge_, &AgentBridge::quickAskFinished,
             quick_ask_popup_, &QuickAskPopup::onQuickAskFinished);
     connect(bridge_, &AgentBridge::quickAskFailed,
@@ -529,8 +535,8 @@ void MainWindow::wireSignals() {
             telemetry_panel_, &TelemetryDashboard::onTurnFinished);
     connect(bridge_, &AgentBridge::telemetryTimingsUpdated,
             telemetry_panel_, &TelemetryDashboard::onTimingsUpdated);
-    connect(bridge_, &AgentBridge::tokenSampleReceived,
-            telemetry_panel_, &TelemetryDashboard::onTokenSample);
+    connect(bridge_, &AgentBridge::telemetryTimingsUpdated,
+            chat_view_, &ChatView::onTimingsUpdated);
     connect(chat_view_->composer(), &ComposerBar::submitMessage,
             telemetry_panel_, &TelemetryDashboard::resetTurn);
     if (bridge_) {

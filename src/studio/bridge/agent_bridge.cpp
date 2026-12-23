@@ -314,19 +314,6 @@ void AgentBridge::createAgent() {
                 t.cache_tokens, t.prompt_tokens, t.prompt_tps, t.predicted_tokens, t.predicted_tps);
         }, Qt::QueuedConnection);
     };
-    cb.on_token_sample = [this](const ciel::TokenSampleEvent& ev) {
-        TokenSampleItem item;
-        item.chosenToken = QString::fromStdString(ev.chosen_token);
-        item.chosenProb = ev.chosen_prob;
-        item.chosenLogprob = ev.chosen_logprob;
-        item.candidates.reserve(static_cast<qsizetype>(ev.top_candidates.size()));
-        for (const auto& c : ev.top_candidates) {
-            item.candidates.push_back({QString::fromStdString(c.token), c.prob, c.logprob});
-        }
-        QMetaObject::invokeMethod(this, [this, item = std::move(item)]() {
-            emit tokenSampleReceived(item);
-        }, Qt::QueuedConnection);
-    };
     cb.on_compact_start = [this](const std::string& reason) {
         QString qr = QString::fromStdString(reason);
         QMetaObject::invokeMethod(this, [this, qr = std::move(qr)]() {
@@ -1739,9 +1726,20 @@ void AgentBridge::requestQuickAsk(quint64 request_id, const QString& prompt, con
         auto error_mutex = std::make_shared<std::mutex>();
         auto reasoning_emitted = std::make_shared<std::atomic<bool>>(false);
 
+        auto format_action_status = [](const std::string& desc) -> QString {
+            const QString label = QString::fromStdString(desc).trimmed();
+            if (label.isEmpty() ||
+                label.compare(QLatin1String("tool"), Qt::CaseInsensitive) == 0 ||
+                label.compare(QLatin1String("python_shell"), Qt::CaseInsensitive) == 0) {
+                return QStringLiteral("Taking action…");
+            }
+            return QStringLiteral("Taking action: %1").arg(label);
+        };
+
         AgentCallbacks cbs;
-        cbs.on_prose_delta = [guard, request_id, cancel_flag](const std::string& delta) {
+        cbs.on_prose_delta = [guard, request_id, cancel_flag, reasoning_emitted](const std::string& delta) {
             if (cancel_flag->load() || !guard || delta.empty()) return;
+            reasoning_emitted->store(false);
             const QString qdelta = QString::fromStdString(delta);
             QMetaObject::invokeMethod(guard, [guard, request_id, qdelta]() {
                 if (!guard) return;
@@ -1750,36 +1748,58 @@ void AgentBridge::requestQuickAsk(quint64 request_id, const QString& prompt, con
         };
         cbs.on_reasoning_delta = [guard, request_id, cancel_flag, reasoning_emitted](const std::string& delta) {
             if (cancel_flag->load() || !guard || delta.empty()) return;
-            if (!reasoning_emitted->exchange(true)) {
-                QMetaObject::invokeMethod(guard, [guard, request_id]() {
-                    if (!guard) return;
+            const bool first = !reasoning_emitted->exchange(true);
+            QMetaObject::invokeMethod(guard, [guard, request_id, first]() {
+                if (!guard) return;
+                if (first) {
                     emit guard->quickAskStatus(request_id, QStringLiteral("Reasoning…"));
-                }, Qt::QueuedConnection);
-            }
+                }
+                emit guard->quickAskReasoningPulse(request_id);
+            }, Qt::QueuedConnection);
         };
-        cbs.on_tool_start = [guard, request_id, cancel_flag, reasoning_emitted](
+        cbs.on_tool_start = [guard, request_id, cancel_flag, reasoning_emitted, format_action_status](
                                 size_t /*call_idx*/, const std::string& desc, const std::string& /*cmd*/) {
             if (cancel_flag->load() || !guard) return;
             reasoning_emitted->store(false);
-            const QString label = QString::fromStdString(desc.empty() ? "tool" : desc);
-            QMetaObject::invokeMethod(guard, [guard, request_id, label]() {
-                if (!guard) return;
-                emit guard->quickAskStatus(request_id, QStringLiteral("Running: %1").arg(label));
-            }, Qt::QueuedConnection);
-        };
-        cbs.on_tool_end = [guard, request_id, cancel_flag](size_t /*call_idx*/, bool ok) {
-            if (cancel_flag->load() || !guard) return;
-            const QString msg = ok ? QStringLiteral("Thinking…") : QStringLiteral("Tool failed, continuing…");
+            const QString msg = format_action_status(desc);
             QMetaObject::invokeMethod(guard, [guard, request_id, msg]() {
                 if (!guard) return;
                 emit guard->quickAskStatus(request_id, msg);
             }, Qt::QueuedConnection);
         };
-        cbs.on_prompt_progress = [guard, request_id, cancel_flag](int processed, int total, int /*cache*/) {
-            if (cancel_flag->load() || !guard || total <= 0) return;
-            QMetaObject::invokeMethod(guard, [guard, request_id, processed, total]() {
+        cbs.on_tool_update = [guard, request_id, cancel_flag, format_action_status](
+                                 size_t /*call_idx*/, const std::string& desc, const std::string& /*cmd*/) {
+            if (cancel_flag->load() || !guard || desc.empty()) return;
+            const QString msg = format_action_status(desc);
+            QMetaObject::invokeMethod(guard, [guard, request_id, msg]() {
                 if (!guard) return;
-                emit guard->quickAskStatus(request_id, QStringLiteral("Prefilling %1/%2…").arg(processed).arg(total));
+                emit guard->quickAskStatus(request_id, msg);
+            }, Qt::QueuedConnection);
+        };
+        cbs.on_tool_end = [guard, request_id, cancel_flag, reasoning_emitted](size_t /*call_idx*/, bool ok) {
+            if (cancel_flag->load() || !guard) return;
+            reasoning_emitted->store(false);
+            const QString msg = ok ? QStringLiteral("Processing action output…")
+                                   : QStringLiteral("Action failed, continuing…");
+            QMetaObject::invokeMethod(guard, [guard, request_id, msg]() {
+                if (!guard) return;
+                emit guard->quickAskStatus(request_id, msg);
+            }, Qt::QueuedConnection);
+        };
+        cbs.on_prompt_progress = [guard, request_id, cancel_flag](int processed, int total, int cache) {
+            if (cancel_flag->load() || !guard || total <= 0) return;
+            QMetaObject::invokeMethod(guard, [guard, request_id, processed, total, cache]() {
+                if (!guard) return;
+                emit guard->quickAskStatus(request_id, QStringLiteral("Reading %1/%2…").arg(processed).arg(total));
+                emit guard->quickAskPrefillProgress(request_id, processed, total, cache);
+            }, Qt::QueuedConnection);
+        };
+        cbs.on_timings_ex = [guard, request_id, cancel_flag](const ciel::InferenceTimingsSnapshot& t) {
+            if (cancel_flag->load() || !guard || t.predicted_tps <= 0.0) return;
+            const double tps = t.predicted_tps;
+            QMetaObject::invokeMethod(guard, [guard, request_id, tps]() {
+                if (!guard) return;
+                emit guard->quickAskTimings(request_id, tps);
             }, Qt::QueuedConnection);
         };
         cbs.on_error = [last_error, error_mutex](const std::string& err) {
