@@ -14,7 +14,6 @@
 #include <QMetaObject>
 #include <QPointer>
 #include <QStandardPaths>
-#include <QTimeZone>
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -1039,11 +1038,10 @@ void AgentBridge::resumeThread(const QString& thread_id) {
         }
         size_t user_msg_idx = 0;
 
-        auto formatHhMmSs = [](const std::string& iso_utc) -> QString {
-            if (iso_utc.empty()) return QString();
-            QDateTime dt = QDateTime::fromString(QString::fromStdString(iso_utc), Qt::ISODate);
+        auto formatHhMmSs = [](const std::string& iso_ts) -> QString {
+            if (iso_ts.empty()) return QString();
+            QDateTime dt = QDateTime::fromString(QString::fromStdString(iso_ts), Qt::ISODate);
             if (!dt.isValid()) return QString();
-            dt.setTimeZone(QTimeZone::utc());
             return dt.toLocalTime().toString(QStringLiteral("HH:mm:ss"));
         };
 
@@ -2386,15 +2384,14 @@ QString AgentBridge::formatNotificationBody(const QString& prose) {
     return formatted;
 }
 
-QString AgentBridge::formatTimestampMmDdHhMm(const std::string& iso_utc) {
-    if (iso_utc.empty()) {
+QString AgentBridge::formatTimestampMmDdHhMm(const std::string& iso_ts) {
+    if (iso_ts.empty()) {
         return QDateTime::currentDateTime().toString(QStringLiteral("MM/dd:HH:mm"));
     }
-    QDateTime dt = QDateTime::fromString(QString::fromStdString(iso_utc), Qt::ISODate);
+    QDateTime dt = QDateTime::fromString(QString::fromStdString(iso_ts), Qt::ISODate);
     if (!dt.isValid()) {
         return QDateTime::currentDateTime().toString(QStringLiteral("MM/dd:HH:mm"));
     }
-    dt.setTimeZone(QTimeZone::utc());
     return dt.toLocalTime().toString(QStringLiteral("MM/dd:HH:mm"));
 }
 

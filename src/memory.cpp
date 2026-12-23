@@ -74,26 +74,34 @@ std::string rtrim_copy(const std::string& s) {
 
 std::string utc_iso_now(std::time_t t = 0) {
     if (t == 0) t = std::time(nullptr);
-    std::tm tm_utc{};
-    gmtime_r(&t, &tm_utc);
+    std::tm tm_local{};
+    localtime_r(&t, &tm_local);
     char buf[64];
     std::snprintf(
-        buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d+00:00",
-        tm_utc.tm_year + 1900, tm_utc.tm_mon + 1, tm_utc.tm_mday,
-        tm_utc.tm_hour, tm_utc.tm_min, tm_utc.tm_sec
+        buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d",
+        tm_local.tm_year + 1900, tm_local.tm_mon + 1, tm_local.tm_mday,
+        tm_local.tm_hour, tm_local.tm_min, tm_local.tm_sec
     );
-    return std::string(buf);
+    const long off = tm_local.tm_gmtoff;
+    char off_buf[32];
+    std::snprintf(
+        off_buf, sizeof(off_buf), "%s%02ld:%02ld",
+        off < 0 ? "-" : "+",
+        (off < 0 ? -off : off) / 3600,
+        ((off < 0 ? -off : off) % 3600) / 60
+    );
+    return std::string(buf) + off_buf;
 }
 
 std::string utc_compact_ts(std::time_t t = 0) {
     if (t == 0) t = std::time(nullptr);
-    std::tm tm_utc{};
-    gmtime_r(&t, &tm_utc);
+    std::tm tm_local{};
+    localtime_r(&t, &tm_local);
     char buf[64];
     std::snprintf(
         buf, sizeof(buf), "%04d%02d%02d_%02d%02d%02d",
-        tm_utc.tm_year + 1900, tm_utc.tm_mon + 1, tm_utc.tm_mday,
-        tm_utc.tm_hour, tm_utc.tm_min, tm_utc.tm_sec
+        tm_local.tm_year + 1900, tm_local.tm_mon + 1, tm_local.tm_mday,
+        tm_local.tm_hour, tm_local.tm_min, tm_local.tm_sec
     );
     return std::string(buf);
 }
@@ -1897,20 +1905,52 @@ std::time_t MemoryStore::load_last_dream_epoch() {
 }
 
 static std::time_t parse_journal_iso_sec(const std::string& ts) {
-    // Expected format: "YYYY-MM-DDTHH:MM:SS+00:00" (see utc_iso_now)
+    // Supports ISO-8601 with local offset (e.g. "+05:30"), "Z", "+00:00", or naive local time.
     if (ts.size() < 19) return 0;
-    std::tm tm_utc{};
+    std::tm tm_val{};
     int y = 0, mo = 0, d = 0, h = 0, mi = 0, se = 0;
     if (std::sscanf(ts.c_str(), "%d-%d-%dT%d:%d:%d", &y, &mo, &d, &h, &mi, &se) != 6) {
         return 0;
     }
-    tm_utc.tm_year = y - 1900;
-    tm_utc.tm_mon = mo - 1;
-    tm_utc.tm_mday = d;
-    tm_utc.tm_hour = h;
-    tm_utc.tm_min = mi;
-    tm_utc.tm_sec = se;
-    return timegm(&tm_utc);
+    tm_val.tm_year = y - 1900;
+    tm_val.tm_mon = mo - 1;
+    tm_val.tm_mday = d;
+    tm_val.tm_hour = h;
+    tm_val.tm_min = mi;
+    tm_val.tm_sec = se;
+    tm_val.tm_isdst = -1;
+
+    std::string_view tail = std::string_view(ts).substr(19);
+    if (!tail.empty() && (tail.front() == '.' || tail.front() == ',')) {
+        size_t pos = 1;
+        while (pos < tail.size() && std::isdigit(static_cast<unsigned char>(tail[pos]))) {
+            ++pos;
+        }
+        tail = tail.substr(pos);
+    }
+
+    if (!tail.empty() && (tail.front() == 'Z' || tail.front() == 'z')) {
+        tm_val.tm_isdst = 0;
+        return timegm(&tm_val);
+    }
+
+    if (tail.size() >= 3 && (tail.front() == '+' || tail.front() == '-')) {
+        const int sign = (tail.front() == '-') ? -1 : 1;
+        int off_h = 0, off_m = 0;
+        if (tail.size() >= 6 && tail[3] == ':') {
+            std::sscanf(std::string(tail.substr(1, 5)).c_str(), "%2d:%2d", &off_h, &off_m);
+        } else if (tail.size() >= 5) {
+            std::sscanf(std::string(tail.substr(1, 4)).c_str(), "%2d%2d", &off_h, &off_m);
+        } else {
+            std::sscanf(std::string(tail.substr(1, 2)).c_str(), "%2d", &off_h);
+        }
+        tm_val.tm_isdst = 0;
+        const std::time_t utc_base = timegm(&tm_val);
+        if (utc_base < 0) return 0;
+        return utc_base - static_cast<std::time_t>(sign * (off_h * 3600 + off_m * 60));
+    }
+
+    return std::mktime(&tm_val);
 }
 
 bool MemoryStore::has_journal_since(std::time_t epoch) {

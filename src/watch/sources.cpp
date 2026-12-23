@@ -264,10 +264,11 @@ int64_t advance_recurrence_epoch(int64_t start_epoch, const std::string& repeat)
     }
     if (repeat == "monthly") {
         std::time_t tt = static_cast<std::time_t>(start_epoch);
-        std::tm tm_utc {};
-        gmtime_r(&tt, &tm_utc);
-        tm_utc.tm_mon += 1;
-        return static_cast<int64_t>(timegm(&tm_utc));
+        std::tm tm_local{};
+        localtime_r(&tt, &tm_local);
+        tm_local.tm_mon += 1;
+        tm_local.tm_isdst = -1;
+        return static_cast<int64_t>(std::mktime(&tm_local));
     }
     return 0;
 }
