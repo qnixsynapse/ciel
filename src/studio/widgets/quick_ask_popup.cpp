@@ -22,6 +22,7 @@
 #include <QPainterPath>
 #include <QScreen>
 #include <QScrollBar>
+#include <QStyle>
 #include <QTextDocument>
 #include <QTimer>
 #include <QUrl>
@@ -212,8 +213,10 @@ QuickAskPopup::QuickAskPopup(ThemeManager* theme, QWidget* parent)
     answer_view_->setReadOnly(true);
     answer_view_->setOpenExternalLinks(true);
     answer_view_->setFrameShape(QFrame::NoFrame);
+    answer_view_->setLineWrapMode(QTextEdit::WidgetWidth);
+    answer_view_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    answer_view_->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     answer_view_->setMinimumHeight(80);
-    answer_view_->setMaximumHeight(340);
     ans_layout->addWidget(answer_view_);
 
     auto* footer = new QHBoxLayout();
@@ -1129,18 +1132,45 @@ void QuickAskPopup::setAnswerVisible(bool visible) {
 }
 
 void QuickAskPopup::syncHeightToContent() {
+    QScreen* screen = QApplication::screenAt(isVisible() ? geometry().center() : QCursor::pos());
+    if (!screen) {
+        screen = QApplication::primaryScreen();
+    }
+    const QRect avail = screen ? screen->availableGeometry() : QRect(0, 0, 1280, 720);
+    const int max_popup_h = std::max(320, static_cast<int>(std::floor(avail.height() * 0.80)));
+
+    layout()->activate();
     if (answer_panel_->isVisible()) {
-        const int content_w = std::max(120, kPopupWidth - 28 - 4);
+        const int current_h = layout()->sizeHint().height();
+        const int chrome_h = std::max(0, current_h - answer_view_->height());
+        const int max_view_h = std::max(80, max_popup_h - chrome_h);
+
+        int content_w = answer_view_->viewport()->width();
+        if (content_w < 120) {
+            content_w = std::max(120, kPopupWidth - 28);
+        }
         answer_view_->document()->setTextWidth(content_w);
-        const int doc_h = static_cast<int>(std::ceil(answer_view_->document()->size().height()));
-        const int view_h = std::clamp(doc_h + 10, 60, 340);
+        int doc_h = static_cast<int>(std::ceil(answer_view_->document()->size().height()));
+        if (doc_h + 10 > max_view_h) {
+            const int sb_w = answer_view_->style()->pixelMetric(QStyle::PM_ScrollBarExtent, nullptr, answer_view_);
+            const int narrow_w = std::max(120, content_w - sb_w);
+            if (narrow_w != content_w) {
+                answer_view_->document()->setTextWidth(narrow_w);
+                doc_h = static_cast<int>(std::ceil(answer_view_->document()->size().height()));
+            }
+        }
+        const int view_h = std::clamp(doc_h + 10, 60, max_view_h);
         if (answer_view_->height() != view_h) {
             answer_view_->setFixedHeight(view_h);
         }
     }
     layout()->activate();
-    const int desired_h = std::min(560, layout()->sizeHint().height());
-    setFixedHeight(std::max(84, desired_h));
+    const int desired_h = std::clamp(layout()->sizeHint().height(), 84, max_popup_h);
+    setFixedHeight(desired_h);
+
+    if (isVisible() && y() + desired_h - 1 > avail.bottom()) {
+        move(x(), std::max(avail.y(), avail.bottom() - desired_h + 1));
+    }
 }
 
 } // namespace ciel::studio
