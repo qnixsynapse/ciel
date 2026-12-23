@@ -48,16 +48,22 @@ int main(int argc, char* argv[]) {
     app.setQuitOnLastWindowClosed(false);
 
     const QString initial_thread = extractInitialThreadId(app.arguments());
+    const bool start_quick_ask = app.arguments().contains(QStringLiteral("--quick-ask"));
     const QString ipc_name = QStringLiteral("ciel-studio-ipc");
 
-    // If an instance is already running, forward activation / thread-open request and exit.
+    // If an instance is already running, forward activation / thread-open / quick-ask request and exit.
     {
         QLocalSocket sock;
         sock.connectToServer(ipc_name);
         if (sock.waitForConnected(250)) {
-            const QByteArray payload = initial_thread.isEmpty()
-                ? QByteArray("RAISE\n")
-                : (QByteArray("OPEN_THREAD:") + initial_thread.toUtf8() + '\n');
+            QByteArray payload;
+            if (start_quick_ask) {
+                payload = QByteArray("QUICK_ASK\n");
+            } else if (initial_thread.isEmpty()) {
+                payload = QByteArray("RAISE\n");
+            } else {
+                payload = QByteArray("OPEN_THREAD:") + initial_thread.toUtf8() + '\n';
+            }
             sock.write(payload);
             sock.flush();
             sock.waitForBytesWritten(250);
@@ -84,7 +90,9 @@ int main(int argc, char* argv[]) {
     ciel::studio::MainWindow window(&theme);
     QObject::connect(&app, &QCoreApplication::aboutToQuit,
                      &window, &ciel::studio::MainWindow::shutdownBeforeQuit);
-    window.show();
+    if (!start_quick_ask) {
+        window.show();
+    }
 
     QLocalServer::removeServer(ipc_name);
     QLocalServer ipc_server;
@@ -93,7 +101,9 @@ int main(int argc, char* argv[]) {
             while (QLocalSocket* client = ipc_server.nextPendingConnection()) {
                 QObject::connect(client, &QLocalSocket::readyRead, &window, [client, &window]() {
                     const QString msg = QString::fromUtf8(client->readAll()).trimmed();
-                    if (msg.startsWith(QLatin1String("OPEN_THREAD:"))) {
+                    if (msg == QLatin1String("QUICK_ASK")) {
+                        window.toggleQuickAsk();
+                    } else if (msg.startsWith(QLatin1String("OPEN_THREAD:"))) {
                         window.openThreadById(msg.mid(12).trimmed());
                     } else {
                         window.raiseAndActivate();
@@ -108,6 +118,10 @@ int main(int argc, char* argv[]) {
     if (!initial_thread.isEmpty()) {
         QTimer::singleShot(150, &window, [&window, initial_thread]() {
             window.openThreadById(initial_thread);
+        });
+    } else if (start_quick_ask) {
+        QTimer::singleShot(100, &window, [&window]() {
+            window.toggleQuickAsk();
         });
     }
 

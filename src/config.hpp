@@ -34,6 +34,9 @@ struct Config {
     int idle_event_sec = 0;       // 0 = disabled; idle seconds before emitting a proactive system event
     bool hide_sidebar_by_default = false; // studio UI: start with the left sidebar hidden
     bool run_watch_daemon = false;        // studio UI: manage `ciel-watch run` child daemon
+    bool quick_ask_enabled = true;        // studio UI: enable global Quick Ask popup shortcut
+    std::string quick_ask_shortcut = "Meta+Shift+Space"; // studio UI: preferred global shortcut
+    bool quick_ask_auto_attach_screen = false; // studio UI: capture screen automatically on popup open
     double compact_threshold = 0.50;
     double auto_compact_threshold = 0.80;
     int max_tool_iterations = 0; // <= 0 means unlimited (bounded only by context/tokens & cancel)

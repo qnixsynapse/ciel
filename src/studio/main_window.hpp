@@ -1,12 +1,15 @@
 #pragma once
 
 #include "bridge/agent_bridge.hpp"
+#include "service/global_shortcut_controller.hpp"
+#include "service/screen_capture_service.hpp"
 #include "service/tray_fallback_controller.hpp"
 #include "service/watch_service.hpp"
 #include "ui/theme_manager.hpp"
 #include "widgets/chat_view.hpp"
 #include "widgets/diff_sidebar_widget.hpp"
 #include "widgets/dream_view.hpp"
+#include "widgets/quick_ask_popup.hpp"
 #include "widgets/settings_page.hpp"
 #include "widgets/sidebar_widget.hpp"
 #include "widgets/telemetry_dashboard.hpp"
@@ -34,6 +37,7 @@ public:
     ~MainWindow() override;
     void openThreadById(const QString& thread_id);
     void raiseAndActivate();
+    void toggleQuickAsk();
 
 public slots:
     void shutdownBeforeQuit();
@@ -53,6 +57,8 @@ private slots:
     void handleToggleSidebar();
     void handleConfigApplied(const ciel::Config& cfg);
     void applyWatchDaemonSetting(bool enabled);
+    void applyQuickAskSettings(const ciel::Config& cfg);
+    void openQuickAskInThread(const QString& prompt, const QString& image_data_uri, const QString& response_text);
     void handleQuitRequested();
     void applyTheme();
     void enterDreamView(bool trigger_if_due = false);
@@ -72,6 +78,9 @@ private:
     ThemeManager* theme_ = nullptr;
     AgentBridge* bridge_ = nullptr;
     WatchService* watch_service_ = nullptr;
+    std::unique_ptr<IGlobalShortcutBackend> global_shortcut_;
+    std::unique_ptr<IScreenCaptureBackend> screen_capture_;
+    QuickAskPopup* quick_ask_popup_ = nullptr;
     QtTrayFallbackBackend* tray_backend_ = nullptr;
     TrayFallbackController* tray_fallback_ctrl_ = nullptr;
     bool watch_daemon_enabled_ = false;

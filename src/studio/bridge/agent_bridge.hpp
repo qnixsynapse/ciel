@@ -162,6 +162,8 @@ public:
     void cancelTtsSynthesis(quint64 request_id = 0);
     void requestSttTranscription(quint64 request_id, const QByteArray& wav_data);
     void cancelSttTranscription(quint64 request_id = 0);
+    void requestQuickAsk(quint64 request_id, const QString& prompt, const QString& image_data_uri = QString());
+    void cancelQuickAsk(quint64 request_id = 0);
 
 signals:
     void initialized(const QString& active_model, const QString& effort, int used_tokens, int max_tokens, double tps);
@@ -220,6 +222,10 @@ signals:
     void sttAvailabilityChanged(bool supported, const QString& model_id);
     void sttTranscriptionReady(quint64 request_id, const QString& text);
     void sttTranscriptionFailed(quint64 request_id, const QString& error);
+    void quickAskDelta(quint64 request_id, const QString& delta);
+    void quickAskStatus(quint64 request_id, const QString& status);
+    void quickAskFinished(quint64 request_id);
+    void quickAskFailed(quint64 request_id, const QString& error);
 
 private:
     void enqueueTask(std::function<void()> fn);
@@ -331,6 +337,11 @@ private:
     quint64 active_stt_request_id_ = 0;
     std::shared_ptr<std::atomic<bool>> active_stt_cancel_;
     void updateSttAvailability(const std::vector<ciel::ProviderModelInfo>& infos);
+
+    std::mutex quick_ask_mutex_;
+    quint64 active_quick_ask_request_id_ = 0;
+    std::shared_ptr<std::atomic<bool>> active_quick_ask_cancel_;
+    std::shared_ptr<ciel::Agent> active_quick_ask_agent_;
 
     QMap<QString, bool> active_transitions_; // model id -> expect_loaded
     void touchActivity();

@@ -72,6 +72,10 @@ private:
 
     QCheckBox* run_watch_daemon_check_ = nullptr;
     QCheckBox* start_at_login_check_ = nullptr;
+
+    QCheckBox* quick_ask_enabled_check_ = nullptr;
+    QLineEdit* quick_ask_shortcut_edit_ = nullptr;
+    QCheckBox* quick_ask_auto_screen_check_ = nullptr;
 };
 
 } // namespace ciel::studio

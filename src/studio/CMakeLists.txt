@@ -2,6 +2,19 @@ include(GNUInstallDirs)
 
 find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Network WebEngineWidgets Multimedia)
 
+if(UNIX AND NOT APPLE)
+    find_package(Qt6 6.5 REQUIRED COMPONENTS DBus)
+    set(CIEL_STUDIO_PLATFORM_SERVICE_SOURCES
+        service/global_shortcut_linux.cpp
+        service/screen_capture_linux.cpp
+    )
+else()
+    set(CIEL_STUDIO_PLATFORM_SERVICE_SOURCES
+        service/global_shortcut_stub.cpp
+        service/screen_capture_stub.cpp
+    )
+endif()
+
 FetchContent_Declare(
     katex
     URL https://github.com/KaTeX/KaTeX/releases/download/v0.16.11/katex.tar.gz
@@ -25,6 +38,9 @@ add_executable(ciel-studio
     bridge/agent_bridge.cpp
     service/autostart_manager.hpp
     service/autostart_manager.cpp
+    service/global_shortcut_controller.hpp
+    service/screen_capture_service.hpp
+    ${CIEL_STUDIO_PLATFORM_SERVICE_SOURCES}
     service/tray_fallback_controller.hpp
     service/tray_fallback_controller.cpp
     service/watch_daemon_manager.hpp
@@ -39,6 +55,8 @@ add_executable(ciel-studio
     widgets/diff_sidebar_widget.cpp
     widgets/composer_bar.hpp
     widgets/composer_bar.cpp
+    widgets/quick_ask_popup.hpp
+    widgets/quick_ask_popup.cpp
     widgets/dream_view.hpp
     widgets/dream_view.cpp
     widgets/chat_view.hpp
@@ -77,6 +95,9 @@ target_link_libraries(ciel-studio
         md4c-html
         md4c
 )
+if(UNIX AND NOT APPLE)
+    target_link_libraries(ciel-studio PRIVATE Qt6::DBus)
+endif()
 
 target_compile_definitions(ciel-studio
     PRIVATE
@@ -121,6 +142,9 @@ add_executable(ciel_studio_service_tests
     ${CMAKE_SOURCE_DIR}/tests/studio_service_test_main.cpp
     service/autostart_manager.hpp
     service/autostart_manager.cpp
+    service/global_shortcut_controller.hpp
+    service/screen_capture_service.hpp
+    ${CIEL_STUDIO_PLATFORM_SERVICE_SOURCES}
     service/tray_fallback_controller.hpp
     service/tray_fallback_controller.cpp
     service/watch_daemon_manager.hpp
@@ -140,8 +164,12 @@ target_include_directories(ciel_studio_service_tests PRIVATE
 target_link_libraries(ciel_studio_service_tests PRIVATE
     ciel_core
     Qt6::Core
+    Qt6::Gui
     Qt6::Network
 )
+if(UNIX AND NOT APPLE)
+    target_link_libraries(ciel_studio_service_tests PRIVATE Qt6::DBus)
+endif()
 target_compile_options(ciel_studio_service_tests PRIVATE -Wall -Wextra -Wpedantic -UNDEBUG -g)
 add_test(NAME ciel_studio_service_tests COMMAND ciel_studio_service_tests)
 

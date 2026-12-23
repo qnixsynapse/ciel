@@ -164,6 +164,7 @@ void AgentBridge::initBridge(bool load_from_settings) {
 
 AgentBridge::~AgentBridge() {
     cancelTtsSynthesis(0);
+    cancelQuickAsk(0);
     cancelSttTranscription(0);
     if (agent_) {
         agent_->request_cancel();
@@ -1525,6 +1526,157 @@ void AgentBridge::cancelTtsSynthesis(quint64 request_id) {
     std::lock_guard<std::mutex> lock(tts_mutex_);
     if (active_tts_cancel_ && (request_id == 0 || active_tts_request_id_ == request_id)) {
         active_tts_cancel_->store(true);
+    }
+}
+
+void AgentBridge::requestQuickAsk(quint64 request_id, const QString& prompt, const QString& image_data_uri) {
+    ciel::Config cfg_snapshot;
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        cfg_snapshot = config_;
+    }
+
+    auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
+    {
+        std::lock_guard<std::mutex> lock(quick_ask_mutex_);
+        if (active_quick_ask_cancel_) {
+            active_quick_ask_cancel_->store(true);
+        }
+        if (active_quick_ask_agent_) {
+            active_quick_ask_agent_->request_cancel();
+        }
+        active_quick_ask_request_id_ = request_id;
+        active_quick_ask_cancel_ = cancel_flag;
+    }
+
+    const std::string prompt_str = prompt.trimmed().toStdString();
+    const std::string img_str = image_data_uri.trimmed().toStdString();
+    QPointer<AgentBridge> guard(this);
+
+    std::thread([guard,
+                 request_id,
+                 cfg_snapshot = std::move(cfg_snapshot),
+                 prompt_str,
+                 img_str,
+                 cancel_flag = std::move(cancel_flag)]() {
+        auto last_error = std::make_shared<std::string>();
+        auto error_mutex = std::make_shared<std::mutex>();
+        auto reasoning_emitted = std::make_shared<std::atomic<bool>>(false);
+
+        AgentCallbacks cbs;
+        cbs.on_prose_delta = [guard, request_id, cancel_flag](const std::string& delta) {
+            if (cancel_flag->load() || !guard || delta.empty()) return;
+            const QString qdelta = QString::fromStdString(delta);
+            QMetaObject::invokeMethod(guard, [guard, request_id, qdelta]() {
+                if (!guard) return;
+                emit guard->quickAskDelta(request_id, qdelta);
+            }, Qt::QueuedConnection);
+        };
+        cbs.on_reasoning_delta = [guard, request_id, cancel_flag, reasoning_emitted](const std::string& delta) {
+            if (cancel_flag->load() || !guard || delta.empty()) return;
+            if (!reasoning_emitted->exchange(true)) {
+                QMetaObject::invokeMethod(guard, [guard, request_id]() {
+                    if (!guard) return;
+                    emit guard->quickAskStatus(request_id, QStringLiteral("Reasoning…"));
+                }, Qt::QueuedConnection);
+            }
+        };
+        cbs.on_tool_start = [guard, request_id, cancel_flag, reasoning_emitted](
+                                size_t /*call_idx*/, const std::string& desc, const std::string& /*cmd*/) {
+            if (cancel_flag->load() || !guard) return;
+            reasoning_emitted->store(false);
+            const QString label = QString::fromStdString(desc.empty() ? "tool" : desc);
+            QMetaObject::invokeMethod(guard, [guard, request_id, label]() {
+                if (!guard) return;
+                emit guard->quickAskStatus(request_id, QStringLiteral("Running: %1").arg(label));
+            }, Qt::QueuedConnection);
+        };
+        cbs.on_tool_end = [guard, request_id, cancel_flag](size_t /*call_idx*/, bool ok) {
+            if (cancel_flag->load() || !guard) return;
+            const QString msg = ok ? QStringLiteral("Thinking…") : QStringLiteral("Tool failed, continuing…");
+            QMetaObject::invokeMethod(guard, [guard, request_id, msg]() {
+                if (!guard) return;
+                emit guard->quickAskStatus(request_id, msg);
+            }, Qt::QueuedConnection);
+        };
+        cbs.on_prompt_progress = [guard, request_id, cancel_flag](int processed, int total, int /*cache*/) {
+            if (cancel_flag->load() || !guard || total <= 0) return;
+            QMetaObject::invokeMethod(guard, [guard, request_id, processed, total]() {
+                if (!guard) return;
+                emit guard->quickAskStatus(request_id, QStringLiteral("Prefilling %1/%2…").arg(processed).arg(total));
+            }, Qt::QueuedConnection);
+        };
+        cbs.on_error = [last_error, error_mutex](const std::string& err) {
+            std::lock_guard<std::mutex> lock(*error_mutex);
+            *last_error = err;
+        };
+
+        auto qa_agent = std::make_shared<ciel::Agent>(cfg_snapshot, std::move(cbs));
+        qa_agent->set_temporary_mode(true);
+
+        if (guard) {
+            std::lock_guard<std::mutex> lock(guard->quick_ask_mutex_);
+            if (guard->active_quick_ask_request_id_ != request_id || cancel_flag->load()) {
+                return;
+            }
+            guard->active_quick_ask_agent_ = qa_agent;
+        }
+
+        qa_agent->initialize();
+        if (cancel_flag->load() || !guard) {
+            return;
+        }
+
+        std::vector<std::string> images;
+        if (!img_str.empty()) {
+            images.push_back(img_str);
+        }
+        const std::string effective_prompt = prompt_str.empty()
+            ? "Describe what is on this screen."
+            : prompt_str;
+
+        qa_agent->run_user_turn(effective_prompt, images);
+
+        {
+            std::lock_guard<std::mutex> lock(guard->quick_ask_mutex_);
+            if (guard->active_quick_ask_agent_ == qa_agent) {
+                guard->active_quick_ask_agent_.reset();
+            }
+        }
+
+        if (cancel_flag->load() || qa_agent->is_cancelled() || !guard) {
+            return;
+        }
+
+        std::string err_copy;
+        {
+            std::lock_guard<std::mutex> lock(*error_mutex);
+            err_copy = *last_error;
+        }
+        if (!err_copy.empty()) {
+            const QString qerr = QString::fromStdString(err_copy);
+            QMetaObject::invokeMethod(guard, [guard, request_id, qerr]() {
+                if (!guard) return;
+                emit guard->quickAskFailed(request_id, qerr);
+            }, Qt::QueuedConnection);
+        } else {
+            QMetaObject::invokeMethod(guard, [guard, request_id]() {
+                if (!guard) return;
+                emit guard->quickAskFinished(request_id);
+            }, Qt::QueuedConnection);
+        }
+    }).detach();
+}
+
+void AgentBridge::cancelQuickAsk(quint64 request_id) {
+    std::lock_guard<std::mutex> lock(quick_ask_mutex_);
+    if (request_id == 0 || active_quick_ask_request_id_ == request_id) {
+        if (active_quick_ask_cancel_) {
+            active_quick_ask_cancel_->store(true);
+        }
+        if (active_quick_ask_agent_) {
+            active_quick_ask_agent_->request_cancel();
+        }
     }
 }
 

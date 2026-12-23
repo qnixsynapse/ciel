@@ -373,6 +373,45 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
 
     bridge_->start();
     applyWatchDaemonSetting(bridge_->config().run_watch_daemon);
+
+    global_shortcut_ = createGlobalShortcutBackend(this);
+    screen_capture_ = createScreenCaptureBackend(this);
+    quick_ask_popup_ = new QuickAskPopup(theme_, nullptr);
+    quick_ask_popup_->setScreenCaptureSupported(screen_capture_->isSupported());
+    quick_ask_popup_->setInputModalities(bridge_->activeModelModalities(), bridge_->activeModel());
+
+    connect(global_shortcut_.get(), &IGlobalShortcutBackend::activated,
+            this, &MainWindow::toggleQuickAsk);
+    connect(global_shortcut_.get(), &IGlobalShortcutBackend::registrationChanged,
+            this, [this](bool registered, const QString& status) {
+        if (!registered && !status.isEmpty() && bridge_->config().quick_ask_enabled) {
+            showToast(status, 4500);
+        }
+    });
+    connect(screen_capture_.get(), &IScreenCaptureBackend::captureSucceeded,
+            quick_ask_popup_, &QuickAskPopup::setAttachedScreenshot);
+    connect(screen_capture_.get(), &IScreenCaptureBackend::captureFailed,
+            quick_ask_popup_, &QuickAskPopup::setErrorText);
+    connect(quick_ask_popup_, &QuickAskPopup::captureScreenRequested,
+            screen_capture_.get(), &IScreenCaptureBackend::captureFullScreen);
+    connect(quick_ask_popup_, &QuickAskPopup::submitRequested,
+            bridge_, &AgentBridge::requestQuickAsk);
+    connect(quick_ask_popup_, &QuickAskPopup::cancelRequested,
+            bridge_, &AgentBridge::cancelQuickAsk);
+    connect(quick_ask_popup_, &QuickAskPopup::openInThreadRequested,
+            this, &MainWindow::openQuickAskInThread);
+    connect(bridge_, &AgentBridge::quickAskDelta,
+            quick_ask_popup_, &QuickAskPopup::onQuickAskDelta);
+    connect(bridge_, &AgentBridge::quickAskStatus,
+            quick_ask_popup_, &QuickAskPopup::onQuickAskStatus);
+    connect(bridge_, &AgentBridge::quickAskFinished,
+            quick_ask_popup_, &QuickAskPopup::onQuickAskFinished);
+    connect(bridge_, &AgentBridge::quickAskFailed,
+            quick_ask_popup_, &QuickAskPopup::onQuickAskFailed);
+    connect(bridge_, &AgentBridge::activeModalitiesChanged,
+            quick_ask_popup_, &QuickAskPopup::setInputModalities);
+
+    applyQuickAskSettings(bridge_->config());
     QTimer::singleShot(0, this, [this]() {
         runFirstLaunchOnboardingIfNeeded();
         if (stack_->currentWidget() == chat_view_) {
@@ -938,6 +977,7 @@ void MainWindow::handleConfigApplied(const ciel::Config& cfg) {
     auto_collapsed_ = false;
     sidebar_->setVisible(!hide);
     applyWatchDaemonSetting(cfg.run_watch_daemon);
+    applyQuickAskSettings(cfg);
 
     const bool show_telemetry = (cfg.provider != "openai");
     if (sidebar_) {
@@ -948,6 +988,40 @@ void MainWindow::handleConfigApplied(const ciel::Config& cfg) {
         if (!show_telemetry) {
             telemetry_panel_->hide();
         }
+    }
+}
+
+void MainWindow::applyQuickAskSettings(const ciel::Config& cfg) {
+    if (!global_shortcut_) {
+        return;
+    }
+    global_shortcut_->setShortcut(QString::fromStdString(cfg.quick_ask_shortcut));
+    global_shortcut_->setEnabled(cfg.quick_ask_enabled);
+}
+
+void MainWindow::toggleQuickAsk() {
+    if (!quick_ask_popup_) {
+        return;
+    }
+    if (quick_ask_popup_->isVisible()) {
+        quick_ask_popup_->dismiss();
+    } else {
+        const bool auto_attach = bridge_ ? bridge_->config().quick_ask_auto_attach_screen : false;
+        quick_ask_popup_->presentCentered(auto_attach);
+    }
+}
+
+void MainWindow::openQuickAskInThread(const QString& prompt,
+                                      const QString& image_data_uri,
+                                      const QString& /*response_text*/) {
+    raiseAndActivate();
+    handleNewChat();
+    QStringList images;
+    if (!image_data_uri.trimmed().isEmpty()) {
+        images.push_back(image_data_uri.trimmed());
+    }
+    if (!prompt.trimmed().isEmpty() || !images.isEmpty()) {
+        bridge_->sendUserTurn(prompt.trimmed(), images);
     }
 }
 
@@ -1004,9 +1078,17 @@ void MainWindow::applyWatchDaemonSetting(bool enabled) {
 
 MainWindow::~MainWindow() {
     shutdownBeforeQuit();
+    delete quick_ask_popup_;
+    quick_ask_popup_ = nullptr;
 }
 
 void MainWindow::shutdownBeforeQuit() {
+    if (quick_ask_popup_) {
+        quick_ask_popup_->hide();
+    }
+    if (global_shortcut_) {
+        global_shortcut_->setEnabled(false);
+    }
     if (model_poll_timer_) {
         model_poll_timer_->stop();
     }

@@ -307,6 +307,27 @@ SettingsPage::SettingsPage(ThemeManager* theme, QWidget* parent)
     bg_form->addRow(QStringLiteral("Start at Login"), start_at_login_check_);
     bg_form->addRow(QString(), bg_hint);
 
+    // 6. Quick Ask Popup
+    auto* qa_form = makeSection(QStringLiteral("Quick Ask"));
+    quick_ask_enabled_check_ = new QCheckBox(
+        QStringLiteral("Enable translucent Quick Ask popup via global shortcut"), col);
+    quick_ask_shortcut_edit_ = new QLineEdit(col);
+    quick_ask_shortcut_edit_->setPlaceholderText(QStringLiteral("Meta+Shift+Space"));
+    quick_ask_auto_screen_check_ = new QCheckBox(
+        QStringLiteral("Automatically attach current screen screenshot on open"), col);
+    auto* qa_hint = new QLabel(
+        QStringLiteral("On Linux/Wayland, shortcuts are requested through xdg-desktop-portal. "
+                       "You can also bind `ciel-studio --quick-ask` in system settings. "
+                       "Avoid Ctrl+A since it overrides Select All."),
+        col);
+    qa_hint->setWordWrap(true);
+    qa_hint->setObjectName(QStringLiteral("settingsHint"));
+
+    qa_form->addRow(QStringLiteral("Quick Ask"), quick_ask_enabled_check_);
+    qa_form->addRow(QStringLiteral("Shortcut"), quick_ask_shortcut_edit_);
+    qa_form->addRow(QStringLiteral("Screenshot"), quick_ask_auto_screen_check_);
+    qa_form->addRow(QString(), qa_hint);
+
     col_lay->addStretch(1);
 
     center_h->addWidget(col, 1);
@@ -374,6 +395,9 @@ void SettingsPage::loadConfig(const ciel::Config& cfg) {
     compact_thresh_spin_->setValue(cfg.compact_threshold);
     run_watch_daemon_check_->setChecked(cfg.run_watch_daemon);
     start_at_login_check_->setChecked(AutostartManager::isEnabled());
+    quick_ask_enabled_check_->setChecked(cfg.quick_ask_enabled);
+    quick_ask_shortcut_edit_->setText(QString::fromStdString(cfg.quick_ask_shortcut));
+    quick_ask_auto_screen_check_->setChecked(cfg.quick_ask_auto_attach_screen);
 }
 
 void SettingsPage::handleSave() {
@@ -400,6 +424,10 @@ void SettingsPage::handleSave() {
     cfg.compact_threshold = compact_thresh_spin_->value();
     cfg.hide_sidebar_by_default = hide_sidebar_check_->isChecked();
     cfg.run_watch_daemon = run_watch_daemon_check_->isChecked();
+    cfg.quick_ask_enabled = quick_ask_enabled_check_->isChecked();
+    const QString qa_shortcut = quick_ask_shortcut_edit_->text().trimmed();
+    cfg.quick_ask_shortcut = qa_shortcut.isEmpty() ? std::string("Meta+Shift+Space") : qa_shortcut.toStdString();
+    cfg.quick_ask_auto_attach_screen = quick_ask_auto_screen_check_->isChecked();
 
     QString autostart_err;
     if (!AutostartManager::setEnabled(start_at_login_check_->isChecked(), {}, &autostart_err) &&

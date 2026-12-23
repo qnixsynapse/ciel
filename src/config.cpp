@@ -194,6 +194,18 @@ bool load_settings(Config& cfg, const std::string& path) {
         if (j.contains("run_watch_daemon") && j["run_watch_daemon"].is_boolean()) {
             cfg.run_watch_daemon = j["run_watch_daemon"].get<bool>();
         }
+        if (j.contains("quick_ask_enabled") && j["quick_ask_enabled"].is_boolean()) {
+            cfg.quick_ask_enabled = j["quick_ask_enabled"].get<bool>();
+        }
+        if (j.contains("quick_ask_shortcut") && j["quick_ask_shortcut"].is_string()) {
+            const std::string shortcut = trim_ws(j["quick_ask_shortcut"].get<std::string>());
+            if (!shortcut.empty()) {
+                cfg.quick_ask_shortcut = shortcut;
+            }
+        }
+        if (j.contains("quick_ask_auto_attach_screen") && j["quick_ask_auto_attach_screen"].is_boolean()) {
+            cfg.quick_ask_auto_attach_screen = j["quick_ask_auto_attach_screen"].get<bool>();
+        }
         if (j.contains("bg_job_stall_min") && j["bg_job_stall_min"].is_number_integer()) {
             cfg.bg_job_stall_min = j["bg_job_stall_min"].get<int>();
         }
@@ -281,6 +293,9 @@ bool save_settings(const Config& cfg, const std::string& path) {
         j["dream_times"] = cfg.dream_times;
         j["hide_sidebar_by_default"] = cfg.hide_sidebar_by_default;
         j["run_watch_daemon"] = cfg.run_watch_daemon;
+        j["quick_ask_enabled"] = cfg.quick_ask_enabled;
+        j["quick_ask_shortcut"] = cfg.quick_ask_shortcut;
+        j["quick_ask_auto_attach_screen"] = cfg.quick_ask_auto_attach_screen;
         j["bg_job_stall_min"] = cfg.bg_job_stall_min;
         j["bg_job_max_runtime_sec"] = cfg.bg_job_max_runtime_sec;
         j["bg_job_auto_kill"] = cfg.bg_job_auto_kill;

@@ -1,5 +1,6 @@
 #include "config.hpp"
 #include "service/autostart_manager.hpp"
+#include "service/global_shortcut_controller.hpp"
 #include "service/tray_fallback_controller.hpp"
 #include "service/watch_daemon_manager.hpp"
 #include "watch/watch_daemon.hpp"
@@ -619,6 +620,32 @@ void test_watch_daemon_manager_pidfile_guard() {
 
 } // namespace
 
+void test_quick_ask_shortcut_and_config_persistence() {
+    assert(ciel::studio::toPortalShortcutTrigger(QStringLiteral("Meta+Shift+Space")) ==
+           QStringLiteral("LOGO+SHIFT+space"));
+    assert(ciel::studio::toPortalShortcutTrigger(QStringLiteral("Ctrl+Alt+K")) ==
+           QStringLiteral("CTRL+ALT+K"));
+    assert(ciel::studio::toPortalShortcutTrigger(QStringLiteral("Super+Shift+A")) ==
+           QStringLiteral("LOGO+SHIFT+A"));
+
+    const fs::path tmp = make_temp_dir("ciel_quick_ask_cfg");
+    const std::string settings_path = (tmp / "settings.json").string();
+
+    ciel::Config out;
+    out.quick_ask_enabled = false;
+    out.quick_ask_shortcut = "Ctrl+Shift+Space";
+    out.quick_ask_auto_attach_screen = true;
+    assert(ciel::save_settings(out, settings_path));
+
+    ciel::Config loaded;
+    assert(ciel::load_settings(loaded, settings_path));
+    assert(loaded.quick_ask_enabled == false);
+    assert(loaded.quick_ask_shortcut == "Ctrl+Shift+Space");
+    assert(loaded.quick_ask_auto_attach_screen == true);
+
+    fs::remove_all(tmp);
+}
+
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
 
@@ -628,6 +655,7 @@ int main(int argc, char** argv) {
     test_config_run_watch_daemon_persistence();
     test_tray_fallback_visibility_and_live_toggle();
     test_watch_daemon_manager_pidfile_guard();
+    test_quick_ask_shortcut_and_config_persistence();
 
     std::cout << "All ciel_studio_service tests passed!\n";
     return 0;
