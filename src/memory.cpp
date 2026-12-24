@@ -2875,6 +2875,8 @@ struct DreamToolState {
     std::vector<std::string> updated_topics;
     std::vector<std::string> deleted_topics;
     std::vector<std::string> completed_actions;
+    std::vector<std::string> seen_search_queries;
+    int search_calls = 0;
     bool finished = false;
     std::string summary;
     int pruned_count = 0;
@@ -3331,12 +3333,29 @@ std::string execute_dream_tool(
     }
 
     if (name == "dream_search") {
+        constexpr int MAX_DREAM_SEARCHES = 12;
         std::string query = arguments.contains("query") && arguments["query"].is_string()
             ? trim_copy(arguments["query"].get<std::string>()) : "";
         if (query.empty()) {
             set_ok(false);
             return "Error: 'query' parameter is required.";
         }
+        std::string norm_query = query;
+        std::transform(norm_query.begin(), norm_query.end(), norm_query.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (std::find(state.seen_search_queries.begin(), state.seen_search_queries.end(), norm_query)
+            != state.seen_search_queries.end()) {
+            set_ok(false);
+            return "Duplicate query: you already searched for '" + query +
+                   "' in this dream cycle. Do not search for it again; proceed to edit memory.md or topics/, or call dream_finish.";
+        }
+        if (state.search_calls >= MAX_DREAM_SEARCHES) {
+            set_ok(false);
+            return "Search budget reached (" + std::to_string(MAX_DREAM_SEARCHES) +
+                   " searches in this dream cycle). Stop searching and proceed to edit memory.md or topics/ with what you have, or call dream_finish.";
+        }
+        state.seen_search_queries.push_back(std::move(norm_query));
+        ++state.search_calls;
         auto results = store.search(query, "", store.model_id());
         set_ok(true);
         if (results.empty()) {
@@ -3423,6 +3442,14 @@ int estimate_dream_messages_tokens(const std::vector<json>& msgs) {
     return static_cast<int>(chars / 3) + 64;
 }
 
+json build_dream_system_note(const Provider* provider, const std::string& text) {
+    const bool use_system_role = !provider || provider->capabilities().supports_mid_system_role;
+    if (use_system_role) {
+        return {{"role", "system"}, {"content", text}};
+    }
+    return {{"role", "user"}, {"content", "[SYSTEM EVENT]\n" + text}};
+}
+
 bool compact_dream_messages(
     Provider& provider,
     HttpClient& http,
@@ -3444,14 +3471,13 @@ bool compact_dream_messages(
 
     while (sum_prefix.size() >= 2) {
         std::vector<json> summarize_msgs = sum_prefix;
-        summarize_msgs.push_back({
-            {"role", "user"},
-            {"content",
-             "[DREAM COMPACTION]\nSummarize the dream consolidation progress so far so we can continue in a fresh context window. "
-             "Include: (1) which journal entries have already been consolidated or discarded, "
-             "(2) which files (`memory.md` / `topics/<name>.md`) were read, edited, written, or deleted, and "
-             "(3) what remaining journal items or housekeeping tasks still need to be completed before calling `dream_finish`."}
-        });
+        summarize_msgs.push_back(build_dream_system_note(
+            &provider,
+            "[DREAM COMPACTION]\nSummarize the dream consolidation progress so far so we can continue in a fresh context window. "
+            "Include: (1) which journal entries have already been consolidated or discarded, "
+            "(2) which files (`memory.md` / `topics/<name>.md`) were read, edited, written, or deleted, and "
+            "(3) what remaining journal items or housekeeping tasks still need to be completed before calling `dream_finish`."
+        ));
 
         json req = provider.build_compaction_request(summarize_msgs, dream_tools, model_name, reasoning_effort);
         summary.clear();
@@ -3490,10 +3516,10 @@ bool compact_dream_messages(
 
     std::vector<json> compacted;
     compacted.push_back(messages[0]);
-    compacted.push_back({
-        {"role", "user"},
-        {"content", "[COMPACTED DREAM CONTEXT]\n" + trim_copy(summary)}
-    });
+    compacted.push_back(build_dream_system_note(
+        &provider,
+        "[COMPACTED DREAM CONTEXT]\n" + trim_copy(summary)
+    ));
     for (size_t i = tail_start; i < messages.size(); ++i) {
         compacted.push_back(std::move(messages[i]));
     }
@@ -4068,6 +4094,12 @@ DreamResult MemoryManager::trigger_dream(
             if (tool_state.finished) {
                 break;
             }
+            if (!tool_state.mutated() && iter == MAX_DREAM_ITERS - 3) {
+                messages.push_back(build_dream_system_note(
+                    provider_.get(),
+                    "You have only 3 iterations left and have not made any updates yet. Stop searching now; either apply your consolidation edits to memory.md / topics/ or call dream_finish."
+                ));
+            }
             continue;
         }
 
@@ -4115,10 +4147,10 @@ DreamResult MemoryManager::trigger_dream(
             if (!content_buf.empty()) {
                 messages.push_back({{"role", "assistant"}, {"content", content_buf}});
             }
-            messages.push_back({
-                {"role", "user"},
-                {"content", "Please use your dream tools (dream_edit_memory, dream_edit_topic, dream_write_memory, dream_write_topic, dream_delete_topic, etc.) to consolidate memory and then call dream_finish."}
-            });
+            messages.push_back(build_dream_system_note(
+                provider_.get(),
+                "Please use your dream tools (dream_edit_memory, dream_edit_topic, dream_write_memory, dream_write_topic, dream_delete_topic, etc.) to consolidate memory and then call dream_finish."
+            ));
             continue;
         }
 
