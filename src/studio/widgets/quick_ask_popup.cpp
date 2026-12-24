@@ -6,6 +6,7 @@
 #include <QBuffer>
 #include <QClipboard>
 #include <QCursor>
+#include <QDesktopServices>
 #include <QDir>
 #include <QDragEnterEvent>
 #include <QDropEvent>
@@ -17,11 +18,14 @@
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QImage>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QKeyEvent>
 #include <QMenu>
 #include <QMimeData>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPointer>
 #include <QScreen>
 #include <QScrollBar>
 #include <QSignalBlocker>
@@ -30,6 +34,9 @@
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <QWebEnginePage>
+#include <QWebEngineSettings>
+#include <QWebEngineView>
 #ifdef CIEL_HAVE_LAYER_SHELL_QT
 #include <LayerShellQt/Window>
 #endif
@@ -55,6 +62,52 @@ QPixmap makePreviewThumb(const QImage& img) {
     }
     return QPixmap::fromImage(
         img.scaled(kChipThumbW * 2, kChipThumbH * 2, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation));
+}
+
+class QuickAskWebPage final : public QWebEnginePage {
+public:
+    explicit QuickAskWebPage(QObject* parent = nullptr)
+        : QWebEnginePage(parent) {}
+
+protected:
+    bool acceptNavigationRequest(const QUrl& url,
+                                 QWebEnginePage::NavigationType type,
+                                 bool isMainFrame) override {
+        if (type == QWebEnginePage::NavigationTypeLinkClicked) {
+            QDesktopServices::openUrl(url);
+            return false;
+        }
+        return QWebEnginePage::acceptNavigationRequest(url, type, isMainFrame);
+    }
+};
+
+QString buildQuickAskMathCss(const ThemePalette& pal) {
+    const bool dark = (pal.mode == ThemeMode::Dark);
+    const QString katex_bg = dark ? QStringLiteral("rgba(255,255,255,0.06)") : QStringLiteral("rgba(0,0,0,0.04)");
+    const QString sb_thumb = dark ? QStringLiteral("rgba(255,255,255,0.22)") : QStringLiteral("rgba(0,0,0,0.20)");
+    const QString sb_hover = dark ? QStringLiteral("rgba(255,255,255,0.36)") : QStringLiteral("rgba(0,0,0,0.34)");
+    return MarkdownRenderer::buildThemeCss(pal) + QStringLiteral(R"(
+        html, body {
+            background: transparent !important;
+            margin: 0;
+            padding: 2px 4px 2px 2px;
+            font-size: 13px;
+            overflow-x: hidden;
+            overflow-y: auto;
+        }
+        .katex-display {
+            background-color: %1 !important;
+            margin: 8px 0;
+            padding: 8px 12px;
+            border-radius: 8px;
+            overflow-x: auto;
+            overflow-y: hidden;
+        }
+        ::-webkit-scrollbar { width: 6px; height: 6px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: %2; border-radius: 3px; }
+        ::-webkit-scrollbar-thumb:hover { background: %3; }
+    )").arg(katex_bg, sb_thumb, sb_hover);
 }
 
 bool isWaylandPlatform() {
@@ -252,14 +305,14 @@ QuickAskPopup::QuickAskPopup(ThemeManager* theme, QWidget* parent)
 
     // Expandable one-time response drawer
     answer_panel_ = new QWidget(this);
-    auto* ans_layout = new QVBoxLayout(answer_panel_);
-    ans_layout->setContentsMargins(0, 2, 0, 0);
-    ans_layout->setSpacing(8);
+    answer_layout_ = new QVBoxLayout(answer_panel_);
+    answer_layout_->setContentsMargins(0, 2, 0, 0);
+    answer_layout_->setSpacing(8);
 
     answer_divider_ = new QFrame(answer_panel_);
     answer_divider_->setFrameShape(QFrame::HLine);
     answer_divider_->setFixedHeight(1);
-    ans_layout->addWidget(answer_divider_);
+    answer_layout_->addWidget(answer_divider_);
 
     answer_view_ = new QTextBrowser(answer_panel_);
     answer_view_->setReadOnly(true);
@@ -269,7 +322,7 @@ QuickAskPopup::QuickAskPopup(ThemeManager* theme, QWidget* parent)
     answer_view_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     answer_view_->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     answer_view_->setMinimumHeight(80);
-    ans_layout->addWidget(answer_view_);
+    answer_layout_->addWidget(answer_view_);
 
     auto* footer = new QHBoxLayout();
     footer->setContentsMargins(0, 0, 0, 0);
@@ -291,7 +344,7 @@ QuickAskPopup::QuickAskPopup(ThemeManager* theme, QWidget* parent)
     close_btn_->setFixedHeight(28);
     footer->addWidget(close_btn_);
 
-    ans_layout->addLayout(footer);
+    answer_layout_->addLayout(footer);
     answer_panel_->hide();
     outer->addWidget(answer_panel_);
 
@@ -482,9 +535,13 @@ void QuickAskPopup::onQuickAskDelta(quint64 request_id, const QString& delta) {
         }
     }
     orb_->onTokenChunk();
+    const bool first_chunk = !answer_panel_->isVisible();
     response_buffer_ += delta;
-    setAnswerVisible(true);
-    if (!render_timer_.isActive()) {
+    if (first_chunk) {
+        renderAnswerMarkdown();
+        setAnswerVisible(true);
+        syncHeightToContent();
+    } else if (!render_timer_.isActive()) {
         render_timer_.start();
     }
 }
@@ -784,6 +841,7 @@ void QuickAskPopup::applyTheme() {
     answer_view_->setStyleSheet(QStringLiteral(
         "QTextBrowser { background: transparent; color: %1; font-size: 13px; border: none; }")
         .arg(text_col));
+    applyMathThemeCss();
     if (!response_buffer_.isEmpty()) {
         renderAnswerMarkdown();
     }
@@ -1076,9 +1134,7 @@ void QuickAskPopup::handleSubmitOrCancel() {
     last_prompt_ = effective_prompt;
     last_image_data_uris_ = image_uris;
     last_attached_files_ = files;
-    response_buffer_.clear();
-    answer_view_->clear();
-    setAnswerVisible(false);
+    clearAnswerViews();
     setStatusText(QStringLiteral("Thinking…"));
 
     generating_ = true;
@@ -1209,26 +1265,170 @@ void QuickAskPopup::setInputEnabled(bool enabled) {
     updateCaptureButton();
 }
 
-void QuickAskPopup::resetConversation() {
+void QuickAskPopup::clearAnswerViews() {
     render_timer_.stop();
     response_buffer_.clear();
     needs_paragraph_break_ = false;
+    use_math_view_ = false;
+    pending_math_fragment_.clear();
+    math_doc_height_ = 0;
+    if (answer_view_) {
+        answer_view_->clear();
+        answer_view_->document()->clear();
+        answer_view_->setFixedHeight(60);
+        answer_view_->show();
+        if (answer_view_->viewport()) {
+            answer_view_->viewport()->update();
+        }
+    }
+    if (answer_web_view_) {
+        answer_web_view_->hide();
+        answer_web_view_->setFixedHeight(60);
+        if (math_page_ready_ && answer_web_view_->page()) {
+            QPointer<QuickAskPopup> self(this);
+            answer_web_view_->page()->runJavaScript(
+                QStringLiteral("window.renderCielContent('');"),
+                [self](const QVariant&) {
+                    if (!self || self->use_math_view_ || !self->answer_web_view_ || !self->answer_web_view_->page()) {
+                        return;
+                    }
+                    self->answer_web_view_->page()->setLifecycleState(QWebEnginePage::LifecycleState::Frozen);
+                });
+        }
+    }
+    setAnswerVisible(false);
+    syncHeightToContent();
+    update();
+}
+
+void QuickAskPopup::resetConversation() {
     last_prompt_.clear();
     last_image_data_uris_.clear();
     last_attached_files_.clear();
-    if (answer_view_) {
-        answer_view_->clear();
-    }
-    setAnswerVisible(false);
+    clearAnswerViews();
     emit sessionResetRequested();
 }
 
+void QuickAskPopup::ensureMathView() {
+    if (answer_web_view_) {
+        if (math_page_ready_ && answer_web_view_->page()) {
+            answer_web_view_->page()->setLifecycleState(QWebEnginePage::LifecycleState::Active);
+        }
+        return;
+    }
+    answer_web_view_ = new QWebEngineView(answer_panel_);
+    auto* pg = new QuickAskWebPage(answer_web_view_);
+    answer_web_view_->setPage(pg);
+    pg->setBackgroundColor(Qt::transparent);
+    answer_web_view_->setAttribute(Qt::WA_TranslucentBackground, true);
+    answer_web_view_->setStyleSheet(QStringLiteral("QWebEngineView { background: transparent; border: none; }"));
+    answer_web_view_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    answer_web_view_->setMinimumHeight(60);
+    pg->settings()->setAttribute(QWebEngineSettings::ShowScrollBars, true);
+    pg->settings()->setAttribute(QWebEngineSettings::LocalContentCanAccessFileUrls, true);
+    // Keep hidden until loadFinished + first render completes to avoid opaque flash.
+    answer_web_view_->hide();
+    // Insert right after answer_view_ (above the footer buttons so WebEngine stays well inside rounded corners).
+    const int idx = answer_layout_ ? answer_layout_->indexOf(answer_view_) : -1;
+    if (answer_layout_ && idx >= 0) {
+        answer_layout_->insertWidget(idx + 1, answer_web_view_);
+    } else if (answer_layout_) {
+        answer_layout_->addWidget(answer_web_view_);
+    }
+
+    QPointer<QuickAskPopup> self(this);
+    connect(pg, &QWebEnginePage::loadFinished, this, [self](bool ok) {
+        if (!self || !ok || !self->answer_web_view_) {
+            return;
+        }
+        self->math_page_ready_ = true;
+        self->applyMathThemeCss();
+        if (self->use_math_view_ && !self->pending_math_fragment_.isEmpty()) {
+            self->pushMathFragment(self->pending_math_fragment_);
+        } else if (self->answer_web_view_->page()) {
+            self->answer_web_view_->page()->setLifecycleState(QWebEnginePage::LifecycleState::Frozen);
+        }
+    });
+}
+
+void QuickAskPopup::applyMathThemeCss() {
+    if (!answer_web_view_ || !math_page_ready_ || !answer_web_view_->page()) {
+        return;
+    }
+    const ThemePalette pal = theme_ ? theme_->palette() : ThemePalette{};
+    const QString css = buildQuickAskMathCss(pal);
+    const QString js_arg = QString::fromUtf8(QJsonDocument(QJsonArray{css}).toJson(QJsonDocument::Compact));
+    answer_web_view_->page()->runJavaScript(QStringLiteral("window.setCielThemeCss(%1[0]);").arg(js_arg));
+}
+
+void QuickAskPopup::pushMathFragment(const QString& html_fragment) {
+    pending_math_fragment_ = html_fragment;
+    if (!answer_web_view_ || !math_page_ready_ || !answer_web_view_->page()) {
+        return;
+    }
+    if (math_render_in_flight_) {
+        math_render_queued_ = true;
+        return;
+    }
+    math_render_in_flight_ = true;
+    math_render_queued_ = false;
+    const QString js_arg = QString::fromUtf8(QJsonDocument(QJsonArray{html_fragment}).toJson(QJsonDocument::Compact));
+    QPointer<QuickAskPopup> self(this);
+    answer_web_view_->page()->runJavaScript(
+        QStringLiteral("(function(){ return window.renderCielContent(%1[0]); })();").arg(js_arg),
+        [self](const QVariant& res) {
+            if (!self) {
+                return;
+            }
+            self->math_render_in_flight_ = false;
+            if (!self->use_math_view_) {
+                return;
+            }
+            const int h = res.toMap().value(QStringLiteral("h"), 0).toInt();
+            if (h > 0) {
+                self->math_doc_height_ = h;
+                if (self->answer_view_ && self->answer_view_->isVisible()) {
+                    self->answer_view_->hide();
+                }
+                if (self->answer_web_view_ && !self->answer_web_view_->isVisible()) {
+                    self->answer_web_view_->show();
+                }
+                self->syncHeightToContent();
+            }
+            if (self->math_render_queued_ && !self->pending_math_fragment_.isEmpty()) {
+                self->math_render_queued_ = false;
+                self->pushMathFragment(self->pending_math_fragment_);
+            }
+        });
+}
+
 void QuickAskPopup::renderAnswerMarkdown() {
+    const ThemePalette pal = theme_ ? theme_->palette() : ThemePalette{};
+    if (!use_math_view_) {
+        const QString frag = MarkdownRenderer::toHtmlFragment(response_buffer_, false);
+        if (frag.contains(QLatin1String("<x-equation"))) {
+            use_math_view_ = true;
+            pending_math_fragment_ = frag;
+            ensureMathView();
+            if (!math_shell_loaded_) {
+                math_shell_loaded_ = true;
+                answer_web_view_->setHtml(MarkdownRenderer::buildDocumentShell(pal), MarkdownRenderer::katexBaseUrl());
+            } else if (math_page_ready_) {
+                applyMathThemeCss();
+                pushMathFragment(frag);
+            }
+            // Keep QTextBrowser rendered until WebEngine completes its first frame.
+        }
+    } else {
+        const QString frag = MarkdownRenderer::toHtmlFragment(response_buffer_, false);
+        pushMathFragment(frag);
+        return;
+    }
+
     QScrollBar* sb = answer_view_->verticalScrollBar();
     const bool at_bottom = !sb || (sb->value() >= sb->maximum() - 12);
     const int prev_scroll = sb ? sb->value() : 0;
 
-    const ThemePalette pal = theme_ ? theme_->palette() : ThemePalette{};
     answer_view_->setHtml(MarkdownRenderer::toRichTextHtml(response_buffer_, pal));
 
     syncHeightToContent();
@@ -1391,27 +1591,35 @@ void QuickAskPopup::syncHeightToContent() {
 
     layout()->activate();
     if (answer_panel_->isVisible()) {
+        const bool using_web = (use_math_view_ && answer_web_view_ && answer_web_view_->isVisible());
+        QWidget* active_view = using_web ? static_cast<QWidget*>(answer_web_view_)
+                                         : static_cast<QWidget*>(answer_view_);
         const int current_h = layout()->sizeHint().height();
-        const int chrome_h = std::max(0, current_h - answer_view_->height());
+        const int chrome_h = std::max(0, current_h - active_view->height());
         const int max_view_h = std::max(80, max_popup_h - chrome_h);
 
-        int content_w = answer_view_->viewport()->width();
-        if (content_w < 120) {
-            content_w = std::max(120, kPopupWidth - 28);
-        }
-        answer_view_->document()->setTextWidth(content_w);
-        int doc_h = static_cast<int>(std::ceil(answer_view_->document()->size().height()));
-        if (doc_h + 10 > max_view_h) {
-            const int sb_w = answer_view_->style()->pixelMetric(QStyle::PM_ScrollBarExtent, nullptr, answer_view_);
-            const int narrow_w = std::max(120, content_w - sb_w);
-            if (narrow_w != content_w) {
-                answer_view_->document()->setTextWidth(narrow_w);
-                doc_h = static_cast<int>(std::ceil(answer_view_->document()->size().height()));
+        int doc_h = 0;
+        if (using_web) {
+            doc_h = math_doc_height_;
+        } else {
+            int content_w = answer_view_->viewport()->width();
+            if (content_w < 120) {
+                content_w = std::max(120, kPopupWidth - 28);
+            }
+            answer_view_->document()->setTextWidth(content_w);
+            doc_h = static_cast<int>(std::ceil(answer_view_->document()->size().height()));
+            if (doc_h + 10 > max_view_h) {
+                const int sb_w = answer_view_->style()->pixelMetric(QStyle::PM_ScrollBarExtent, nullptr, answer_view_);
+                const int narrow_w = std::max(120, content_w - sb_w);
+                if (narrow_w != content_w) {
+                    answer_view_->document()->setTextWidth(narrow_w);
+                    doc_h = static_cast<int>(std::ceil(answer_view_->document()->size().height()));
+                }
             }
         }
         const int view_h = std::clamp(doc_h + 10, 60, max_view_h);
-        if (answer_view_->height() != view_h) {
-            answer_view_->setFixedHeight(view_h);
+        if (active_view->height() != view_h) {
+            active_view->setFixedHeight(view_h);
         }
     }
     layout()->activate();
