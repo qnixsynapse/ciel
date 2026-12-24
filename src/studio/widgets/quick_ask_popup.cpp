@@ -567,6 +567,7 @@ void QuickAskPopup::dismiss() {
     if (generating_) {
         emit cancelRequested(current_request_id_);
         generating_ = false;
+        orb_->setState(OrbState::Resting);
         setInputEnabled(true);
         updateSendButton();
     }

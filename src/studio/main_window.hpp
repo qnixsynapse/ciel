@@ -70,6 +70,7 @@ private slots:
 private:
     void wireSignals();
     void updateTrayActivity(OrbState state, const QString& label, const QString& detail = QString());
+    void restoreTrayAfterQuickAsk();
     void updateModelLoadedState(bool loaded);
     void recomputeSelectedModelLoaded();
     void runFirstLaunchOnboardingIfNeeded();
@@ -91,6 +92,8 @@ private:
     QString active_model_;
     QVector<ModelItem> last_models_;
     bool tray_turn_active_ = false;
+    bool quick_ask_active_ = false;
+    quint64 quick_ask_request_id_ = 0;
     OrbState tray_state_ = OrbState::Resting;
     QTimer* model_poll_timer_ = nullptr;
 

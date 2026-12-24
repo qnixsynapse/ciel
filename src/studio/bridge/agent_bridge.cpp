@@ -67,9 +67,9 @@ void AgentBridge::initBridge(bool load_from_settings) {
     idle_compact_timer_ = new QTimer(this);
     idle_compact_timer_->setInterval(5000);
     connect(idle_compact_timer_, &QTimer::timeout, this, [this]() {
-        if (busy_.load() || !agent_) return;
+        if (busy_.load() || quick_ask_active_.load() || !agent_) return;
         enqueueTask([this]() {
-            if (!busy_.load() && agent_) {
+            if (!busy_.load() && !quick_ask_active_.load() && agent_) {
                 syncSettingsIfChanged();
             }
         });
@@ -83,7 +83,7 @@ void AgentBridge::initBridge(bool load_from_settings) {
             last_dream_check_tp_ = now_tp;
             auto_dream_queued_.store(true);
             enqueueTask([this]() {
-                if (busy_.load() || !agent_ || !agent_->should_auto_dream() || !agent_->is_selected_model_loaded()) {
+                if (busy_.load() || quick_ask_active_.load() || !agent_ || !agent_->should_auto_dream() || !agent_->is_selected_model_loaded()) {
                     auto_dream_queued_.store(false);
                     return;
                 }
@@ -709,6 +709,10 @@ void AgentBridge::noteUiActivity() {
     }
 }
 
+bool AgentBridge::isQuickAskActive() const noexcept {
+    return quick_ask_active_.load();
+}
+
 bool AgentBridge::isDreaming() const noexcept {
     return dreaming_.load();
 }
@@ -722,9 +726,9 @@ bool AgentBridge::autoDreamRanThisIdle() const noexcept {
 }
 
 void AgentBridge::requestDreamViewCheck() {
-    if (busy_.load() || !agent_) return;
+    if (busy_.load() || quick_ask_active_.load() || !agent_) return;
     enqueueTask([this]() {
-        if (busy_.load() || !agent_) return;
+        if (busy_.load() || quick_ask_active_.load() || !agent_) return;
         if (!agent_->is_selected_model_loaded()) return;
         const bool due = agent_->should_auto_dream();
         if (due || auto_dream_ran_this_idle_.load() || dreaming_.load()) {
@@ -1653,6 +1657,7 @@ void AgentBridge::requestQuickAsk(quint64 request_id,
                                   const QString& prompt,
                                   const QStringList& image_data_uris,
                                   const QStringList& attached_files) {
+    touchActivity();
     ciel::Config cfg_snapshot;
     {
         std::lock_guard<std::mutex> lock(config_mutex_);
@@ -1670,6 +1675,7 @@ void AgentBridge::requestQuickAsk(quint64 request_id,
         }
         active_quick_ask_request_id_ = request_id;
         active_quick_ask_cancel_ = cancel_flag;
+        quick_ask_active_.store(true);
     }
 
     const bool should_pause_bg = busy_.load() && mainTurnSupportsSlotPause();
@@ -1702,8 +1708,15 @@ void AgentBridge::requestQuickAsk(quint64 request_id,
                  cancel_flag = std::move(cancel_flag)]() {
         struct ResumeGuard {
             QPointer<AgentBridge> guard;
+            quint64 request_id = 0;
             bool active = false;
             ~ResumeGuard() {
+                if (guard) {
+                    std::lock_guard<std::mutex> lock(guard->quick_ask_mutex_);
+                    if (guard->active_quick_ask_request_id_ == request_id) {
+                        guard->quick_ask_active_.store(false);
+                    }
+                }
                 if (active && guard && guard->paused_bg_for_quick_ask_.exchange(false)) {
                     QPointer<AgentBridge> g = guard;
                     QMetaObject::invokeMethod(g, [g]() {
@@ -1712,7 +1725,7 @@ void AgentBridge::requestQuickAsk(quint64 request_id,
                     }, Qt::QueuedConnection);
                 }
             }
-        } resume_guard{guard, false};
+        } resume_guard{guard, request_id, false};
 
         if (should_pause_bg && guard && guard->agent_) {
             guard->paused_bg_for_quick_ask_.store(true);

@@ -338,7 +338,7 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
     dream_idle_timer_ = new QTimer(this);
     dream_idle_timer_->setInterval(10000);
     connect(dream_idle_timer_, &QTimer::timeout, this, [this]() {
-        if (in_dream_view_ || bridge_->isBusy()) return;
+        if (in_dream_view_ || bridge_->isBusy() || bridge_->isQuickAskActive() || quick_ask_active_) return;
         const auto now_tp = std::chrono::steady_clock::now();
         const auto idle_sec = std::chrono::duration_cast<std::chrono::seconds>(
             now_tp - last_ui_activity_tp_).count();
@@ -395,25 +395,99 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
     connect(quick_ask_popup_, &QuickAskPopup::captureScreenRequested,
             screen_capture_.get(), &IScreenCaptureBackend::captureFullScreen);
     connect(quick_ask_popup_, &QuickAskPopup::submitRequested,
-            bridge_, &AgentBridge::requestQuickAsk);
+            this, [this](quint64 request_id,
+                         const QString& prompt,
+                         const QStringList& image_data_uris,
+                         const QStringList& attached_files) {
+        quick_ask_active_ = true;
+        quick_ask_request_id_ = request_id;
+        last_ui_activity_tp_ = std::chrono::steady_clock::now();
+        updateTrayActivity(OrbState::Prefill, QStringLiteral("Prefilling"), QStringLiteral("Quick Ask"));
+        bridge_->requestQuickAsk(request_id, prompt, image_data_uris, attached_files);
+    });
     connect(quick_ask_popup_, &QuickAskPopup::cancelRequested,
-            bridge_, &AgentBridge::cancelQuickAsk);
+            this, [this](quint64 request_id) {
+        bridge_->cancelQuickAsk(request_id);
+        if (request_id == 0 || request_id == quick_ask_request_id_) {
+            restoreTrayAfterQuickAsk();
+        }
+    });
     connect(quick_ask_popup_, &QuickAskPopup::openInThreadRequested,
             this, &MainWindow::openQuickAskInThread);
     connect(bridge_, &AgentBridge::quickAskDelta,
-            quick_ask_popup_, &QuickAskPopup::onQuickAskDelta);
+            this, [this](quint64 request_id, const QString& delta) {
+        quick_ask_popup_->onQuickAskDelta(request_id, delta);
+        if (quick_ask_active_ && request_id == quick_ask_request_id_) {
+            if (tray_backend_) {
+                tray_backend_->onTokenChunk();
+            }
+            if (tray_state_ != OrbState::Streaming) {
+                updateTrayActivity(OrbState::Streaming, QStringLiteral("Generating"), QStringLiteral("Quick Ask"));
+            }
+        }
+    });
     connect(bridge_, &AgentBridge::quickAskStatus,
-            quick_ask_popup_, &QuickAskPopup::onQuickAskStatus);
+            this, [this](quint64 request_id, const QString& status) {
+        quick_ask_popup_->onQuickAskStatus(request_id, status);
+        if (!quick_ask_active_ || request_id != quick_ask_request_id_) {
+            return;
+        }
+        if (status.startsWith(QLatin1String("Taking action")) ||
+            status.startsWith(QLatin1String("Taking an action")) ||
+            status.startsWith(QLatin1String("Running:"))) {
+            updateTrayActivity(OrbState::ToolCalling, QStringLiteral("Tool calling"), status);
+        } else if (status.startsWith(QLatin1String("Reasoning")) ||
+                   status.startsWith(QLatin1String("Thinking")) ||
+                   status.startsWith(QLatin1String("Processing"))) {
+            updateTrayActivity(OrbState::Reasoning, QStringLiteral("Thinking"), status);
+        } else if (status.startsWith(QLatin1String("Reading")) ||
+                   status.startsWith(QLatin1String("Prefilling")) ||
+                   status.startsWith(QLatin1String("Pausing"))) {
+            updateTrayActivity(OrbState::Prefill, QStringLiteral("Prefilling"), status);
+        } else if (tray_state_ != OrbState::Resting && tray_state_ != OrbState::Dreaming) {
+            updateTrayActivity(tray_state_, QStringLiteral("Quick Ask"), status);
+        }
+    });
     connect(bridge_, &AgentBridge::quickAskReasoningPulse,
-            quick_ask_popup_, &QuickAskPopup::onQuickAskReasoningPulse);
+            this, [this](quint64 request_id) {
+        quick_ask_popup_->onQuickAskReasoningPulse(request_id);
+        if (quick_ask_active_ && request_id == quick_ask_request_id_) {
+            if (tray_backend_) {
+                tray_backend_->onTokenChunk();
+            }
+            if (tray_state_ != OrbState::Reasoning) {
+                updateTrayActivity(OrbState::Reasoning, QStringLiteral("Thinking"), QStringLiteral("Quick Ask"));
+            }
+        }
+    });
     connect(bridge_, &AgentBridge::quickAskPrefillProgress,
-            quick_ask_popup_, &QuickAskPopup::onQuickAskPrefillProgress);
+            this, [this](quint64 request_id, int processed, int total, int cache) {
+        quick_ask_popup_->onQuickAskPrefillProgress(request_id, processed, total, cache);
+        if (quick_ask_active_ && request_id == quick_ask_request_id_) {
+            if (tray_backend_) {
+                tray_backend_->onPrefillProgress(processed, total, cache);
+            }
+            if (tray_state_ != OrbState::Prefill) {
+                updateTrayActivity(OrbState::Prefill, QStringLiteral("Prefilling"), QStringLiteral("Quick Ask"));
+            }
+        }
+    });
     connect(bridge_, &AgentBridge::quickAskTimings,
             quick_ask_popup_, &QuickAskPopup::onQuickAskTimings);
     connect(bridge_, &AgentBridge::quickAskFinished,
-            quick_ask_popup_, &QuickAskPopup::onQuickAskFinished);
+            this, [this](quint64 request_id) {
+        quick_ask_popup_->onQuickAskFinished(request_id);
+        if (request_id == quick_ask_request_id_) {
+            restoreTrayAfterQuickAsk();
+        }
+    });
     connect(bridge_, &AgentBridge::quickAskFailed,
-            quick_ask_popup_, &QuickAskPopup::onQuickAskFailed);
+            this, [this](quint64 request_id, const QString& error) {
+        quick_ask_popup_->onQuickAskFailed(request_id, error);
+        if (request_id == quick_ask_request_id_) {
+            restoreTrayAfterQuickAsk();
+        }
+    });
     connect(bridge_, &AgentBridge::activeModalitiesChanged,
             quick_ask_popup_, &QuickAskPopup::setInputModalities);
 
@@ -474,7 +548,7 @@ void MainWindow::wireSignals() {
     });
     connect(watch_service_, &WatchService::stateChanged, this,
             [this](ciel::watch::TrayState st, const QString& detail) {
-        if (tray_turn_active_ || bridge_->isDreaming() || tray_state_ == OrbState::Compacting) {
+        if (tray_turn_active_ || quick_ask_active_ || bridge_->isDreaming() || tray_state_ == OrbState::Compacting) {
             return;
         }
         switch (st) {
@@ -765,14 +839,16 @@ void MainWindow::wireSignals() {
             dream_view_->setDreamingActive(true);
             dream_view_->setStatusText(QStringLiteral("Consolidating episodic memories..."));
         }
-        updateTrayActivity(OrbState::Dreaming, QStringLiteral("Dreaming"));
+        if (!quick_ask_active_) {
+            updateTrayActivity(OrbState::Dreaming, QStringLiteral("Dreaming"));
+        }
     });
     connect(bridge_, &AgentBridge::dreamStatus, this, [this](const QString& status) {
         chat_view_->onDreamStatus(status);
         if (dream_view_) {
             dream_view_->setStatusText(status);
         }
-        if (tray_state_ == OrbState::Dreaming) {
+        if (!quick_ask_active_ && tray_state_ == OrbState::Dreaming) {
             updateTrayActivity(OrbState::Dreaming, QStringLiteral("Dreaming"), status);
         }
     });
@@ -781,7 +857,7 @@ void MainWindow::wireSignals() {
         if (dream_view_) {
             dream_view_->pulseDreamToken();
         }
-        if (tray_backend_) {
+        if (!quick_ask_active_ && tray_backend_) {
             tray_backend_->onTokenChunk();
         }
     });
@@ -789,6 +865,9 @@ void MainWindow::wireSignals() {
         chat_view_->onDreamEnd();
         if (dream_view_) {
             dream_view_->setDreamingActive(false);
+        }
+        if (quick_ask_active_) {
+            return;
         }
         if (tray_turn_active_) {
             updateTrayActivity(OrbState::Prefill, QStringLiteral("Prefilling"));
@@ -928,6 +1007,18 @@ void MainWindow::updateTrayActivity(OrbState state, const QString& label, const 
     }
 }
 
+void MainWindow::restoreTrayAfterQuickAsk() {
+    quick_ask_active_ = false;
+    quick_ask_request_id_ = 0;
+    if (tray_turn_active_) {
+        updateTrayActivity(OrbState::Prefill, QStringLiteral("Prefilling"));
+    } else if (bridge_ && bridge_->isDreaming()) {
+        updateTrayActivity(OrbState::Dreaming, QStringLiteral("Dreaming"));
+    } else {
+        updateTrayActivity(OrbState::Resting, QStringLiteral("Idle"));
+    }
+}
+
 void MainWindow::handleNewChat() {
     stack_->setCurrentWidget(chat_view_);
     title_label_->setText(QStringLiteral("New session"));
@@ -1021,6 +1112,7 @@ void MainWindow::toggleQuickAsk() {
     if (quick_ask_popup_->isVisible()) {
         quick_ask_popup_->dismiss();
     } else {
+        last_ui_activity_tp_ = std::chrono::steady_clock::now();
         const bool auto_attach = bridge_ ? bridge_->config().quick_ask_auto_attach_screen : false;
         quick_ask_popup_->present(auto_attach);
     }

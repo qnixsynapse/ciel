@@ -105,6 +105,7 @@ public:
 
     [[nodiscard]] ciel::Config config() const;
     [[nodiscard]] bool isBusy() const;
+    [[nodiscard]] bool isQuickAskActive() const noexcept;
     [[nodiscard]] bool isDreaming() const noexcept;
     [[nodiscard]] bool isDreamConditionFulfilled() const;
     [[nodiscard]] bool autoDreamRanThisIdle() const noexcept;
@@ -336,6 +337,7 @@ private:
     quint64 active_quick_ask_request_id_ = 0;
     std::shared_ptr<std::atomic<bool>> active_quick_ask_cancel_;
     std::shared_ptr<ciel::Agent> active_quick_ask_agent_;
+    std::atomic<bool> quick_ask_active_{false};
     std::atomic<bool> paused_bg_for_quick_ask_{false};
     [[nodiscard]] bool mainTurnSupportsSlotPause() const;
     void resumeBackgroundAfterQuickAsk();
