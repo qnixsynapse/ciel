@@ -3728,7 +3728,8 @@ DreamResult MemoryManager::trigger_dream(
 
     constexpr int MAX_DREAM_ITERS = 16;
     DreamToolState tool_state;
-    bool nudged = false;
+    int prose_nudges = 0;
+    constexpr int MAX_PROSE_NUDGES = 3;
     std::string last_error;
     size_t next_call_idx = 0;
 
@@ -4148,13 +4149,14 @@ DreamResult MemoryManager::trigger_dream(
             break;
         }
 
-        if (!nudged && iter + 1 < MAX_DREAM_ITERS) {
-            nudged = true;
+        if (prose_nudges < MAX_PROSE_NUDGES && iter + 1 < MAX_DREAM_ITERS) {
+            ++prose_nudges;
             if (!content_buf.empty()) {
                 messages.push_back({{"role", "assistant"}, {"content", content_buf}});
             }
             messages.push_back(build_dream_system_note(
                 provider_.get(),
+                "The user cannot see this output — you are on your own during dreaming, and plain text responses are neither shown nor saved. "
                 "Please use your dream tools (dream_edit_memory, dream_edit_topic, dream_write_memory, dream_write_topic, dream_delete_topic, etc.) to consolidate memory and then call dream_finish."
             ));
             continue;
