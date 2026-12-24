@@ -7021,6 +7021,33 @@ int main() {
         assert(r_th_big_comp.ok);
         assert(r_th_big_comp.output.find("discussed redis sentinel failover") != std::string::npos);
 
+        // 3. Model scoping: memory.search and memory.search_threads only surface current model's threads
+        std::vector<nlohmann::json> other_msgs = {
+            {{"role", "user"}, {"content", "Other-model sentinel note with unique token ZORGON42."}}
+        };
+        mgr.store().save_thread("thread_other_3", "2026-12-12T10:00:00Z", other_msgs, "other-model");
+        mgr.store().set_model("mock-model");
+
+        auto s_scoped_search = mgr.execute_python_memory_rpc({{"op", "search"}, {"query", "ZORGON42"}}, "active_thread_xyz");
+        assert(s_scoped_search.value("ok", false));
+        assert(s_scoped_search.value("result", "").find("thread_other_3") == std::string::npos);
+        assert(s_scoped_search.value("result", "").find("No memories found") != std::string::npos);
+
+        auto s_scoped_search_own = mgr.execute_python_memory_rpc({{"op", "search"}, {"query", "sentinel"}}, "active_thread_xyz");
+        assert(s_scoped_search_own.value("ok", false));
+        assert(s_scoped_search_own.value("result", "").find("thread_big_2") != std::string::npos);
+        assert(s_scoped_search_own.value("result", "").find("thread_other_3") == std::string::npos);
+
+        auto s_scoped_threads = mgr.execute_python_memory_rpc({{"op", "search_threads"}, {"query", "sentinel"}}, "active_thread_xyz");
+        assert(s_scoped_threads.value("ok", false));
+        assert(s_scoped_threads.value("result", "").find("thread_big_2") != std::string::npos);
+        assert(s_scoped_threads.value("result", "").find("thread_other_3") == std::string::npos);
+
+        auto s_scoped_recent = mgr.execute_python_memory_rpc({{"op", "search_threads"}, {"query", ""}}, "active_thread_xyz");
+        assert(s_scoped_recent.value("ok", false));
+        assert(s_scoped_recent.value("result", "").find("thread_big_2") != std::string::npos);
+        assert(s_scoped_recent.value("result", "").find("thread_other_3") == std::string::npos);
+
         shell.shutdown();
         fs::remove_all(tmp_dir);
     }

@@ -171,7 +171,8 @@ public:
     std::vector<ThreadSearchMatch> search_threads(
         const std::string& query,
         const std::string& exclude_thread_id = "",
-        size_t limit = 10
+        size_t limit = 10,
+        const std::string& model_filter = ""
     );
     std::string format_thread(
         const std::string& thread_id_or_filename,

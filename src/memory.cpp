@@ -1190,7 +1190,8 @@ bool parse_positive_int(const std::string& s, int& out) {
 std::vector<MemoryStore::ThreadSearchMatch> MemoryStore::search_threads(
     const std::string& query,
     const std::string& exclude_thread_id,
-    size_t limit
+    size_t limit,
+    const std::string& model_filter
 ) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     std::vector<ThreadSearchMatch> out;
@@ -1198,6 +1199,10 @@ std::vector<MemoryStore::ThreadSearchMatch> MemoryStore::search_threads(
 
     std::string exclude_tid = trim_copy(exclude_thread_id);
     std::string exclude_filename = exclude_tid.empty() ? "" : resolve_thread_filename(exclude_tid);
+    const std::string trimmed_model_filter = trim_copy(model_filter);
+    const std::string target_model_key = trimmed_model_filter.empty()
+        ? std::string()
+        : model_key_for(trimmed_model_filter);
     auto all_threads = list_threads();
 
     std::string trimmed_q = trim_copy(query);
@@ -1214,9 +1219,19 @@ std::vector<MemoryStore::ThreadSearchMatch> MemoryStore::search_threads(
             m.message_count = th.message_count;
 
             std::string raw;
-            if (read_file_text(th.path, raw)) {
+            if (!read_file_text(th.path, raw)) {
+                if (!target_model_key.empty()) continue;
+            } else {
                 try {
                     auto doc = json::parse(raw);
+                    if (!target_model_key.empty()) {
+                        const std::string thread_model = (doc.contains("model") && doc["model"].is_string())
+                            ? doc["model"].get<std::string>()
+                            : std::string();
+                        if (model_key_for(thread_model) != target_model_key) {
+                            continue;
+                        }
+                    }
                     auto msgs = extract_display_messages(doc);
                     m.message_count = msgs.size();
                     for (const auto& dm : msgs) {
@@ -1230,7 +1245,9 @@ std::vector<MemoryStore::ThreadSearchMatch> MemoryStore::search_threads(
                         std::string preview = !dm.text.empty() ? dm.text : dm.tool_calls;
                         m.snippets.emplace_back(dm.index, dm.role + ": " + collapse_whitespace_snippet(preview, 140));
                     }
-                } catch (...) {}
+                } catch (...) {
+                    if (!target_model_key.empty()) continue;
+                }
             }
             out.push_back(std::move(m));
             if (out.size() >= limit) break;
@@ -1277,6 +1294,14 @@ std::vector<MemoryStore::ThreadSearchMatch> MemoryStore::search_threads(
         if (!read_file_text(th.path, raw)) continue;
         try {
             auto doc = json::parse(raw);
+            if (!target_model_key.empty()) {
+                const std::string thread_model = (doc.contains("model") && doc["model"].is_string())
+                    ? doc["model"].get<std::string>()
+                    : std::string();
+                if (model_key_for(thread_model) != target_model_key) {
+                    continue;
+                }
+            }
             auto msgs = extract_display_messages(doc);
             if (msgs.empty()) continue;
 
@@ -4280,7 +4305,7 @@ nlohmann::json MemoryManager::execute_python_memory_rpc(
         if (query.empty()) {
             return {{"ok", false}, {"error", "'query' must be a non-empty string"}};
         }
-        auto results = store_.search(query, current_thread_id);
+        auto results = store_.search(query, current_thread_id, store_.model_id());
         if (results.empty()) {
             return {{"ok", true}, {"result", "No memories found matching query '" + query + "'."}};
         }
@@ -4356,7 +4381,7 @@ nlohmann::json MemoryManager::execute_python_memory_rpc(
             int lim = request["limit"].get<int>();
             if (lim > 0) limit = static_cast<size_t>(std::min(lim, 50));
         }
-        auto matches = store_.search_threads(query, current_thread_id, limit);
+        auto matches = store_.search_threads(query, current_thread_id, limit, store_.model_id());
         if (matches.empty()) {
             return {{"ok", true}, {"result", query.empty()
                 ? "No saved conversation threads found."
