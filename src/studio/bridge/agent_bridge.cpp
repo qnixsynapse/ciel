@@ -2495,6 +2495,18 @@ void AgentBridge::applyConfig(const ciel::Config& cfg) {
     });
 }
 
+void AgentBridge::setQuickAskPinned(bool pinned) {
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    if (config_.quick_ask_pinned == pinned) {
+        return;
+    }
+    config_.quick_ask_pinned = pinned;
+    ++config_generation_;
+    if (ciel::save_settings(config_)) {
+        last_settings_mtime_ = ciel::settings_mtime(config_);
+    }
+}
+
 void AgentBridge::reloadUserProfile() {
     enqueueTask([this]() {
         if (agent_) {

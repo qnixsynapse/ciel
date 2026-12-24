@@ -35,6 +35,7 @@ struct Config {
     bool quick_ask_enabled = true;        // studio UI: enable global Quick Ask popup shortcut
     std::string quick_ask_shortcut = "Meta+Shift+Space"; // studio UI: preferred global shortcut
     bool quick_ask_auto_attach_screen = false; // studio UI: capture screen automatically on popup open
+    bool quick_ask_pinned = false;        // studio UI: keep Quick Ask popup open/pinned when clicking other apps
     std::string quick_ask_position = "center"; // studio UI: popup position ("center", "top-center", "top-left", "top-right", "bottom-center", "bottom-left", "bottom-right")
     double compact_threshold = 0.50;
     double auto_compact_threshold = 0.80;

@@ -416,6 +416,8 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
             this, &MainWindow::openQuickAskInThread);
     connect(quick_ask_popup_, &QuickAskPopup::sessionResetRequested,
             bridge_, &AgentBridge::resetQuickAskSession);
+    connect(quick_ask_popup_, &QuickAskPopup::pinnedChanged,
+            bridge_, &AgentBridge::setQuickAskPinned);
     connect(bridge_, &AgentBridge::quickAskDelta,
             this, [this](quint64 request_id, const QString& delta) {
         quick_ask_popup_->onQuickAskDelta(request_id, delta);
@@ -1146,6 +1148,7 @@ void MainWindow::handleConfigApplied(const ciel::Config& cfg) {
 void MainWindow::applyQuickAskSettings(const ciel::Config& cfg) {
     if (quick_ask_popup_) {
         quick_ask_popup_->setPosition(QString::fromStdString(cfg.quick_ask_position));
+        quick_ask_popup_->setPinned(cfg.quick_ask_pinned);
     }
     if (!global_shortcut_) {
         return;

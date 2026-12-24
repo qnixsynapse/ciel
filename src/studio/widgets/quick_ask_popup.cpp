@@ -15,6 +15,7 @@
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QHBoxLayout>
+#include <QIcon>
 #include <QImage>
 #include <QKeyEvent>
 #include <QMenu>
@@ -23,6 +24,7 @@
 #include <QPainterPath>
 #include <QScreen>
 #include <QScrollBar>
+#include <QSignalBlocker>
 #include <QStyle>
 #include <QTextDocument>
 #include <QTimer>
@@ -57,6 +59,40 @@ QPixmap makePreviewThumb(const QImage& img) {
 
 bool isWaylandPlatform() {
     return QGuiApplication::platformName().startsWith(QLatin1String("wayland"));
+}
+
+QIcon makePinIcon(bool pinned, const QColor& color) {
+    constexpr int kLogical = 16;
+    constexpr qreal kDpr = 2.0;
+    QPixmap pm(static_cast<int>(kLogical * kDpr), static_cast<int>(kLogical * kDpr));
+    pm.setDevicePixelRatio(kDpr);
+    pm.fill(Qt::transparent);
+
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.translate(kLogical / 2.0, kLogical / 2.0);
+    if (!pinned) {
+        p.rotate(45.0);
+    }
+
+    QPen pen(color, 1.35, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+    p.setPen(pen);
+    p.setBrush(pinned ? color : Qt::NoBrush);
+
+    // Pushpin head & tapered body
+    QPainterPath body;
+    body.moveTo(-3.2, -5.2);
+    body.lineTo(3.2, -5.2);
+    body.lineTo(2.1, -1.0);
+    body.lineTo(4.0, 1.6);
+    body.lineTo(-4.0, 1.6);
+    body.lineTo(-2.1, -1.0);
+    body.closeSubpath();
+    p.drawPath(body);
+
+    // Needle
+    p.drawLine(QPointF(0.0, 1.6), QPointF(0.0, 5.8));
+    return QIcon(pm);
 }
 
 } // namespace
@@ -171,6 +207,13 @@ QuickAskPopup::QuickAskPopup(ThemeManager* theme, QWidget* parent)
     capture_btn_->setToolTip(QStringLiteral("Attach current screen screenshot"));
     top_row->addWidget(capture_btn_, 0, Qt::AlignTop);
 
+    pin_btn_ = new QPushButton(this);
+    pin_btn_->setCheckable(true);
+    pin_btn_->setCursor(Qt::PointingHandCursor);
+    pin_btn_->setFixedSize(30, 30);
+    pin_btn_->setIconSize(QSize(16, 16));
+    top_row->addWidget(pin_btn_, 0, Qt::AlignTop);
+
     send_btn_ = new QPushButton(QStringLiteral("↑"), this);
     send_btn_->setCursor(Qt::PointingHandCursor);
     send_btn_->setFixedSize(32, 32);
@@ -282,6 +325,14 @@ QuickAskPopup::QuickAskPopup(ThemeManager* theme, QWidget* parent)
     connect(input_, &QuickAskInputEdit::attachmentRejected, this, &QuickAskPopup::setErrorText);
 
     connect(attach_btn_, &QPushButton::clicked, this, &QuickAskPopup::showAttachMenu);
+    connect(pin_btn_, &QPushButton::toggled, this, [this](bool checked) {
+        if (pinned_ == checked) {
+            return;
+        }
+        pinned_ = checked;
+        updatePinButton();
+        emit pinnedChanged(pinned_);
+    });
     connect(send_btn_, &QPushButton::clicked, this, &QuickAskPopup::handleSubmitOrCancel);
     connect(capture_btn_, &QPushButton::clicked, this, [this]() {
         if (!capture_supported_ || !image_supported_) {
@@ -309,6 +360,7 @@ QuickAskPopup::QuickAskPopup(ThemeManager* theme, QWidget* parent)
     applyTheme();
     updateAttachButton();
     updateCaptureButton();
+    updatePinButton();
     updateSendButton();
     syncHeightToContent();
 }
@@ -529,6 +581,18 @@ void QuickAskPopup::setPosition(const QString& position) {
     }
 }
 
+void QuickAskPopup::setPinned(bool pinned) {
+    if (pinned_ == pinned) {
+        return;
+    }
+    pinned_ = pinned;
+    if (pin_btn_) {
+        const QSignalBlocker blocker(pin_btn_);
+        pin_btn_->setChecked(pinned_);
+    }
+    updatePinButton();
+}
+
 void QuickAskPopup::present(bool auto_attach_screen) {
     suppress_focus_dismiss_ = false;
     if (!generating_) {
@@ -618,7 +682,7 @@ bool QuickAskPopup::eventFilter(QObject* watched, QEvent* event) {
 void QuickAskPopup::changeEvent(QEvent* event) {
     QWidget::changeEvent(event);
     if (event->type() == QEvent::ActivationChange && !isActiveWindow()) {
-        if (!suppress_focus_dismiss_ && !generating_ && isVisible()) {
+        if (!pinned_ && !suppress_focus_dismiss_ && !generating_ && isVisible()) {
             resetConversation();
             hide();
         }
@@ -725,6 +789,7 @@ void QuickAskPopup::applyTheme() {
     }
 
     rebuildAttachmentChips();
+    updatePinButton();
     updateSendButton();
     update();
 }
@@ -1090,6 +1155,42 @@ void QuickAskPopup::updateAttachButton() {
     attach_btn_->setToolTip(generating_
         ? QStringLiteral("Waiting for current response to finish.")
         : QStringLiteral("Attach image or file (or paste / drop)"));
+}
+
+void QuickAskPopup::updatePinButton() {
+    if (!pin_btn_) {
+        return;
+    }
+    const ThemePalette pal = theme_ ? theme_->palette() : ThemePalette{};
+    const QString subtle_bg = pal.mode == ThemeMode::Dark
+        ? QStringLiteral("rgba(255,255,255,20)")
+        : QStringLiteral("rgba(0,0,0,14)");
+    const QString subtle_hover = pal.mode == ThemeMode::Dark
+        ? QStringLiteral("rgba(255,255,255,34)")
+        : QStringLiteral("rgba(0,0,0,26)");
+    const QString border_col = pal.mode == ThemeMode::Dark
+        ? QStringLiteral("rgba(255,255,255,28)")
+        : QStringLiteral("rgba(0,0,0,22)");
+
+    const QColor acc = pal.accent;
+    const QString pinned_bg = QStringLiteral("rgba(%1,%2,%3,52)")
+        .arg(acc.red()).arg(acc.green()).arg(acc.blue());
+    const QString pinned_hover = QStringLiteral("rgba(%1,%2,%3,76)")
+        .arg(acc.red()).arg(acc.green()).arg(acc.blue());
+    const QString pinned_border = QStringLiteral("rgba(%1,%2,%3,170)")
+        .arg(acc.red()).arg(acc.green()).arg(acc.blue());
+
+    pin_btn_->setStyleSheet(QStringLiteral(
+        "QPushButton { background: %1; border: 1px solid %2; border-radius: 9px; padding: 0; }"
+        "QPushButton:hover { background: %3; }"
+        "QPushButton:checked { background: %4; border: 1px solid %5; }"
+        "QPushButton:checked:hover { background: %6; }")
+        .arg(subtle_bg, border_col, subtle_hover, pinned_bg, pinned_border, pinned_hover));
+
+    pin_btn_->setIcon(makePinIcon(pinned_, pinned_ ? acc : pal.textSecondary));
+    pin_btn_->setToolTip(pinned_
+        ? QStringLiteral("Pinned on top — click to unpin (closing when clicking other apps)")
+        : QStringLiteral("Pin on top (keep open when clicking other apps)"));
 }
 
 void QuickAskPopup::setInputEnabled(bool enabled) {

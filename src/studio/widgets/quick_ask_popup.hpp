@@ -55,6 +55,7 @@ public:
     void setScreenCaptureSupported(bool supported);
     void setInputModalities(const ciel::ModelInputModalities& modalities, const QString& model_name);
     void setPosition(const QString& position);
+    void setPinned(bool pinned);
     void setAttachedScreenshot(const CapturedScreenImage& image);
     void clearAttachedScreenshot();
     void clearAttachments();
@@ -73,6 +74,7 @@ public:
     void dismiss();
 
     [[nodiscard]] bool isGenerating() const noexcept { return generating_; }
+    [[nodiscard]] bool isPinned() const noexcept { return pinned_; }
     [[nodiscard]] bool hasScreenshot() const noexcept;
     [[nodiscard]] bool hasAttachments() const noexcept;
 
@@ -88,6 +90,7 @@ signals:
                                const QStringList& attached_files,
                                const QString& response_text);
     void sessionResetRequested();
+    void pinnedChanged(bool pinned);
 
 protected:
     void paintEvent(QPaintEvent* event) override;
@@ -123,6 +126,7 @@ private:
     void updateSendButton();
     void updateCaptureButton();
     void updateAttachButton();
+    void updatePinButton();
     void setInputEnabled(bool enabled);
     void resetConversation();
     void renderAnswerMarkdown();
@@ -138,6 +142,7 @@ private:
     QuickAskInputEdit* input_ = nullptr;
     QPushButton* attach_btn_ = nullptr;
     QPushButton* capture_btn_ = nullptr;
+    QPushButton* pin_btn_ = nullptr;
     QPushButton* send_btn_ = nullptr;
 
     QScrollArea* chip_scroll_ = nullptr;
@@ -159,6 +164,7 @@ private:
     QString position_ = QStringLiteral("center");
     bool layer_shell_initialized_ = false;
     bool generating_ = false;
+    bool pinned_ = false;
     bool suppress_focus_dismiss_ = false;
     quint64 current_request_id_ = 0;
     quint64 next_request_id_ = 1;

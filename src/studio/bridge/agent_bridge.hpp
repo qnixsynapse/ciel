@@ -149,6 +149,7 @@ public:
     void setModel(const QString& model);
     void setReasoningEffort(const QString& effort);
     void applyConfig(const ciel::Config& cfg);
+    void setQuickAskPinned(bool pinned);
     void reloadUserProfile();
     void killJob(int job_id);
     void refreshJobs();

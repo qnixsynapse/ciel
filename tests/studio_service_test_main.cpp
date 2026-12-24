@@ -635,6 +635,7 @@ void test_quick_ask_shortcut_and_config_persistence() {
     out.quick_ask_enabled = false;
     out.quick_ask_shortcut = "Ctrl+Shift+Space";
     out.quick_ask_auto_attach_screen = true;
+    out.quick_ask_pinned = true;
     out.quick_ask_position = "bottom-right";
     assert(ciel::save_settings(out, settings_path));
 
@@ -643,6 +644,7 @@ void test_quick_ask_shortcut_and_config_persistence() {
     assert(loaded.quick_ask_enabled == false);
     assert(loaded.quick_ask_shortcut == "Ctrl+Shift+Space");
     assert(loaded.quick_ask_auto_attach_screen == true);
+    assert(loaded.quick_ask_pinned == true);
     assert(loaded.quick_ask_position == "bottom-right");
 
     // Invalid position strings fall back to the default "center".

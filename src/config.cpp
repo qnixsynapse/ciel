@@ -220,6 +220,9 @@ bool load_settings(Config& cfg, const std::string& path) {
         if (j.contains("quick_ask_auto_attach_screen") && j["quick_ask_auto_attach_screen"].is_boolean()) {
             cfg.quick_ask_auto_attach_screen = j["quick_ask_auto_attach_screen"].get<bool>();
         }
+        if (j.contains("quick_ask_pinned") && j["quick_ask_pinned"].is_boolean()) {
+            cfg.quick_ask_pinned = j["quick_ask_pinned"].get<bool>();
+        }
         if (j.contains("quick_ask_position") && j["quick_ask_position"].is_string()) {
             const std::string position = trim_ws(j["quick_ask_position"].get<std::string>());
             if (is_valid_quick_ask_position(position)) {
@@ -316,6 +319,7 @@ bool save_settings(const Config& cfg, const std::string& path) {
         j["quick_ask_enabled"] = cfg.quick_ask_enabled;
         j["quick_ask_shortcut"] = cfg.quick_ask_shortcut;
         j["quick_ask_auto_attach_screen"] = cfg.quick_ask_auto_attach_screen;
+        j["quick_ask_pinned"] = cfg.quick_ask_pinned;
         j["quick_ask_position"] = cfg.quick_ask_position;
         j["bg_job_stall_min"] = cfg.bg_job_stall_min;
         j["bg_job_max_runtime_sec"] = cfg.bg_job_max_runtime_sec;

@@ -315,6 +315,8 @@ SettingsPage::SettingsPage(ThemeManager* theme, QWidget* parent)
     quick_ask_shortcut_edit_->setPlaceholderText(QStringLiteral("Meta+Shift+Space"));
     quick_ask_auto_screen_check_ = new QCheckBox(
         QStringLiteral("Automatically attach current screen screenshot on open"), col);
+    quick_ask_pinned_check_ = new QCheckBox(
+        QStringLiteral("Keep popup pinned on top (don't close when clicking other apps)"), col);
     quick_ask_position_combo_ = new QComboBox(col);
     quick_ask_position_combo_->addItem(QStringLiteral("Center"), QStringLiteral("center"));
     quick_ask_position_combo_->addItem(QStringLiteral("Top Center"), QStringLiteral("top-center"));
@@ -335,6 +337,7 @@ SettingsPage::SettingsPage(ThemeManager* theme, QWidget* parent)
     qa_form->addRow(QStringLiteral("Shortcut"), quick_ask_shortcut_edit_);
     qa_form->addRow(QStringLiteral("Position"), quick_ask_position_combo_);
     qa_form->addRow(QStringLiteral("Screenshot"), quick_ask_auto_screen_check_);
+    qa_form->addRow(QStringLiteral("Pin on Top"), quick_ask_pinned_check_);
     qa_form->addRow(QString(), qa_hint);
 
     col_lay->addStretch(1);
@@ -407,6 +410,7 @@ void SettingsPage::loadConfig(const ciel::Config& cfg) {
     quick_ask_enabled_check_->setChecked(cfg.quick_ask_enabled);
     quick_ask_shortcut_edit_->setText(QString::fromStdString(cfg.quick_ask_shortcut));
     quick_ask_auto_screen_check_->setChecked(cfg.quick_ask_auto_attach_screen);
+    quick_ask_pinned_check_->setChecked(cfg.quick_ask_pinned);
 
     const int position_idx = quick_ask_position_combo_->findData(QString::fromStdString(cfg.quick_ask_position));
     quick_ask_position_combo_->setCurrentIndex(position_idx >= 0 ? position_idx : 0);
@@ -440,6 +444,7 @@ void SettingsPage::handleSave() {
     const QString qa_shortcut = quick_ask_shortcut_edit_->text().trimmed();
     cfg.quick_ask_shortcut = qa_shortcut.isEmpty() ? std::string("Meta+Shift+Space") : qa_shortcut.toStdString();
     cfg.quick_ask_auto_attach_screen = quick_ask_auto_screen_check_->isChecked();
+    cfg.quick_ask_pinned = quick_ask_pinned_check_->isChecked();
     cfg.quick_ask_position = quick_ask_position_combo_->currentData().toString().toStdString();
 
     QString autostart_err;
