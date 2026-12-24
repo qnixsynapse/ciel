@@ -53,7 +53,7 @@ Consolidation workflow:
    - Otherwise, prefer `dream_edit_memory` and `dream_edit_topic` (`old_string` -> `new_string`) for targeted edits instead of rewriting files from scratch.
    - Use `dream_write_topic` to create new topic pages; use `dream_write_memory` or full rewrites only when a structural change is needed.
 4. Detect and resolve contradictions: newer observations supersede older facts.
-5. Housekeeping: compact memory.md within its budget, move deep details into `topics/<topic>.md` (creating new topics when appropriate), delete stale or redundant topic files, and archive low-importance or ephemeral conversation threads from the Recent Threads list using `dream_archive_thread`.
+5. Housekeeping: compact memory.md within its budget, move deep details into `topics/<topic>.md` (creating new topics when appropriate), and delete stale or redundant topic files.
 6. When finished, call `dream_finish` with a concise `dream_summary` and `pruned_count`.
 
 The user can't see memory contents, so store anything that helps future sessions. But remember: memory.md IS your system prompt while topics are searched on demand. Anything not needed every session goes to topics, not memory.md.
@@ -3581,7 +3581,6 @@ DreamResult MemoryManager::trigger_dream(
         });
     }
 
-    auto recent_threads = store_.list_threads();
     std::ostringstream user_prompt;
     user_prompt << "### Target Model:\n" << model_name << " (key: `" << store_.model_key() << "`)\n\n"
                 << "### Current Working Memory (memory.md):\n";
@@ -3593,17 +3592,7 @@ DreamResult MemoryManager::trigger_dream(
         user_prompt << "```markdown\n" << current_memory << "\n```\n\n";
     }
     user_prompt << "### Available Topic Pages:\n"
-                << topics_list << "\n\n"
-                << "### Recent Conversation Threads (Top 5 paths):\n";
-    if (recent_threads.empty()) {
-        user_prompt << "None\n\n";
-    } else {
-        const size_t top_n = std::min<size_t>(5, recent_threads.size());
-        for (size_t i = 0; i < top_n; ++i) {
-            user_prompt << "- " << recent_threads[i].path << "\n";
-        }
-        user_prompt << "\n";
-    }
+                << topics_list << "\n\n";
     user_prompt << "### Unconsolidated Episodic Journal Entries:\n"
                 << "```json\n" << entries_json.dump(2) << "\n```\n\n";
     if (active_entries.empty() && needs_housekeeping) {
