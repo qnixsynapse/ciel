@@ -1394,9 +1394,11 @@ env_globals = {
     "__name__": "__main__",
     "attach_media": attach_media,
     "display_image": display_image,
+    "calendar": calendar,
     "file": file,
     "jobs": jobs,
     "memory": memory,
+    "watch": watch,
 }
 
 def _check_shell_command_outside_workspace(cmd: str):
