@@ -56,6 +56,8 @@ struct ActiveSessionInfo {
     bool busy = false;
     bool outbox_capable = false;
     int64_t updated_at = 0;
+    std::string state;  // "idle", "prefill", "reasoning", "tool", "streaming"
+    std::string detail; // short human-readable status detail
 };
 
 struct SearchMatch {
@@ -207,6 +209,8 @@ public:
     void touch_activity(const std::string& client_id, std::time_t now = 0);
     bool all_clients_inactive_for(int min_idle_sec = 300, std::time_t now = 0);
     const std::string& dream_lock_file() const { return dream_lock_file_; }
+    const std::string& active_sessions_file() const { return active_sessions_file_; }
+    const std::string& threads_dir() const { return threads_dir_; }
 
     // Cross-process active session & per-thread system event inbox
     void register_active_session(const ActiveSessionInfo& info);

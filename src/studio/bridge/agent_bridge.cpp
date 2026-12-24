@@ -7,6 +7,7 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -41,6 +42,7 @@ void AgentBridge::initBridge(bool load_from_settings) {
     qRegisterMetaType<ChatMessageItem>("ciel::studio::ChatMessageItem");
     qRegisterMetaType<ModelItem>("ciel::studio::ModelItem");
     qRegisterMetaType<JobSummary>("ciel::studio::JobSummary");
+    qRegisterMetaType<CliSessionSnapshot>("ciel::studio::CliSessionSnapshot");
     qRegisterMetaType<ciel::ModelInputModalities>("ciel::ModelInputModalities");
     qRegisterMetaType<QVector<ThreadSummary>>("QVector<ciel::studio::ThreadSummary>");
     qRegisterMetaType<QVector<ToolDiffItem>>("QVector<ciel::studio::ToolDiffItem>");
@@ -471,14 +473,18 @@ void AgentBridge::start() {
         const auto st = agent_->context_stats();
         auto threads = loadThreadSummaries();
         auto jobs = snapshotJobs();
+        const QString sessions_file = QString::fromStdString(agent_->active_sessions_file());
+        const QString threads_dir = QString::fromStdString(agent_->threads_dir());
 
-        QMetaObject::invokeMethod(this, [this, model, mods, effort, st, threads = std::move(threads), jobs = std::move(jobs)]() {
+        QMetaObject::invokeMethod(this, [this, model, mods, effort, st, threads = std::move(threads), jobs = std::move(jobs), sessions_file, threads_dir]() {
             emit initialized(model, effort, st.used_tokens, st.max_tokens, st.predicted_tps);
             emit activeModalitiesChanged(mods, model);
             if (noteThreadsIfChanged(threads)) {
                 emit threadsRefreshed(threads);
             }
             emit jobsUpdated(jobs);
+            setupCliSessionWatchers(sessions_file, threads_dir);
+            pollCliSessionsAndThreads(false);
         }, Qt::QueuedConnection);
 
         refreshModels();
@@ -945,6 +951,24 @@ void AgentBridge::runUserTurnImpl(std::optional<size_t> rewind_user_turn_idx,
             }
         }
         const std::string tid = agent_->current_thread_id();
+        if (!tid.empty() && isThreadOwnedByCli(QString::fromStdString(tid))) {
+            busy_.store(false);
+            QMetaObject::invokeMethod(this, [this]() {
+                emit errorMessage(QStringLiteral("This thread is currently owned by a running CLI session and is read-only."));
+                emit turnFinished(0.0);
+            }, Qt::QueuedConnection);
+            return;
+        }
+        std::string slot_err;
+        if (!agent_->check_llama_slot_available(&slot_err)) {
+            busy_.store(false);
+            const QString qerr = QString::fromStdString(slot_err);
+            QMetaObject::invokeMethod(this, [this, qerr]() {
+                emit errorMessage(qerr);
+                emit turnFinished(0.0);
+            }, Qt::QueuedConnection);
+            return;
+        }
         if (!image_data_uris.isEmpty()) {
             saveTurnImages(tid, user_idx, image_data_uris);
         }
@@ -2781,6 +2805,151 @@ void AgentBridge::mergeSessionDiffs(const QVector<ToolDiffItem>& diffs) {
         if (!found) {
             session_diffs_.push_back(d);
         }
+    }
+}
+
+CliSessionSnapshot AgentBridge::cliSessionSnapshot() const {
+    std::lock_guard<std::mutex> lock(cli_session_mutex_);
+    return last_cli_snapshot_;
+}
+
+bool AgentBridge::isThreadOwnedByCli(const QString& thread_id) const {
+    if (thread_id.isEmpty()) return false;
+    std::lock_guard<std::mutex> lock(cli_session_mutex_);
+    return last_cli_snapshot_.ownedThreadIds.contains(thread_id);
+}
+
+void AgentBridge::setupCliSessionWatchers(const QString& active_sessions_file, const QString& threads_dir) {
+    watched_active_sessions_file_ = active_sessions_file;
+    watched_threads_dir_ = threads_dir;
+
+    if (!cli_watcher_) {
+        cli_watcher_ = new QFileSystemWatcher(this);
+        connect(cli_watcher_, &QFileSystemWatcher::fileChanged, this, [this](const QString&) {
+            if (!watched_active_sessions_file_.isEmpty() &&
+                QFile::exists(watched_active_sessions_file_) &&
+                !cli_watcher_->files().contains(watched_active_sessions_file_)) {
+                cli_watcher_->addPath(watched_active_sessions_file_);
+            }
+            pollCliSessionsAndThreads(true);
+        });
+        connect(cli_watcher_, &QFileSystemWatcher::directoryChanged, this, [this](const QString& path) {
+            if (!watched_active_sessions_file_.isEmpty() &&
+                QFile::exists(watched_active_sessions_file_) &&
+                !cli_watcher_->files().contains(watched_active_sessions_file_)) {
+                cli_watcher_->addPath(watched_active_sessions_file_);
+            }
+            const bool is_threads_dir = (!watched_threads_dir_.isEmpty() && path == watched_threads_dir_);
+            pollCliSessionsAndThreads(is_threads_dir);
+        });
+    }
+
+    auto add_if_exists = [this](const QString& p) {
+        if (p.isEmpty() || !QFile::exists(p)) return;
+        if (QFileInfo(p).isDir()) {
+            if (!cli_watcher_->directories().contains(p)) cli_watcher_->addPath(p);
+        } else {
+            if (!cli_watcher_->files().contains(p)) cli_watcher_->addPath(p);
+        }
+    };
+
+    if (!watched_active_sessions_file_.isEmpty()) {
+        add_if_exists(watched_active_sessions_file_);
+        const QString parent = QFileInfo(watched_active_sessions_file_).absolutePath();
+        add_if_exists(parent);
+    }
+    if (!watched_threads_dir_.isEmpty()) {
+        add_if_exists(watched_threads_dir_);
+    }
+
+    if (!cli_poll_timer_) {
+        cli_poll_timer_ = new QTimer(this);
+        cli_poll_timer_->setInterval(2500);
+        connect(cli_poll_timer_, &QTimer::timeout, this, [this]() {
+            pollCliSessionsAndThreads(true);
+        });
+        cli_poll_timer_->start();
+    }
+}
+
+void AgentBridge::pollCliSessionsAndThreads(bool reload_active_cli_thread) {
+    if (!agent_) return;
+
+    const auto sessions = agent_->list_active_sessions(true);
+    CliSessionSnapshot snap;
+    for (const auto& s : sessions) {
+        if (s.client != "cli") continue;
+        if (!s.thread_id.empty()) {
+            const QString qtid = QString::fromStdString(s.thread_id);
+            if (!snap.ownedThreadIds.contains(qtid)) {
+                snap.ownedThreadIds.push_back(qtid);
+            }
+        }
+        if (s.busy) {
+            if (!snap.anyBusy) {
+                snap.anyBusy = true;
+                snap.state = QString::fromStdString(s.state.empty() ? "prefill" : s.state);
+                snap.detail = QString::fromStdString(s.detail);
+            }
+        }
+    }
+    snap.ownedThreadIds.sort();
+
+    bool snap_changed = false;
+    {
+        std::lock_guard<std::mutex> lock(cli_session_mutex_);
+        if (last_cli_snapshot_ != snap) {
+            last_cli_snapshot_ = snap;
+            snap_changed = true;
+        }
+    }
+
+    if (snap_changed) {
+        emit cliSessionsChanged(snap);
+    }
+
+    if (reload_active_cli_thread && !snap.ownedThreadIds.isEmpty()) {
+        // Refresh sidebar list so new/updated CLI threads appear promptly.
+        if (!busy_.load()) {
+            enqueueTask([this, owned = snap.ownedThreadIds, snap_changed]() {
+                if (busy_.load()) return;
+                auto threads = loadThreadSummaries();
+                const QString cur_tid = QString::fromStdString(agent_->current_thread_id());
+                const bool viewing_cli_thread = !cur_tid.isEmpty() && owned.contains(cur_tid);
+                bool file_updated = false;
+                if (viewing_cli_thread && !watched_threads_dir_.isEmpty()) {
+                    const std::string tdir = watched_threads_dir_.toStdString();
+                    std::error_code ec;
+                    const auto target = cur_tid.toStdString();
+                    if (std::filesystem::exists(tdir, ec)) {
+                        for (const auto& entry : std::filesystem::directory_iterator(tdir, ec)) {
+                            if (!entry.is_regular_file()) continue;
+                            const auto fname = entry.path().filename().string();
+                            if (fname.find(target) == std::string::npos || fname.ends_with(".tmp")) continue;
+                            const auto ft = entry.last_write_time(ec);
+                            if (ec) continue;
+                            const std::int64_t mtime_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                ft.time_since_epoch()).count();
+                            if (mtime_ns != last_cli_thread_mtime_ns_) {
+                                last_cli_thread_mtime_ns_ = mtime_ns;
+                                file_updated = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+                QMetaObject::invokeMethod(this, [this, threads = std::move(threads), cur_tid, file_updated, snap_changed]() {
+                    if (noteThreadsIfChanged(threads) || snap_changed) {
+                        emit threadsRefreshed(threads);
+                    }
+                    if (file_updated && !cur_tid.isEmpty() && !busy_.load()) {
+                        resumeThread(cur_tid);
+                    }
+                }, Qt::QueuedConnection);
+            });
+        }
+    } else if (snap_changed && !busy_.load()) {
+        refreshThreads();
     }
 }
 

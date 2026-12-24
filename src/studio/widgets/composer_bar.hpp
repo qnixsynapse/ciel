@@ -60,6 +60,7 @@ public:
     void setContextStats(int used_tokens, int max_tokens);
     void setWorkingDirectory(const QString& dir);
     void setGenerating(bool generating);
+    void setReadOnlyReason(const QString& reason);
     void setSttSupported(bool supported);
     void onSttTranscriptionReady(quint64 request_id, const QString& text);
     void onSttTranscriptionFailed(quint64 request_id, const QString& error);
@@ -155,6 +156,7 @@ private:
     QString active_model_;
     QString effort_ = QStringLiteral("Auto");
     bool generating_ = false;
+    QString read_only_reason_;
     int context_used_ = 0;
     int context_max_ = 0;
 };

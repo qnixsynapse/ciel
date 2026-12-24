@@ -22,6 +22,7 @@ public:
     explicit SidebarWidget(ThemeManager* theme, QWidget* parent = nullptr);
 
     void setThreads(const QVector<ThreadSummary>& threads, const QString& active_id = {});
+    void setCliOwnedThreads(const QStringList& thread_ids);
     void setActiveThreadId(const QString& id);
     void setModel(const QString& model);
     void setModelLoadingState(const QString& modelName, bool loading, double progress = -1.0);
@@ -81,6 +82,8 @@ private:
     QPushButton* quit_btn_ = nullptr;
 
     QString active_thread_id_;
+    QVector<ThreadSummary> last_threads_;
+    QStringList cli_owned_thread_ids_;
     QVector<JobSummary> jobs_;
     QHash<int, QPair<QString, QString>> dismissed_terminal_jobs_;
     bool finished_jobs_expanded_ = false;

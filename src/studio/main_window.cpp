@@ -703,11 +703,18 @@ void MainWindow::wireSignals() {
         sidebar_->setThreads(threads, bridge_->currentThreadId());
     });
 
+    connect(bridge_, &AgentBridge::cliSessionsChanged, this, [this](const CliSessionSnapshot& snap) {
+        sidebar_->setCliOwnedThreads(snap.ownedThreadIds);
+        updateCliOwnershipReadOnly();
+        syncTrayWithCliIfIdle();
+    });
+
     connect(bridge_, &AgentBridge::threadLoaded, this,
             [this](const QString& tid, const QString& title, const QVector<ChatMessageItem>& messages) {
         title_label_->setText(title.isEmpty() ? tid : title);
         sidebar_->setActiveThreadId(tid);
         chat_view_->loadMessages(messages);
+        updateCliOwnershipReadOnly();
     });
 
     connect(bridge_, &AgentBridge::modelsRefreshed, this,
@@ -824,7 +831,7 @@ void MainWindow::wireSignals() {
         if (tray_turn_active_) {
             updateTrayActivity(OrbState::Prefill, QStringLiteral("Prefilling"));
         } else {
-            updateTrayActivity(OrbState::Resting, QStringLiteral("Idle"));
+            syncTrayWithCliIfIdle();
         }
     });
     connect(bridge_, &AgentBridge::compacted, this,
@@ -872,7 +879,7 @@ void MainWindow::wireSignals() {
         if (tray_turn_active_) {
             updateTrayActivity(OrbState::Prefill, QStringLiteral("Prefilling"));
         } else {
-            updateTrayActivity(OrbState::Resting, QStringLiteral("Idle"));
+            syncTrayWithCliIfIdle();
         }
     });
     connect(bridge_, &AgentBridge::dreamViewReady, this, &MainWindow::enterDreamView);
@@ -942,7 +949,7 @@ void MainWindow::wireSignals() {
         tray_turn_active_ = false;
         chat_view_->onTurnFinished(tps);
         chat_view_->composer()->setGenerating(false);
-        updateTrayActivity(OrbState::Resting, QStringLiteral("Idle"));
+        syncTrayWithCliIfIdle();
     });
     connect(bridge_, &AgentBridge::turnNotificationRequested, this, [this](const QString& body) {
         // Defer system bell so platform audio wake-up never stalls the final render frame.
@@ -1007,6 +1014,45 @@ void MainWindow::updateTrayActivity(OrbState state, const QString& label, const 
     }
 }
 
+void MainWindow::syncTrayWithCliIfIdle() {
+    if (tray_turn_active_ || quick_ask_active_ || (bridge_ && bridge_->isDreaming())) {
+        return;
+    }
+    if (!bridge_) {
+        updateTrayActivity(OrbState::Resting, QStringLiteral("Idle"));
+        return;
+    }
+    const auto snap = bridge_->cliSessionSnapshot();
+    if (!snap.anyBusy) {
+        updateTrayActivity(OrbState::Resting, QStringLiteral("Idle"));
+        return;
+    }
+    const QString st = snap.state.toLower();
+    if (st == QStringLiteral("streaming")) {
+        updateTrayActivity(OrbState::Streaming, QStringLiteral("CLI responding"), snap.detail);
+    } else if (st == QStringLiteral("reasoning")) {
+        updateTrayActivity(OrbState::Reasoning, QStringLiteral("CLI reasoning"), snap.detail);
+    } else if (st == QStringLiteral("tool")) {
+        updateTrayActivity(OrbState::ToolCalling, QStringLiteral("CLI tool"), snap.detail);
+    } else {
+        updateTrayActivity(OrbState::Prefill, QStringLiteral("CLI working"), snap.detail);
+    }
+}
+
+void MainWindow::updateCliOwnershipReadOnly() {
+    if (!chat_view_ || !chat_view_->composer()) return;
+    if (!bridge_) {
+        chat_view_->composer()->setReadOnlyReason(QString());
+        return;
+    }
+    const QString tid = bridge_->currentThreadId();
+    if (!tid.isEmpty() && bridge_->isThreadOwnedByCli(tid)) {
+        chat_view_->composer()->setReadOnlyReason(QStringLiteral("Owned by CLI — read-only"));
+    } else {
+        chat_view_->composer()->setReadOnlyReason(QString());
+    }
+}
+
 void MainWindow::restoreTrayAfterQuickAsk() {
     quick_ask_active_ = false;
     quick_ask_request_id_ = 0;
@@ -1015,7 +1061,7 @@ void MainWindow::restoreTrayAfterQuickAsk() {
     } else if (bridge_ && bridge_->isDreaming()) {
         updateTrayActivity(OrbState::Dreaming, QStringLiteral("Dreaming"));
     } else {
-        updateTrayActivity(OrbState::Resting, QStringLiteral("Idle"));
+        syncTrayWithCliIfIdle();
     }
 }
 
@@ -1023,6 +1069,7 @@ void MainWindow::handleNewChat() {
     stack_->setCurrentWidget(chat_view_);
     title_label_->setText(QStringLiteral("New session"));
     bridge_->resetConversation();
+    chat_view_->composer()->setReadOnlyReason(QString());
     chat_view_->composer()->setGenerating(false);
     chat_view_->showEmptyState();
 }

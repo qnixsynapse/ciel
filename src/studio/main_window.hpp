@@ -70,6 +70,8 @@ private slots:
 private:
     void wireSignals();
     void updateTrayActivity(OrbState state, const QString& label, const QString& detail = QString());
+    void syncTrayWithCliIfIdle();
+    void updateCliOwnershipReadOnly();
     void restoreTrayAfterQuickAsk();
     void updateModelLoadedState(bool loaded);
     void recomputeSelectedModelLoaded();

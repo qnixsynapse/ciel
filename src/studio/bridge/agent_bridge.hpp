@@ -3,6 +3,7 @@
 #include "agent.hpp"
 #include "config.hpp"
 
+#include <QFileSystemWatcher>
 #include <QMap>
 #include <QObject>
 #include <QString>
@@ -95,6 +96,14 @@ struct JobSummary {
     QString outputTail;
 };
 
+struct CliSessionSnapshot {
+    QStringList ownedThreadIds;
+    bool anyBusy = false;
+    QString state;  // "idle", "prefill", "reasoning", "tool", "streaming"
+    QString detail; // short human-readable status detail
+    bool operator==(const CliSessionSnapshot& other) const = default;
+};
+
 class AgentBridge final : public QObject {
     Q_OBJECT
 
@@ -117,6 +126,8 @@ public:
     [[nodiscard]] QString sttModelId() const;
     [[nodiscard]] QString reasoningEffort() const;
     [[nodiscard]] QString currentThreadId() const;
+    [[nodiscard]] CliSessionSnapshot cliSessionSnapshot() const;
+    [[nodiscard]] bool isThreadOwnedByCli(const QString& thread_id) const;
 
     void start();
     void sendUserTurn(const QString& text, const QStringList& image_data_uris = {}, const QStringList& attached_files = {});
@@ -197,6 +208,7 @@ signals:
 
     void statsUpdated(int used_tokens, int max_tokens, int cache_tokens, double predicted_tps);
     void threadsRefreshed(const QVector<ciel::studio::ThreadSummary>& threads);
+    void cliSessionsChanged(const ciel::studio::CliSessionSnapshot& snapshot);
     void threadLoaded(const QString& thread_id, const QString& title, const QVector<ciel::studio::ChatMessageItem>& messages);
     void threadDeletedActive();
     void modelsRefreshed(const QVector<ciel::studio::ModelItem>& models, const QString& error);
@@ -238,6 +250,8 @@ private:
     void createAgent();
     void syncSettingsIfChanged();
     void mergeSessionDiffs(const QVector<ToolDiffItem>& diffs);
+    void setupCliSessionWatchers(const QString& active_sessions_file, const QString& threads_dir);
+    void pollCliSessionsAndThreads(bool reload_active_cli_thread = false);
     void pollModelTransition(const QString& model, bool expect_loaded, int attempts_left);
     [[nodiscard]] QVector<ThreadSummary> loadThreadSummaries();
     // UI-thread only: returns true (and records) when the list differs from the last emitted one.
@@ -296,6 +310,13 @@ private:
     bool has_custom_working_dir_ = false;
     QTimer* idle_compact_timer_ = nullptr;
     QTimer* watch_outbox_timer_ = nullptr;
+    QFileSystemWatcher* cli_watcher_ = nullptr;
+    QTimer* cli_poll_timer_ = nullptr;
+    QString watched_active_sessions_file_;
+    QString watched_threads_dir_;
+    mutable std::mutex cli_session_mutex_;
+    CliSessionSnapshot last_cli_snapshot_;
+    std::int64_t last_cli_thread_mtime_ns_ = 0;
     std::string watch_outbox_path_;
     std::string watch_outbox_cursor_path_;
     std::string watch_handled_events_path_;
@@ -354,6 +375,7 @@ Q_DECLARE_METATYPE(ciel::studio::ReActEventItem)
 Q_DECLARE_METATYPE(ciel::studio::ChatMessageItem)
 Q_DECLARE_METATYPE(ciel::studio::ModelItem)
 Q_DECLARE_METATYPE(ciel::studio::JobSummary)
+Q_DECLARE_METATYPE(ciel::studio::CliSessionSnapshot)
 Q_DECLARE_METATYPE(ciel::ModelInputModalities)
 Q_DECLARE_METATYPE(QVector<ciel::studio::ThreadSummary>)
 Q_DECLARE_METATYPE(QVector<ciel::studio::ChatMessageItem>)

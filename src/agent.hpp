@@ -98,8 +98,16 @@ public:
     bool is_cancelled() const { return cancel_requested_.load(); }
     bool is_busy() const { return is_busy_.load(); }
 
-    void register_session(const std::string& client_id, bool busy, bool outbox_capable);
+    void register_session(const std::string& client_id,
+                          bool busy,
+                          bool outbox_capable,
+                          const std::string& state = "",
+                          const std::string& detail = "");
     void unregister_session(const std::string& client_id);
+    std::vector<ActiveSessionInfo> list_active_sessions(bool prune_dead = true);
+    std::string active_sessions_file() const { return memory_.store().active_sessions_file(); }
+    std::string threads_dir() const { return memory_.store().threads_dir(); }
+    [[nodiscard]] bool check_llama_slot_available(std::string* out_error = nullptr) const;
 
     void enqueue_steering(const std::string& message, const std::vector<std::string>& images = {});
     bool has_pending_steering() const;

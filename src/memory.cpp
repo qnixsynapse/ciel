@@ -2098,7 +2098,9 @@ void MemoryStore::register_active_session(const ActiveSessionInfo& info) {
         {"thread_id", info.thread_id},
         {"busy", info.busy},
         {"outbox_capable", info.outbox_capable},
-        {"updated_at", ts}
+        {"updated_at", ts},
+        {"state", info.state},
+        {"detail", info.detail}
     };
     write_file_atomic(active_sessions_file_, j.dump(2) + "\n");
 
@@ -2201,6 +2203,8 @@ std::vector<ActiveSessionInfo> MemoryStore::list_active_sessions(bool prune_dead
                     info.busy = it.value().value("busy", false);
                     info.outbox_capable = it.value().value("outbox_capable", false);
                     info.updated_at = it.value().value("updated_at", int64_t{0});
+                    info.state = it.value().value("state", "");
+                    info.detail = it.value().value("detail", "");
                     out.push_back(std::move(info));
                     ++it;
                 }

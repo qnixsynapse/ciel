@@ -127,11 +127,16 @@ int run_non_interactive(
         }
         std::cerr << "└ Continued session: " << agent.current_thread_id() << "\n" << std::flush;
     }
+    std::string slot_err;
+    if (!agent.check_llama_slot_available(&slot_err)) {
+        std::cerr << "Error: " << slot_err << "\n";
+        return 1;
+    }
     if (is_system_event) {
-        agent.register_session("cli", true, false);
+        agent.register_session("cli", true, false, "streaming", "Running system event");
         agent.run_system_event(prompt);
     } else {
-        agent.register_session("cli", true, false);
+        agent.register_session("cli", true, false, "streaming", "Running CLI prompt");
         agent.run_user_turn(prompt);
     }
     if (!had_error.load() && !agent.is_cancelled()) {
@@ -505,6 +510,28 @@ int main(int argc, char** argv) {
         update_header(target);
     };
 
+    std::mutex session_state_mutex;
+    bool last_pub_busy = false;
+    std::string last_pub_state;
+    std::string last_pub_detail;
+    auto publish_session_state = [&](bool is_busy, const std::string& st, const std::string& detail = "") {
+        if (!agent_ptr) return;
+        std::string clipped = detail;
+        if (clipped.size() > 80) {
+            clipped = clipped.substr(0, 77) + "...";
+        }
+        {
+            std::lock_guard<std::mutex> lock(session_state_mutex);
+            if (last_pub_busy == is_busy && last_pub_state == st && last_pub_detail == clipped) {
+                return;
+            }
+            last_pub_busy = is_busy;
+            last_pub_state = st;
+            last_pub_detail = clipped;
+        }
+        agent_ptr->register_session("cli", is_busy, true, st, clipped);
+    };
+
     ciel::AgentCallbacks cbs;
     cbs.on_prose_start = [&]() {
         tui.clear_transient_status();
@@ -513,6 +540,7 @@ int main(int argc, char** argv) {
             current_prose_idx = tui.start_agent_prose();
         }
         set_header_status("Responding");
+        publish_session_state(true, "streaming", "Responding");
     };
     cbs.on_prose_delta = [&](const std::string& delta) {
         std::lock_guard<std::mutex> lock(cb_mutex);
@@ -533,6 +561,7 @@ int main(int argc, char** argv) {
         tui.record_stream_chunk();
         tui.record_reasoning_chunk();
         tui.append_transient_reasoning(delta);
+        publish_session_state(true, "reasoning", "Reasoning");
     };
     cbs.on_reasoning_clear = [&]() {
         tui.clear_transient_reasoning();
@@ -560,6 +589,7 @@ int main(int argc, char** argv) {
             current_header_status = "Tool";
         }
         update_header("Tool");
+        publish_session_state(true, "tool", desc);
     };
     cbs.on_tool_update = [&](size_t call_idx, const std::string& desc, const std::string& cmd) {
         if (dreaming_active.load()) return; // dream tools have no transcript block
@@ -593,6 +623,9 @@ int main(int argc, char** argv) {
             if (active_tool_count > 0) --active_tool_count;
         }
         restore_base_status();
+        if (busy.load()) {
+            publish_session_state(true, "reasoning", "Processing tool result");
+        }
     };
     cbs.on_confirm_outside_workspace = [&](const std::string& action, const std::string& path, const std::string& workspace) -> ciel::OutsideWorkspaceDecision {
         return tui.confirm_outside_workspace(action, path, workspace);
@@ -711,6 +744,7 @@ int main(int argc, char** argv) {
             st += ")";
         }
         tui.set_transient_status(st);
+        publish_session_state(true, "prefill", st);
         bool should_set_reading = false;
         {
             std::lock_guard<std::mutex> lock(status_mutex);
@@ -950,7 +984,7 @@ int main(int argc, char** argv) {
         }
         set_header_status("Idle");
         agent.touch_activity("cli");
-        agent.register_session("cli", false, true);
+        publish_session_state(false, "idle", "Idle");
 
         while (true) {
             Task t;
@@ -973,7 +1007,10 @@ int main(int argc, char** argv) {
                 agent.clear_cancel();
             }
             busy.store(true);
-            agent.register_session("cli", true, true);
+            publish_session_state(true,
+                                  t.type == Task::Dream ? "reasoning" : "prefill",
+                                  t.type == Task::Dream ? "Dreaming" :
+                                  (t.type == Task::Compact ? "Compacting" : "Starting turn"));
             if (t.type == Task::UserPrompt) {
                 compacted_this_idle.store(false);
                 idle_event_sent_this_idle.store(false);
@@ -990,6 +1027,10 @@ int main(int argc, char** argv) {
             set_header_status(initial_status);
 
             if (t.type == Task::UserPrompt || t.type == Task::SystemEvent) {
+                std::string slot_err;
+                if (!agent.check_llama_slot_available(&slot_err)) {
+                    tui.add_error(slot_err);
+                } else {
                 running_user_turn.store(true);
                 if (t.type == Task::UserPrompt) {
                     agent.run_user_turn(t.payload, t.images);
@@ -1046,6 +1087,7 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
+                }
             } else if (t.type == Task::Compact) {
                 bool is_force = (t.payload == "force");
                 agent.compact_if_needed(
@@ -1079,7 +1121,7 @@ int main(int argc, char** argv) {
                     went_idle = true;
                 }
             }
-            agent.register_session("cli", busy.load(), true);
+            publish_session_state(busy.load(), busy.load() ? "prefill" : "idle", busy.load() ? "Working" : "Idle");
             if (t.type == Task::UserPrompt) {
                 agent.touch_activity("cli");
             }

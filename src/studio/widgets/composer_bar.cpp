@@ -616,11 +616,13 @@ void ComposerBar::updateSendButtonState() {
 }
 
 void ComposerBar::handleSubmitKey() {
+    if (!read_only_reason_.isEmpty()) return;
     if (!hasPendingPayload()) return;
     dispatchComposerPayload(generating_);
 }
 
 void ComposerBar::handleSendOrCancel() {
+    if (!read_only_reason_.isEmpty()) return;
     if (generating_ && !hasPendingPayload()) {
         emit cancelRequested();
         return;
@@ -1063,9 +1065,32 @@ void ComposerBar::setContextStats(int used_tokens, int max_tokens) {
 
 void ComposerBar::setGenerating(bool generating) {
     generating_ = generating;
-    input_->setPlaceholderText(generating_
-        ? QStringLiteral("Type to steer...")
-        : QStringLiteral("Write a message..."));
+    if (read_only_reason_.isEmpty()) {
+        input_->setPlaceholderText(generating_
+            ? QStringLiteral("Type to steer...")
+            : QStringLiteral("Write a message..."));
+    }
+    updateSendButtonState();
+    updateMicButtonVisual();
+    applyTheme();
+}
+
+void ComposerBar::setReadOnlyReason(const QString& reason) {
+    const QString trimmed = reason.trimmed();
+    if (read_only_reason_ == trimmed) return;
+    read_only_reason_ = trimmed;
+    const bool locked = !read_only_reason_.isEmpty();
+    input_->setReadOnly(locked);
+    if (attach_btn_) attach_btn_->setEnabled(!locked);
+    if (send_btn_) send_btn_->setEnabled(!locked);
+    if (mic_btn_) mic_btn_->setEnabled(!locked && stt_supported_);
+    if (locked) {
+        input_->setPlaceholderText(read_only_reason_);
+    } else {
+        input_->setPlaceholderText(generating_
+            ? QStringLiteral("Type to steer...")
+            : QStringLiteral("Write a message..."));
+    }
     updateSendButtonState();
     updateMicButtonVisual();
     applyTheme();

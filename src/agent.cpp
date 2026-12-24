@@ -1679,7 +1679,11 @@ bool Agent::can_drain_system_events() const {
     return !guard || guard();
 }
 
-void Agent::register_session(const std::string& client_id, bool busy, bool outbox_capable) {
+void Agent::register_session(const std::string& client_id,
+                             bool busy,
+                             bool outbox_capable,
+                             const std::string& state,
+                             const std::string& detail) {
     ActiveSessionInfo info;
     info.pid = static_cast<long>(::getpid());
     info.client = client_id;
@@ -1687,7 +1691,46 @@ void Agent::register_session(const std::string& client_id, bool busy, bool outbo
     info.busy = busy;
     info.outbox_capable = outbox_capable;
     info.updated_at = static_cast<int64_t>(std::time(nullptr));
+    info.state = state;
+    info.detail = detail;
     memory_.store().register_active_session(info);
+}
+
+std::vector<ActiveSessionInfo> Agent::list_active_sessions(bool prune_dead) {
+    return memory_.store().list_active_sessions(prune_dead);
+}
+
+bool Agent::check_llama_slot_available(std::string* out_error) const {
+    std::string prov_name;
+    std::string base_url;
+    std::string model;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (!provider_) return true;
+        prov_name = provider_->name();
+        base_url = provider_->base_url();
+        model = active_model_;
+    }
+    if (prov_name != "llama" || base_url.empty()) {
+        return true;
+    }
+    auto probe_provider = Provider::create(base_url, prov_name);
+    if (!probe_provider) return true;
+    HttpClient probe_http;
+    const ServerSlotProbe sp = probe_provider->probe_server_slots(probe_http, model, 1500);
+    if (!sp.slots_endpoint_supported || !sp.reachable || !sp.healthy || sp.total_slots <= 0) {
+        return true;
+    }
+    if (sp.idle_slot_id.has_value()) {
+        return true;
+    }
+    if (out_error) {
+        *out_error = "All llama.cpp server slots are currently busy (" +
+                     std::to_string(sp.total_slots) + "/" +
+                     std::to_string(sp.total_slots) +
+                     " in use). Wait for the active inference to finish or increase --parallel.";
+    }
+    return false;
 }
 
 void Agent::unregister_session(const std::string& client_id) {

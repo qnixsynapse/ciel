@@ -589,16 +589,28 @@ void SidebarWidget::addJobRow(const JobSummary& job) {
     jobs_layout_->addWidget(row);
 }
 
+void SidebarWidget::setCliOwnedThreads(const QStringList& thread_ids) {
+    if (cli_owned_thread_ids_ == thread_ids) return;
+    cli_owned_thread_ids_ = thread_ids;
+    if (!last_threads_.isEmpty()) {
+        setThreads(last_threads_, active_thread_id_);
+    }
+}
+
 void SidebarWidget::setThreads(const QVector<ThreadSummary>& threads, const QString& active_id) {
+    last_threads_ = threads;
     if (!active_id.isEmpty()) {
         active_thread_id_ = active_id;
     }
     const auto& pal = theme_->palette();
     chats_list_->clear();
     for (const auto& th : threads) {
+        const bool is_cli_owned = cli_owned_thread_ids_.contains(th.id);
         auto* item = new QListWidgetItem(chats_list_);
         item->setData(Qt::UserRole, th.id);
-        item->setToolTip(th.displayLabel);
+        item->setToolTip(is_cli_owned
+            ? (th.displayLabel + QStringLiteral("\nOwned by CLI (read-only)"))
+            : th.displayLabel);
         item->setSizeHint(QSize(0, 32));
 
         auto* row_w = new QWidget(chats_list_);
@@ -607,7 +619,7 @@ void SidebarWidget::setThreads(const QVector<ThreadSummary>& threads, const QStr
         row_h->setSpacing(4);
 
         auto* lbl = new QLabel(row_w);
-        lbl->setText(lbl->fontMetrics().elidedText(th.displayLabel, Qt::ElideRight, 190));
+        lbl->setText(lbl->fontMetrics().elidedText(th.displayLabel, Qt::ElideRight, is_cli_owned ? 150 : 190));
         lbl->setStyleSheet(QStringLiteral("background: transparent; font-size: 12px; color: %1;").arg(pal.textSecondary.name()));
 
         auto* menu_btn = new QPushButton(QStringLiteral("\u22EE"), row_w); // ⋮
@@ -645,6 +657,15 @@ void SidebarWidget::setThreads(const QVector<ThreadSummary>& threads, const QStr
         });
 
         row_h->addWidget(lbl, 1);
+        if (is_cli_owned) {
+            auto* cli_badge = new QLabel(QStringLiteral("CLI"), row_w);
+            cli_badge->setToolTip(QStringLiteral("Owned by CLI (read-only)"));
+            cli_badge->setStyleSheet(QStringLiteral(
+                "background: %1; color: %2; border: 1px solid %3; "
+                "border-radius: 4px; padding: 1px 4px; font-size: 9px; font-weight: 700;"
+            ).arg(pal.hoverBg.name(), pal.accent.name(), pal.border.name()));
+            row_h->addWidget(cli_badge);
+        }
         row_h->addWidget(menu_btn);
         chats_list_->setItemWidget(item, row_w);
 
