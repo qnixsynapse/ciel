@@ -75,6 +75,7 @@ private:
 
     QCheckBox* quick_ask_enabled_check_ = nullptr;
     QLineEdit* quick_ask_shortcut_edit_ = nullptr;
+    QComboBox* quick_ask_position_combo_ = nullptr;
     QCheckBox* quick_ask_auto_screen_check_ = nullptr;
 };
 

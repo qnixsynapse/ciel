@@ -635,6 +635,7 @@ void test_quick_ask_shortcut_and_config_persistence() {
     out.quick_ask_enabled = false;
     out.quick_ask_shortcut = "Ctrl+Shift+Space";
     out.quick_ask_auto_attach_screen = true;
+    out.quick_ask_position = "bottom-right";
     assert(ciel::save_settings(out, settings_path));
 
     ciel::Config loaded;
@@ -642,6 +643,21 @@ void test_quick_ask_shortcut_and_config_persistence() {
     assert(loaded.quick_ask_enabled == false);
     assert(loaded.quick_ask_shortcut == "Ctrl+Shift+Space");
     assert(loaded.quick_ask_auto_attach_screen == true);
+    assert(loaded.quick_ask_position == "bottom-right");
+
+    // Invalid position strings fall back to the default "center".
+    {
+        const fs::path tmp2 = make_temp_dir("ciel_quick_ask_cfg_invalid");
+        const std::string settings_path2 = (tmp2 / "settings.json").string();
+        {
+            std::ofstream ofs(settings_path2);
+            ofs << "{ \"quick_ask_position\": \"definitely-not-a-position\" }";
+        }
+        ciel::Config loaded2;
+        assert(ciel::load_settings(loaded2, settings_path2));
+        assert(loaded2.quick_ask_position == "center");
+        fs::remove_all(tmp2);
+    }
 
     fs::remove_all(tmp);
 }

@@ -1004,6 +1004,9 @@ void MainWindow::handleConfigApplied(const ciel::Config& cfg) {
 }
 
 void MainWindow::applyQuickAskSettings(const ciel::Config& cfg) {
+    if (quick_ask_popup_) {
+        quick_ask_popup_->setPosition(QString::fromStdString(cfg.quick_ask_position));
+    }
     if (!global_shortcut_) {
         return;
     }
@@ -1019,7 +1022,7 @@ void MainWindow::toggleQuickAsk() {
         quick_ask_popup_->dismiss();
     } else {
         const bool auto_attach = bridge_ ? bridge_->config().quick_ask_auto_attach_screen : false;
-        quick_ask_popup_->presentCentered(auto_attach);
+        quick_ask_popup_->present(auto_attach);
     }
 }
 

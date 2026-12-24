@@ -2,6 +2,8 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
@@ -23,6 +25,18 @@ std::string trim_ws(std::string_view sv) {
     if (first == std::string_view::npos) return {};
     const size_t last = sv.find_last_not_of(" \t\r\n");
     return std::string(sv.substr(first, last - first + 1));
+}
+
+bool is_valid_quick_ask_position(const std::string& value) {
+    static const std::array<const char*, 7> kAllowed{
+        "center", "top-center", "top-left", "top-right",
+        "bottom-center", "bottom-left", "bottom-right"};
+    for (const char* pos : kAllowed) {
+        if (value == pos) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool write_json_atomic(const fs::path& p, const nlohmann::json& j) {
@@ -206,6 +220,12 @@ bool load_settings(Config& cfg, const std::string& path) {
         if (j.contains("quick_ask_auto_attach_screen") && j["quick_ask_auto_attach_screen"].is_boolean()) {
             cfg.quick_ask_auto_attach_screen = j["quick_ask_auto_attach_screen"].get<bool>();
         }
+        if (j.contains("quick_ask_position") && j["quick_ask_position"].is_string()) {
+            const std::string position = trim_ws(j["quick_ask_position"].get<std::string>());
+            if (is_valid_quick_ask_position(position)) {
+                cfg.quick_ask_position = position;
+            }
+        }
         if (j.contains("bg_job_stall_min") && j["bg_job_stall_min"].is_number_integer()) {
             cfg.bg_job_stall_min = j["bg_job_stall_min"].get<int>();
         }
@@ -296,6 +316,7 @@ bool save_settings(const Config& cfg, const std::string& path) {
         j["quick_ask_enabled"] = cfg.quick_ask_enabled;
         j["quick_ask_shortcut"] = cfg.quick_ask_shortcut;
         j["quick_ask_auto_attach_screen"] = cfg.quick_ask_auto_attach_screen;
+        j["quick_ask_position"] = cfg.quick_ask_position;
         j["bg_job_stall_min"] = cfg.bg_job_stall_min;
         j["bg_job_max_runtime_sec"] = cfg.bg_job_max_runtime_sec;
         j["bg_job_auto_kill"] = cfg.bg_job_auto_kill;

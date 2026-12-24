@@ -54,6 +54,7 @@ public:
 
     void setScreenCaptureSupported(bool supported);
     void setInputModalities(const ciel::ModelInputModalities& modalities, const QString& model_name);
+    void setPosition(const QString& position);
     void setAttachedScreenshot(const CapturedScreenImage& image);
     void clearAttachedScreenshot();
     void clearAttachments();
@@ -68,7 +69,7 @@ public:
     void onQuickAskFinished(quint64 request_id);
     void onQuickAskFailed(quint64 request_id, const QString& error);
 
-    void presentCentered(bool auto_attach_screen);
+    void present(bool auto_attach_screen);
     void dismiss();
 
     [[nodiscard]] bool isGenerating() const noexcept { return generating_; }
@@ -152,6 +153,7 @@ private:
     bool capture_supported_ = false;
     bool image_supported_ = true;
     QString model_name_;
+    QString position_ = QStringLiteral("center");
     bool generating_ = false;
     bool suppress_focus_dismiss_ = false;
     quint64 current_request_id_ = 0;

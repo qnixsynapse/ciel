@@ -37,6 +37,7 @@ namespace {
 
 constexpr int kPopupWidth = 620;
 constexpr int kOuterMargin = 14; // breathing room for soft drop shadow
+constexpr int kEdgeMargin = 60;  // preferred distance between popup edges and screen edges
 constexpr int kCornerRadius = 18;
 constexpr qint64 kMaxImageBytes = 10LL * 1024 * 1024;
 constexpr int kChipThumbW = 36;
@@ -385,6 +386,7 @@ void QuickAskPopup::setStatusText(const QString& text) {
 void QuickAskPopup::setErrorText(const QString& text) {
     suppress_focus_dismiss_ = false;
     if (!isVisible()) {
+        syncHeightToContent();
         positionOnActiveScreen();
         show();
         raise();
@@ -504,7 +506,22 @@ void QuickAskPopup::onQuickAskFailed(quint64 request_id, const QString& error) {
     setErrorText(error);
 }
 
-void QuickAskPopup::presentCentered(bool auto_attach_screen) {
+void QuickAskPopup::setPosition(const QString& position) {
+    QString normalized = position.trimmed().toLower();
+    if (normalized.isEmpty()) {
+        normalized = QStringLiteral("center");
+    }
+    if (position_ == normalized) {
+        return;
+    }
+    position_ = normalized;
+    if (isVisible()) {
+        syncHeightToContent();
+        positionOnActiveScreen();
+    }
+}
+
+void QuickAskPopup::present(bool auto_attach_screen) {
     suppress_focus_dismiss_ = false;
     if (!generating_) {
         render_timer_.stop();
@@ -515,6 +532,7 @@ void QuickAskPopup::presentCentered(bool auto_attach_screen) {
         setStatusText(QString());
         setInputEnabled(true);
     }
+    syncHeightToContent();
     positionOnActiveScreen();
     if (auto_attach_screen && capture_supported_ && image_supported_ && !hasScreenshot()) {
         suppress_focus_dismiss_ = true;
@@ -1107,13 +1125,46 @@ void QuickAskPopup::positionOnActiveScreen() {
         return;
     }
     const QRect avail = screen->availableGeometry();
-    const int x = avail.x() + (avail.width() - width()) / 2;
-    const int y = avail.y() + std::max(60, avail.height() / 5);
+    const int w = width();
+    const int h = height();
+
+    int x;
+    int y;
+    if (position_ == QLatin1String("top-center")) {
+        x = avail.x() + (avail.width() - w) / 2;
+        y = avail.y() + kEdgeMargin;
+    } else if (position_ == QLatin1String("top-left")) {
+        x = avail.x() + kEdgeMargin;
+        y = avail.y() + kEdgeMargin;
+    } else if (position_ == QLatin1String("top-right")) {
+        x = avail.right() - w - kEdgeMargin;
+        y = avail.y() + kEdgeMargin;
+    } else if (position_ == QLatin1String("bottom-center")) {
+        x = avail.x() + (avail.width() - w) / 2;
+        y = avail.bottom() - h - kEdgeMargin;
+    } else if (position_ == QLatin1String("bottom-left")) {
+        x = avail.x() + kEdgeMargin;
+        y = avail.bottom() - h - kEdgeMargin;
+    } else if (position_ == QLatin1String("bottom-right")) {
+        x = avail.right() - w - kEdgeMargin;
+        y = avail.bottom() - h - kEdgeMargin;
+    } else { // "center" (default) or anything unrecognized
+        x = avail.x() + (avail.width() - w) / 2;
+        y = avail.y() + (avail.height() - h) / 2;
+    }
+
+    const int min_x = avail.x();
+    const int max_x = std::max(min_x, avail.right() - w);
+    const int min_y = avail.y();
+    const int max_y = std::max(min_y, avail.bottom() - h);
+    x = std::clamp(x, min_x, max_x);
+    y = std::clamp(y, min_y, max_y);
     move(x, y);
 }
 
 void QuickAskPopup::reactivatePopup() {
     if (!isVisible()) {
+        syncHeightToContent();
         positionOnActiveScreen();
         show();
     }
@@ -1169,7 +1220,9 @@ void QuickAskPopup::syncHeightToContent() {
     setFixedHeight(desired_h);
 
     if (isVisible() && y() + desired_h - 1 > avail.bottom()) {
-        move(x(), std::max(avail.y(), avail.bottom() - desired_h + 1));
+        const bool bottom_pos = position_.startsWith(QLatin1String("bottom"));
+        const int margin = (bottom_pos && desired_h + kEdgeMargin <= avail.height()) ? kEdgeMargin : 0;
+        move(x(), std::max(avail.y(), avail.bottom() - desired_h - margin + 1));
     }
 }
 
