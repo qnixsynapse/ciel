@@ -19,8 +19,6 @@
 #include <QVector>
 #include <QWidget>
 
-class QWebEngineView;
-
 namespace ciel::studio {
 
 class QuickAskInputEdit final : public QPlainTextEdit {
@@ -133,9 +131,6 @@ private:
     void resetConversation();
     void clearAnswerViews();
     void renderAnswerMarkdown();
-    void ensureMathView();
-    void applyMathThemeCss();
-    void pushMathFragment(const QString& html_fragment);
     bool applyLayerShellPosition();
     void positionOnActiveScreen();
     void setAnswerVisible(bool visible);
@@ -158,10 +153,8 @@ private:
     QLabel* status_label_ = nullptr;
 
     QWidget* answer_panel_ = nullptr;
-    QVBoxLayout* answer_layout_ = nullptr;
     QFrame* answer_divider_ = nullptr;
     QTextBrowser* answer_view_ = nullptr;
-    QWebEngineView* answer_web_view_ = nullptr;
     QPushButton* copy_btn_ = nullptr;
     QPushButton* open_thread_btn_ = nullptr;
     QPushButton* close_btn_ = nullptr;
@@ -184,13 +177,6 @@ private:
     QStringList last_attached_files_;
     QString response_buffer_;
     bool needs_paragraph_break_ = false;
-    bool use_math_view_ = false;
-    bool math_shell_loaded_ = false;
-    bool math_page_ready_ = false;
-    bool math_render_in_flight_ = false;
-    bool math_render_queued_ = false;
-    QString pending_math_fragment_;
-    int math_doc_height_ = 0;
     QTimer render_timer_;
 };
 
