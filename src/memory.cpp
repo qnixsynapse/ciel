@@ -2619,6 +2619,12 @@ bool MemoryManager::should_auto_dream(std::time_t now) {
         if (is_dreaming_) return false;
     }
     if (now == 0) now = std::time(nullptr);
+    const long self_pid = static_cast<long>(::getpid());
+    for (const auto& s : store_.list_active_sessions(true)) {
+        if (s.busy && s.pid != self_pid) {
+            return false;
+        }
+    }
     constexpr int kMinDreamIdleSec = 300; // 5 minutes across CLI & Studio
     if (!store_.all_clients_inactive_for(kMinDreamIdleSec, now)) {
         return false;
@@ -3558,7 +3564,38 @@ DreamResult MemoryManager::trigger_dream(
         return post;
     }
 
-    if (!force && is_model_busy(model_name)) {
+    if (!force) {
+        const long self_pid = static_cast<long>(::getpid());
+        for (const auto& s : store_.list_active_sessions(true)) {
+            if (s.busy && s.pid != self_pid) {
+                DreamResult post;
+                post.status = "postponed";
+                post.message = "Another Ciel session (" + (s.client.empty() ? std::string("unknown") : s.client) +
+                               ") is currently busy. Postponing dream consolidation until idle.";
+                return post;
+            }
+        }
+    }
+
+    std::optional<int> probed_dream_slot_id;
+    if (!force && provider_ && provider_->capabilities().supports_slots) {
+        const ServerSlotProbe sp = provider_->probe_server_slots(http_, model_name, 3000);
+        if (sp.slots_endpoint_supported && sp.reachable && sp.healthy && sp.total_slots > 0) {
+            if (!sp.idle_slot_id.has_value()) {
+                DreamResult post;
+                post.status = "postponed";
+                post.message = "All " + std::to_string(sp.total_slots) + " slot(s) for model '" + model_name +
+                               "' are currently busy. Postponing dream consolidation until a slot is free.";
+                return post;
+            }
+            probed_dream_slot_id = sp.idle_slot_id;
+        } else if (is_model_busy(model_name)) {
+            DreamResult post;
+            post.status = "postponed";
+            post.message = "Model '" + model_name + "' is currently busy generating tokens. Postponing dream consolidation until idle.";
+            return post;
+        }
+    } else if (!force && is_model_busy(model_name)) {
         DreamResult post;
         post.status = "postponed";
         post.message = "Model '" + model_name + "' is currently busy generating tokens. Postponing dream consolidation until idle.";
@@ -3667,7 +3704,9 @@ DreamResult MemoryManager::trigger_dream(
     std::optional<int> dream_slot_id;
     const std::string dream_slot_file = "ciel_dream_" + MemoryStore::sanitize_slug(model_name) + ".bin";
     if (provider_ && provider_->capabilities().supports_slots) {
-        dream_slot_id = provider_->find_idle_slot(http_, model_name);
+        dream_slot_id = probed_dream_slot_id.has_value()
+            ? probed_dream_slot_id
+            : provider_->find_idle_slot(http_, model_name);
         if (dream_slot_id.has_value() && has_prev_checkpoint &&
             prev_checkpoint.contains("slot_file") && prev_checkpoint["slot_file"].is_string()) {
             const std::string prev_slot_file = prev_checkpoint["slot_file"].get<std::string>();

@@ -530,6 +530,9 @@ int main(int argc, char** argv) {
             last_pub_detail = clipped;
         }
         agent_ptr->register_session("cli", is_busy, true, st, clipped);
+        if (is_busy) {
+            agent_ptr->touch_activity("cli");
+        }
     };
 
     ciel::AgentCallbacks cbs;

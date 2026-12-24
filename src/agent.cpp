@@ -1704,14 +1704,16 @@ bool Agent::check_llama_slot_available(std::string* out_error) const {
     std::string prov_name;
     std::string base_url;
     std::string model;
+    bool supports_slots = false;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         if (!provider_) return true;
         prov_name = provider_->name();
         base_url = provider_->base_url();
         model = active_model_;
+        supports_slots = provider_->capabilities().supports_slots;
     }
-    if (prov_name != "llama" || base_url.empty()) {
+    if (!supports_slots || base_url.empty()) {
         return true;
     }
     auto probe_provider = Provider::create(base_url, prov_name);

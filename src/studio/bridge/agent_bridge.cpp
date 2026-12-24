@@ -80,12 +80,13 @@ void AgentBridge::initBridge(bool load_from_settings) {
             now_tp - last_activity_tp_).count();
 
         // Auto-dream after 5 minutes of inactivity across both CLI and Studio
-        if (!auto_dream_queued_.load() && elapsed_sec >= 300 &&
+        if (!auto_dream_queued_.load() && !cliSessionSnapshot().anyBusy && elapsed_sec >= 300 &&
             std::chrono::duration_cast<std::chrono::seconds>(now_tp - last_dream_check_tp_).count() >= 30) {
             last_dream_check_tp_ = now_tp;
             auto_dream_queued_.store(true);
             enqueueTask([this]() {
-                if (busy_.load() || quick_ask_active_.load() || !agent_ || !agent_->should_auto_dream() || !agent_->is_selected_model_loaded()) {
+                if (busy_.load() || quick_ask_active_.load() || cliSessionSnapshot().anyBusy ||
+                    !agent_ || !agent_->should_auto_dream() || !agent_->is_selected_model_loaded()) {
                     auto_dream_queued_.store(false);
                     return;
                 }
