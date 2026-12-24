@@ -87,6 +87,7 @@ signals:
                                const QStringList& image_data_uris,
                                const QStringList& attached_files,
                                const QString& response_text);
+    void sessionResetRequested();
 
 protected:
     void paintEvent(QPaintEvent* event) override;
@@ -114,6 +115,14 @@ private:
         bool isScreenshot = false;
     };
 
+    struct ThreadMessage {
+        enum class Role { User, Assistant };
+        Role role = Role::User;
+        QString text;
+        QString attachmentSummary;
+        bool needsParagraphBreak = false;
+    };
+
     void attachImagesFromDialog();
     void attachFilesFromDialog();
     void addLocalImageFile(const QString& path);
@@ -123,7 +132,8 @@ private:
     void updateCaptureButton();
     void updateAttachButton();
     void setInputEnabled(bool enabled);
-    void renderAnswerMarkdown();
+    void resetConversation();
+    void renderAnswerMarkdown(bool force_scroll_to_bottom = false);
     bool applyLayerShellPosition();
     void positionOnActiveScreen();
     void setAnswerVisible(bool visible);
@@ -167,7 +177,7 @@ private:
     QStringList last_image_data_uris_;
     QStringList last_attached_files_;
     QString response_buffer_;
-    bool needs_paragraph_break_ = false;
+    QVector<ThreadMessage> messages_;
     QTimer render_timer_;
 };
 

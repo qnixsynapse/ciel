@@ -421,16 +421,21 @@ void QuickAskPopup::onQuickAskDelta(quint64 request_id, const QString& delta) {
     if (status_label_->isVisible()) {
         setStatusText(QString());
     }
-    if (needs_paragraph_break_) {
-        needs_paragraph_break_ = false;
-        if (!response_buffer_.isEmpty() && !response_buffer_.endsWith(QLatin1String("\n\n"))) {
-            response_buffer_ += response_buffer_.endsWith(QLatin1Char('\n'))
+    if (messages_.isEmpty() || messages_.last().role != ThreadMessage::Role::Assistant) {
+        messages_.push_back(ThreadMessage{ThreadMessage::Role::Assistant, QString(), QString(), false});
+    }
+    ThreadMessage& current = messages_.last();
+    if (current.needsParagraphBreak) {
+        current.needsParagraphBreak = false;
+        if (!current.text.isEmpty() && !current.text.endsWith(QLatin1String("\n\n"))) {
+            current.text += current.text.endsWith(QLatin1Char('\n'))
                 ? QStringLiteral("\n")
                 : QStringLiteral("\n\n");
         }
     }
     orb_->onTokenChunk();
-    response_buffer_ += delta;
+    current.text += delta;
+    response_buffer_ = current.text;
     setAnswerVisible(true);
     if (!render_timer_.isActive()) {
         render_timer_.start();
@@ -444,12 +449,18 @@ void QuickAskPopup::onQuickAskStatus(quint64 request_id, const QString& status) 
     if (status.startsWith(QLatin1String("Taking action")) ||
         status.startsWith(QLatin1String("Taking an action")) ||
         status.startsWith(QLatin1String("Running:"))) {
-        if (!response_buffer_.isEmpty()) needs_paragraph_break_ = true;
+        if (!messages_.isEmpty() && messages_.last().role == ThreadMessage::Role::Assistant
+            && !messages_.last().text.isEmpty()) {
+            messages_.last().needsParagraphBreak = true;
+        }
         orb_->setState(OrbState::ToolCalling);
     } else if (status.startsWith(QLatin1String("Reasoning")) ||
                status.startsWith(QLatin1String("Thinking")) ||
                status.startsWith(QLatin1String("Processing"))) {
-        if (!response_buffer_.isEmpty()) needs_paragraph_break_ = true;
+        if (!messages_.isEmpty() && messages_.last().role == ThreadMessage::Role::Assistant
+            && !messages_.last().text.isEmpty()) {
+            messages_.last().needsParagraphBreak = true;
+        }
         orb_->setState(OrbState::Reasoning);
     } else if (status.startsWith(QLatin1String("Reading")) ||
                status.startsWith(QLatin1String("Prefilling"))) {
@@ -493,10 +504,10 @@ void QuickAskPopup::onQuickAskFinished(quint64 request_id) {
     generating_ = false;
     orb_->setState(OrbState::Resting);
     setStatusText(QString());
-    if (!response_buffer_.isEmpty()) {
+    if (!messages_.isEmpty()) {
         renderAnswerMarkdown();
     }
-    setAnswerVisible(!response_buffer_.isEmpty());
+    setAnswerVisible(!messages_.isEmpty());
     setInputEnabled(true);
     updateSendButton();
     syncHeightToContent();
@@ -532,11 +543,7 @@ void QuickAskPopup::setPosition(const QString& position) {
 void QuickAskPopup::present(bool auto_attach_screen) {
     suppress_focus_dismiss_ = false;
     if (!generating_) {
-        render_timer_.stop();
-        response_buffer_.clear();
-        needs_paragraph_break_ = false;
-        answer_view_->clear();
-        setAnswerVisible(false);
+        resetConversation();
         setStatusText(QString());
         setInputEnabled(true);
     }
@@ -571,6 +578,7 @@ void QuickAskPopup::dismiss() {
         setInputEnabled(true);
         updateSendButton();
     }
+    resetConversation();
     hide();
 }
 
@@ -622,6 +630,7 @@ void QuickAskPopup::changeEvent(QEvent* event) {
     QWidget::changeEvent(event);
     if (event->type() == QEvent::ActivationChange && !isActiveWindow()) {
         if (!suppress_focus_dismiss_ && !generating_ && isVisible()) {
+            resetConversation();
             hide();
         }
     }
@@ -722,7 +731,7 @@ void QuickAskPopup::applyTheme() {
     answer_view_->setStyleSheet(QStringLiteral(
         "QTextBrowser { background: transparent; color: %1; font-size: 13px; border: none; }")
         .arg(text_col));
-    if (!response_buffer_.isEmpty()) {
+    if (!messages_.isEmpty()) {
         renderAnswerMarkdown();
     }
 
@@ -1008,14 +1017,33 @@ void QuickAskPopup::handleSubmitOrCancel() {
         }
     }
 
+    QStringList attachment_parts;
+    if (image_uris.size() == 1) {
+        attachment_parts.push_back(QStringLiteral("1 image"));
+    } else if (image_uris.size() > 1) {
+        attachment_parts.push_back(QStringLiteral("%1 images").arg(image_uris.size()));
+    }
+    if (files.size() == 1) {
+        attachment_parts.push_back(QStringLiteral("1 file"));
+    } else if (files.size() > 1) {
+        attachment_parts.push_back(QStringLiteral("%1 files").arg(files.size()));
+    }
+
     render_timer_.stop();
     current_request_id_ = next_request_id_++;
     last_prompt_ = effective_prompt;
     last_image_data_uris_ = image_uris;
     last_attached_files_ = files;
     response_buffer_.clear();
-    answer_view_->clear();
-    setAnswerVisible(false);
+
+    messages_.push_back(ThreadMessage{
+        ThreadMessage::Role::User,
+        effective_prompt,
+        attachment_parts.join(QStringLiteral(", ")),
+        false,
+    });
+    setAnswerVisible(true);
+    renderAnswerMarkdown(true);
     setStatusText(QStringLiteral("Thinking…"));
 
     generating_ = true;
@@ -1096,9 +1124,13 @@ void QuickAskPopup::updateAttachButton() {
 
 void QuickAskPopup::setInputEnabled(bool enabled) {
     input_->setEnabled(enabled);
-    input_->setPlaceholderText(enabled
-        ? QStringLiteral("Ask anything…")
-        : QStringLiteral("Waiting for response…"));
+    if (!enabled) {
+        input_->setPlaceholderText(QStringLiteral("Waiting for response…"));
+    } else {
+        input_->setPlaceholderText(messages_.isEmpty()
+            ? QStringLiteral("Ask anything…")
+            : QStringLiteral("Ask a follow-up…"));
+    }
     if (enabled) {
         if (isVisible()) {
             input_->setFocus(Qt::OtherFocusReason);
@@ -1110,13 +1142,69 @@ void QuickAskPopup::setInputEnabled(bool enabled) {
     updateCaptureButton();
 }
 
-void QuickAskPopup::renderAnswerMarkdown() {
+void QuickAskPopup::resetConversation() {
+    render_timer_.stop();
+    messages_.clear();
+    response_buffer_.clear();
+    last_prompt_.clear();
+    last_image_data_uris_.clear();
+    last_attached_files_.clear();
+    if (answer_view_) {
+        answer_view_->clear();
+    }
+    setAnswerVisible(false);
+    emit sessionResetRequested();
+}
+
+void QuickAskPopup::renderAnswerMarkdown(bool force_scroll_to_bottom) {
     QScrollBar* sb = answer_view_->verticalScrollBar();
-    const bool at_bottom = !sb || (sb->value() >= sb->maximum() - 12);
+    const bool at_bottom = force_scroll_to_bottom || !sb || (sb->value() >= sb->maximum() - 12);
     const int prev_scroll = sb ? sb->value() : 0;
 
     const ThemePalette pal = theme_ ? theme_->palette() : ThemePalette{};
-    answer_view_->setHtml(MarkdownRenderer::toRichTextHtml(response_buffer_, pal));
+    const QColor base_bg = pal.mode == ThemeMode::Dark ? QColor(24, 24, 29) : QColor(248, 248, 252);
+    auto blend = [&](const QColor& fg, double alpha) -> QString {
+        return QColor(
+            qRound(fg.red() * alpha + base_bg.red() * (1.0 - alpha)),
+            qRound(fg.green() * alpha + base_bg.green() * (1.0 - alpha)),
+            qRound(fg.blue() * alpha + base_bg.blue() * (1.0 - alpha))).name();
+    };
+    const QString user_bubble_bg = blend(pal.accent, pal.mode == ThemeMode::Dark ? 0.24 : 0.16);
+    const QString user_border = blend(pal.accent, pal.mode == ThemeMode::Dark ? 0.45 : 0.35);
+
+    QString body;
+    for (qsizetype i = 0; i < messages_.size(); ++i) {
+        const ThreadMessage& msg = messages_[i];
+        if (msg.role == ThreadMessage::Role::User) {
+            QString meta_html;
+            if (!msg.attachmentSummary.isEmpty()) {
+                meta_html = QStringLiteral(
+                    "<div style=\"font-size:10.5px; color:%1; margin-bottom:2px;\">%2</div>")
+                    .arg(pal.textMuted.name(), msg.attachmentSummary.toHtmlEscaped());
+            }
+            const QString top_margin = (i == 0) ? QStringLiteral("0") : QStringLiteral("10px");
+            body += QStringLiteral(
+                "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" style=\"margin:%1 0 6px 0;\">"
+                "<tr>"
+                "<td width=\"22%\" style=\"border:none; padding:0;\"></td>"
+                "<td style=\"background-color:%2; border:1px solid %3; border-radius:10px; "
+                "padding:6px 10px; color:%4; font-size:13px;\">%5%6</td>"
+                "</tr></table>")
+                .arg(top_margin,
+                     user_bubble_bg,
+                     user_border,
+                     pal.textPrimary.name(),
+                     meta_html,
+                     msg.text.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br/>")));
+        } else {
+            body += QStringLiteral("<div style=\"margin:2px 0 4px 0;\">%1</div>")
+                .arg(MarkdownRenderer::toRichTextFragment(msg.text, pal));
+        }
+    }
+
+    answer_view_->setHtml(
+        QStringLiteral("<html><head><style>%1</style></head><body>%2</body></html>")
+            .arg(MarkdownRenderer::buildRichTextCss(pal), body));
 
     syncHeightToContent();
 

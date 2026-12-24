@@ -414,6 +414,8 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
     });
     connect(quick_ask_popup_, &QuickAskPopup::openInThreadRequested,
             this, &MainWindow::openQuickAskInThread);
+    connect(quick_ask_popup_, &QuickAskPopup::sessionResetRequested,
+            bridge_, &AgentBridge::resetQuickAskSession);
     connect(bridge_, &AgentBridge::quickAskDelta,
             this, [this](quint64 request_id, const QString& delta) {
         quick_ask_popup_->onQuickAskDelta(request_id, delta);

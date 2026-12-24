@@ -628,7 +628,7 @@ QString MarkdownRenderer::buildRichTextCss(const ThemePalette& pal) {
     );
 }
 
-QString MarkdownRenderer::toRichTextHtml(const QString& markdown, const ThemePalette& pal) {
+QString MarkdownRenderer::toRichTextFragment(const QString& markdown, const ThemePalette& pal) {
     QString html = toHtmlFragment(markdown, false);
 
     // Wrap fenced <pre> blocks in a styled single-cell table so QTextBrowser draws
@@ -678,8 +678,12 @@ QString MarkdownRenderer::toRichTextHtml(const QString& markdown, const ThemePal
     html.replace(re_eq_inline,
         QStringLiteral("<code style=\"font-style:italic;\">\\1</code>"));
 
+    return html;
+}
+
+QString MarkdownRenderer::toRichTextHtml(const QString& markdown, const ThemePalette& pal) {
     return QStringLiteral("<html><head><style>%1</style></head><body>%2</body></html>")
-        .arg(buildRichTextCss(pal), html);
+        .arg(buildRichTextCss(pal), toRichTextFragment(markdown, pal));
 }
 
 } // namespace ciel::studio

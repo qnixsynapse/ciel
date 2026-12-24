@@ -166,6 +166,7 @@ public:
                          const QStringList& image_data_uris = {},
                          const QStringList& attached_files = {});
     void cancelQuickAsk(quint64 request_id = 0);
+    void resetQuickAskSession();
     void suppressQuickAskAutoResume();
 
 signals:
@@ -354,10 +355,22 @@ private:
     std::shared_ptr<std::atomic<bool>> active_stt_cancel_;
     void updateSttAvailability(const std::vector<ciel::ProviderModelInfo>& infos);
 
+    struct QuickAskTurnState {
+        std::mutex exec_mutex;
+        std::mutex mutex;
+        quint64 request_id = 0;
+        std::shared_ptr<std::atomic<bool>> cancel_flag;
+        std::string last_error;
+        std::atomic<bool> reasoning_emitted{false};
+    };
+
     std::mutex quick_ask_mutex_;
     quint64 active_quick_ask_request_id_ = 0;
     std::shared_ptr<std::atomic<bool>> active_quick_ask_cancel_;
     std::shared_ptr<ciel::Agent> active_quick_ask_agent_;
+    std::shared_ptr<ciel::Agent> quick_ask_session_agent_;
+    std::shared_ptr<QuickAskTurnState> quick_ask_turn_state_;
+    bool quick_ask_session_initialized_ = false;
     std::atomic<bool> quick_ask_active_{false};
     std::atomic<bool> paused_bg_for_quick_ask_{false};
     [[nodiscard]] bool mainTurnSupportsSlotPause() const;
