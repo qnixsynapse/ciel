@@ -115,14 +115,6 @@ private:
         bool isScreenshot = false;
     };
 
-    struct ThreadMessage {
-        enum class Role { User, Assistant };
-        Role role = Role::User;
-        QString text;
-        QString attachmentSummary;
-        bool needsParagraphBreak = false;
-    };
-
     void attachImagesFromDialog();
     void attachFilesFromDialog();
     void addLocalImageFile(const QString& path);
@@ -133,7 +125,7 @@ private:
     void updateAttachButton();
     void setInputEnabled(bool enabled);
     void resetConversation();
-    void renderAnswerMarkdown(bool force_scroll_to_bottom = false);
+    void renderAnswerMarkdown();
     bool applyLayerShellPosition();
     void positionOnActiveScreen();
     void setAnswerVisible(bool visible);
@@ -177,7 +169,7 @@ private:
     QStringList last_image_data_uris_;
     QStringList last_attached_files_;
     QString response_buffer_;
-    QVector<ThreadMessage> messages_;
+    bool needs_paragraph_break_ = false;
     QTimer render_timer_;
 };
 

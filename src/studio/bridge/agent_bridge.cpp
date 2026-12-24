@@ -1956,6 +1956,9 @@ void AgentBridge::requestQuickAsk(quint64 request_id,
                 }
             }
         } else {
+            // Follow-up while popup remains open: promote from temporary mode
+            // so the full conversation (including turn 1) is persisted as a thread.
+            qa_agent->set_temporary_mode(false);
             qa_agent->apply_runtime_config(cfg_snapshot);
             qa_agent->clear_cancel();
         }
@@ -1988,6 +1991,14 @@ void AgentBridge::requestQuickAsk(quint64 request_id,
         }
 
         qa_agent->run_user_turn(effective_prompt, images);
+
+        if (!needs_init && guard) {
+            QMetaObject::invokeMethod(guard, [guard]() {
+                if (guard) {
+                    guard->refreshThreads();
+                }
+            }, Qt::QueuedConnection);
+        }
 
         {
             std::lock_guard<std::mutex> lock(guard->quick_ask_mutex_);
