@@ -4,6 +4,7 @@ find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Network WebEngineWidgets Multim
 
 if(UNIX AND NOT APPLE)
     find_package(Qt6 6.5 REQUIRED COMPONENTS DBus)
+    find_package(LayerShellQt QUIET)
     set(CIEL_STUDIO_PLATFORM_SERVICE_SOURCES
         service/global_shortcut_linux.cpp
         service/screen_capture_linux.cpp
@@ -97,6 +98,13 @@ target_link_libraries(ciel-studio
 )
 if(UNIX AND NOT APPLE)
     target_link_libraries(ciel-studio PRIVATE Qt6::DBus)
+    if(LayerShellQt_FOUND)
+        target_link_libraries(ciel-studio PRIVATE LayerShellQt::Interface)
+        target_compile_definitions(ciel-studio PRIVATE CIEL_HAVE_LAYER_SHELL_QT=1)
+        if(LayerShellQt_VERSION VERSION_GREATER_EQUAL "6.6.0")
+            target_compile_definitions(ciel-studio PRIVATE CIEL_LAYER_SHELL_QT_HAS_ACTIVE_SCREEN=1)
+        endif()
+    endif()
 endif()
 
 target_compile_definitions(ciel-studio

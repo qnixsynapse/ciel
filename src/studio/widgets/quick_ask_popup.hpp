@@ -124,6 +124,7 @@ private:
     void updateAttachButton();
     void setInputEnabled(bool enabled);
     void renderAnswerMarkdown();
+    bool applyLayerShellPosition();
     void positionOnActiveScreen();
     void setAnswerVisible(bool visible);
     void syncHeightToContent();
@@ -154,6 +155,7 @@ private:
     bool image_supported_ = true;
     QString model_name_;
     QString position_ = QStringLiteral("center");
+    bool layer_shell_initialized_ = false;
     bool generating_ = false;
     bool suppress_focus_dismiss_ = false;
     quint64 current_request_id_ = 0;

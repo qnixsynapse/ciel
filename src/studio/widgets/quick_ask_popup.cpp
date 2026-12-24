@@ -13,6 +13,7 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QImage>
 #include <QKeyEvent>
@@ -27,6 +28,9 @@
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
+#ifdef CIEL_HAVE_LAYER_SHELL_QT
+#include <LayerShellQt/Window>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <functional>
@@ -49,6 +53,10 @@ QPixmap makePreviewThumb(const QImage& img) {
     }
     return QPixmap::fromImage(
         img.scaled(kChipThumbW * 2, kChipThumbH * 2, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation));
+}
+
+bool isWaylandPlatform() {
+    return QGuiApplication::platformName().startsWith(QLatin1String("wayland"));
 }
 
 } // namespace
@@ -1116,7 +1124,82 @@ void QuickAskPopup::renderAnswerMarkdown() {
     }
 }
 
+bool QuickAskPopup::applyLayerShellPosition() {
+#ifdef CIEL_HAVE_LAYER_SHELL_QT
+    if (!isWaylandPlatform()) {
+        return false;
+    }
+    // Ensure the underlying QWindow exists before registering it with LayerShellQt
+    // (must happen prior to mapping/showing the surface).
+    (void)winId();
+    QWindow* win = windowHandle();
+    if (!win) {
+        return false;
+    }
+    LayerShellQt::Window* lsw = LayerShellQt::Window::get(win);
+    if (!lsw) {
+        return false;
+    }
+
+    if (!layer_shell_initialized_) {
+        layer_shell_initialized_ = true;
+        lsw->setScope(QStringLiteral("ciel-quick-ask"));
+        lsw->setLayer(LayerShellQt::Window::LayerOverlay);
+        lsw->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityOnDemand);
+        lsw->setExclusiveZone(0);
+        lsw->setActivateOnShow(true);
+        lsw->setCloseOnDismissed(false);
+#ifdef CIEL_LAYER_SHELL_QT_HAS_ACTIVE_SCREEN
+        lsw->setWantsToBeOnActiveScreen(true);
+#else
+        lsw->setScreenConfiguration(LayerShellQt::Window::ScreenFromCompositor);
+#endif
+    }
+
+    LayerShellQt::Window::Anchors anchors = LayerShellQt::Window::AnchorNone;
+    QMargins margins;
+    if (position_ == QLatin1String("top-center")) {
+        anchors.setFlag(LayerShellQt::Window::AnchorTop);
+        margins.setTop(kEdgeMargin);
+    } else if (position_ == QLatin1String("top-left")) {
+        anchors.setFlag(LayerShellQt::Window::AnchorTop);
+        anchors.setFlag(LayerShellQt::Window::AnchorLeft);
+        margins.setTop(kEdgeMargin);
+        margins.setLeft(kEdgeMargin);
+    } else if (position_ == QLatin1String("top-right")) {
+        anchors.setFlag(LayerShellQt::Window::AnchorTop);
+        anchors.setFlag(LayerShellQt::Window::AnchorRight);
+        margins.setTop(kEdgeMargin);
+        margins.setRight(kEdgeMargin);
+    } else if (position_ == QLatin1String("bottom-center")) {
+        anchors.setFlag(LayerShellQt::Window::AnchorBottom);
+        margins.setBottom(kEdgeMargin);
+    } else if (position_ == QLatin1String("bottom-left")) {
+        anchors.setFlag(LayerShellQt::Window::AnchorBottom);
+        anchors.setFlag(LayerShellQt::Window::AnchorLeft);
+        margins.setBottom(kEdgeMargin);
+        margins.setLeft(kEdgeMargin);
+    } else if (position_ == QLatin1String("bottom-right")) {
+        anchors.setFlag(LayerShellQt::Window::AnchorBottom);
+        anchors.setFlag(LayerShellQt::Window::AnchorRight);
+        margins.setBottom(kEdgeMargin);
+        margins.setRight(kEdgeMargin);
+    }
+
+    lsw->setAnchors(anchors);
+    lsw->setMargins(margins);
+    lsw->setDesiredSize(size());
+    return true;
+#else
+    return false;
+#endif
+}
+
 void QuickAskPopup::positionOnActiveScreen() {
+    if (applyLayerShellPosition()) {
+        return;
+    }
+
     QScreen* screen = QApplication::screenAt(QCursor::pos());
     if (!screen) {
         screen = QApplication::primaryScreen();
@@ -1125,6 +1208,8 @@ void QuickAskPopup::positionOnActiveScreen() {
         return;
     }
     const QRect avail = screen->availableGeometry();
+    const int right_edge = avail.right() + 1;   // exclusive right edge (avail.x() + avail.width())
+    const int bottom_edge = avail.bottom() + 1; // exclusive bottom edge (avail.y() + avail.height())
     const int w = width();
     const int h = height();
 
@@ -1137,26 +1222,26 @@ void QuickAskPopup::positionOnActiveScreen() {
         x = avail.x() + kEdgeMargin;
         y = avail.y() + kEdgeMargin;
     } else if (position_ == QLatin1String("top-right")) {
-        x = avail.right() - w - kEdgeMargin;
+        x = right_edge - w - kEdgeMargin;
         y = avail.y() + kEdgeMargin;
     } else if (position_ == QLatin1String("bottom-center")) {
         x = avail.x() + (avail.width() - w) / 2;
-        y = avail.bottom() - h - kEdgeMargin;
+        y = bottom_edge - h - kEdgeMargin;
     } else if (position_ == QLatin1String("bottom-left")) {
         x = avail.x() + kEdgeMargin;
-        y = avail.bottom() - h - kEdgeMargin;
+        y = bottom_edge - h - kEdgeMargin;
     } else if (position_ == QLatin1String("bottom-right")) {
-        x = avail.right() - w - kEdgeMargin;
-        y = avail.bottom() - h - kEdgeMargin;
+        x = right_edge - w - kEdgeMargin;
+        y = bottom_edge - h - kEdgeMargin;
     } else { // "center" (default) or anything unrecognized
         x = avail.x() + (avail.width() - w) / 2;
         y = avail.y() + (avail.height() - h) / 2;
     }
 
     const int min_x = avail.x();
-    const int max_x = std::max(min_x, avail.right() - w);
+    const int max_x = std::max(min_x, right_edge - w);
     const int min_y = avail.y();
-    const int max_y = std::max(min_y, avail.bottom() - h);
+    const int max_y = std::max(min_y, bottom_edge - h);
     x = std::clamp(x, min_x, max_x);
     y = std::clamp(y, min_y, max_y);
     move(x, y);
@@ -1218,6 +1303,17 @@ void QuickAskPopup::syncHeightToContent() {
     layout()->activate();
     const int desired_h = std::clamp(layout()->sizeHint().height(), 84, max_popup_h);
     setFixedHeight(desired_h);
+
+#ifdef CIEL_HAVE_LAYER_SHELL_QT
+    if (layer_shell_initialized_) {
+        if (QWindow* win = windowHandle()) {
+            if (LayerShellQt::Window* lsw = LayerShellQt::Window::get(win)) {
+                lsw->setDesiredSize(QSize(width(), desired_h));
+            }
+        }
+        return;
+    }
+#endif
 
     if (isVisible() && y() + desired_h - 1 > avail.bottom()) {
         const bool bottom_pos = position_.startsWith(QLatin1String("bottom"));
