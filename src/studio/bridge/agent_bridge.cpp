@@ -2043,6 +2043,20 @@ void AgentBridge::cancelQuickAsk(quint64 request_id) {
     }
 }
 
+QString AgentBridge::promoteQuickAskSessionToThread() {
+    std::shared_ptr<ciel::Agent> qa_agent;
+    {
+        std::lock_guard<std::mutex> lock(quick_ask_mutex_);
+        qa_agent = quick_ask_session_agent_;
+    }
+    if (!qa_agent || qa_agent->thread_messages().empty()) {
+        return QString();
+    }
+    qa_agent->set_temporary_mode(false);
+    qa_agent->persist_thread();
+    return QString::fromStdString(qa_agent->current_thread_id());
+}
+
 void AgentBridge::resetQuickAskSession() {
     std::lock_guard<std::mutex> lock(quick_ask_mutex_);
     if (active_quick_ask_cancel_) {

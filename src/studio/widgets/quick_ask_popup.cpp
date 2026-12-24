@@ -778,7 +778,7 @@ void QuickAskPopup::applyTheme() {
     open_thread_btn_->setStyleSheet(QStringLiteral(
         "QPushButton { background: %1; color: %2; border: none; border-radius: 9px; padding: 0 12px; font-size: 12px; font-weight: 600; }"
         "QPushButton:hover { background: %3; }")
-        .arg(pal.accent.name(), pal.accentFg.name(), pal.accentHover.name()));
+        .arg(pal.accent.name(), pal.accentText.name(), pal.accentHover.name()));
 
     answer_divider_->setStyleSheet(QStringLiteral("background: %1; border: none;").arg(border_col));
     answer_view_->setStyleSheet(QStringLiteral(
@@ -1103,8 +1103,8 @@ void QuickAskPopup::handleOpenInThread() {
     const QStringList imgs = last_image_data_uris_;
     const QStringList files = last_attached_files_;
     const QString resp = response_buffer_;
-    dismiss();
     emit openInThreadRequested(prompt, imgs, files, resp);
+    dismiss();
 }
 
 void QuickAskPopup::updateSendButton() {
@@ -1116,7 +1116,7 @@ void QuickAskPopup::updateSendButton() {
         send_btn_->setStyleSheet(QStringLiteral(
             "QPushButton { background: %1; color: %2; border: none; border-radius: 16px; font-size: 11px; }"
             "QPushButton:hover { background: %3; }")
-            .arg(pal.accent.name(), pal.accentFg.name(), pal.accentHover.name()));
+            .arg(pal.accent.name(), pal.accentText.name(), pal.accentHover.name()));
     } else {
         const bool has_content = !input_->toPlainText().trimmed().isEmpty() || hasAttachments();
         send_btn_->setText(QStringLiteral("↑"));
@@ -1127,7 +1127,7 @@ void QuickAskPopup::updateSendButton() {
             "QPushButton:hover { background: %3; }"
             "QPushButton:disabled { background: %4; color: %5; }")
             .arg(pal.accent.name(),
-                 pal.accentFg.name(),
+                 pal.accentText.name(),
                  pal.accentHover.name(),
                  pal.mode == ThemeMode::Dark ? QStringLiteral("rgba(255,255,255,26)") : QStringLiteral("rgba(0,0,0,22)"),
                  pal.textMuted.name()));

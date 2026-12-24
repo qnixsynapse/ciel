@@ -1174,8 +1174,17 @@ void MainWindow::openQuickAskInThread(const QString& prompt,
                                       const QStringList& image_data_uris,
                                       const QStringList& attached_files,
                                       const QString& /*response_text*/) {
+    QString promoted_tid;
     if (bridge_) {
         bridge_->suppressQuickAskAutoResume();
+        promoted_tid = bridge_->promoteQuickAskSessionToThread();
+    }
+    if (!promoted_tid.isEmpty()) {
+        if (bridge_) {
+            bridge_->refreshThreads();
+        }
+        openThreadById(promoted_tid);
+        return;
     }
     raiseAndActivate();
     handleNewChat();

@@ -276,6 +276,7 @@ public:
     // Temporary mode: conversation runs normally but nothing is persisted to
     // thread storage (for chat/testing sessions that should not be saved).
     void set_temporary_mode(bool on);
+    void persist_thread();
 
 private:
     void detect_model_and_context(std::string* out_error = nullptr);
@@ -287,7 +288,6 @@ private:
     bool run_compaction(const std::string& reason, bool clear_cancel_flag);
     void reset_thread_state_locked();
     void record_thread_message_locked(const nlohmann::json& msg);
-    void persist_thread();
     // Persists only if at least min_interval_ms elapsed since the last
     // persist (any kind). Used for mid-turn saves so long agentic turns do
     // not dump the whole conversation after every tool-call round.

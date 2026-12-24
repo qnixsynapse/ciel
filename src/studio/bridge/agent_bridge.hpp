@@ -167,6 +167,7 @@ public:
                          const QStringList& image_data_uris = {},
                          const QStringList& attached_files = {});
     void cancelQuickAsk(quint64 request_id = 0);
+    QString promoteQuickAskSessionToThread();
     void resetQuickAskSession();
     void suppressQuickAskAutoResume();
 
