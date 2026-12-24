@@ -801,7 +801,11 @@ std::string collapse_whitespace_snippet(const std::string& s, size_t max_bytes =
 
 } // namespace
 
-std::vector<SearchMatch> MemoryStore::search(const std::string& query, const std::string& exclude_thread_id) {
+std::vector<SearchMatch> MemoryStore::search(
+    const std::string& query,
+    const std::string& exclude_thread_id,
+    const std::string& model_filter
+) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     std::vector<SearchMatch> results;
 
@@ -926,6 +930,10 @@ std::vector<SearchMatch> MemoryStore::search(const std::string& query, const std
 
     std::string exclude_tid = trim_copy(exclude_thread_id);
     std::string exclude_filename = exclude_tid.empty() ? "" : resolve_thread_filename(exclude_tid);
+    const std::string trimmed_model_filter = trim_copy(model_filter);
+    const std::string target_model_key = trimmed_model_filter.empty()
+        ? std::string()
+        : model_key_for(trimmed_model_filter);
 
     for (const auto& th : list_threads()) {
         if (!exclude_tid.empty() &&
@@ -938,6 +946,14 @@ std::vector<SearchMatch> MemoryStore::search(const std::string& query, const std
             auto doc = json::parse(raw);
             if (!doc.is_object() || !doc.contains("messages") || !doc["messages"].is_array()) {
                 continue;
+            }
+            if (!target_model_key.empty()) {
+                const std::string thread_model = (doc.contains("model") && doc["model"].is_string())
+                    ? doc["model"].get<std::string>()
+                    : std::string();
+                if (model_key_for(thread_model) != target_model_key) {
+                    continue;
+                }
             }
             std::string ts = doc.value("created_at", doc.value("updated_at", ""));
             int msg_idx = 0;
@@ -3321,7 +3337,7 @@ std::string execute_dream_tool(
             set_ok(false);
             return "Error: 'query' parameter is required.";
         }
-        auto results = store.search(query);
+        auto results = store.search(query, "", store.model_id());
         set_ok(true);
         if (results.empty()) {
             return "No matches found for '" + query + "'.";

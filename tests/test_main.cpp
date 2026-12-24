@@ -2813,6 +2813,24 @@ void test_persistent_threads_storage_and_search() {
 
         // Excluding the only matching thread (tid2 when searching "Secondary") returns no matches
         std::string empty_filtered = mgr.execute_tool("memory_read", {{"query", "Secondary"}}, &ok, tid2);
+
+        // Save a third thread from a different model and verify model_filter scopes search to matching model
+        std::string tid3 = ciel::MemoryStore::generate_thread_id();
+        std::vector<nlohmann::json> msgs3 = {
+            {{"role", "user"}, {"content", "Tertiary Redis sentinel cluster on port 26379."}}
+        };
+        std::string path3 = store.save_thread(tid3, ciel::MemoryStore::utc_iso_now(), msgs3, "other-model");
+        assert(!path3.empty() && fs::exists(path3));
+
+        auto qwen_only = store.search("Redis 26379", "", "qwen-test");
+        assert(!qwen_only.empty());
+        for (const auto& m : qwen_only) {
+            assert(m.file != "threads/" + fs::path(path3).filename().string());
+        }
+        auto other_only = store.search("Redis 26379", "", "other-model");
+        assert(other_only.size() == 1);
+        assert(other_only[0].file == "threads/" + fs::path(path3).filename().string());
+        assert(store.search("Redis 26379", "", "missing-model").empty());
         assert(ok);
         assert(empty_filtered.find("No memories found") != std::string::npos);
     }

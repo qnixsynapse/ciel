@@ -154,7 +154,11 @@ public:
     );
     std::string latest_dream_timestamp();
 
-    std::vector<SearchMatch> search(const std::string& query, const std::string& exclude_thread_id = "");
+    std::vector<SearchMatch> search(
+        const std::string& query,
+        const std::string& exclude_thread_id = "",
+        const std::string& model_filter = ""
+    );
 
     struct ThreadSearchMatch {
         std::string thread_id;
