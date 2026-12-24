@@ -4074,7 +4074,13 @@ DreamResult MemoryManager::trigger_dream(
                 }
                 if (parse_ok) {
                     tool_output = execute_dream_tool(store_, tc.name, parsed_args, tool_state, &tool_ok);
-                    if (tool_ok) {
+                    const bool is_mutating_tool =
+                        tc.name == "dream_write_memory" ||
+                        tc.name == "dream_edit_memory" ||
+                        tc.name == "dream_write_topic" ||
+                        tc.name == "dream_edit_topic" ||
+                        tc.name == "dream_delete_topic";
+                    if (tool_ok && is_mutating_tool) {
                         tool_state.record_action(t_desc);
                     }
                 }
