@@ -77,9 +77,14 @@ void TransformerOrbWidget::ensureTimerRunning() {
 
 void TransformerOrbWidget::showEvent(QShowEvent* event) {
     QWidget::showEvent(event);
-    if (!headless_ && state_ != OrbState::Vanished) {
-        ensureTimerRunning();
+    if (headless_) return;
+    if (state_ == OrbState::Vanished) {
+        opacity_ = 0.0;
+        timer_.stop();
+        hide();
+        return;
     }
+    ensureTimerRunning();
 }
 
 void TransformerOrbWidget::hideEvent(QHideEvent* event) {
@@ -148,7 +153,14 @@ void TransformerOrbWidget::setState(OrbState state) {
         target_opacity_ = 0.0;
         target_radius_ = 4.0;
         if (!headless_) {
-            ensureTimerRunning();
+            if (isVisible()) {
+                ensureTimerRunning();
+            } else {
+                opacity_ = 0.0;
+                radius_ = target_radius_;
+                timer_.stop();
+                hide();
+            }
         }
         break;
     }

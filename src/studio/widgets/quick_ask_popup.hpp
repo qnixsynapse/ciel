@@ -61,6 +61,7 @@ public:
     void clearAttachedScreenshot();
     void clearAttachments();
     void setStatusText(const QString& text);
+    void setHostActivity(OrbState state, const QString& label, const QString& detail = {});
     void setErrorText(const QString& text);
 
     void onQuickAskDelta(quint64 request_id, const QString& delta);
@@ -103,6 +104,7 @@ signals:
                                const QStringList& image_data_uris,
                                const QStringList& attached_files,
                                const QString& response_text);
+    void openHostThreadRequested();
     void sessionResetRequested();
     void pinnedChanged(bool pinned);
 
@@ -150,6 +152,8 @@ private:
     void positionOnActiveScreen();
     void setAnswerVisible(bool visible);
     void syncHeightToContent();
+    void applyHostActivityIfIdle();
+    [[nodiscard]] bool showingHostActivity() const;
     void reactivatePopup();
 
     ThemeManager* theme_ = nullptr;
@@ -203,6 +207,8 @@ private:
     QString latest_prose_;
     bool needs_paragraph_break_ = false;
     bool reset_prose_on_next_delta_ = false;
+    OrbState host_state_ = OrbState::Resting;
+    QString host_status_text_;
     QTimer render_timer_;
 };
 

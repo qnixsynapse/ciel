@@ -20,6 +20,7 @@ public:
 
 signals:
     void raiseRequested();
+    void popupRequested();
     void quitRequested();
 };
 
@@ -46,6 +47,7 @@ public:
 
 signals:
     void raiseRequested();
+    void popupRequested();
     void quitRequested();
     void visibilityChanged(bool visible);
 

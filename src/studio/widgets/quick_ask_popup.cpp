@@ -501,6 +501,78 @@ void QuickAskPopup::setStatusText(const QString& text) {
     syncHeightToContent();
 }
 
+bool QuickAskPopup::showingHostActivity() const {
+    return !generating_ && !has_unseen_result_ && pending_confirm_id_ == 0 &&
+           latest_prose_.isEmpty() && last_prompt_.isEmpty() &&
+           host_state_ != OrbState::Resting && !host_status_text_.isEmpty();
+}
+
+void QuickAskPopup::setHostActivity(OrbState state, const QString& label, const QString& detail) {
+    if (state == OrbState::Resting || state == OrbState::Vanished) {
+        host_state_ = OrbState::Resting;
+        host_status_text_.clear();
+    } else {
+        host_state_ = state;
+        const QString lbl = label.trimmed();
+        const QString det = detail.trimmed();
+        const bool generic_detail =
+            det.isEmpty() ||
+            det == lbl ||
+            det.compare(QLatin1String("tool"), Qt::CaseInsensitive) == 0 ||
+            det.compare(QLatin1String("python_shell"), Qt::CaseInsensitive) == 0;
+
+        switch (state) {
+        case OrbState::Prefill:
+            host_status_text_ = generic_detail
+                ? QStringLiteral("Reading…")
+                : QStringLiteral("Reading: %1").arg(det);
+            break;
+        case OrbState::Reasoning:
+            host_status_text_ = QStringLiteral("Reasoning…");
+            break;
+        case OrbState::ToolCalling:
+            host_status_text_ = generic_detail
+                ? QStringLiteral("Taking action…")
+                : QStringLiteral("Taking action: %1").arg(det);
+            break;
+        case OrbState::Compacting:
+            host_status_text_ = generic_detail
+                ? QStringLiteral("Compacting context…")
+                : QStringLiteral("Compacting context: %1").arg(det);
+            break;
+        case OrbState::Dreaming:
+            host_status_text_ = generic_detail
+                ? QStringLiteral("Dreaming…")
+                : QStringLiteral("Dreaming: %1").arg(det);
+            break;
+        case OrbState::Streaming:
+            host_status_text_ = QStringLiteral("Generating…");
+            break;
+        default:
+            host_status_text_ = generic_detail ? lbl : QStringLiteral("%1: %2").arg(lbl, det);
+            break;
+        }
+    }
+    applyHostActivityIfIdle();
+}
+
+void QuickAskPopup::applyHostActivityIfIdle() {
+    if (generating_ || has_unseen_result_ || pending_confirm_id_ != 0) {
+        return;
+    }
+    if (orb_ && orb_->state() != host_state_) {
+        orb_->setState(host_state_);
+    }
+    setStatusText(host_status_text_);
+    const bool show_host_panel = showingHostActivity();
+    if (answer_view_) {
+        answer_view_->setVisible(!show_host_panel && !latest_prose_.isEmpty());
+    }
+    setAnswerVisible(show_host_panel || !latest_prose_.isEmpty());
+    updateCloseButton();
+    syncHeightToContent();
+}
+
 void QuickAskPopup::setErrorText(const QString& text) {
     suppress_focus_dismiss_ = false;
     if (!isVisible()) {
@@ -729,6 +801,7 @@ void QuickAskPopup::present(bool auto_attach_screen) {
         resetConversation();
         setStatusText(QString());
         setInputEnabled(true);
+        applyHostActivityIfIdle();
     } else if (!response_buffer_.isEmpty()) {
         setAnswerVisible(true);
         renderAnswerMarkdown();
@@ -1276,6 +1349,11 @@ void QuickAskPopup::handleCopyResponse() {
 }
 
 void QuickAskPopup::handleOpenInThread() {
+    if (showingHostActivity()) {
+        emit openHostThreadRequested();
+        dismiss();
+        return;
+    }
     const QString prompt = last_prompt_;
     const QStringList imgs = last_image_data_uris_;
     const QStringList files = last_attached_files_;
@@ -1292,6 +1370,9 @@ void QuickAskPopup::updateCloseButton() {
     if (generating_) {
         close_btn_->setText(QStringLiteral("Hide"));
         close_btn_->setToolTip(QStringLiteral("Hide popup and keep running in background (Esc) · Use ■ to stop"));
+    } else if (showingHostActivity()) {
+        close_btn_->setText(QStringLiteral("Hide"));
+        close_btn_->setToolTip(QStringLiteral("Hide popup (Esc)"));
     } else {
         close_btn_->setText(QStringLiteral("Close"));
         close_btn_->setToolTip(QStringLiteral("Close popup (Esc)"));
@@ -1581,7 +1662,10 @@ void QuickAskPopup::reactivatePopup() {
 
 void QuickAskPopup::setAnswerVisible(bool visible) {
     answer_panel_->setVisible(visible);
-    open_thread_btn_->setEnabled(!last_prompt_.isEmpty());
+    if (answer_view_ && visible && !showingHostActivity()) {
+        answer_view_->show();
+    }
+    open_thread_btn_->setEnabled(!last_prompt_.isEmpty() || showingHostActivity());
     copy_btn_->setEnabled(!latest_prose_.isEmpty());
 }
 

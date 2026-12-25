@@ -2992,16 +2992,6 @@ void ChatView::onCompactEnd() {
         compact_dot_->show();
     }
     if (is_generating_) {
-        if (active_turn_.segments_layout) {
-            appendAssistantSegment(active_turn_, QString());
-            active_turn_.event_row->show();
-            active_turn_.event_orb_anchor->show();
-            active_turn_.react_drawer->hide();
-            reasoning_ms_ = 0;
-            in_reasoning_ = false;
-            tool_call_count_ = 0;
-            reasoning_segment_ended_ = false;
-        }
         orb_->setState(OrbState::Prefill);
         QTimer::singleShot(10, this, &ChatView::syncOrbPosition);
     } else {
@@ -3022,7 +3012,7 @@ QWidget* ChatView::appendCompactionDivider(const QString& summary, const QString
                        .arg(covered_count)
                        .arg(covered_count == 1 ? QString() : QStringLiteral("s"));
     if (!reason.trimmed().isEmpty()) {
-        head += QStringLiteral(" \xc2\xb7 ") + reason.trimmed();
+        head += QStringLiteral(" · ") + reason.trimmed();
     }
 
     auto* title_lbl = new QLabel(head, row);
@@ -3033,11 +3023,11 @@ QWidget* ChatView::appendCompactionDivider(const QString& summary, const QString
     int nl = summary.indexOf(QLatin1Char('\n'));
     QString snippet = (nl >= 0 ? summary.left(nl) : summary).trimmed();
     if (snippet.length() > 96) {
-        snippet = snippet.left(96) + QStringLiteral("\xe2\x80\xa6");
+        snippet = snippet.left(96) + QStringLiteral("…");
     }
     QString meta = compacted_at.isEmpty() ? QStringLiteral("compacted") : compacted_at;
     if (!snippet.isEmpty()) {
-        meta += QStringLiteral(" \xc2\xb7 ") + snippet;
+        meta += QStringLiteral(" · ") + snippet;
     }
 
     auto* meta_lbl = new QLabel(meta, row);
@@ -3058,13 +3048,22 @@ QWidget* ChatView::appendCompactionDivider(const QString& summary, const QString
 
 void ChatView::onCompacted(const QString& summary, const QString& reason, int covered_count, const QString& compacted_at) {
     if (is_empty_mode_) return;
+    const bool was_generating = is_generating_;
+    size_t saved_uidx = 0;
+    QString saved_user_text;
+    QStringList saved_user_images;
     if (active_turn_.container) {
-        finalizeActiveTurnVisuals(0.0, false);
+        saved_uidx = active_turn_.user_turn_idx;
+        saved_user_text = active_turn_.user_text;
+        saved_user_images = active_turn_.user_images;
+        finalizeActiveTurnVisuals(live_server_tps_, false);
     }
-    // Replace the transient "Compacting / Compacted context · Xs" row so we
-    // never show two stacked compaction notices for the same compaction event.
+    // Replace the transient "Compacting / Compacted context · Xs" row in place so we
+    // never show two stacked compaction notices or shift it below post-compaction prose.
+    int insert_idx = -1;
     if (compact_row_) {
         if (thread_layout_) {
+            insert_idx = thread_layout_->indexOf(compact_row_);
             thread_layout_->removeWidget(compact_row_);
         }
         compact_row_->hide();
@@ -3075,7 +3074,14 @@ void ChatView::onCompacted(const QString& summary, const QString& reason, int co
         compact_strip_.clear();
         compact_time_.clear();
     }
-    appendCompactionDivider(summary, reason, covered_count, compacted_at);
+    QWidget* divider = appendCompactionDivider(summary, reason, covered_count, compacted_at);
+    if (divider && thread_layout_ && insert_idx >= 0) {
+        thread_layout_->removeWidget(divider);
+        thread_layout_->insertWidget(insert_idx, divider);
+    }
+    if (was_generating) {
+        beginAssistantTurnOnly(saved_uidx, saved_user_text, saved_user_images);
+    }
     scrollToBottom();
 }
 

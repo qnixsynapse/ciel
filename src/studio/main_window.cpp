@@ -78,6 +78,8 @@ public:
                 status_action_ = menu_->addAction(formatStatusText());
                 status_action_->setEnabled(false);
                 menu_->addSeparator();
+                QAction* quick_ask_action = menu_->addAction(QStringLiteral("Quick Ask"));
+                connect(quick_ask_action, &QAction::triggered, this, &ITrayFallbackBackend::popupRequested);
                 QAction* show_action = menu_->addAction(QStringLiteral("Show Ciel Studio"));
                 connect(show_action, &QAction::triggered, this, &ITrayFallbackBackend::raiseRequested);
                 menu_->addSeparator();
@@ -89,7 +91,7 @@ public:
                         this, [this](QSystemTrayIcon::ActivationReason reason) {
                     if (reason == QSystemTrayIcon::Trigger ||
                         reason == QSystemTrayIcon::DoubleClick) {
-                        emit raiseRequested();
+                        emit popupRequested();
                     }
                 });
                 updateTooltipAndMenu();
@@ -468,6 +470,8 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
     });
     connect(quick_ask_popup_, &QuickAskPopup::openInThreadRequested,
             this, &MainWindow::openQuickAskInThread);
+    connect(quick_ask_popup_, &QuickAskPopup::openHostThreadRequested,
+            this, &MainWindow::raiseAndActivate);
     connect(quick_ask_popup_, &QuickAskPopup::sessionResetRequested,
             bridge_, &AgentBridge::resetQuickAskSession);
     connect(quick_ask_popup_, &QuickAskPopup::pinnedChanged,
@@ -677,15 +681,20 @@ void MainWindow::wireSignals() {
     });
     connect(bridge_, &AgentBridge::watchDaemonSettingChanged,
             this, &MainWindow::applyWatchDaemonSetting);
-    connect(tray_fallback_ctrl_, &TrayFallbackController::raiseRequested,
+    connect(tray_fallback_ctrl_, &TrayFallbackController::popupRequested,
             this, [this]() {
-        if (quick_ask_popup_ && !quick_ask_popup_->isVisible() &&
-            (quick_ask_popup_->isGenerating() ||
-             quick_ask_popup_->hasPendingConfirm() ||
-             quick_ask_popup_->hasUnseenResult())) {
-            quick_ask_popup_->present(false);
+        if (!quick_ask_popup_) {
+            raiseAndActivate();
             return;
         }
+        if (quick_ask_popup_->isVisible()) {
+            quick_ask_popup_->dismiss();
+        } else {
+            quick_ask_popup_->present(false);
+        }
+    });
+    connect(tray_fallback_ctrl_, &TrayFallbackController::raiseRequested,
+            this, [this]() {
         raiseAndActivate();
     });
     connect(tray_fallback_ctrl_, &TrayFallbackController::quitRequested,
@@ -1121,6 +1130,9 @@ void MainWindow::updateTrayActivity(OrbState state, const QString& label, const 
     tray_state_ = state;
     if (tray_backend_) {
         tray_backend_->setActivity(state, label, detail);
+    }
+    if (quick_ask_popup_ && !quick_ask_active_) {
+        quick_ask_popup_->setHostActivity(state, label, detail);
     }
 }
 

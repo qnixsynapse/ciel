@@ -9,6 +9,8 @@ TrayFallbackController::TrayFallbackController(std::unique_ptr<ITrayFallbackBack
     if (backend_) {
         connect(backend_.get(), &ITrayFallbackBackend::raiseRequested,
                 this, &TrayFallbackController::raiseRequested);
+        connect(backend_.get(), &ITrayFallbackBackend::popupRequested,
+                this, &TrayFallbackController::popupRequested);
         connect(backend_.get(), &ITrayFallbackBackend::quitRequested,
                 this, &TrayFallbackController::quitRequested);
     }
