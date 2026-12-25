@@ -42,7 +42,7 @@ Rules for memory.md (top priority):
 - Everything else belongs in `topics/<topic>.md`. Topics are searchable (`memory_read` / `dream_search`) and cost no context until read, so move detail out of memory.md instead of keeping it.
 - You can search past conversation threads and the episodic journal at any time, so nothing is lost by pruning. Never keep entries "just in case".
 - Prune aggressively: stale, superseded, duplicated, or one-time-only entries must be deleted or moved to a topic. When in doubt, move it out rather than keep it.
-- Budget: aim well under 100 lines; never exceed 120 lines.
+- Budget: keep under 50 lines. When `memory.md` exceeds 50 lines, move unused or less-frequently-needed items to the backlog (`topics/backlog.md` or the relevant `topics/<topic>.md`).
 
 Consolidation workflow:
 1. Examine `memory.md` (if created), existing topic pages, and the new episodic journal entries.
@@ -2955,7 +2955,7 @@ json build_dream_tools_schema() {
             {"type", "function"},
             {"function", {
                 {"name", "dream_write_memory"},
-                {"description", "Overwrite core memory.md with updated, consolidated Markdown (as compact as possible: short one-line bullets, hard cap < 120 lines; move details to topics). Prefer dream_edit_memory for incremental edits."},
+                {"description", "Overwrite core memory.md with updated, consolidated Markdown (as compact as possible: short one-line bullets, keep <= 50 lines; move unused items to topics/backlog.md or relevant topics). Prefer dream_edit_memory for incremental edits."},
                 {"parameters", {
                     {"type", "object"},
                     {"properties", {
