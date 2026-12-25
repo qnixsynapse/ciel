@@ -89,6 +89,7 @@ public:
     [[nodiscard]] bool hasScreenshot() const noexcept;
     [[nodiscard]] bool hasAttachments() const noexcept;
     [[nodiscard]] QString responseBuffer() const { return response_buffer_; }
+    [[nodiscard]] QString latestProse() const { return latest_prose_; }
 
 signals:
     void submitRequested(quint64 request_id,
@@ -199,7 +200,9 @@ private:
     QStringList last_image_data_uris_;
     QStringList last_attached_files_;
     QString response_buffer_;
+    QString latest_prose_;
     bool needs_paragraph_break_ = false;
+    bool reset_prose_on_next_delta_ = false;
     QTimer render_timer_;
 };
 

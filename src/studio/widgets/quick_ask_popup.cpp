@@ -542,6 +542,20 @@ void QuickAskPopup::onQuickAskDelta(quint64 request_id, const QString& delta) {
     orb_->onTokenChunk();
     const bool first_chunk = !answer_panel_->isVisible();
     response_buffer_ += delta;
+    if (reset_prose_on_next_delta_) {
+        if (!delta.trimmed().isEmpty()) {
+            latest_prose_.clear();
+            reset_prose_on_next_delta_ = false;
+            QString trimmed_delta = delta;
+            while (trimmed_delta.startsWith(QLatin1Char('\n')) ||
+                   trimmed_delta.startsWith(QLatin1Char('\r'))) {
+                trimmed_delta.remove(0, 1);
+            }
+            latest_prose_ += trimmed_delta;
+        }
+    } else {
+        latest_prose_ += delta;
+    }
     if (!isVisible()) {
         return;
     }
@@ -561,12 +575,18 @@ void QuickAskPopup::onQuickAskStatus(quint64 request_id, const QString& status) 
     if (status.startsWith(QLatin1String("Taking action")) ||
         status.startsWith(QLatin1String("Taking an action")) ||
         status.startsWith(QLatin1String("Running:"))) {
-        if (!response_buffer_.isEmpty()) needs_paragraph_break_ = true;
+        if (!response_buffer_.isEmpty()) {
+            needs_paragraph_break_ = true;
+            reset_prose_on_next_delta_ = true;
+        }
         orb_->setState(OrbState::ToolCalling);
     } else if (status.startsWith(QLatin1String("Reasoning")) ||
                status.startsWith(QLatin1String("Thinking")) ||
                status.startsWith(QLatin1String("Processing"))) {
-        if (!response_buffer_.isEmpty()) needs_paragraph_break_ = true;
+        if (!response_buffer_.isEmpty()) {
+            needs_paragraph_break_ = true;
+            reset_prose_on_next_delta_ = true;
+        }
         orb_->setState(OrbState::Reasoning);
     } else if (status.startsWith(QLatin1String("Reading")) ||
                status.startsWith(QLatin1String("Prefilling"))) {
@@ -613,10 +633,10 @@ void QuickAskPopup::onQuickAskFinished(quint64 request_id) {
     orb_->setState(OrbState::Resting);
     setStatusText(QString());
     if (isVisible()) {
-        if (!response_buffer_.isEmpty()) {
+        if (!latest_prose_.isEmpty()) {
             renderAnswerMarkdown();
         }
-        setAnswerVisible(!response_buffer_.isEmpty());
+        setAnswerVisible(!latest_prose_.isEmpty());
     }
     setInputEnabled(true);
     updateSendButton();
@@ -1249,8 +1269,8 @@ void QuickAskPopup::handleSubmitOrCancel() {
 }
 
 void QuickAskPopup::handleCopyResponse() {
-    if (!response_buffer_.isEmpty()) {
-        QApplication::clipboard()->setText(response_buffer_);
+    if (!latest_prose_.isEmpty()) {
+        QApplication::clipboard()->setText(latest_prose_);
         setStatusText(QStringLiteral("Copied to clipboard."));
     }
 }
@@ -1383,7 +1403,9 @@ void QuickAskPopup::setInputEnabled(bool enabled) {
 void QuickAskPopup::clearAnswerViews() {
     render_timer_.stop();
     response_buffer_.clear();
+    latest_prose_.clear();
     needs_paragraph_break_ = false;
+    reset_prose_on_next_delta_ = false;
     if (answer_view_) {
         answer_view_->clear();
         answer_view_->document()->clear();
@@ -1411,7 +1433,7 @@ void QuickAskPopup::renderAnswerMarkdown() {
     const bool at_bottom = !sb || (sb->value() >= sb->maximum() - 12);
     const int prev_scroll = sb ? sb->value() : 0;
 
-    answer_view_->setHtml(MarkdownRenderer::toRichTextHtml(response_buffer_, pal));
+    answer_view_->setHtml(MarkdownRenderer::toRichTextHtml(latest_prose_, pal));
 
     syncHeightToContent();
 
@@ -1560,7 +1582,7 @@ void QuickAskPopup::reactivatePopup() {
 void QuickAskPopup::setAnswerVisible(bool visible) {
     answer_panel_->setVisible(visible);
     open_thread_btn_->setEnabled(!last_prompt_.isEmpty());
-    copy_btn_->setEnabled(!response_buffer_.isEmpty());
+    copy_btn_->setEnabled(!latest_prose_.isEmpty());
 }
 
 void QuickAskPopup::syncHeightToContent() {

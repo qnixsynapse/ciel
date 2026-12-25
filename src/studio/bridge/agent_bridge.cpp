@@ -2012,6 +2012,9 @@ void AgentBridge::requestQuickAsk(quint64 request_id,
 
             qa_agent = std::make_shared<ciel::Agent>(cfg_snapshot, std::move(cbs));
             qa_agent->set_temporary_mode(true);
+            if (guard) {
+                guard->attachQuickAskBgCallbacks(qa_agent);
+            }
             needs_init = true;
         }
 
@@ -2144,20 +2147,128 @@ QString AgentBridge::promoteQuickAskSessionToThread() {
     return QString::fromStdString(qa_agent->current_thread_id());
 }
 
+namespace {
+[[nodiscard]] bool agentHasRunningJobs(const ciel::Agent& agent) {
+    for (const auto& j : agent.list_jobs()) {
+        if (j.status == "running") {
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace
+
+void AgentBridge::attachQuickAskBgCallbacks(const std::shared_ptr<ciel::Agent>& qa_agent) {
+    if (!qa_agent) {
+        return;
+    }
+    QPointer<AgentBridge> guard(this);
+    std::weak_ptr<ciel::Agent> weak_qa = qa_agent;
+
+    auto deliver_event_to_thread = [guard, weak_qa](const std::string& ev, const QString& notice) {
+        if (!guard) return;
+        auto qa = weak_qa.lock();
+        if (!qa) return;
+
+        const std::string tid = qa->current_thread_id();
+        const bool is_active_main_thread =
+            guard->agent_ && !tid.empty() && guard->agent_->current_thread_id() == tid;
+
+        if (is_active_main_thread) {
+            guard->dispatchSystemEvent(ev, /*explicit_wake=*/true);
+        } else {
+            qa->set_temporary_mode(false);
+            qa->inject_system_notice(ev);
+        }
+
+        auto jobs = guard->snapshotJobs();
+        QMetaObject::invokeMethod(guard, [guard, jobs = std::move(jobs), notice, is_active_main_thread]() {
+            if (!guard) return;
+            guard->pruneFinishedDetachedQaAgents();
+            emit guard->jobsUpdated(jobs);
+            emit guard->noticeMessage(notice);
+            if (!is_active_main_thread) {
+                guard->refreshThreads();
+            }
+        }, Qt::QueuedConnection);
+    };
+
+    qa_agent->set_bg_callbacks(
+        [deliver_event_to_thread](const ciel::BgJobSnapshot& job) {
+            const std::string ev = ciel::format_bg_job_completion_event(job);
+            QString notice = QStringLiteral("Background job #%1 (%2) %3 in %4s.")
+                .arg(job.id)
+                .arg(QString::fromStdString(job.task_description.empty() ? "python" : job.task_description))
+                .arg(QString::fromStdString(job.status))
+                .arg(static_cast<int>(job.elapsed_seconds));
+            if (!job.termination_reason.empty()) {
+                notice += QStringLiteral(" (%1)").arg(QString::fromStdString(job.termination_reason));
+            }
+            deliver_event_to_thread(ev, notice);
+        },
+        [guard]() {
+            if (!guard) return;
+            auto jobs = guard->snapshotJobs();
+            QMetaObject::invokeMethod(guard, [guard, jobs = std::move(jobs)]() {
+                if (!guard) return;
+                emit guard->jobsUpdated(jobs);
+            }, Qt::QueuedConnection);
+        },
+        [deliver_event_to_thread](const ciel::BgJobSnapshot& job, const std::string& message) {
+            const std::string ev = "Background job #" + std::to_string(job.id) + " notice: " + message;
+            const QString notice = QString::fromStdString(
+                "Background job #" + std::to_string(job.id) + ": " + message);
+            deliver_event_to_thread(ev, notice);
+        }
+    );
+}
+
+void AgentBridge::pruneFinishedDetachedQaAgents() {
+    std::vector<std::shared_ptr<ciel::Agent>> finished;
+    {
+        std::lock_guard<std::mutex> lock(quick_ask_mutex_);
+        auto it = detached_qa_agents_.begin();
+        while (it != detached_qa_agents_.end()) {
+            if (!(*it) || !agentHasRunningJobs(*(*it))) {
+                finished.push_back(std::move(*it));
+                it = detached_qa_agents_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    // Destroy outside lock so PythonShell shutdown cannot deadlock against quick_ask_mutex_.
+    finished.clear();
+}
+
 void AgentBridge::resetQuickAskSession() {
-    std::lock_guard<std::mutex> lock(quick_ask_mutex_);
-    if (active_quick_ask_cancel_) {
-        active_quick_ask_cancel_->store(true);
+    std::shared_ptr<ciel::Agent> to_detach;
+    {
+        std::lock_guard<std::mutex> lock(quick_ask_mutex_);
+        if (active_quick_ask_cancel_) {
+            active_quick_ask_cancel_->store(true);
+        }
+        if (active_quick_ask_agent_) {
+            active_quick_ask_agent_->request_cancel();
+            active_quick_ask_agent_.reset();
+        }
+        if (quick_ask_session_agent_) {
+            if (agentHasRunningJobs(*quick_ask_session_agent_)) {
+                to_detach = std::move(quick_ask_session_agent_);
+                detached_qa_agents_.push_back(to_detach);
+            } else {
+                quick_ask_session_agent_.reset();
+            }
+        }
+        quick_ask_turn_state_.reset();
+        quick_ask_session_initialized_ = false;
+        active_quick_ask_request_id_ = 0;
+        quick_ask_active_.store(false);
     }
-    if (active_quick_ask_agent_) {
-        active_quick_ask_agent_->request_cancel();
-        active_quick_ask_agent_.reset();
+    if (to_detach) {
+        to_detach->set_temporary_mode(false);
+        to_detach->persist_thread();
     }
-    quick_ask_session_agent_.reset();
-    quick_ask_turn_state_.reset();
-    quick_ask_session_initialized_ = false;
-    active_quick_ask_request_id_ = 0;
-    quick_ask_active_.store(false);
 }
 
 void AgentBridge::updateSttAvailability(const std::vector<ciel::ProviderModelInfo>& infos) {
@@ -2767,29 +2878,49 @@ bool AgentBridge::waitForIdleSlotSave(int timeout_ms) {
 
 QVector<JobSummary> AgentBridge::snapshotJobs() const {
     QVector<JobSummary> out;
-    if (!agent_) return out;
-    for (const auto& j : agent_->list_jobs()) {
-        QString tail;
-        if (!j.lines.empty()) {
-            const size_t start = j.lines.size() > 8 ? (j.lines.size() - 8) : 0;
-            QStringList tail_lines;
-            tail_lines.reserve(static_cast<qsizetype>(j.lines.size() - start));
-            for (size_t i = start; i < j.lines.size(); ++i) {
-                tail_lines.push_back(QString::fromStdString(j.lines[i]));
+    auto append_jobs = [&out](const ciel::Agent& ag) {
+        for (const auto& j : ag.list_jobs()) {
+            QString tail;
+            if (!j.lines.empty()) {
+                const size_t start = j.lines.size() > 8 ? (j.lines.size() - 8) : 0;
+                QStringList tail_lines;
+                tail_lines.reserve(static_cast<qsizetype>(j.lines.size() - start));
+                for (size_t i = start; i < j.lines.size(); ++i) {
+                    tail_lines.push_back(QString::fromStdString(j.lines[i]));
+                }
+                tail = tail_lines.join(QLatin1Char('\n'));
             }
-            tail = tail_lines.join(QLatin1Char('\n'));
+            out.push_back({
+                j.id,
+                QString::fromStdString(j.task_description),
+                QString::fromStdString(j.command),
+                QString::fromStdString(j.status),
+                j.ok,
+                j.elapsed_seconds,
+                static_cast<qulonglong>(j.total_lines),
+                QString::fromStdString(j.log_path),
+                tail
+            });
         }
-        out.push_back({
-            j.id,
-            QString::fromStdString(j.task_description),
-            QString::fromStdString(j.command),
-            QString::fromStdString(j.status),
-            j.ok,
-            j.elapsed_seconds,
-            static_cast<qulonglong>(j.total_lines),
-            QString::fromStdString(j.log_path),
-            tail
-        });
+    };
+    if (agent_) {
+        append_jobs(*agent_);
+    }
+    std::vector<std::shared_ptr<ciel::Agent>> extra_agents;
+    {
+        auto* self = const_cast<AgentBridge*>(this);
+        std::lock_guard<std::mutex> lock(self->quick_ask_mutex_);
+        if (quick_ask_session_agent_) {
+            extra_agents.push_back(quick_ask_session_agent_);
+        }
+        for (const auto& ag : detached_qa_agents_) {
+            if (ag) {
+                extra_agents.push_back(ag);
+            }
+        }
+    }
+    for (const auto& ag : extra_agents) {
+        append_jobs(*ag);
     }
     return out;
 }

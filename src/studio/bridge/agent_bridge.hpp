@@ -377,12 +377,15 @@ private:
     std::shared_ptr<PendingConfirmState> active_quick_ask_confirm_;
     std::shared_ptr<ciel::Agent> active_quick_ask_agent_;
     std::shared_ptr<ciel::Agent> quick_ask_session_agent_;
+    std::vector<std::shared_ptr<ciel::Agent>> detached_qa_agents_;
     std::shared_ptr<QuickAskTurnState> quick_ask_turn_state_;
     bool quick_ask_session_initialized_ = false;
     std::atomic<bool> quick_ask_active_{false};
     std::atomic<bool> paused_bg_for_quick_ask_{false};
     [[nodiscard]] bool mainTurnSupportsSlotPause() const;
     void resumeBackgroundAfterQuickAsk();
+    void attachQuickAskBgCallbacks(const std::shared_ptr<ciel::Agent>& qa_agent);
+    void pruneFinishedDetachedQaAgents();
 
     QMap<QString, bool> active_transitions_; // model id -> expect_loaded
     void touchActivity();

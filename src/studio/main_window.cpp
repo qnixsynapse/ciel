@@ -540,7 +540,7 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
             restoreTrayAfterQuickAsk();
             if (was_hidden) {
                 QTimer::singleShot(0, this, []() { QApplication::beep(); });
-                QString snippet = quick_ask_popup_->responseBuffer().simplified();
+                QString snippet = quick_ask_popup_->latestProse().simplified();
                 if (snippet.size() > 140) {
                     snippet = snippet.left(137) + QStringLiteral("…");
                 }
