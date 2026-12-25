@@ -231,6 +231,11 @@ signals:
     void sttTranscriptionFailed(quint64 request_id, const QString& error);
     void quickAskDelta(quint64 request_id, const QString& delta);
     void quickAskStatus(quint64 request_id, const QString& status);
+    void quickAskOutsideWorkspaceConfirmRequested(quint64 quick_ask_request_id,
+                                                  quint64 confirm_id,
+                                                  const QString& action,
+                                                  const QString& path,
+                                                  const QString& workspace);
     void quickAskReasoningPulse(quint64 request_id);
     void quickAskPrefillProgress(quint64 request_id, int processed, int total, int cache);
     void quickAskTimings(quint64 request_id, double predicted_tps);
@@ -369,6 +374,7 @@ private:
     std::mutex quick_ask_mutex_;
     quint64 active_quick_ask_request_id_ = 0;
     std::shared_ptr<std::atomic<bool>> active_quick_ask_cancel_;
+    std::shared_ptr<PendingConfirmState> active_quick_ask_confirm_;
     std::shared_ptr<ciel::Agent> active_quick_ask_agent_;
     std::shared_ptr<ciel::Agent> quick_ask_session_agent_;
     std::shared_ptr<QuickAskTurnState> quick_ask_turn_state_;

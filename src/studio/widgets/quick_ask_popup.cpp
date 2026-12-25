@@ -250,6 +250,64 @@ QuickAskPopup::QuickAskPopup(ThemeManager* theme, QWidget* parent)
     status_label_->hide();
     outer->addWidget(status_label_);
 
+    // Inline outside-workspace permission bar (stays intact if popup is hidden)
+    confirm_panel_ = new QFrame(this);
+    confirm_panel_->setObjectName(QStringLiteral("quickAskConfirmPanel"));
+    auto* confirm_layout = new QVBoxLayout(confirm_panel_);
+    confirm_layout->setContentsMargins(12, 10, 12, 10);
+    confirm_layout->setSpacing(6);
+
+    confirm_title_label_ = new QLabel(confirm_panel_);
+    confirm_title_label_->setWordWrap(true);
+    confirm_layout->addWidget(confirm_title_label_);
+
+    confirm_detail_label_ = new QLabel(confirm_panel_);
+    confirm_detail_label_->setWordWrap(true);
+    confirm_detail_label_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    confirm_layout->addWidget(confirm_detail_label_);
+
+    auto* confirm_btns = new QHBoxLayout();
+    confirm_btns->setContentsMargins(0, 2, 0, 0);
+    confirm_btns->setSpacing(6);
+    confirm_btns->addStretch(1);
+
+    confirm_deny_btn_ = new QPushButton(QStringLiteral("Deny"), confirm_panel_);
+    confirm_deny_btn_->setCursor(Qt::PointingHandCursor);
+    confirm_deny_btn_->setFixedHeight(26);
+    confirm_btns->addWidget(confirm_deny_btn_);
+
+    confirm_allow_session_btn_ = new QPushButton(QStringLiteral("Allow session"), confirm_panel_);
+    confirm_allow_session_btn_->setCursor(Qt::PointingHandCursor);
+    confirm_allow_session_btn_->setFixedHeight(26);
+    confirm_btns->addWidget(confirm_allow_session_btn_);
+
+    confirm_allow_once_btn_ = new QPushButton(QStringLiteral("Allow once"), confirm_panel_);
+    confirm_allow_once_btn_->setCursor(Qt::PointingHandCursor);
+    confirm_allow_once_btn_->setFixedHeight(26);
+    confirm_btns->addWidget(confirm_allow_once_btn_);
+
+    confirm_layout->addLayout(confirm_btns);
+    confirm_panel_->hide();
+    outer->addWidget(confirm_panel_);
+
+    auto resolve_confirm = [this](bool approved, ciel::OutsideWorkspaceScope scope) {
+        if (pending_confirm_id_ == 0) {
+            return;
+        }
+        const quint64 cid = pending_confirm_id_;
+        clearPendingConfirm();
+        emit outsideWorkspaceConfirmResolved(cid, approved, scope);
+    };
+    connect(confirm_deny_btn_, &QPushButton::clicked, this, [resolve_confirm]() {
+        resolve_confirm(false, ciel::OutsideWorkspaceScope::Call);
+    });
+    connect(confirm_allow_once_btn_, &QPushButton::clicked, this, [resolve_confirm]() {
+        resolve_confirm(true, ciel::OutsideWorkspaceScope::Call);
+    });
+    connect(confirm_allow_session_btn_, &QPushButton::clicked, this, [resolve_confirm]() {
+        resolve_confirm(true, ciel::OutsideWorkspaceScope::Thread);
+    });
+
     // Expandable one-time response drawer
     answer_panel_ = new QWidget(this);
     auto* ans_layout = new QVBoxLayout(answer_panel_);
@@ -484,6 +542,9 @@ void QuickAskPopup::onQuickAskDelta(quint64 request_id, const QString& delta) {
     orb_->onTokenChunk();
     const bool first_chunk = !answer_panel_->isVisible();
     response_buffer_ += delta;
+    if (!isVisible()) {
+        return;
+    }
     if (first_chunk) {
         renderAnswerMarkdown();
         setAnswerVisible(true);
@@ -545,29 +606,74 @@ void QuickAskPopup::onQuickAskFinished(quint64 request_id) {
     if (request_id != current_request_id_) {
         return;
     }
+    clearPendingConfirm();
     render_timer_.stop();
     generating_ = false;
+    has_unseen_result_ = !isVisible();
     orb_->setState(OrbState::Resting);
     setStatusText(QString());
-    if (!response_buffer_.isEmpty()) {
-        renderAnswerMarkdown();
+    if (isVisible()) {
+        if (!response_buffer_.isEmpty()) {
+            renderAnswerMarkdown();
+        }
+        setAnswerVisible(!response_buffer_.isEmpty());
     }
-    setAnswerVisible(!response_buffer_.isEmpty());
     setInputEnabled(true);
     updateSendButton();
-    syncHeightToContent();
+    updateCloseButton();
+    if (isVisible()) {
+        syncHeightToContent();
+    }
 }
 
 void QuickAskPopup::onQuickAskFailed(quint64 request_id, const QString& error) {
     if (request_id != current_request_id_) {
         return;
     }
+    clearPendingConfirm();
     render_timer_.stop();
     generating_ = false;
+    has_unseen_result_ = !isVisible();
     orb_->setState(OrbState::Resting);
     setInputEnabled(true);
     updateSendButton();
+    updateCloseButton();
     setErrorText(error);
+}
+
+void QuickAskPopup::onOutsideWorkspaceConfirmRequested(quint64 request_id,
+                                                       quint64 confirm_id,
+                                                       const QString& action,
+                                                       const QString& path,
+                                                       const QString& workspace) {
+    if (request_id != current_request_id_) {
+        emit outsideWorkspaceConfirmResolved(confirm_id, false, ciel::OutsideWorkspaceScope::Call);
+        return;
+    }
+    pending_confirm_id_ = confirm_id;
+    confirm_title_label_->setText(
+        QStringLiteral("Permission required: %1").arg(action.isEmpty() ? QStringLiteral("outside workspace") : action));
+    QString detail = path;
+    if (!workspace.isEmpty()) {
+        detail += QStringLiteral("\nOutside workspace: %1").arg(workspace);
+    }
+    confirm_detail_label_->setText(detail);
+    confirm_panel_->show();
+    orb_->setState(OrbState::ToolCalling);
+    setStatusText(QStringLiteral("Waiting for approval…"));
+    if (isVisible()) {
+        syncHeightToContent();
+    }
+}
+
+void QuickAskPopup::clearPendingConfirm() {
+    pending_confirm_id_ = 0;
+    if (confirm_panel_) {
+        confirm_panel_->hide();
+    }
+    if (isVisible()) {
+        syncHeightToContent();
+    }
 }
 
 void QuickAskPopup::setPosition(const QString& position) {
@@ -599,11 +705,19 @@ void QuickAskPopup::setPinned(bool pinned) {
 
 void QuickAskPopup::present(bool auto_attach_screen) {
     suppress_focus_dismiss_ = false;
-    if (!generating_) {
+    if (!generating_ && !has_unseen_result_ && pending_confirm_id_ == 0) {
         resetConversation();
         setStatusText(QString());
         setInputEnabled(true);
+    } else if (!response_buffer_.isEmpty()) {
+        setAnswerVisible(true);
+        renderAnswerMarkdown();
     }
+    if (pending_confirm_id_ != 0 && confirm_panel_) {
+        confirm_panel_->show();
+    }
+    has_unseen_result_ = false;
+    updateCloseButton();
     syncHeightToContent();
     positionOnActiveScreen();
     if (auto_attach_screen && capture_supported_ && image_supported_ && !hasScreenshot()) {
@@ -623,20 +737,34 @@ void QuickAskPopup::present(bool auto_attach_screen) {
         send_btn_->setFocus(Qt::ShortcutFocusReason);
     }
     syncHeightToContent();
+    QTimer::singleShot(0, this, [this]() {
+        if (isVisible()) {
+            syncHeightToContent();
+        }
+    });
 }
 
 void QuickAskPopup::dismiss() {
     suppress_focus_dismiss_ = false;
     render_timer_.stop();
     if (generating_) {
-        emit cancelRequested(current_request_id_);
-        generating_ = false;
-        orb_->setState(OrbState::Resting);
-        setInputEnabled(true);
-        updateSendButton();
+        // Keep the agent running silently in the background; tray icon shows live state.
+        hide();
+        return;
     }
+    has_unseen_result_ = false;
     resetConversation();
     hide();
+}
+
+void QuickAskPopup::clearIfIdle() {
+    if (generating_) {
+        return;
+    }
+    has_unseen_result_ = false;
+    render_timer_.stop();
+    resetConversation();
+    updateCloseButton();
 }
 
 void QuickAskPopup::paintEvent(QPaintEvent* /*event*/) {
@@ -788,6 +916,28 @@ void QuickAskPopup::applyTheme() {
     answer_view_->setStyleSheet(QStringLiteral(
         "QTextBrowser { background: transparent; color: %1; font-size: 13px; border: none; }")
         .arg(text_col));
+
+    const QString warn_bg = pal.mode == ThemeMode::Dark
+        ? QStringLiteral("rgba(245,158,11,34)")
+        : QStringLiteral("rgba(245,158,11,28)");
+    const QString warn_border = pal.mode == ThemeMode::Dark
+        ? QStringLiteral("rgba(245,158,11,110)")
+        : QStringLiteral("rgba(217,119,6,110)");
+    confirm_panel_->setStyleSheet(QStringLiteral(
+        "QFrame#quickAskConfirmPanel { background: %1; border: 1px solid %2; border-radius: 10px; }")
+        .arg(warn_bg, warn_border));
+    confirm_title_label_->setStyleSheet(QStringLiteral(
+        "color: %1; font-size: 12px; font-weight: 600; background: transparent; border: none;")
+        .arg(text_col));
+    confirm_detail_label_->setStyleSheet(QStringLiteral(
+        "color: %1; font-size: 11px; background: transparent; border: none;")
+        .arg(muted_col));
+    confirm_deny_btn_->setStyleSheet(pill_style);
+    confirm_allow_session_btn_->setStyleSheet(pill_style);
+    confirm_allow_once_btn_->setStyleSheet(QStringLiteral(
+        "QPushButton { background: %1; color: %2; border: none; border-radius: 9px; padding: 0 12px; font-size: 12px; font-weight: 600; }"
+        "QPushButton:hover { background: %3; }")
+        .arg(pal.accent.name(), pal.accentText.name(), pal.accentHover.name()));
     if (!response_buffer_.isEmpty()) {
         renderAnswerMarkdown();
     }
@@ -1039,12 +1189,15 @@ void QuickAskPopup::rebuildAttachmentChips() {
 void QuickAskPopup::handleSubmitOrCancel() {
     if (generating_) {
         render_timer_.stop();
+        clearPendingConfirm();
         emit cancelRequested(current_request_id_);
         generating_ = false;
+        has_unseen_result_ = false;
         orb_->setState(OrbState::Resting);
         setStatusText(QStringLiteral("Cancelled."));
         setInputEnabled(true);
         updateSendButton();
+        updateCloseButton();
         return;
     }
 
@@ -1084,8 +1237,10 @@ void QuickAskPopup::handleSubmitOrCancel() {
     setStatusText(QStringLiteral("Thinking…"));
 
     generating_ = true;
+    has_unseen_result_ = false;
     orb_->setState(OrbState::Prefill);
     updateSendButton();
+    updateCloseButton();
     setInputEnabled(false);
 
     input_->clear();
@@ -1105,8 +1260,22 @@ void QuickAskPopup::handleOpenInThread() {
     const QStringList imgs = last_image_data_uris_;
     const QStringList files = last_attached_files_;
     const QString resp = response_buffer_;
+    has_unseen_result_ = false;
     emit openInThreadRequested(prompt, imgs, files, resp);
     dismiss();
+}
+
+void QuickAskPopup::updateCloseButton() {
+    if (!close_btn_) {
+        return;
+    }
+    if (generating_) {
+        close_btn_->setText(QStringLiteral("Hide"));
+        close_btn_->setToolTip(QStringLiteral("Hide popup and keep running in background (Esc) · Use ■ to stop"));
+    } else {
+        close_btn_->setText(QStringLiteral("Close"));
+        close_btn_->setToolTip(QStringLiteral("Close popup (Esc)"));
+    }
 }
 
 void QuickAskPopup::updateSendButton() {
@@ -1402,10 +1571,18 @@ void QuickAskPopup::syncHeightToContent() {
     const QRect avail = screen ? screen->availableGeometry() : QRect(0, 0, 1280, 720);
     const int max_popup_h = std::max(320, static_cast<int>(std::floor(avail.height() * 0.80)));
 
+    if (answer_panel_->layout()) {
+        answer_panel_->layout()->invalidate();
+        answer_panel_->layout()->activate();
+    }
+    layout()->invalidate();
     layout()->activate();
-    if (answer_panel_->isVisible()) {
+    if (answer_panel_->isVisibleTo(this)) {
+        const int prev_view_h = (answer_view_->minimumHeight() == answer_view_->maximumHeight())
+            ? answer_view_->minimumHeight()
+            : answer_view_->height();
         const int current_h = layout()->sizeHint().height();
-        const int chrome_h = std::max(0, current_h - answer_view_->height());
+        const int chrome_h = std::max(0, current_h - prev_view_h);
         const int max_view_h = std::max(80, max_popup_h - chrome_h);
 
         int content_w = answer_view_->viewport()->width();
@@ -1423,10 +1600,16 @@ void QuickAskPopup::syncHeightToContent() {
             }
         }
         const int view_h = std::clamp(doc_h + 10, 60, max_view_h);
-        if (answer_view_->height() != view_h) {
+        if (answer_view_->minimumHeight() != view_h || answer_view_->maximumHeight() != view_h) {
             answer_view_->setFixedHeight(view_h);
+            answer_view_->updateGeometry();
+        }
+        if (answer_panel_->layout()) {
+            answer_panel_->layout()->invalidate();
+            answer_panel_->layout()->activate();
         }
     }
+    layout()->invalidate();
     layout()->activate();
     const int desired_h = std::clamp(layout()->sizeHint().height(), 84, max_popup_h);
     setFixedHeight(desired_h);

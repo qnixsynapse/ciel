@@ -412,6 +412,60 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
             restoreTrayAfterQuickAsk();
         }
     });
+    connect(quick_ask_popup_, &QuickAskPopup::outsideWorkspaceConfirmResolved,
+            this, [this](quint64 confirm_id, bool approved, ciel::OutsideWorkspaceScope scope) {
+        bridge_->resolveOutsideWorkspaceConfirm(confirm_id, approved, scope);
+        if (quick_ask_active_) {
+            updateTrayActivity(OrbState::ToolCalling, QStringLiteral("Tool calling"), QStringLiteral("Quick Ask"));
+        }
+    });
+    connect(bridge_, &AgentBridge::quickAskOutsideWorkspaceConfirmRequested,
+            this, [this](quint64 request_id,
+                         quint64 confirm_id,
+                         const QString& action,
+                         const QString& path,
+                         const QString& workspace) {
+        quick_ask_popup_->onOutsideWorkspaceConfirmRequested(request_id, confirm_id, action, path, workspace);
+        if (quick_ask_active_ && request_id == quick_ask_request_id_) {
+            updateTrayActivity(OrbState::ToolCalling, QStringLiteral("Needs approval"), action);
+        }
+        if (!quick_ask_popup_->isVisible()) {
+            QString body = path.isEmpty() ? action : QStringLiteral("%1: %2").arg(action, path);
+            body = body.simplified();
+            if (body.size() > 140) {
+                body = body.left(137) + QStringLiteral("…");
+            }
+            sendDesktopNotification(
+                QStringLiteral("Ciel — Approval required"),
+                body,
+                QStringLiteral("critical"),
+                {
+                    {QStringLiteral("review"), QStringLiteral("Review")},
+                    {QStringLiteral("allow"), QStringLiteral("Allow")},
+                    {QStringLiteral("deny"), QStringLiteral("Deny")},
+                },
+                [this, confirm_id](const QString& action_id) {
+                    if (!quick_ask_popup_ || quick_ask_popup_->pendingConfirmId() != confirm_id) {
+                        return;
+                    }
+                    if (action_id == QLatin1String("review")) {
+                        quick_ask_popup_->present(false);
+                    } else if (action_id == QLatin1String("allow")) {
+                        quick_ask_popup_->clearPendingConfirm();
+                        bridge_->resolveOutsideWorkspaceConfirm(confirm_id, true, ciel::OutsideWorkspaceScope::Call);
+                        if (quick_ask_active_) {
+                            updateTrayActivity(OrbState::ToolCalling, QStringLiteral("Tool calling"), QStringLiteral("Quick Ask"));
+                        }
+                    } else if (action_id == QLatin1String("deny")) {
+                        quick_ask_popup_->clearPendingConfirm();
+                        bridge_->resolveOutsideWorkspaceConfirm(confirm_id, false, ciel::OutsideWorkspaceScope::Call);
+                        if (quick_ask_active_) {
+                            updateTrayActivity(OrbState::ToolCalling, QStringLiteral("Tool calling"), QStringLiteral("Quick Ask"));
+                        }
+                    }
+                });
+        }
+    });
     connect(quick_ask_popup_, &QuickAskPopup::openInThreadRequested,
             this, &MainWindow::openQuickAskInThread);
     connect(quick_ask_popup_, &QuickAskPopup::sessionResetRequested,
@@ -480,16 +534,67 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
             quick_ask_popup_, &QuickAskPopup::onQuickAskTimings);
     connect(bridge_, &AgentBridge::quickAskFinished,
             this, [this](quint64 request_id) {
+        const bool was_hidden = quick_ask_popup_ && !quick_ask_popup_->isVisible();
         quick_ask_popup_->onQuickAskFinished(request_id);
         if (request_id == quick_ask_request_id_) {
             restoreTrayAfterQuickAsk();
+            if (was_hidden) {
+                QTimer::singleShot(0, this, []() { QApplication::beep(); });
+                QString snippet = quick_ask_popup_->responseBuffer().simplified();
+                if (snippet.size() > 140) {
+                    snippet = snippet.left(137) + QStringLiteral("…");
+                }
+                const QString body = snippet.isEmpty() ? QStringLiteral("Response ready") : snippet;
+                sendDesktopNotification(
+                    QStringLiteral("Ciel — Quick Ask ready"),
+                    body,
+                    QStringLiteral("normal"),
+                    {
+                        {QStringLiteral("open"), QStringLiteral("Open in Thread")},
+                        {QStringLiteral("show"), QStringLiteral("Show Answer")},
+                        {QStringLiteral("dismiss"), QStringLiteral("Dismiss")},
+                    },
+                    [this](const QString& action_id) {
+                        if (action_id == QLatin1String("open")) {
+                            openQuickAskInThread(QString(), {}, {}, QString());
+                            if (quick_ask_popup_) {
+                                quick_ask_popup_->clearIfIdle();
+                            }
+                        } else if (action_id == QLatin1String("show") && quick_ask_popup_) {
+                            quick_ask_popup_->present(false);
+                        }
+                    });
+            }
         }
     });
     connect(bridge_, &AgentBridge::quickAskFailed,
             this, [this](quint64 request_id, const QString& error) {
+        const bool was_hidden = quick_ask_popup_ && !quick_ask_popup_->isVisible();
         quick_ask_popup_->onQuickAskFailed(request_id, error);
         if (request_id == quick_ask_request_id_) {
             restoreTrayAfterQuickAsk();
+            if (was_hidden) {
+                QString body = error.simplified();
+                if (body.size() > 140) {
+                    body = body.left(137) + QStringLiteral("…");
+                }
+                if (body.isEmpty()) {
+                    body = QStringLiteral("Quick Ask failed");
+                }
+                sendDesktopNotification(
+                    QStringLiteral("Ciel — Quick Ask failed"),
+                    body,
+                    QStringLiteral("normal"),
+                    {
+                        {QStringLiteral("show"), QStringLiteral("Show Details")},
+                        {QStringLiteral("dismiss"), QStringLiteral("Dismiss")},
+                    },
+                    [this](const QString& action_id) {
+                        if (action_id == QLatin1String("show") && quick_ask_popup_) {
+                            quick_ask_popup_->present(false);
+                        }
+                    });
+            }
         }
     });
     connect(bridge_, &AgentBridge::activeModalitiesChanged,
@@ -573,7 +678,16 @@ void MainWindow::wireSignals() {
     connect(bridge_, &AgentBridge::watchDaemonSettingChanged,
             this, &MainWindow::applyWatchDaemonSetting);
     connect(tray_fallback_ctrl_, &TrayFallbackController::raiseRequested,
-            this, &MainWindow::raiseAndActivate);
+            this, [this]() {
+        if (quick_ask_popup_ && !quick_ask_popup_->isVisible() &&
+            (quick_ask_popup_->isGenerating() ||
+             quick_ask_popup_->hasPendingConfirm() ||
+             quick_ask_popup_->hasUnseenResult())) {
+            quick_ask_popup_->present(false);
+            return;
+        }
+        raiseAndActivate();
+    });
     connect(tray_fallback_ctrl_, &TrayFallbackController::quitRequested,
             this, &MainWindow::handleQuitRequested);
 
@@ -960,17 +1074,20 @@ void MainWindow::wireSignals() {
         QTimer::singleShot(0, this, []() { QApplication::beep(); });
         if (!isActiveWindow()) {
             QApplication::alert(this, 0);
-            const QString notify_bin = QStandardPaths::findExecutable(QStringLiteral("notify-send"));
-            if (!notify_bin.isEmpty()) {
-                const QString fallback = title_label_->text().isEmpty()
-                    ? QStringLiteral("Response ready")
-                    : title_label_->text();
-                const QString summary = !body.isEmpty() ? body : fallback;
-                const QString tid = bridge_ ? bridge_->currentThreadId() : QString();
-                auto* proc = new QProcess(this);
-                connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
-                        this, [this, proc, tid](int, QProcess::ExitStatus) {
-                    const QString chosen = QString::fromUtf8(proc->readAllStandardOutput()).trimmed();
+            const QString fallback = title_label_->text().isEmpty()
+                ? QStringLiteral("Response ready")
+                : title_label_->text();
+            const QString summary = !body.isEmpty() ? body : fallback;
+            const QString tid = bridge_ ? bridge_->currentThreadId() : QString();
+            sendDesktopNotification(
+                QStringLiteral("Ciel Studio"),
+                summary,
+                QStringLiteral("normal"),
+                {
+                    {QStringLiteral("open"), QStringLiteral("Open in Ciel")},
+                    {QStringLiteral("dismiss"), QStringLiteral("Dismiss")},
+                },
+                [this, tid](const QString& chosen) {
                     if (chosen == QLatin1String("open")) {
                         if (!tid.isEmpty()) {
                             openThreadById(tid);
@@ -978,18 +1095,7 @@ void MainWindow::wireSignals() {
                             raiseAndActivate();
                         }
                     }
-                    proc->deleteLater();
                 });
-                proc->start(notify_bin, {
-                    QStringLiteral("-a"), QStringLiteral("Ciel Studio"),
-                    QStringLiteral("-i"), QStringLiteral("ciel-studio"),
-                    QStringLiteral("-h"), QStringLiteral("string:desktop-entry:ciel-studio"),
-                    QStringLiteral("-A"), QStringLiteral("open=Open in Ciel"),
-                    QStringLiteral("-A"), QStringLiteral("dismiss=Dismiss"),
-                    QStringLiteral("Ciel Studio"),
-                    summary
-                });
-            }
         }
     });
 
@@ -1402,6 +1508,41 @@ void MainWindow::changeEvent(QEvent* event) {
             }
         });
     }
+}
+
+void MainWindow::sendDesktopNotification(const QString& title,
+                                         const QString& body,
+                                         const QString& urgency,
+                                         const QVector<QPair<QString, QString>>& actions,
+                                         std::function<void(const QString& action_id)> on_action) {
+    const QString notify_bin = QStandardPaths::findExecutable(QStringLiteral("notify-send"));
+    if (notify_bin.isEmpty()) {
+        return;
+    }
+
+    QStringList args{
+        QStringLiteral("-a"), QStringLiteral("Ciel Studio"),
+        QStringLiteral("-i"), QStringLiteral("ciel-studio"),
+        QStringLiteral("-h"), QStringLiteral("string:desktop-entry:ciel-studio"),
+    };
+    if (!urgency.isEmpty()) {
+        args << QStringLiteral("-u") << urgency;
+    }
+    for (const auto& [id, label] : actions) {
+        args << QStringLiteral("-A") << QStringLiteral("%1=%2").arg(id, label);
+    }
+    args << title << body;
+
+    auto* proc = new QProcess(this);
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+            this, [proc, cb = std::move(on_action)](int, QProcess::ExitStatus) {
+        const QString chosen = QString::fromUtf8(proc->readAllStandardOutput()).trimmed();
+        if (cb && !chosen.isEmpty()) {
+            cb(chosen);
+        }
+        proc->deleteLater();
+    });
+    proc->start(notify_bin, args);
 }
 
 void MainWindow::showToast(const QString& text, int duration_ms) {

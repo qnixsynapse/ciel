@@ -287,7 +287,7 @@ private:
     bool sleep_with_cancel(int seconds) const;
     bool run_compaction(const std::string& reason, bool clear_cancel_flag);
     void reset_thread_state_locked();
-    void record_thread_message_locked(const nlohmann::json& msg);
+    void record_thread_message_locked(const nlohmann::json& msg, int64_t reasoning_ms = 0);
     // Persists only if at least min_interval_ms elapsed since the last
     // persist (any kind). Used for mid-turn saves so long agentic turns do
     // not dump the whole conversation after every tool-call round.

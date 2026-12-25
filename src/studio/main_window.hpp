@@ -24,6 +24,7 @@
 #include <QVBoxLayout>
 #include <QVector>
 #include <chrono>
+#include <functional>
 
 namespace ciel::studio {
 
@@ -77,6 +78,11 @@ private:
     void recomputeSelectedModelLoaded();
     void runFirstLaunchOnboardingIfNeeded();
     void showToast(const QString& text, int duration_ms = 3500);
+    void sendDesktopNotification(const QString& title,
+                                 const QString& body,
+                                 const QString& urgency,
+                                 const QVector<QPair<QString, QString>>& actions,
+                                 std::function<void(const QString& action_id)> on_action);
     void repositionToast();
     void dismissToast(QFrame* card);
     void syncWindowLayoutForSize(int width);

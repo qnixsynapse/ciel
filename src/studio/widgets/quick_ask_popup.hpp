@@ -1,6 +1,7 @@
 #pragma once
 
 #include "provider.hpp"
+#include "python_shell.hpp"
 #include "service/screen_capture_service.hpp"
 #include "ui/theme_manager.hpp"
 #include "widgets/transformer_orb_widget.hpp"
@@ -69,14 +70,25 @@ public:
     void onQuickAskTimings(quint64 request_id, double predicted_tps);
     void onQuickAskFinished(quint64 request_id);
     void onQuickAskFailed(quint64 request_id, const QString& error);
+    void onOutsideWorkspaceConfirmRequested(quint64 request_id,
+                                            quint64 confirm_id,
+                                            const QString& action,
+                                            const QString& path,
+                                            const QString& workspace);
+    void clearPendingConfirm();
 
     void present(bool auto_attach_screen);
     void dismiss();
+    void clearIfIdle();
 
     [[nodiscard]] bool isGenerating() const noexcept { return generating_; }
+    [[nodiscard]] bool hasUnseenResult() const noexcept { return has_unseen_result_; }
+    [[nodiscard]] bool hasPendingConfirm() const noexcept { return pending_confirm_id_ != 0; }
+    [[nodiscard]] quint64 pendingConfirmId() const noexcept { return pending_confirm_id_; }
     [[nodiscard]] bool isPinned() const noexcept { return pinned_; }
     [[nodiscard]] bool hasScreenshot() const noexcept;
     [[nodiscard]] bool hasAttachments() const noexcept;
+    [[nodiscard]] QString responseBuffer() const { return response_buffer_; }
 
 signals:
     void submitRequested(quint64 request_id,
@@ -84,6 +96,7 @@ signals:
                          const QStringList& image_data_uris,
                          const QStringList& attached_files);
     void cancelRequested(quint64 request_id);
+    void outsideWorkspaceConfirmResolved(quint64 confirm_id, bool approved, ciel::OutsideWorkspaceScope scope);
     void captureScreenRequested();
     void openInThreadRequested(const QString& prompt,
                                const QStringList& image_data_uris,
@@ -124,6 +137,7 @@ private:
     void addLocalFile(const QString& path);
     void rebuildAttachmentChips();
     void updateSendButton();
+    void updateCloseButton();
     void updateCaptureButton();
     void updateAttachButton();
     void updatePinButton();
@@ -152,6 +166,14 @@ private:
 
     QLabel* status_label_ = nullptr;
 
+    QFrame* confirm_panel_ = nullptr;
+    QLabel* confirm_title_label_ = nullptr;
+    QLabel* confirm_detail_label_ = nullptr;
+    QPushButton* confirm_allow_once_btn_ = nullptr;
+    QPushButton* confirm_allow_session_btn_ = nullptr;
+    QPushButton* confirm_deny_btn_ = nullptr;
+    quint64 pending_confirm_id_ = 0;
+
     QWidget* answer_panel_ = nullptr;
     QFrame* answer_divider_ = nullptr;
     QTextBrowser* answer_view_ = nullptr;
@@ -165,6 +187,7 @@ private:
     QString position_ = QStringLiteral("center");
     bool layer_shell_initialized_ = false;
     bool generating_ = false;
+    bool has_unseen_result_ = false;
     bool pinned_ = false;
     bool suppress_focus_dismiss_ = false;
     quint64 current_request_id_ = 0;

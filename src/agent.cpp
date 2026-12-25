@@ -1504,11 +1504,16 @@ void Agent::reset_thread_state_locked() {
     thread_compaction_marks_.clear();
 }
 
-void Agent::record_thread_message_locked(const json& msg) {
+void Agent::record_thread_message_locked(const json& msg, int64_t reasoning_ms) {
     json copy = msg;
     copy["timestamp"] = MemoryStore::utc_iso_now();
-    if (copy.value("role", "") == "assistant" && predicted_tps_ > 0.0) {
-        copy["tps"] = predicted_tps_;
+    if (copy.value("role", "") == "assistant") {
+        if (predicted_tps_ > 0.0) {
+            copy["tps"] = predicted_tps_;
+        }
+        if (reasoning_ms > 0) {
+            copy["reasoning_ms"] = reasoning_ms;
+        }
     }
     thread_messages_.push_back(std::move(copy));
 }
@@ -2132,6 +2137,9 @@ void Agent::run_turn_with_message(json initial_message) {
         std::string assistant_text;
         std::string reasoning_text;
         std::string reasoning_key;
+        bool reasoning_active = false;
+        int64_t reasoning_start_ms = 0;
+        int64_t reasoning_ms = 0;
         struct ToolCallAcc {
             std::string id;
             std::string name;
@@ -2186,7 +2194,9 @@ void Agent::run_turn_with_message(json initial_message) {
             last_completion_tokens = 0;
             finish_reason.clear();
             bool prose_started = false;
-            bool reasoning_active = false;
+            reasoning_active = false;
+            reasoning_start_ms = 0;
+            reasoning_ms = 0;
 
             ProviderStreamCallbacks stream_cbs;
             stream_cbs.on_prefill_progress = [&](int processed, int total, int cache) {
@@ -2211,11 +2221,15 @@ void Agent::run_turn_with_message(json initial_message) {
             stream_cbs.on_reasoning_delta = [&](const std::string& rk, const std::string& rtok) {
                 if (reasoning_key.empty()) reasoning_key = rk;
                 reasoning_text += rtok;
-                reasoning_active = true;
+                if (!reasoning_active) {
+                    reasoning_active = true;
+                    reasoning_start_ms = steady_clock_now_ms();
+                }
                 if (callbacks_.on_reasoning_delta) callbacks_.on_reasoning_delta(rtok);
             };
             stream_cbs.on_content_delta = [&](const std::string& tok) {
                 if (reasoning_active) {
+                    reasoning_ms += std::max<int64_t>(0, steady_clock_now_ms() - reasoning_start_ms);
                     reasoning_active = false;
                     if (callbacks_.on_reasoning_clear) callbacks_.on_reasoning_clear();
                 }
@@ -2228,6 +2242,7 @@ void Agent::run_turn_with_message(json initial_message) {
             };
             stream_cbs.on_tool_call_delta = [&](size_t idx, const std::string& id, const std::string& name, const std::string& args) {
                 if (reasoning_active) {
+                    reasoning_ms += std::max<int64_t>(0, steady_clock_now_ms() - reasoning_start_ms);
                     reasoning_active = false;
                     if (callbacks_.on_reasoning_clear) callbacks_.on_reasoning_clear();
                 }
@@ -2499,7 +2514,11 @@ void Agent::run_turn_with_message(json initial_message) {
                 if (!reasoning_text.empty()) {
                     amsg[reasoning_key.empty() ? "reasoning_content" : reasoning_key] = reasoning_text;
                 }
-                record_thread_message_locked(amsg);
+                if (reasoning_active) {
+                    reasoning_ms += std::max<int64_t>(0, steady_clock_now_ms() - reasoning_start_ms);
+                    reasoning_active = false;
+                }
+                record_thread_message_locked(amsg, reasoning_ms);
                 messages_.push_back(std::move(amsg));
                 if (!steering.empty() || !steering_images.empty()) {
                     json smsg = build_user_message(steering, steering_images);
@@ -2603,7 +2622,11 @@ void Agent::run_turn_with_message(json initial_message) {
             if (!reasoning_text.empty()) {
                 amsg[reasoning_key.empty() ? "reasoning_content" : reasoning_key] = reasoning_text;
             }
-            record_thread_message_locked(amsg);
+            if (reasoning_active) {
+                reasoning_ms += std::max<int64_t>(0, steady_clock_now_ms() - reasoning_start_ms);
+                reasoning_active = false;
+            }
+            record_thread_message_locked(amsg, reasoning_ms);
             messages_.push_back(std::move(amsg));
         }
         persist_thread_throttled(kMidTurnPersistIntervalMs);

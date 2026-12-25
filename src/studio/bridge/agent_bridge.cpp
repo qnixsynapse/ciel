@@ -1149,6 +1149,7 @@ void AgentBridge::resumeThread(const QString& thread_id) {
 
         QVector<ReActEventItem> pending_react;
         bool had_thought = false;
+        int64_t reasoning_ms_total = 0;
         int tool_count = 0;
 
         // Compaction markers land between messages: a mark with covered_count N
@@ -1174,7 +1175,13 @@ void AgentBridge::resumeThread(const QString& thread_id) {
 
         auto buildSummary = [&]() -> QString {
             QStringList parts;
-            if (had_thought) parts << QStringLiteral("Thought");
+            if (had_thought) {
+                if (reasoning_ms_total > 300) {
+                    parts << QStringLiteral("Thought for %1s").arg(std::max<qint64>(1, reasoning_ms_total / 1000));
+                } else {
+                    parts << QStringLiteral("Thought");
+                }
+            }
             if (tool_count > 0) {
                 parts << QStringLiteral("%1 tool %2").arg(tool_count).arg(tool_count == 1 ? QStringLiteral("call") : QStringLiteral("calls"));
             }
@@ -1202,6 +1209,7 @@ void AgentBridge::resumeThread(const QString& thread_id) {
                 if (body.isEmpty()) continue;
                 pending_react.clear();
                 had_thought = false;
+                reasoning_ms_total = 0;
                 tool_count = 0;
                 ChatMessageItem item;
                 item.role = QStringLiteral("system_event");
@@ -1276,6 +1284,7 @@ void AgentBridge::resumeThread(const QString& thread_id) {
                 if (first_user.isEmpty() && !content.isEmpty()) first_user = content;
                 pending_react.clear();
                 had_thought = false;
+                reasoning_ms_total = 0;
                 tool_count = 0;
 
                 ChatMessageItem item;
@@ -1291,6 +1300,7 @@ void AgentBridge::resumeThread(const QString& thread_id) {
                 const QString q_reasoning = QString::fromStdString(reasoning).trimmed();
                 if (!q_reasoning.isEmpty()) {
                     had_thought = true;
+                    reasoning_ms_total += m.value("reasoning_ms", static_cast<int64_t>(0));
                     pending_react.push_back({false, ts, QStringLiteral("Thought"), {}, q_reasoning, true, {}});
                 }
 
@@ -1336,6 +1346,7 @@ void AgentBridge::resumeThread(const QString& thread_id) {
                     item.tps = m.value("tps", 0.0);
                     pending_react.clear();
                     had_thought = false;
+                    reasoning_ms_total = 0;
                     tool_count = 0;
                     items.push_back(std::move(item));
                 }
@@ -1930,6 +1941,74 @@ void AgentBridge::requestQuickAsk(quint64 request_id,
                 std::lock_guard<std::mutex> lock(turn_state->mutex);
                 turn_state->last_error = err;
             };
+            cbs.on_confirm_outside_workspace = [guard, snapshot_turn](
+                                                   const std::string& action,
+                                                   const std::string& path,
+                                                   const std::string& workspace) -> ciel::OutsideWorkspaceDecision {
+                if (!guard) return {};
+                quint64 req_id = 0;
+                std::shared_ptr<std::atomic<bool>> cf;
+                if (!snapshot_turn(req_id, cf)) return {};
+
+                auto state = std::make_shared<PendingConfirmState>();
+                quint64 confirm_id = 0;
+                {
+                    std::lock_guard<std::mutex> lock(guard->pending_confirms_mutex_);
+                    confirm_id = ++guard->next_confirm_id_;
+                    guard->pending_confirms_.emplace(confirm_id, state);
+                }
+                {
+                    std::lock_guard<std::mutex> lock(guard->quick_ask_mutex_);
+                    if (guard->active_quick_ask_request_id_ != req_id ||
+                        (cf && cf->load())) {
+                        std::lock_guard<std::mutex> p_lock(guard->pending_confirms_mutex_);
+                        guard->pending_confirms_.erase(confirm_id);
+                        return {};
+                    }
+                    guard->active_quick_ask_confirm_ = state;
+                }
+
+                const QString qaction = QString::fromStdString(action);
+                const QString qpath = QString::fromStdString(path);
+                const QString qws = QString::fromStdString(workspace);
+                const bool posted = QMetaObject::invokeMethod(
+                    guard,
+                    [guard, req_id, confirm_id, qaction, qpath, qws, state]() {
+                        if (!guard) return;
+                        {
+                            std::lock_guard<std::mutex> lock(state->mutex);
+                            if (state->resolved) return;
+                        }
+                        if (!guard->isSignalConnected(
+                                QMetaMethod::fromSignal(&AgentBridge::quickAskOutsideWorkspaceConfirmRequested))) {
+                            guard->resolveOutsideWorkspaceConfirm(confirm_id, false, ciel::OutsideWorkspaceScope::Call);
+                            return;
+                        }
+                        emit guard->quickAskOutsideWorkspaceConfirmRequested(req_id, confirm_id, qaction, qpath, qws);
+                    },
+                    Qt::QueuedConnection
+                );
+                if (!posted) {
+                    guard->resolveOutsideWorkspaceConfirm(confirm_id, false, ciel::OutsideWorkspaceScope::Call);
+                }
+
+                {
+                    std::unique_lock<std::mutex> lock(state->mutex);
+                    state->cv.wait(lock, [&state]() { return state->resolved; });
+                }
+
+                {
+                    std::lock_guard<std::mutex> lock(guard->pending_confirms_mutex_);
+                    guard->pending_confirms_.erase(confirm_id);
+                }
+                {
+                    std::lock_guard<std::mutex> lock(guard->quick_ask_mutex_);
+                    if (guard->active_quick_ask_confirm_ == state) {
+                        guard->active_quick_ask_confirm_.reset();
+                    }
+                }
+                return state->decision;
+            };
 
             qa_agent = std::make_shared<ciel::Agent>(cfg_snapshot, std::move(cbs));
             qa_agent->set_temporary_mode(true);
@@ -2032,14 +2111,22 @@ void AgentBridge::requestQuickAsk(quint64 request_id,
 }
 
 void AgentBridge::cancelQuickAsk(quint64 request_id) {
-    std::lock_guard<std::mutex> lock(quick_ask_mutex_);
-    if (request_id == 0 || active_quick_ask_request_id_ == request_id) {
-        if (active_quick_ask_cancel_) {
-            active_quick_ask_cancel_->store(true);
+    std::shared_ptr<PendingConfirmState> confirm_to_deny;
+    {
+        std::lock_guard<std::mutex> lock(quick_ask_mutex_);
+        if (request_id == 0 || active_quick_ask_request_id_ == request_id) {
+            if (active_quick_ask_cancel_) {
+                active_quick_ask_cancel_->store(true);
+            }
+            if (active_quick_ask_agent_) {
+                active_quick_ask_agent_->request_cancel();
+            }
+            confirm_to_deny = std::move(active_quick_ask_confirm_);
+            active_quick_ask_confirm_.reset();
         }
-        if (active_quick_ask_agent_) {
-            active_quick_ask_agent_->request_cancel();
-        }
+    }
+    if (confirm_to_deny) {
+        confirm_to_deny->resolve(ciel::OutsideWorkspaceDecision{false, ciel::OutsideWorkspaceScope::Call});
     }
 }
 
