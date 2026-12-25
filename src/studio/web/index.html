@@ -1,0 +1,1639 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#141416">
+<title>Ciel Remote</title>
+<link rel="stylesheet" href="/katex/dist/katex.min.css">
+<script defer src="/katex/dist/katex.min.js"></script>
+<style>
+:root {
+  --bg: #141416;
+  --surface: #1c1c20;
+  --surface-2: #24242a;
+  --border: #2e2e36;
+  --text: #ececf1;
+  --muted: #9898a6;
+  --accent: #3daee9;
+  --accent-hover: #52bcf2;
+  --accent-text: #0b1620;
+  --danger: #e05252;
+  --ok: #3dbb78;
+  --warn: #e0a53e;
+  --code-bg: #101013;
+  --radius: 14px;
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+:root.light {
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --surface-2: #eef0f4;
+  --border: #dcdfe6;
+  --text: #181a1f;
+  --muted: #666c7a;
+  --accent: #2292d1;
+  --accent-hover: #1b7fb8;
+  --accent-text: #ffffff;
+  --code-bg: #f0f2f5;
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0; height: 100%;
+  background: var(--bg); color: var(--text);
+  font-family: var(--font); font-size: 15px; line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+button, input, select, textarea { font: inherit; color: inherit; }
+.hidden { display: none !important; }
+
+/* Transformer Orb canvas slots */
+.orb-canvas { display: block; flex-shrink: 0; pointer-events: none; }
+.orb-inline-row {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 12px; color: var(--muted); min-height: 26px;
+}
+
+/* Auth screen */
+#auth-view {
+  min-height: 100%; display: flex; align-items: center; justify-content: center;
+  padding: 20px;
+}
+.auth-card {
+  width: 100%; max-width: 360px;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 18px; padding: 32px 26px;
+  display: flex; flex-direction: column; align-items: center; gap: 16px;
+  box-shadow: 0 20px 50px rgba(0,0,0,0.35);
+}
+.auth-card h1 { margin: 0; font-size: 20px; font-weight: 600; }
+.auth-card p { margin: 0; font-size: 13px; color: var(--muted); text-align: center; }
+.pin-input {
+  width: 100%; padding: 12px 14px; border-radius: 10px;
+  border: 1px solid var(--border); background: var(--bg);
+  text-align: center; font-size: 22px; letter-spacing: 0.35em;
+  outline: none;
+}
+.pin-input:focus { border-color: var(--accent); }
+.btn-primary {
+  width: 100%; padding: 11px 16px; border-radius: 10px; border: none;
+  background: var(--accent); color: var(--accent-text);
+  font-weight: 600; cursor: pointer;
+}
+.btn-primary:hover { background: var(--accent-hover); }
+.btn-primary:disabled { opacity: 0.55; cursor: not-allowed; }
+.auth-error { color: var(--danger); font-size: 13px; min-height: 18px; text-align: center; }
+
+/* App shell */
+#app-view {
+  height: 100%; display: flex; overflow: hidden; position: relative;
+}
+.sidebar-backdrop {
+  display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.45); z-index: 20;
+}
+#sidebar {
+  width: 270px; flex-shrink: 0;
+  background: var(--surface); border-right: 1px solid var(--border);
+  display: flex; flex-direction: column; height: 100%;
+  z-index: 30; transition: transform 0.2s ease;
+}
+.sb-top {
+  padding: 12px; display: flex; gap: 8px; border-bottom: 1px solid var(--border);
+}
+.sb-btn {
+  flex: 1; padding: 8px 12px; border-radius: 9px;
+  border: 1px solid var(--border); background: var(--surface-2);
+  font-size: 13px; font-weight: 500; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+}
+.sb-btn:hover { border-color: var(--accent); }
+.sb-scroll { flex: 1; overflow-y: auto; padding: 10px; }
+.sb-section {
+  font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em;
+  color: var(--muted); padding: 8px 8px 4px;
+}
+.thread-item {
+  display: flex; align-items: center; gap: 6px;
+  padding: 8px 10px; border-radius: 9px; cursor: pointer;
+  font-size: 13px; color: var(--text);
+}
+.thread-item:hover { background: var(--surface-2); }
+.thread-item.active { background: var(--surface-2); border: 1px solid var(--border); }
+.thread-label {
+  flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.thread-del {
+  opacity: 0; background: none; border: none; color: var(--muted);
+  cursor: pointer; padding: 2px 6px; border-radius: 6px; font-size: 12px;
+}
+.thread-item:hover .thread-del { opacity: 1; }
+.thread-del:hover { color: var(--danger); background: var(--bg); }
+.job-item {
+  padding: 8px 10px; border-radius: 9px; background: var(--bg);
+  border: 1px solid var(--border); margin-bottom: 6px; font-size: 12px;
+}
+.job-row { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+.job-desc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job-kill {
+  background: none; border: 1px solid var(--danger); color: var(--danger);
+  border-radius: 6px; padding: 2px 7px; font-size: 11px; cursor: pointer;
+}
+.sb-bottom {
+  padding: 10px 12px; border-top: 1px solid var(--border);
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.icon-btn {
+  background: transparent; border: 1px solid transparent; color: var(--muted);
+  width: 34px; height: 34px; border-radius: 9px; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.icon-btn:hover { background: var(--surface-2); color: var(--text); }
+
+/* Main column */
+#main {
+  flex: 1; min-width: 0; display: flex; flex-direction: column; height: 100%;
+}
+header {
+  height: 50px; flex-shrink: 0; padding: 0 12px;
+  border-bottom: 1px solid var(--border);
+  display: flex; align-items: center; gap: 10px;
+}
+.header-title {
+  flex: 1; min-width: 0; font-size: 14px; font-weight: 600;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.status-pill {
+  font-size: 12px; color: var(--muted);
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 3px 10px; border-radius: 999px; background: var(--surface);
+  border: 1px solid var(--border); max-width: 190px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex-shrink: 0; }
+.dot.busy { background: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
+.dot.offline { background: var(--danger); }
+@keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.35} }
+
+/* Chat viewport */
+#chat-scroll {
+  flex: 1; overflow-y: auto; padding: 20px 16px 12px;
+  display: flex; flex-direction: column;
+}
+#chat-inner {
+  width: 100%; max-width: 780px; margin: 0 auto;
+  display: flex; flex-direction: column; gap: 18px; flex: 1;
+}
+.welcome {
+  margin: auto; display: flex; flex-direction: column; align-items: center;
+  gap: 12px; text-align: center; padding: 40px 16px;
+}
+.welcome h2 { margin: 0; font-size: 24px; font-weight: 500; }
+.welcome p { margin: 0; font-size: 13px; color: var(--muted); }
+
+.msg-user {
+  align-self: flex-end; max-width: 82%;
+  background: var(--accent); color: var(--accent-text);
+  padding: 10px 14px; border-radius: 16px 16px 4px 16px;
+  white-space: pre-wrap; word-wrap: break-word; font-size: 14.5px;
+}
+.msg-assistant {
+  align-self: flex-start; width: 100%;
+  display: flex; flex-direction: column; gap: 6px;
+}
+.msg-assistant + .msg-assistant {
+  margin-top: -8px;
+}
+.event-row {
+  display: inline-flex; align-items: center; gap: 6px;
+  align-self: flex-start; max-width: 100%;
+}
+.event-strip {
+  font-size: 12.5px; color: var(--muted);
+  display: inline-flex; align-items: center; gap: 6px;
+  cursor: pointer; user-select: none;
+  padding: 2px 4px; border-radius: 6px;
+  background: transparent; border: none;
+  max-width: 100%;
+}
+.event-strip:hover { color: var(--text); }
+.event-strip .ev-label {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.event-strip .ev-chev {
+  font-size: 13px; line-height: 1; opacity: 0.75; transition: transform 0.15s ease;
+}
+.event-strip.expanded .ev-chev { transform: rotate(90deg); }
+@keyframes shimmer {
+  0% { background-position: -180% 0; }
+  100% { background-position: 180% 0; }
+}
+.event-strip.shimmer .ev-label {
+  background: linear-gradient(90deg, var(--muted) 25%, var(--text) 50%, var(--muted) 75%);
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: shimmer 1.8s linear infinite;
+}
+.events-detail {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 12px; padding: 10px 12px; font-size: 12px;
+  display: flex; flex-direction: column; gap: 8px;
+  margin-bottom: 4px;
+}
+.ev-item { border-left: 2px solid var(--border); padding-left: 10px; }
+.ev-item.ok { border-color: var(--ok); }
+.ev-item.err { border-color: var(--danger); }
+.ev-item.run { border-color: var(--accent); }
+.ev-hdr {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.ev-title { font-weight: 600; color: var(--text); }
+.ev-ts { font-family: var(--mono); font-size: 10.5px; color: var(--muted); flex-shrink: 0; }
+.ev-cmd, .ev-out {
+  margin: 4px 0 0; padding: 6px 8px; border-radius: 7px;
+  background: var(--code-bg); font-family: var(--mono); font-size: 11.5px;
+  white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow-y: auto;
+}
+
+/* Prose & Markdown + KaTeX */
+.prose { font-size: 15px; line-height: 1.62; word-wrap: break-word; }
+.prose p { margin: 0 0 10px; }
+.prose p:last-child { margin-bottom: 0; }
+.prose h1,.prose h2,.prose h3,.prose h4 { margin: 14px 0 6px; line-height: 1.3; }
+.prose h1 { font-size: 1.35em; }
+.prose h2 { font-size: 1.18em; }
+.prose h3 { font-size: 1.05em; }
+.prose ul,.prose ol { margin: 4px 0 10px 22px; padding: 0; }
+.prose li { margin: 2px 0; }
+.prose blockquote {
+  margin: 8px 0; padding: 4px 12px;
+  border-left: 3px solid var(--accent); color: var(--muted);
+  background: var(--surface); border-radius: 0 8px 8px 0;
+}
+.prose hr { border: none; border-top: 1px solid var(--border); margin: 14px 0; }
+.prose code {
+  font-family: var(--mono); font-size: 0.88em;
+  background: var(--surface-2); padding: 1px 5px; border-radius: 5px;
+}
+.code-block {
+  margin: 10px 0; border-radius: 10px; overflow: hidden;
+  border: 1px solid var(--border); background: var(--code-bg);
+}
+.code-hdr {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 5px 10px; font-family: var(--mono); font-size: 11px;
+  color: var(--muted); background: var(--surface); border-bottom: 1px solid var(--border);
+}
+.copy-btn {
+  background: transparent; border: 1px solid var(--border); color: var(--muted);
+  border-radius: 6px; padding: 2px 8px; font-size: 11px; cursor: pointer;
+}
+.copy-btn:hover { color: var(--text); border-color: var(--accent); }
+.code-block pre { margin: 0; padding: 12px; overflow-x: auto; }
+.code-block pre code { background: none; padding: 0; font-size: 12.5px; }
+.prose a { color: var(--accent); }
+.katex-display { overflow-x: auto; overflow-y: hidden; padding: 6px 0; margin: 8px 0 !important; }
+.math-fallback { font-family: var(--mono); font-size: 0.92em; }
+
+/* Confirm banner */
+.confirm-banner {
+  width: 100%; max-width: 780px; margin: 0 auto 8px;
+  padding: 12px 14px; border-radius: 12px;
+  background: var(--surface); border: 1px solid var(--warn);
+  font-size: 13px; display: flex; flex-direction: column; gap: 8px;
+}
+.confirm-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.confirm-actions button {
+  padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--surface-2); cursor: pointer; font-size: 12.5px;
+}
+.confirm-actions .approve { background: var(--accent); color: var(--accent-text); border-color: transparent; font-weight: 600; }
+.confirm-actions .deny { color: var(--danger); border-color: var(--danger); }
+
+/* Composer */
+.composer-wrap {
+  padding: 8px 16px max(14px, env(safe-area-inset-bottom));
+  flex-shrink: 0;
+}
+.composer {
+  width: 100%; max-width: 780px; margin: 0 auto;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 18px; padding: 8px 10px;
+  display: flex; flex-direction: column; gap: 6px;
+}
+.composer:focus-within { border-color: var(--accent); }
+#prompt {
+  width: 100%; border: none; background: transparent; resize: none;
+  outline: none; max-height: 160px; min-height: 24px;
+  padding: 4px 6px; font-size: 15px; line-height: 1.45;
+}
+.composer-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.meta-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.sel {
+  background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: 8px; padding: 4px 8px; font-size: 12px;
+  max-width: 170px; outline: none;
+}
+.send-btn {
+  width: 34px; height: 34px; border-radius: 50%; border: none;
+  background: var(--accent); color: var(--accent-text);
+  font-size: 16px; font-weight: 700; cursor: pointer; flex-shrink: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.send-btn:hover { background: var(--accent-hover); }
+.send-btn.stop { background: var(--danger); color: #fff; }
+.stats-line {
+  font-size: 11px; color: var(--muted); text-align: center; margin-top: 4px;
+  max-width: 780px; margin-left: auto; margin-right: auto;
+}
+
+#toast {
+  position: fixed; top: 58px; right: 14px; z-index: 50;
+  background: var(--surface-2); border: 1px solid var(--border);
+  color: var(--text); padding: 8px 14px; border-radius: 10px;
+  font-size: 13px; box-shadow: 0 8px 24px rgba(0,0,0,0.3);
+}
+
+@media (max-width: 760px) {
+  #sidebar {
+    position: fixed; top: 0; left: 0; bottom: 0;
+    transform: translateX(-100%);
+  }
+  #sidebar.open { transform: translateX(0); }
+  .sidebar-backdrop.open { display: block; }
+  .thread-del { opacity: 0.7; }
+}
+</style>
+</head>
+<body>
+
+<div id="auth-view">
+  <form class="auth-card" id="auth-form">
+    <canvas id="auth-orb" class="orb-canvas" width="136" height="136" style="width:68px;height:68px"></canvas>
+    <h1>Ciel Remote</h1>
+    <p>Enter the PIN shown in Ciel Studio settings to access this device.</p>
+    <input id="pin-input" class="pin-input" type="password" inputmode="numeric" autocomplete="one-time-code" placeholder="••••••" required>
+    <button id="auth-submit" class="btn-primary" type="submit">Unlock</button>
+    <div id="auth-error" class="auth-error"></div>
+  </form>
+</div>
+
+<div id="app-view" class="hidden">
+  <div id="backdrop" class="sidebar-backdrop"></div>
+  <aside id="sidebar">
+    <div class="sb-top">
+      <button id="new-chat-btn" class="sb-btn" type="button">+ New chat</button>
+    </div>
+    <div class="sb-scroll">
+      <div class="sb-section">Recent chats</div>
+      <div id="threads-list"></div>
+      <div id="jobs-section" class="hidden">
+        <div class="sb-section">Active jobs</div>
+        <div id="jobs-list"></div>
+      </div>
+    </div>
+    <div class="sb-bottom">
+      <button id="theme-btn" class="icon-btn" type="button" title="Toggle theme">◐</button>
+      <button id="logout-btn" class="sb-btn" style="flex:0 0 auto" type="button">Lock</button>
+    </div>
+  </aside>
+
+  <section id="main">
+    <header>
+      <button id="menu-btn" class="icon-btn" type="button" title="Menu">☰</button>
+      <canvas id="header-orb" class="orb-canvas" width="60" height="60" style="width:30px;height:30px"></canvas>
+      <div id="header-title" class="header-title">Ciel</div>
+      <div class="status-pill"><span id="status-dot" class="dot"></span><span id="status-text">Ready</span></div>
+    </header>
+
+    <div id="chat-scroll">
+      <div id="chat-inner"></div>
+    </div>
+
+    <div id="confirm-host"></div>
+
+    <div class="composer-wrap">
+      <div class="composer">
+        <textarea id="prompt" rows="1" placeholder="Write a message..."></textarea>
+        <div class="composer-bar">
+          <div class="meta-controls">
+            <select id="model-select" class="sel" title="Model"></select>
+            <select id="effort-select" class="sel" title="Reasoning effort">
+              <option value="">Effort: Default</option>
+              <option value="none">Off</option>
+              <option value="minimal">Minimal</option>
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
+              <option value="xhigh">XHigh</option>
+              <option value="max">Max</option>
+            </select>
+          </div>
+          <button id="send-btn" class="send-btn" type="button" title="Send">↑</button>
+        </div>
+      </div>
+      <div id="stats-line" class="stats-line"></div>
+    </div>
+  </section>
+</div>
+
+<div id="toast" class="hidden"></div>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+
+  // =========================================================================
+  // 1. Transformer Visor Orb (HTML5 Canvas port of Ciel's TransformerOrbWidget)
+  // =========================================================================
+  class TransformerOrbRenderer {
+    constructor(canvas, radiusPx) {
+      this.canvas = canvas;
+      this.ctx = canvas.getContext('2d');
+      this.radius = radiusPx;
+      this.state = 'Resting';
+      this.time = 0;
+      this.blinkTimer = 2.6 + Math.random() * 2.4;
+      this.blinkProgress = 0;
+      this.doubleBlink = false;
+      this.gazeX = 0;
+      this.gazeY = 0;
+      this.targetGazeX = 0;
+      this.targetGazeY = 0;
+      this.tilt = 0;
+      this.scale = 1;
+      this.sonarPhase = 0;
+
+      // 4x4 lower-triangular causal attention activations (10 active cells)
+      this.attn = [];
+      for (let r = 0; r < 4; r++) {
+        this.attn.push(new Float32Array(4));
+      }
+      // 3 -> 6 -> 3 FFN activations
+      this.ffnIn = new Float32Array(3);
+      this.ffnHid = new Float32Array(6);
+      this.ffnOut = new Float32Array(3);
+      this.ffnFireTimer = 0;
+      this.attnSweepPhase = 0;
+
+      // Live throughput tracker (synced to SSE chunk arrivals)
+      this.tpsEma = 0;
+      this.lastChunkMs = 0;
+
+      // Fixed 3 -> 6 -> 3 topology
+      this.inNodes = [-0.62, 0.0, 0.62];
+      this.hidNodes = [-0.88, -0.53, -0.18, 0.18, 0.53, 0.88];
+      this.outNodes = [-0.62, 0.0, 0.62];
+
+      this.resize(radiusPx);
+    }
+
+    resize(radiusPx) {
+      this.radius = radiusPx;
+      const dpr = Math.min(window.devicePixelRatio || 1, 3);
+      const box = Math.ceil(radiusPx * 2.75);
+      this.box = box;
+      this.canvas.style.width = box + 'px';
+      this.canvas.style.height = box + 'px';
+      this.canvas.width = Math.round(box * dpr);
+      this.canvas.height = Math.round(box * dpr);
+      this.dpr = dpr;
+    }
+
+    setState(next) {
+      if (this.state === next) return;
+      this.state = next;
+      if (next === 'ToolCalling') this.sonarPhase = 0;
+    }
+
+    noteChunk() {
+      const now = performance.now();
+      if (this.lastChunkMs > 0) {
+        const dt = Math.max(0.008, (now - this.lastChunkMs) / 1000);
+        const inst = Math.min(160, 1 / dt);
+        this.tpsEma = this.tpsEma > 0.1 ? this.tpsEma * 0.72 + inst * 0.28 : inst;
+      } else {
+        this.tpsEma = 24;
+      }
+      this.lastChunkMs = now;
+      // Burst an attention cell & FFN input
+      const row = Math.floor(Math.random() * 4);
+      const col = Math.floor(Math.random() * (row + 1));
+      this.attn[row][col] = 1.0;
+      this.ffnIn[Math.floor(Math.random() * 3)] = 1.0;
+    }
+
+    step(dt) {
+      dt = Math.min(dt, 0.05);
+      this.time += dt;
+      this.tpsEma *= Math.exp(-3.5 * dt);
+
+      const st = this.state;
+      const tpsScale = st === 'Streaming' ? Math.max(0.35, Math.min(2.6, this.tpsEma / 22)) : 1.0;
+
+      // Involuntary double-blinks
+      this.blinkTimer -= dt;
+      if (this.blinkTimer <= 0) {
+        this.blinkProgress = 1.0;
+        if (!this.doubleBlink && Math.random() < 0.28) {
+          this.doubleBlink = true;
+          this.blinkTimer = 0.22;
+        } else {
+          this.doubleBlink = false;
+          this.blinkTimer = 2.6 + Math.random() * 3.0;
+        }
+      }
+      if (this.blinkProgress > 0) {
+        this.blinkProgress = Math.max(0, this.blinkProgress - dt * 7.2);
+      }
+
+      // State kinetics: gaze, tilt, breathing scale, internal circuit firing
+      let targetTilt = 0;
+      let targetScale = 1.0;
+      if (st === 'Resting') {
+        this.targetGazeX = Math.sin(this.time * 0.55) * 0.18;
+        this.targetGazeY = Math.cos(this.time * 0.42) * 0.08;
+        targetScale = 1.0 + Math.sin(this.time * 1.9) * 0.025;
+      } else if (st === 'Prefill') {
+        this.targetGazeX = Math.sin(this.time * 7.4) * 0.52;
+        this.targetGazeY = -0.05 + Math.cos(this.time * 3.1) * 0.12;
+        targetScale = 1.0 + (Math.sin(this.time * 4.5) * 0.5 + 0.5) * 0.14;
+        this.attnSweepPhase = (this.attnSweepPhase + dt * 3.4) % 4;
+        const activeRow = Math.floor(3 - this.attnSweepPhase);
+        for (let c = 0; c <= activeRow; c++) {
+          this.attn[activeRow][c] = Math.max(this.attn[activeRow][c], 0.92);
+        }
+      } else if (st === 'Reasoning') {
+        this.targetGazeX = 0.36 + Math.sin(this.time * 1.3) * 0.16;
+        this.targetGazeY = -0.34 + Math.cos(this.time * 1.1) * 0.10;
+        targetTilt = Math.sin(this.time * 1.25) * 0.14; // ~±8 deg
+        targetScale = 1.0 + Math.sin(this.time * 2.4) * 0.07;
+        this.ffnFireTimer -= dt * 8.5;
+        this.attnSweepPhase = (this.attnSweepPhase + dt * 1.8) % 4;
+        const r = Math.floor(this.attnSweepPhase);
+        this.attn[r][Math.floor(Math.random() * (r + 1))] = 0.95;
+      } else if (st === 'ToolCalling') {
+        this.targetGazeX = Math.sin(this.time * 4.2) * 0.58;
+        this.targetGazeY = 0.0;
+        targetScale = 1.0 + Math.sin(this.time * 5.0) * 0.08;
+        this.sonarPhase = (this.sonarPhase + dt * 1.25) % 1.0;
+        this.ffnFireTimer -= dt * 4.0;
+      } else if (st === 'Streaming') {
+        this.targetGazeX = 0.25 + Math.sin(this.time * 3.2) * 0.18;
+        this.targetGazeY = 0.06;
+        targetTilt = 0.07 * Math.sin(this.time * 5.0) * Math.min(1, tpsScale);
+        targetScale = 1.0 + Math.sin(this.time * 6.0 * tpsScale) * 0.03;
+        this.attnSweepPhase = (this.attnSweepPhase + dt * 2.8 * tpsScale) % 4;
+        const r = Math.floor(this.attnSweepPhase);
+        this.attn[r][r] = Math.max(this.attn[r][r], 0.85 * Math.min(1, tpsScale));
+        this.ffnFireTimer -= dt * 6.0 * tpsScale;
+      }
+
+      // Trigger FFN cascade bursts
+      if (st !== 'Resting' && this.ffnFireTimer <= 0) {
+        this.ffnFireTimer = 0.7 + Math.random() * 0.5;
+        const i = Math.floor(Math.random() * 3);
+        const h1 = Math.floor(Math.random() * 6);
+        const h2 = Math.floor(Math.random() * 6);
+        const o = Math.floor(Math.random() * 3);
+        this.ffnIn[i] = 1.0;
+        this.ffnHid[h1] = 1.0;
+        this.ffnHid[h2] = 0.82;
+        this.ffnOut[o] = 0.95;
+      }
+
+      // Decay attention & FFN activations
+      const decay = Math.exp(-(st === 'Resting' ? 5.5 : 3.4) * dt);
+      for (let r = 0; r < 4; r++) {
+        for (let c = 0; c <= r; c++) this.attn[r][c] *= decay;
+      }
+      for (let i = 0; i < 3; i++) { this.ffnIn[i] *= decay; this.ffnOut[i] *= decay; }
+      for (let i = 0; i < 6; i++) this.ffnHid[i] *= decay;
+
+      // Smooth interpolation
+      const lerp = 1 - Math.exp(-10 * dt);
+      this.gazeX += (this.targetGazeX - this.gazeX) * lerp;
+      this.gazeY += (this.targetGazeY - this.gazeY) * lerp;
+      this.tilt += (targetTilt - this.tilt) * lerp;
+      this.scale += (targetScale - this.scale) * lerp;
+    }
+
+    draw() {
+      const ctx = this.ctx;
+      const isLight = document.documentElement.classList.contains('light');
+      const cx = this.box * 0.5;
+      const hoverY = this.state === 'Resting' ? Math.sin(this.time * 1.9) * (this.radius * 0.08) : 0;
+      const cy = this.box * 0.5 + hoverY;
+      const R = this.radius * this.scale;
+
+      // Accent RGB per state
+      let eyeRGB = isLight ? '34,146,209' : '61,174,233';
+      let ffnRGB = '167,139,250';
+      if (this.state === 'Reasoning') { eyeRGB = '251,191,36'; ffnRGB = '245,158,11'; }
+      else if (this.state === 'ToolCalling') { eyeRGB = '52,211,153'; ffnRGB = '16,185,129'; }
+      else if (this.state === 'Prefill') { eyeRGB = '56,189,248'; ffnRGB = '129,140,248'; }
+
+      ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+      ctx.clearRect(0, 0, this.box, this.box);
+
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(this.tilt);
+
+      // ToolCalling expanding emerald sonar ring
+      if (this.state === 'ToolCalling') {
+        const sr = R * (1.02 + this.sonarPhase * 0.42);
+        ctx.beginPath();
+        ctx.arc(0, 0, sr, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(52,211,153,${(1 - this.sonarPhase) * 0.7})`;
+        ctx.lineWidth = Math.max(1, R * 0.06);
+        ctx.stroke();
+      }
+
+      // Outer drop shadow
+      ctx.save();
+      ctx.shadowColor = isLight ? 'rgba(15,23,42,0.28)' : 'rgba(0,0,0,0.62)';
+      ctx.shadowBlur = R * 0.34;
+      ctx.shadowOffsetY = R * 0.14;
+      ctx.beginPath();
+      ctx.arc(0, 0, R, 0, Math.PI * 2);
+      ctx.fillStyle = '#0c0e14';
+      ctx.fill();
+      ctx.restore();
+
+      // Spherical obsidian visor gradient
+      const bgGrad = ctx.createRadialGradient(-R * 0.28, -R * 0.34, R * 0.08, 0, 0, R * 1.08);
+      bgGrad.addColorStop(0, isLight ? '#4b5568' : '#3a4152');
+      bgGrad.addColorStop(0.42, '#171b26');
+      bgGrad.addColorStop(0.84, '#0c0f16');
+      bgGrad.addColorStop(1, '#07090d');
+      ctx.beginPath();
+      ctx.arc(0, 0, R, 0, Math.PI * 2);
+      ctx.fillStyle = bgGrad;
+      ctx.fill();
+
+      // Clip internal neural circuits to visor sphere
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(0, 0, R * 0.94, 0, Math.PI * 2);
+      ctx.clip();
+
+      // Top Hemisphere: 4x4 Lower-Triangular Causal Self-Attention Matrix
+      const cellS = R * 0.115;
+      const gap = R * 0.036;
+      const gridH = 4 * cellS + 3 * gap;
+      const topY = -R * 0.74;
+      const leftX = -(gridH * 0.5) + this.gazeX * R * 0.06;
+      for (let r = 0; r < 4; r++) {
+        for (let c = 0; c <= r; c++) {
+          const act = this.attn[r][c];
+          const x = leftX + c * (cellS + gap);
+          const y = topY + r * (cellS + gap);
+          ctx.fillStyle = act > 0.04
+            ? `rgba(${eyeRGB},${Math.min(1, 0.22 + act * 0.78)})`
+            : 'rgba(148,163,184,0.16)';
+          const rr = Math.max(1, cellS * 0.26);
+          ctx.beginPath();
+          ctx.roundRect(x, y, cellS, cellS, rr);
+          ctx.fill();
+        }
+      }
+
+      // Prefill inward context-ingestion streaks
+      if (this.state === 'Prefill') {
+        ctx.strokeStyle = `rgba(${eyeRGB},0.48)`;
+        ctx.lineWidth = Math.max(0.8, R * 0.035);
+        for (let i = 0; i < 4; i++) {
+          const ph = (this.time * 2.8 + i * 0.25) % 1;
+          const ang = (i * Math.PI * 0.5) + 0.4;
+          const r1 = R * (1.0 - ph * 0.42);
+          const r2 = r1 - R * 0.18;
+          ctx.beginPath();
+          ctx.moveTo(Math.cos(ang) * r1, Math.sin(ang) * r1);
+          ctx.lineTo(Math.cos(ang) * r2, Math.sin(ang) * r2);
+          ctx.stroke();
+        }
+      }
+
+      // Bottom Hemisphere: 3 -> 6 -> 3 FFN Graph (18 up_proj + 18 down_proj edges)
+      const yIn = R * 0.72;
+      const yHid = R * 0.51;
+      const yOut = R * 0.31;
+      const ffnShiftX = this.gazeX * R * 0.05;
+      const xIn = this.inNodes.map(n => n * R * 0.42 + ffnShiftX);
+      const xHid = this.hidNodes.map(n => n * R * 0.56 + ffnShiftX);
+      const xOut = this.outNodes.map(n => n * R * 0.42 + ffnShiftX);
+
+      ctx.lineWidth = Math.max(0.5, R * 0.024);
+      for (let i = 0; i < 3; i++) {
+        for (let h = 0; h < 6; h++) {
+          const a = Math.max(this.ffnIn[i], this.ffnHid[h]) * 0.85;
+          ctx.strokeStyle = a > 0.06 ? `rgba(${ffnRGB},${0.16 + a * 0.72})` : 'rgba(148,163,184,0.12)';
+          ctx.beginPath();
+          ctx.moveTo(xIn[i], yIn);
+          ctx.lineTo(xHid[h], yHid);
+          ctx.stroke();
+        }
+      }
+      for (let h = 0; h < 6; h++) {
+        for (let o = 0; o < 3; o++) {
+          const a = Math.max(this.ffnHid[h], this.ffnOut[o]) * 0.85;
+          ctx.strokeStyle = a > 0.06 ? `rgba(${eyeRGB},${0.16 + a * 0.72})` : 'rgba(148,163,184,0.12)';
+          ctx.beginPath();
+          ctx.moveTo(xHid[h], yHid);
+          ctx.lineTo(xOut[o], yOut);
+          ctx.stroke();
+        }
+      }
+      const drawNode = (x, y, act, rgb, sz) => {
+        ctx.beginPath();
+        ctx.arc(x, y, sz, 0, Math.PI * 2);
+        ctx.fillStyle = act > 0.08 ? `rgba(${rgb},${0.35 + act * 0.65})` : 'rgba(148,163,184,0.28)';
+        ctx.fill();
+      };
+      const nr = Math.max(1.1, R * 0.048);
+      for (let i = 0; i < 3; i++) drawNode(xIn[i], yIn, this.ffnIn[i], ffnRGB, nr);
+      for (let h = 0; h < 6; h++) drawNode(xHid[h], yHid, this.ffnHid[h], ffnRGB, nr * 0.9);
+      for (let o = 0; o < 3; o++) drawNode(xOut[o], yOut, this.ffnOut[o], eyeRGB, nr);
+
+      // Middle Visor: Expressive Bezier LED Eyes with dark backdrop halo
+      const blinkAmt = Math.sin(this.blinkProgress * Math.PI);
+      const blinkOpen = Math.max(0.08, 1 - blinkAmt * 0.95);
+      let openL = 1.0, openR = 1.0, browL = 0, browR = 0, sqL = 0, sqR = 0;
+      if (this.state === 'Prefill') { openL = openR = 1.24; }
+      else if (this.state === 'Reasoning') { openL = 0.62; openR = 1.12; browL = 0.22; browR = -0.14; sqL = 0.22; }
+      else if (this.state === 'ToolCalling') { openL = openR = 0.68; sqL = sqR = 0.26; }
+      else if (this.state === 'Streaming') { openL = openR = 0.96; }
+
+      const eyeY = -R * 0.02 + this.gazeY * R * 0.14;
+      const eyeGap = R * 0.30;
+      const eyeShiftX = this.gazeX * R * 0.20;
+
+      // Subtle dark halo behind eyes for crisp legibility at text scale
+      ctx.beginPath();
+      ctx.ellipse(eyeShiftX, eyeY, R * 0.62, R * 0.24, 0, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(6,8,12,0.52)';
+      ctx.fill();
+
+      const drawEye = (ex, isLeft, open, brow, sq) => {
+        const w = R * 0.20 * (1 - Math.abs(this.gazeX) * 0.14);
+        const h = R * 0.185 * open * blinkOpen;
+        const bx = ex + eyeShiftX;
+        ctx.save();
+        ctx.translate(bx, eyeY);
+        ctx.rotate(isLeft ? brow : -brow);
+        ctx.beginPath();
+        ctx.moveTo(-w, 0);
+        ctx.bezierCurveTo(-w, -h * 1.15, w, -h * 1.15, w, 0);
+        ctx.bezierCurveTo(w, h * (1.05 - sq), -w, h * (1.05 - sq), -w, 0);
+        ctx.closePath();
+        ctx.shadowColor = `rgba(${eyeRGB},0.85)`;
+        ctx.shadowBlur = R * 0.22;
+        ctx.fillStyle = `rgb(${eyeRGB})`;
+        ctx.fill();
+        ctx.restore();
+      };
+      drawEye(-eyeGap, true, openL, browL, sqL);
+      drawEye(eyeGap, false, openR, browR, sqR);
+
+      // ToolCalling [ ] telemetry brackets
+      if (this.state === 'ToolCalling') {
+        const bw = R * 0.62, bh = R * 0.25, bt = R * 0.14;
+        ctx.strokeStyle = 'rgba(52,211,153,0.9)';
+        ctx.lineWidth = Math.max(1, R * 0.055);
+        ctx.beginPath();
+        ctx.moveTo(-bw + bt, eyeY - bh); ctx.lineTo(-bw, eyeY - bh);
+        ctx.lineTo(-bw, eyeY + bh); ctx.lineTo(-bw + bt, eyeY + bh);
+        ctx.moveTo(bw - bt, eyeY - bh); ctx.lineTo(bw, eyeY - bh);
+        ctx.lineTo(bw, eyeY + bh); ctx.lineTo(bw - bt, eyeY + bh);
+        ctx.stroke();
+      }
+
+      ctx.restore(); // end sphere clip
+
+      // Specular rim highlight
+      ctx.beginPath();
+      ctx.arc(0, 0, R, 0, Math.PI * 2);
+      ctx.strokeStyle = isLight ? 'rgba(255,255,255,0.45)' : 'rgba(255,255,255,0.18)';
+      ctx.lineWidth = Math.max(0.9, R * 0.04);
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.ellipse(-R * 0.24, -R * 0.44, R * 0.40, R * 0.16, -0.36, 0, Math.PI * 2);
+      ctx.fillStyle = isLight ? 'rgba(255,255,255,0.18)' : 'rgba(255,255,255,0.12)';
+      ctx.fill();
+
+      ctx.restore();
+    }
+  }
+
+  const orbInstances = new Map();
+  let authOrb = null;
+  let headerOrb = null;
+  let welcomeOrb = null;
+  let inlineOrb = null;
+  let lastOrbFrameMs = performance.now();
+
+  function getOrCreateOrb(id, canvas, radius) {
+    if (!canvas) return null;
+    let orb = orbInstances.get(id);
+    if (!orb || orb.canvas !== canvas) {
+      orb = new TransformerOrbRenderer(canvas, radius);
+      orbInstances.set(id, orb);
+    }
+    return orb;
+  }
+
+  function currentOrbState() {
+    if (!state.busy) return 'Resting';
+    const s = (state.status || '').toLowerCase();
+    if (s.includes('tool') || s.includes('run')) return 'ToolCalling';
+    if (s.includes('reason') || s.includes('think')) return 'Reasoning';
+    if (s.includes('prefill')) return 'Prefill';
+    return 'Streaming';
+  }
+
+  function tickOrbs(nowMs) {
+    const dt = Math.max(0.001, (nowMs - lastOrbFrameMs) / 1000);
+    lastOrbFrameMs = nowMs;
+    if (!document.hidden) {
+      const targetState = currentOrbState();
+      if (authOrb && !$('auth-view').classList.contains('hidden')) {
+        authOrb.setState('Resting');
+        authOrb.step(dt);
+        authOrb.draw();
+      }
+      if (headerOrb && !$('app-view').classList.contains('hidden')) {
+        headerOrb.setState(targetState);
+        headerOrb.step(dt);
+        headerOrb.draw();
+      }
+      if (welcomeOrb && welcomeOrb.canvas.isConnected) {
+        welcomeOrb.setState('Resting');
+        welcomeOrb.step(dt);
+        welcomeOrb.draw();
+      }
+      if (inlineOrb && inlineOrb.canvas.isConnected) {
+        inlineOrb.setState(targetState);
+        inlineOrb.step(dt);
+        inlineOrb.draw();
+      }
+    }
+    requestAnimationFrame(tickOrbs);
+  }
+
+  // =========================================================================
+  // 2. App State & Networking
+  // =========================================================================
+  const state = {
+    busy: false,
+    currentThreadId: '',
+    currentThreadTitle: '',
+    activeModel: '',
+    reasoningEffort: '',
+    usedTokens: 0,
+    maxTokens: 0,
+    cacheTokens: 0,
+    tps: 0,
+    status: '',
+    messages: [],
+    threads: [],
+    models: [],
+    jobs: [],
+    pendingConfirms: [],
+    expandedEvents: new Set()
+  };
+
+  let es = null;
+  let toastTimer = null;
+  let authToken = '';
+
+  const savedTheme = localStorage.getItem('ciel_theme');
+  if (savedTheme === 'light' || (!savedTheme && window.matchMedia('(prefers-color-scheme: light)').matches)) {
+    document.documentElement.classList.add('light');
+  }
+  $('theme-btn').onclick = () => {
+    const isLight = document.documentElement.classList.toggle('light');
+    localStorage.setItem('ciel_theme', isLight ? 'light' : 'dark');
+  };
+
+  function showToast(text) {
+    if (!text) return;
+    const t = $('toast');
+    t.textContent = text;
+    t.classList.remove('hidden');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.add('hidden'), 3200);
+  }
+
+  function escHtml(s) {
+    return String(s || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  // =========================================================================
+  // 3. Markdown + Offline KaTeX Renderer
+  // =========================================================================
+  function renderTex(tex, displayMode) {
+    if (window.katex && typeof window.katex.renderToString === 'function') {
+      try {
+        return window.katex.renderToString(tex, { displayMode, throwOnError: false, strict: 'ignore' });
+      } catch {}
+    }
+    return displayMode
+      ? `<div class="math-fallback">$$${escHtml(tex)}$$</div>`
+      : `<span class="math-fallback">$${escHtml(tex)}$</span>`;
+  }
+
+  function renderMarkdown(raw) {
+    const src = String(raw || '').replace(/\r\n/g, '\n');
+    const tokens = [];
+    const stash = html => {
+      const id = `\x00TK${tokens.length}\x00`;
+      tokens.push(html);
+      return id;
+    };
+
+    // 1. Protect fenced code blocks first
+    let work = src.replace(/```([a-zA-Z0-9_+#.-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
+      const label = lang ? escHtml(lang) : 'code';
+      const cleaned = code.replace(/\n$/, '');
+      return stash(
+        `<div class="code-block"><div class="code-hdr"><span>${label}</span>` +
+        `<button class="copy-btn" type="button" data-copy="1">Copy</button></div>` +
+        `<pre><code>${escHtml(cleaned)}</code></pre></div>`
+      );
+    });
+
+    // 2. Protect inline code
+    work = work.replace(/`([^`\n]+)`/g, (_, code) => stash(`<code>${escHtml(code)}</code>`));
+
+    // 3. Protect display math ($$...$$ and \[...\])
+    work = work.replace(/\$\$([\s\S]+?)\$\$/g, (_, tex) => stash(renderTex(tex.trim(), true)));
+    work = work.replace(/\\\[([\s\S]+?)\\\]/g, (_, tex) => stash(renderTex(tex.trim(), true)));
+
+    // 4. Protect inline math (\(...\) and $...$)
+    work = work.replace(/\\\((.+?)\\\)/g, (_, tex) => stash(renderTex(tex.trim(), false)));
+    work = work.replace(/(^|[^\\$])\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\$)/g,
+      (m, pre, tex) => pre + stash(renderTex(tex, false)));
+
+    // 5. Escape remaining prose HTML
+    let html = escHtml(work);
+
+    // 6. Block-level formatting
+    const blocks = html.split(/\n{2,}/);
+    const rendered = blocks.map(block => {
+      const trimmed = block.trim();
+      if (!trimmed) return '';
+      if (/^\x00TK\d+\x00$/.test(trimmed)) return trimmed;
+      if (/^---+$/.test(trimmed)) return '<hr>';
+      if (/^#### (.+)$/.test(trimmed)) return `<h4>${trimmed.slice(5)}</h4>`;
+      if (/^### (.+)$/.test(trimmed)) return `<h3>${trimmed.slice(4)}</h3>`;
+      if (/^## (.+)$/.test(trimmed)) return `<h2>${trimmed.slice(3)}</h2>`;
+      if (/^# (.+)$/.test(trimmed)) return `<h1>${trimmed.slice(2)}</h1>`;
+      if (trimmed.split('\n').every(l => /^\s*&gt;\s?/.test(l))) {
+        return `<blockquote>${trimmed.split('\n').map(l => l.replace(/^\s*&gt;\s?/, '')).join('<br>')}</blockquote>`;
+      }
+      if (trimmed.split('\n').every(l => /^\s*[-*]\s+/.test(l))) {
+        return `<ul>${trimmed.split('\n').map(l => `<li>${l.replace(/^\s*[-*]\s+/, '')}</li>`).join('')}</ul>`;
+      }
+      if (trimmed.split('\n').every(l => /^\s*\d+\.\s+/.test(l))) {
+        return `<ol>${trimmed.split('\n').map(l => `<li>${l.replace(/^\s*\d+\.\s+/, '')}</li>`).join('')}</ol>`;
+      }
+      return `<p>${trimmed.replace(/\n/g, '<br>')}</p>`;
+    }).join('');
+
+    // 7. Inline formatting
+    html = rendered
+      .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>')
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+
+    // 8. Restore stashed code/math tokens
+    return html.replace(/\x00TK(\d+)\x00/g, (_, idx) => tokens[Number(idx)] || '');
+  }
+
+  // Event delegation for code block Copy buttons
+  $('chat-inner').addEventListener('click', e => {
+    const btn = e.target.closest('button[data-copy]');
+    if (!btn) return;
+    const code = btn.closest('.code-block')?.querySelector('code')?.textContent || '';
+    navigator.clipboard?.writeText(code).then(() => {
+      btn.textContent = 'Copied';
+      setTimeout(() => { btn.textContent = 'Copy'; }, 1400);
+    }).catch(() => {});
+  });
+
+  function headers() {
+    const h = { 'Content-Type': 'application/json' };
+    if (authToken) h['Authorization'] = 'Bearer ' + authToken;
+    return h;
+  }
+
+  async function api(method, url, body) {
+    const res = await fetch(url, {
+      method,
+      headers: headers(),
+      credentials: 'same-origin',
+      body: body !== undefined ? JSON.stringify(body) : undefined
+    });
+    if (res.status === 401 && url !== '/api/auth') {
+      showAuth();
+      throw new Error('Unauthorized');
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  function showAuth(msg = '') {
+    if (es) { es.close(); es = null; }
+    $('app-view').classList.add('hidden');
+    $('auth-view').classList.remove('hidden');
+    $('auth-error').textContent = msg;
+    authOrb = getOrCreateOrb('auth', $('auth-orb'), 23);
+    $('pin-input').focus();
+  }
+
+  function showApp() {
+    $('auth-view').classList.add('hidden');
+    $('app-view').classList.remove('hidden');
+    headerOrb = getOrCreateOrb('header', $('header-orb'), 11);
+    connectEvents();
+  }
+
+  function applySnapshot(snap) {
+    state.busy = !!snap.busy;
+    state.currentThreadId = snap.currentThreadId || '';
+    state.currentThreadTitle = snap.currentThreadTitle || '';
+    state.activeModel = snap.activeModel || '';
+    state.reasoningEffort = snap.reasoningEffort || '';
+    state.usedTokens = snap.usedTokens || 0;
+    state.maxTokens = snap.maxTokens || 0;
+    state.cacheTokens = snap.cacheTokens || 0;
+    state.tps = snap.tps || 0;
+    state.status = snap.status || '';
+    state.messages = Array.isArray(snap.messages) ? snap.messages : [];
+    state.threads = Array.isArray(snap.threads) ? snap.threads : [];
+    state.models = Array.isArray(snap.models) ? snap.models : [];
+    state.jobs = Array.isArray(snap.jobs) ? snap.jobs : [];
+    state.pendingConfirms = Array.isArray(snap.pendingConfirms) ? snap.pendingConfirms : [];
+    renderAll();
+  }
+
+  function ensureActiveAssistant() {
+    const last = state.messages[state.messages.length - 1];
+    if (last && last.role === 'assistant' && last._live) return last;
+    const msg = { role: 'assistant', text: '', summaryEvent: '', events: [], tps: 0, _live: true, _liveLabel: '', _streamingProse: false };
+    state.messages.push(msg);
+    return msg;
+  }
+
+  function startNewSegmentIfNeeded() {
+    const last = state.messages[state.messages.length - 1];
+    if (last && last.role === 'assistant' && last._live && last.text && last.text.length > 0) {
+      last._live = false;
+      last._streamingProse = false;
+      last._liveLabel = '';
+      if (!last.summaryEvent) {
+        const evs = last.events || [];
+        const tools = evs.filter(e => e.isTool).length;
+        const hasThought = evs.some(e => !e.isTool);
+        const parts = [];
+        if (hasThought) parts.push('Thought');
+        if (tools > 0) parts.push(`${tools} tool ${tools === 1 ? 'call' : 'calls'}`);
+        if (parts.length) last.summaryEvent = parts.join(' · ');
+      }
+      const next = { role: 'assistant', text: '', summaryEvent: '', events: [], tps: 0, _live: true, _liveLabel: '', _streamingProse: false };
+      state.messages.push(next);
+      return next;
+    }
+    return ensureActiveAssistant();
+  }
+
+  function connectEvents() {
+    if (es) es.close();
+    const qs = authToken ? `?token=${encodeURIComponent(authToken)}` : '';
+    es = new EventSource('/api/events' + qs, { withCredentials: true });
+    es.onerror = () => {
+      $('status-dot').className = 'dot offline';
+      $('status-text').textContent = 'Reconnecting…';
+    };
+    es.addEventListener('state', e => applySnapshot(JSON.parse(e.data)));
+    es.addEventListener('busy', e => {
+      state.busy = !!JSON.parse(e.data).busy;
+      renderHeaderAndComposer();
+    });
+    es.addEventListener('user_message', e => {
+      state.messages.push(JSON.parse(e.data));
+      renderMessages(true);
+    });
+    es.addEventListener('turn_started', () => {
+      state.busy = true;
+      state.status = 'Prefilling…';
+      renderHeaderAndComposer();
+    });
+    es.addEventListener('turn_finished', e => {
+      const d = JSON.parse(e.data);
+      state.busy = false;
+      state.status = '';
+      if (d.tps) state.tps = d.tps;
+      const last = state.messages[state.messages.length - 1];
+      if (last && last.role === 'assistant') {
+        last._live = false;
+        last._streamingProse = false;
+        last._liveLabel = '';
+        if (d.summaryEvent) last.summaryEvent = d.summaryEvent;
+        if (d.tps) last.tps = d.tps;
+        (last.events || []).forEach(ev => { ev.running = false; });
+      }
+      renderAll();
+    });
+    es.addEventListener('prose_started', e => {
+      const d = JSON.parse(e.data);
+      const msg = ensureActiveAssistant();
+      msg._streamingProse = true;
+      msg._liveLabel = '';
+      if (d.summaryEvent) msg.summaryEvent = d.summaryEvent;
+      (msg.events || []).forEach(ev => { if (!ev.isTool) ev.running = false; });
+      state.status = 'Streaming…';
+      renderHeaderAndComposer();
+      renderMessages(false);
+    });
+    es.addEventListener('prose_delta', e => {
+      const msg = ensureActiveAssistant();
+      msg._streamingProse = true;
+      msg.text = (msg.text || '') + (JSON.parse(e.data).delta || '');
+      if (headerOrb) headerOrb.noteChunk();
+      if (inlineOrb) inlineOrb.noteChunk();
+      renderMessages(true);
+    });
+    es.addEventListener('reasoning_delta', e => {
+      const d = JSON.parse(e.data);
+      const msg = d.newSegment ? startNewSegmentIfNeeded() : ensureActiveAssistant();
+      if (!msg.events) msg.events = [];
+      msg._streamingProse = false;
+      msg._liveLabel = 'Reasoning…';
+      const lastEv = msg.events[msg.events.length - 1];
+      if (!d.newSegment && lastEv && !lastEv.isTool && lastEv.running) {
+        lastEv.output = (lastEv.output || '') + (d.delta || '');
+      } else {
+        msg.events.push({ isTool: false, title: 'Thought', command: '', output: d.delta || '', ok: true, running: true });
+      }
+      state.status = 'Reasoning…';
+      if (headerOrb) headerOrb.noteChunk();
+      if (inlineOrb) inlineOrb.noteChunk();
+      renderHeaderAndComposer();
+      renderMessages(false);
+    });
+    es.addEventListener('reasoning_cleared', () => {
+      const last = state.messages[state.messages.length - 1];
+      if (last && last.role === 'assistant') {
+        last._liveLabel = '';
+        (last.events || []).forEach(ev => { if (!ev.isTool) ev.running = false; });
+      }
+    });
+    es.addEventListener('tool_started', e => {
+      const d = JSON.parse(e.data);
+      const msg = startNewSegmentIfNeeded();
+      if (!msg.events) msg.events = [];
+      msg._streamingProse = false;
+      (msg.events || []).forEach(ev => { if (!ev.isTool) ev.running = false; });
+      const label = d.label || d.title || (d.command || '').slice(0, 48) || 'Running tool…';
+      msg._liveLabel = label;
+      msg.events.push({ isTool: true, callIdx: d.callIdx, timestamp: d.timestamp || '', title: d.title || 'Tool', command: d.command || '', output: '', ok: true, running: true });
+      state.status = label;
+      renderHeaderAndComposer();
+      renderMessages(true);
+    });
+    es.addEventListener('tool_updated', e => {
+      const d = JSON.parse(e.data);
+      const msg = ensureActiveAssistant();
+      const ev = (msg.events || []).find(x => x.callIdx === d.callIdx);
+      if (ev) {
+        ev.title = d.title || ev.title;
+        ev.command = d.command || ev.command;
+      }
+      const label = d.title || (d.command || '').slice(0, 48);
+      if (label && msg._live && !msg._streamingProse) {
+        msg._liveLabel = label;
+        state.status = label;
+        renderHeaderAndComposer();
+      }
+      renderMessages(false);
+    });
+    es.addEventListener('tool_output', e => {
+      const d = JSON.parse(e.data);
+      const msg = ensureActiveAssistant();
+      const ev = (msg.events || []).find(x => x.callIdx === d.callIdx);
+      if (ev) ev.output = ((ev.output || '') + (d.chunk || '')).slice(-8192);
+      renderMessages(false);
+    });
+    es.addEventListener('tool_ended', e => {
+      const d = JSON.parse(e.data);
+      const msg = ensureActiveAssistant();
+      const ev = (msg.events || []).find(x => x.callIdx === d.callIdx);
+      if (ev) { ev.ok = !!d.ok; ev.running = false; }
+      renderMessages(false);
+    });
+    es.addEventListener('stats', e => {
+      const d = JSON.parse(e.data);
+      state.usedTokens = d.usedTokens || 0;
+      state.maxTokens = d.maxTokens || 0;
+      state.cacheTokens = d.cacheTokens || 0;
+      state.tps = d.tps || 0;
+      renderStats();
+    });
+    es.addEventListener('threads', e => {
+      state.threads = JSON.parse(e.data).threads || [];
+      renderSidebar();
+    });
+    es.addEventListener('thread_loaded', e => {
+      const d = JSON.parse(e.data);
+      state.currentThreadId = d.threadId || '';
+      state.currentThreadTitle = d.title || '';
+      state.messages = d.messages || [];
+      state.expandedEvents.clear();
+      renderAll();
+    });
+    es.addEventListener('thread_deleted_active', () => {
+      state.currentThreadId = '';
+      state.currentThreadTitle = '';
+      state.messages = [];
+      renderAll();
+    });
+    es.addEventListener('models', e => {
+      state.models = JSON.parse(e.data).models || [];
+      renderModels();
+    });
+    es.addEventListener('model_changed', e => {
+      state.activeModel = JSON.parse(e.data).model || '';
+      renderModels();
+    });
+    es.addEventListener('effort_changed', e => {
+      state.reasoningEffort = JSON.parse(e.data).effort || '';
+      $('effort-select').value = state.reasoningEffort;
+    });
+    es.addEventListener('jobs', e => {
+      state.jobs = JSON.parse(e.data).jobs || [];
+      renderSidebar();
+    });
+    es.addEventListener('confirm_requested', e => {
+      state.pendingConfirms.push(JSON.parse(e.data));
+      renderConfirms();
+    });
+    es.addEventListener('confirm_resolved', e => {
+      const id = JSON.parse(e.data).request_id;
+      state.pendingConfirms = state.pendingConfirms.filter(c => c.request_id !== id);
+      renderConfirms();
+    });
+    es.addEventListener('status', e => {
+      state.status = JSON.parse(e.data).text || '';
+      renderHeaderAndComposer();
+    });
+    es.addEventListener('notice', e => showToast(JSON.parse(e.data).text));
+    es.addEventListener('error', e => showToast(JSON.parse(e.data).text));
+  }
+
+  function renderAll() {
+    renderHeaderAndComposer();
+    renderSidebar();
+    renderModels();
+    renderMessages(false);
+    renderConfirms();
+    renderStats();
+  }
+
+  function renderHeaderAndComposer() {
+    $('header-title').textContent = state.currentThreadTitle || 'Ciel';
+    const dot = $('status-dot');
+    dot.className = 'dot' + (state.busy ? ' busy' : '');
+    $('status-text').textContent = state.busy ? (state.status || 'Working…') : 'Ready';
+    const btn = $('send-btn');
+    if (state.busy) {
+      btn.textContent = '■';
+      btn.classList.add('stop');
+      btn.title = 'Stop';
+    } else {
+      btn.textContent = '↑';
+      btn.classList.remove('stop');
+      btn.title = 'Send';
+    }
+  }
+
+  function renderStats() {
+    const parts = [];
+    if (state.maxTokens > 0) parts.push(`${state.usedTokens.toLocaleString()} / ${state.maxTokens.toLocaleString()} tokens`);
+    if (state.tps > 0) parts.push(`${state.tps.toFixed(1)} tok/s`);
+    $('stats-line').textContent = parts.join(' · ');
+  }
+
+  function renderModels() {
+    const sel = $('model-select');
+    sel.innerHTML = '';
+    const list = state.models.length ? state.models : (state.activeModel ? [{ id: state.activeModel }] : []);
+    for (const m of list) {
+      const opt = document.createElement('option');
+      opt.value = m.id;
+      opt.textContent = m.displayName || m.id;
+      if (m.id === state.activeModel) opt.selected = true;
+      sel.appendChild(opt);
+    }
+    $('effort-select').value = state.reasoningEffort || '';
+  }
+
+  function renderSidebar() {
+    const list = $('threads-list');
+    list.innerHTML = '';
+    for (const t of state.threads) {
+      const row = document.createElement('div');
+      row.className = 'thread-item' + (t.id === state.currentThreadId ? ' active' : '');
+      const lbl = document.createElement('span');
+      lbl.className = 'thread-label';
+      lbl.textContent = t.displayLabel || t.firstMessage || t.id;
+      lbl.onclick = () => {
+        api('POST', `/api/threads/${encodeURIComponent(t.id)}/select`).catch(err => showToast(err.message));
+        closeSidebar();
+      };
+      const del = document.createElement('button');
+      del.className = 'thread-del';
+      del.textContent = '✕';
+      del.title = 'Delete thread';
+      del.onclick = e => {
+        e.stopPropagation();
+        if (confirm('Delete this conversation?')) {
+          api('DELETE', `/api/threads/${encodeURIComponent(t.id)}`).catch(err => showToast(err.message));
+        }
+      };
+      row.append(lbl, del);
+      list.appendChild(row);
+    }
+
+    const jobsSec = $('jobs-section');
+    const jobsList = $('jobs-list');
+    jobsList.innerHTML = '';
+    if (state.jobs.length) {
+      jobsSec.classList.remove('hidden');
+      for (const j of state.jobs) {
+        const el = document.createElement('div');
+        el.className = 'job-item';
+        const row = document.createElement('div');
+        row.className = 'job-row';
+        const desc = document.createElement('span');
+        desc.className = 'job-desc';
+        desc.textContent = `#${j.id} ${j.description || j.status}`;
+        const kill = document.createElement('button');
+        kill.className = 'job-kill';
+        kill.textContent = 'Kill';
+        kill.onclick = () => api('POST', `/api/jobs/${j.id}/kill`).catch(err => showToast(err.message));
+        row.append(desc, kill);
+        el.appendChild(row);
+        jobsList.appendChild(el);
+      }
+    } else {
+      jobsSec.classList.add('hidden');
+    }
+  }
+
+  function renderConfirms() {
+    const host = $('confirm-host');
+    host.innerHTML = '';
+    for (const c of state.pendingConfirms) {
+      const box = document.createElement('div');
+      box.className = 'confirm-banner';
+      box.innerHTML = `<div><strong>Outside workspace access requested:</strong> ${escHtml(c.action)} <code>${escHtml(c.path)}</code></div>`;
+      const acts = document.createElement('div');
+      acts.className = 'confirm-actions';
+      for (const [label, approved, scope, cls] of [
+        ['Allow once', true, 'call', 'approve'],
+        ['Allow thread', true, 'thread', ''],
+        ['Deny', false, 'call', 'deny']
+      ]) {
+        const b = document.createElement('button');
+        b.className = cls;
+        b.textContent = label;
+        b.onclick = () => api('POST', '/api/confirm', { request_id: c.request_id, approved, scope }).catch(err => showToast(err.message));
+        acts.appendChild(b);
+      }
+      box.appendChild(acts);
+      host.appendChild(box);
+    }
+  }
+
+  function renderMessages(scrollToBottom) {
+    const container = $('chat-inner');
+    const scroller = $('chat-scroll');
+    const nearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120;
+    container.innerHTML = '';
+    welcomeOrb = null;
+    inlineOrb = null;
+
+    if (!state.messages.length) {
+      const w = document.createElement('div');
+      w.className = 'welcome';
+      const cv = document.createElement('canvas');
+      cv.className = 'orb-canvas';
+      const h2 = document.createElement('h2');
+      h2.textContent = "What's on your mind?";
+      const p = document.createElement('p');
+      p.textContent = 'Connected remotely to Ciel Studio.';
+      w.append(cv, h2, p);
+      container.appendChild(w);
+      welcomeOrb = getOrCreateOrb('welcome', cv, 24);
+      return;
+    }
+
+    const lastIdx = state.messages.length - 1;
+    state.messages.forEach((m, idx) => {
+      if (m.role === 'user') {
+        const b = document.createElement('div');
+        b.className = 'msg-user';
+        b.textContent = m.text || '';
+        container.appendChild(b);
+      } else if (m.role === 'compaction') {
+        const d = document.createElement('div');
+        d.style.cssText = 'text-align:center;font-size:12px;color:var(--muted);padding:4px 0;';
+        d.textContent = `— Context compacted (${m.summaryEvent || ''}) —`;
+        container.appendChild(d);
+      } else {
+        const wrap = document.createElement('div');
+        wrap.className = 'msg-assistant';
+
+        const events = m.events || m.reactEvents || [];
+        const isLiveActive = state.busy && idx === lastIdx && m._live !== false && !m._streamingProse;
+        const toolCount = events.filter(ev => ev.isTool).length;
+        const hasThought = events.some(ev => !ev.isTool);
+        let briefLabel = m.summaryEvent || '';
+        if (!briefLabel && events.length) {
+          const parts = [];
+          if (hasThought) parts.push('Thought');
+          if (toolCount > 0) parts.push(`${toolCount} tool ${toolCount === 1 ? 'call' : 'calls'}`);
+          briefLabel = parts.join(' · ');
+        }
+
+        const stripLabel = isLiveActive
+          ? (m._liveLabel || state.status || 'Thinking…')
+          : briefLabel;
+
+        if (stripLabel || isLiveActive) {
+          const row = document.createElement('div');
+          row.className = 'event-row';
+          if (isLiveActive) {
+            const cv = document.createElement('canvas');
+            cv.className = 'orb-canvas';
+            row.appendChild(cv);
+            inlineOrb = getOrCreateOrb('inline', cv, 11);
+          }
+
+          const expanded = state.expandedEvents.has(idx);
+          const strip = document.createElement('button');
+          strip.type = 'button';
+          strip.className = 'event-strip' + (isLiveActive ? ' shimmer' : '') + (expanded ? ' expanded' : '');
+          const lblSpan = document.createElement('span');
+          lblSpan.className = 'ev-label';
+          lblSpan.textContent = stripLabel;
+          strip.appendChild(lblSpan);
+
+          if (events.length) {
+            const chev = document.createElement('span');
+            chev.className = 'ev-chev';
+            chev.textContent = '›';
+            strip.appendChild(chev);
+            strip.onclick = () => {
+              if (expanded) state.expandedEvents.delete(idx);
+              else state.expandedEvents.add(idx);
+              renderMessages(false);
+            };
+          }
+          row.appendChild(strip);
+          wrap.appendChild(row);
+
+          if (expanded && events.length) {
+            const det = document.createElement('div');
+            det.className = 'events-detail';
+            for (const ev of events) {
+              const item = document.createElement('div');
+              item.className = 'ev-item ' + (ev.running ? 'run' : (ev.ok === false ? 'err' : 'ok'));
+              let html = `<div class="ev-hdr"><span class="ev-title">${escHtml(ev.title || (ev.isTool ? 'Tool' : 'Thought'))}</span>` +
+                (ev.timestamp ? `<span class="ev-ts">${escHtml(ev.timestamp)}</span>` : '') + `</div>`;
+              if (ev.command) html += `<div class="ev-cmd">${escHtml(ev.command)}</div>`;
+              if (ev.output) html += `<div class="ev-out">${escHtml(ev.output)}</div>`;
+              item.innerHTML = html;
+              det.appendChild(item);
+            }
+            wrap.appendChild(det);
+          }
+        }
+
+        if (m.text && m.text.length > 0) {
+          const prose = document.createElement('div');
+          prose.className = 'prose';
+          prose.innerHTML = renderMarkdown(m.text);
+          wrap.appendChild(prose);
+        }
+        container.appendChild(wrap);
+      }
+    });
+
+    if (scrollToBottom || nearBottom) {
+      scroller.scrollTop = scroller.scrollHeight;
+    }
+  }
+
+  function closeSidebar() {
+    $('sidebar').classList.remove('open');
+    $('backdrop').classList.remove('open');
+  }
+  $('menu-btn').onclick = () => {
+    $('sidebar').classList.toggle('open');
+    $('backdrop').classList.toggle('open');
+  };
+  $('backdrop').onclick = closeSidebar;
+
+  $('auth-form').onsubmit = async e => {
+    e.preventDefault();
+    const pin = $('pin-input').value.trim();
+    if (!pin) return;
+    $('auth-submit').disabled = true;
+    $('auth-error').textContent = '';
+    try {
+      const data = await api('POST', '/api/auth', { pin });
+      authToken = data.token || '';
+      $('pin-input').value = '';
+      showApp();
+    } catch (err) {
+      $('auth-error').textContent = err.message;
+    } finally {
+      $('auth-submit').disabled = false;
+    }
+  };
+
+  $('logout-btn').onclick = async () => {
+    try { await api('POST', '/api/logout'); } catch {}
+    authToken = '';
+    showAuth();
+  };
+
+  $('new-chat-btn').onclick = () => {
+    api('POST', '/api/threads/new').catch(err => showToast(err.message));
+    closeSidebar();
+  };
+
+  $('model-select').onchange = e => {
+    api('POST', '/api/model', { model: e.target.value }).catch(err => showToast(err.message));
+  };
+
+  $('effort-select').onchange = e => {
+    api('POST', '/api/effort', { effort: e.target.value }).catch(err => showToast(err.message));
+  };
+
+  async function submitPrompt() {
+    if (state.busy) {
+      api('POST', '/api/cancel').catch(err => showToast(err.message));
+      return;
+    }
+    const ta = $('prompt');
+    const text = ta.value.trim();
+    if (!text) return;
+    ta.value = '';
+    ta.style.height = 'auto';
+    try {
+      await api('POST', '/api/send', { text });
+    } catch (err) {
+      ta.value = text;
+      showToast(err.message);
+    }
+  }
+  $('send-btn').onclick = submitPrompt;
+
+  const ta = $('prompt');
+  ta.addEventListener('input', () => {
+    ta.style.height = 'auto';
+    ta.style.height = Math.min(ta.scrollHeight, 160) + 'px';
+  });
+  ta.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      if (!state.busy) submitPrompt();
+    }
+  });
+
+  // Start orb animation loop and check existing session
+  authOrb = getOrCreateOrb('auth', $('auth-orb'), 23);
+  requestAnimationFrame(tickOrbs);
+
+  fetch('/api/health', { credentials: 'same-origin' })
+    .then(r => r.json())
+    .then(d => { if (d && d.authenticated) showApp(); else showAuth(); })
+    .catch(() => showAuth());
+})();
+</script>
+</body>
+</html>

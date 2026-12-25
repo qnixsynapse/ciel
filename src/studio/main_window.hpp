@@ -5,6 +5,7 @@
 #include "service/screen_capture_service.hpp"
 #include "service/tray_fallback_controller.hpp"
 #include "service/watch_service.hpp"
+#include "service/web_server.hpp"
 #include "ui/theme_manager.hpp"
 #include "widgets/chat_view.hpp"
 #include "widgets/diff_sidebar_widget.hpp"
@@ -59,6 +60,7 @@ private slots:
     void handleConfigApplied(const ciel::Config& cfg);
     void applyWatchDaemonSetting(bool enabled);
     void applyQuickAskSettings(const ciel::Config& cfg);
+    void applyWebServerSettings(const ciel::Config& cfg);
     void openQuickAskInThread(const QString& prompt,
                               const QStringList& image_data_uris,
                               const QStringList& attached_files,
@@ -70,6 +72,7 @@ private slots:
 
 private:
     void wireSignals();
+    void wireWebServer();
     void updateTrayActivity(OrbState state, const QString& label, const QString& detail = QString());
     void syncTrayWithCliIfIdle();
     void updateCliOwnershipReadOnly();
@@ -90,6 +93,7 @@ private:
     ThemeManager* theme_ = nullptr;
     AgentBridge* bridge_ = nullptr;
     WatchService* watch_service_ = nullptr;
+    WebServer* web_server_ = nullptr;
     std::unique_ptr<IGlobalShortcutBackend> global_shortcut_;
     std::unique_ptr<IScreenCaptureBackend> screen_capture_;
     QuickAskPopup* quick_ask_popup_ = nullptr;

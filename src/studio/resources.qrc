@@ -7,4 +7,7 @@
     <file alias="ciel-studio-128.png">../../assets/icons/hicolor/128x128/apps/ciel-studio.png</file>
     <file alias="ciel-studio-256.png">../../assets/icons/hicolor/256x256/apps/ciel-studio.png</file>
   </qresource>
+  <qresource prefix="/web">
+    <file alias="index.html">web/index.html</file>
+  </qresource>
 </RCC>

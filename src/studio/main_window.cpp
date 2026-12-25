@@ -1,4 +1,5 @@
 #include "main_window.hpp"
+#include "ui/markdown_renderer.hpp"
 #include "widgets/onboarding_dialog.hpp"
 
 #include <QAction>
@@ -240,7 +241,8 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
     : QMainWindow(parent)
     , theme_(theme)
     , bridge_(new AgentBridge(this))
-    , watch_service_(new WatchService(this)) {
+    , watch_service_(new WatchService(this))
+    , web_server_(new WebServer(this)) {
     auto backend = std::make_unique<QtTrayFallbackBackend>(theme_);
     tray_backend_ = backend.get();
     tray_fallback_ctrl_ = new TrayFallbackController(std::move(backend), this);
@@ -605,6 +607,8 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
             quick_ask_popup_, &QuickAskPopup::setInputModalities);
 
     applyQuickAskSettings(bridge_->config());
+    wireWebServer();
+    applyWebServerSettings(bridge_->config());
     QTimer::singleShot(0, this, [this]() {
         runFirstLaunchOnboardingIfNeeded();
         if (stack_->currentWidget() == chat_view_) {
@@ -759,6 +763,9 @@ void MainWindow::wireSignals() {
         chat_view_->beginUserAndAssistantTurn(text, image_uris, file_paths);
         chat_view_->composer()->setGenerating(true);
         bridge_->sendUserTurn(text, image_uris, file_paths);
+        if (web_server_) {
+            web_server_->noteUserMessage(text, image_uris);
+        }
     });
     connect(composer, &ComposerBar::steerMessage, this,
             [this](const QString& text, const QStringList& image_uris, const QStringList& file_paths) {
@@ -1194,6 +1201,9 @@ void MainWindow::handleNewChat() {
     chat_view_->composer()->setReadOnlyReason(QString());
     chat_view_->composer()->setGenerating(false);
     chat_view_->showEmptyState();
+    if (web_server_) {
+        web_server_->setThreadLoaded(QString(), QString(), QJsonArray{});
+    }
 }
 
 void MainWindow::openThreadById(const QString& thread_id) {
@@ -1250,6 +1260,7 @@ void MainWindow::handleConfigApplied(const ciel::Config& cfg) {
     sidebar_->setVisible(!hide);
     applyWatchDaemonSetting(cfg.run_watch_daemon);
     applyQuickAskSettings(cfg);
+    applyWebServerSettings(cfg);
 
     const bool show_telemetry = (cfg.provider != "openai");
     if (sidebar_) {
@@ -1261,6 +1272,236 @@ void MainWindow::handleConfigApplied(const ciel::Config& cfg) {
             telemetry_panel_->hide();
         }
     }
+}
+
+void MainWindow::applyWebServerSettings(const ciel::Config& cfg) {
+    if (!web_server_) {
+        return;
+    }
+    if (!cfg.web_server_enabled) {
+        web_server_->stop();
+        if (settings_page_) {
+            settings_page_->setWebServerUrls({}, false);
+        }
+        return;
+    }
+    QString err;
+    const bool ok = web_server_->start(
+        cfg.web_server_port > 0 ? cfg.web_server_port : 8920,
+        QString::fromStdString(cfg.web_server_pin),
+        &err);
+    if (!ok) {
+        showToast(QStringLiteral("Remote Web Server failed: %1").arg(err), 5000);
+        if (settings_page_) {
+            settings_page_->setWebServerUrls({}, false);
+        }
+        return;
+    }
+    const QStringList urls = web_server_->localNetworkUrls();
+    if (settings_page_) {
+        settings_page_->setWebServerUrls(urls, true);
+    }
+}
+
+void MainWindow::wireWebServer() {
+    if (!web_server_ || !bridge_) {
+        return;
+    }
+
+    const QUrl katex_url = MarkdownRenderer::katexBaseUrl();
+    if (katex_url.isLocalFile()) {
+        web_server_->setKatexDir(katex_url.toLocalFile());
+    }
+
+    WebServerHandlers handlers;
+    handlers.sendMessage = [this](const QString& text, bool steer) {
+        if (!bridge_) return;
+        if (steer && bridge_->isBusy()) {
+            bridge_->steerUserTurn(text);
+        } else {
+            if (chat_view_) {
+                chat_view_->beginUserAndAssistantTurn(text);
+            }
+            if (web_server_) {
+                web_server_->noteUserMessage(text);
+            }
+            bridge_->sendUserTurn(text);
+        }
+    };
+    handlers.cancelTurn = [this]() {
+        if (bridge_) bridge_->cancelTurn();
+    };
+    handlers.newChat = [this]() {
+        handleNewChat();
+    };
+    handlers.selectThread = [this](const QString& threadId) {
+        if (bridge_) bridge_->resumeThread(threadId);
+    };
+    handlers.deleteThread = [this](const QString& threadId) {
+        if (bridge_) bridge_->deleteThread(threadId);
+    };
+    handlers.setModel = [this](const QString& modelId) {
+        if (bridge_) bridge_->setModel(modelId);
+    };
+    handlers.setEffort = [this](const QString& effort) {
+        if (bridge_) bridge_->setReasoningEffort(effort);
+    };
+    handlers.killJob = [this](int jobId) {
+        if (bridge_) bridge_->killJob(jobId);
+    };
+    handlers.resolveConfirm = [this](quint64 requestId, bool approved, const QString& scopeStr) {
+        if (!bridge_) return;
+        ciel::OutsideWorkspaceScope scope = ciel::OutsideWorkspaceScope::Call;
+        if (scopeStr == QLatin1String("session") || scopeStr == QLatin1String("thread")) {
+            scope = ciel::OutsideWorkspaceScope::Thread;
+        }
+        bridge_->resolveOutsideWorkspaceConfirm(requestId, approved, scope);
+    };
+    handlers.refreshThreads = [this]() {
+        if (bridge_) bridge_->refreshThreads();
+    };
+    handlers.refreshJobs = [this]() {
+        if (bridge_) bridge_->refreshJobs();
+    };
+    web_server_->setHandlers(std::move(handlers));
+
+    connect(web_server_, &WebServer::stateChanged, this, [this](bool running, quint16) {
+        if (settings_page_) {
+            settings_page_->setWebServerUrls(running ? web_server_->localNetworkUrls() : QStringList{}, running);
+        }
+    });
+
+    connect(bridge_, &AgentBridge::initialized, this,
+            [this](const QString& model, const QString& effort, int used, int max_tok, double tps) {
+        web_server_->setInitialized(model, effort, used, max_tok, tps);
+    });
+    connect(bridge_, &AgentBridge::turnStarted, this, [this]() {
+        web_server_->noteTurnStarted();
+    });
+    connect(bridge_, &AgentBridge::turnFinished, this, [this](double tps) {
+        web_server_->noteTurnFinished(tps);
+    });
+    connect(bridge_, &AgentBridge::proseStarted, this, [this]() {
+        web_server_->noteProseStarted();
+    });
+    connect(bridge_, &AgentBridge::proseDelta, this, [this](const QString& delta) {
+        web_server_->noteProseDelta(delta);
+    });
+    connect(bridge_, &AgentBridge::proseEnded, this, [this]() {
+        web_server_->noteProseEnded();
+    });
+    connect(bridge_, &AgentBridge::reasoningDelta, this, [this](const QString& delta) {
+        web_server_->noteReasoningDelta(delta);
+    });
+    connect(bridge_, &AgentBridge::reasoningCleared, this, [this]() {
+        web_server_->noteReasoningCleared();
+    });
+    connect(bridge_, &AgentBridge::toolStarted, this,
+            [this](qulonglong idx, const QString& desc, const QString& cmd) {
+        web_server_->noteToolStarted(idx, desc, cmd);
+    });
+    connect(bridge_, &AgentBridge::toolUpdated, this,
+            [this](qulonglong idx, const QString& desc, const QString& cmd) {
+        web_server_->noteToolUpdated(idx, desc, cmd);
+    });
+    connect(bridge_, &AgentBridge::toolOutput, this, [this](qulonglong idx, const QString& chunk) {
+        web_server_->noteToolOutput(idx, chunk);
+    });
+    connect(bridge_, &AgentBridge::toolEnded, this, [this](qulonglong idx, bool ok) {
+        web_server_->noteToolEnded(idx, ok);
+    });
+    connect(bridge_, &AgentBridge::promptProgress, this, [this](int p, int t, int c) {
+        web_server_->notePromptProgress(p, t, c);
+    });
+    connect(bridge_, &AgentBridge::statsUpdated, this, [this](int used, int max_tok, int cache, double tps) {
+        web_server_->noteStatsUpdated(used, max_tok, cache, tps);
+    });
+    connect(bridge_, &AgentBridge::threadsRefreshed, this, [this](const QVector<ThreadSummary>& threads) {
+        QJsonArray arr;
+        for (const auto& t : threads) {
+            arr.append(QJsonObject{
+                {QStringLiteral("id"), t.id},
+                {QStringLiteral("timestampLabel"), t.timestampLabel},
+                {QStringLiteral("firstMessage"), t.firstMessage},
+                {QStringLiteral("displayLabel"), t.displayLabel}
+            });
+        }
+        web_server_->setThreads(arr);
+    });
+    connect(bridge_, &AgentBridge::threadLoaded, this,
+            [this](const QString& id, const QString& title, const QVector<ChatMessageItem>& msgs) {
+        QJsonArray arr;
+        for (const auto& m : msgs) {
+            QJsonArray evs;
+            for (const auto& ev : m.reactEvents) {
+                evs.append(QJsonObject{
+                    {QStringLiteral("isTool"), ev.isTool},
+                    {QStringLiteral("timestamp"), ev.timestamp},
+                    {QStringLiteral("title"), ev.title},
+                    {QStringLiteral("command"), ev.command},
+                    {QStringLiteral("output"), ev.output},
+                    {QStringLiteral("ok"), ev.ok}
+                });
+            }
+            arr.append(QJsonObject{
+                {QStringLiteral("role"), m.role},
+                {QStringLiteral("text"), m.text},
+                {QStringLiteral("summaryEvent"), m.summaryEvent},
+                {QStringLiteral("events"), evs},
+                {QStringLiteral("tps"), m.tps}
+            });
+        }
+        web_server_->setThreadLoaded(id, title, arr);
+    });
+    connect(bridge_, &AgentBridge::threadDeletedActive, this, [this]() {
+        web_server_->noteThreadDeletedActive();
+    });
+    connect(bridge_, &AgentBridge::modelsRefreshed, this,
+            [this](const QVector<ModelItem>& models, const QString& error) {
+        QJsonArray arr;
+        for (const auto& m : models) {
+            arr.append(QJsonObject{
+                {QStringLiteral("id"), m.id},
+                {QStringLiteral("displayName"), m.displayName.isEmpty() ? m.id : m.displayName},
+                {QStringLiteral("isLoaded"), m.isLoaded},
+                {QStringLiteral("contextLength"), m.contextLength}
+            });
+        }
+        web_server_->setModels(arr, error);
+    });
+    connect(bridge_, &AgentBridge::modelChanged, this, [this](const QString& model) {
+        web_server_->setActiveModel(model);
+    });
+    connect(bridge_, &AgentBridge::effortChanged, this, [this](const QString& effort) {
+        web_server_->setReasoningEffort(effort);
+    });
+    connect(bridge_, &AgentBridge::jobsUpdated, this, [this](const QVector<JobSummary>& jobs) {
+        QJsonArray arr;
+        for (const auto& j : jobs) {
+            arr.append(QJsonObject{
+                {QStringLiteral("id"), j.id},
+                {QStringLiteral("description"), j.description},
+                {QStringLiteral("command"), j.command},
+                {QStringLiteral("status"), j.status},
+                {QStringLiteral("ok"), j.ok},
+                {QStringLiteral("elapsedSeconds"), j.elapsedSeconds}
+            });
+        }
+        web_server_->setJobs(arr);
+    });
+    connect(bridge_, &AgentBridge::outsideWorkspaceConfirmRequested, this,
+            [this](quint64 req_id, const QString& action, const QString& path, const QString& workspace) {
+        web_server_->noteConfirmRequested(req_id, action, path, workspace);
+    });
+    connect(bridge_, &AgentBridge::statusMessage, this, [this](const QString& s) {
+        web_server_->noteStatusMessage(s);
+    });
+    connect(bridge_, &AgentBridge::noticeMessage, this, [this](const QString& n) {
+        web_server_->noteNoticeMessage(n);
+    });
+    connect(bridge_, &AgentBridge::errorMessage, this, [this](const QString& e) {
+        web_server_->noteErrorMessage(e);
+    });
 }
 
 void MainWindow::applyQuickAskSettings(const ciel::Config& cfg) {
@@ -1383,6 +1624,9 @@ void MainWindow::shutdownBeforeQuit() {
     }
     if (watch_service_) {
         watch_service_->stop();
+    }
+    if (web_server_) {
+        web_server_->stop();
     }
     if (bridge_) {
         bridge_->waitForIdleSlotSave(1500);

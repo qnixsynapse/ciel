@@ -6,6 +6,7 @@
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QRandomGenerator>
 #include <QScrollArea>
 #include <QSignalBlocker>
 #include <QVBoxLayout>
@@ -340,6 +341,56 @@ SettingsPage::SettingsPage(ThemeManager* theme, QWidget* parent)
     qa_form->addRow(QStringLiteral("Pin on Top"), quick_ask_pinned_check_);
     qa_form->addRow(QString(), qa_hint);
 
+    // 7. Remote Web Access (LAN)
+    auto* web_form = makeSection(QStringLiteral("Remote Web Access"));
+    web_server_enabled_check_ = new QCheckBox(
+        QStringLiteral("Enable local network web server (PIN required)"), col);
+    web_server_port_spin_ = new QSpinBox(col);
+    web_server_port_spin_->setRange(1024, 65535);
+    web_server_port_spin_->setValue(8920);
+
+    auto* pin_row_widget = new QWidget(col);
+    auto* pin_row_lay = new QHBoxLayout(pin_row_widget);
+    pin_row_lay->setContentsMargins(0, 0, 0, 0);
+    pin_row_lay->setSpacing(8);
+
+    web_server_pin_edit_ = new QLineEdit(pin_row_widget);
+    web_server_pin_edit_->setEchoMode(QLineEdit::Password);
+    web_server_pin_edit_->setPlaceholderText(QStringLiteral("6-digit PIN (auto-generated if blank)"));
+
+    web_server_pin_toggle_btn_ = new QPushButton(QStringLiteral("Show"), pin_row_widget);
+    web_server_pin_toggle_btn_->setCursor(Qt::PointingHandCursor);
+    connect(web_server_pin_toggle_btn_, &QPushButton::clicked, this, [this]() {
+        const bool showing = (web_server_pin_edit_->echoMode() == QLineEdit::Normal);
+        web_server_pin_edit_->setEchoMode(showing ? QLineEdit::Password : QLineEdit::Normal);
+        web_server_pin_toggle_btn_->setText(showing ? QStringLiteral("Show") : QStringLiteral("Hide"));
+    });
+
+    web_server_pin_gen_btn_ = new QPushButton(QStringLiteral("Generate"), pin_row_widget);
+    web_server_pin_gen_btn_->setCursor(Qt::PointingHandCursor);
+    connect(web_server_pin_gen_btn_, &QPushButton::clicked, this, [this]() {
+        const quint32 code = QRandomGenerator::system()->bounded(100000, 1000000);
+        web_server_pin_edit_->setText(QString::number(code));
+        web_server_pin_edit_->setEchoMode(QLineEdit::Normal);
+        web_server_pin_toggle_btn_->setText(QStringLiteral("Hide"));
+    });
+
+    pin_row_lay->addWidget(web_server_pin_edit_, 1);
+    pin_row_lay->addWidget(web_server_pin_toggle_btn_);
+    pin_row_lay->addWidget(web_server_pin_gen_btn_);
+
+    web_server_url_label_ = new QLabel(
+        QStringLiteral("Disabled — enable to control Ciel from phones or other devices on your local network."),
+        col);
+    web_server_url_label_->setWordWrap(true);
+    web_server_url_label_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    web_server_url_label_->setObjectName(QStringLiteral("settingsHint"));
+
+    web_form->addRow(QStringLiteral("LAN Web UI"), web_server_enabled_check_);
+    web_form->addRow(QStringLiteral("Port"), web_server_port_spin_);
+    web_form->addRow(QStringLiteral("Access PIN"), pin_row_widget);
+    web_form->addRow(QString(), web_server_url_label_);
+
     col_lay->addStretch(1);
 
     center_h->addWidget(col, 1);
@@ -414,6 +465,23 @@ void SettingsPage::loadConfig(const ciel::Config& cfg) {
 
     const int position_idx = quick_ask_position_combo_->findData(QString::fromStdString(cfg.quick_ask_position));
     quick_ask_position_combo_->setCurrentIndex(position_idx >= 0 ? position_idx : 0);
+
+    web_server_enabled_check_->setChecked(cfg.web_server_enabled);
+    web_server_port_spin_->setValue(cfg.web_server_port > 0 ? cfg.web_server_port : 8920);
+    web_server_pin_edit_->setText(QString::fromStdString(cfg.web_server_pin));
+}
+
+void SettingsPage::setWebServerUrls(const QStringList& urls, bool running) {
+    if (!web_server_url_label_) {
+        return;
+    }
+    if (!running || urls.isEmpty()) {
+        web_server_url_label_->setText(
+            QStringLiteral("Disabled — enable and save to access Ciel from phones or other devices on your local network."));
+        return;
+    }
+    web_server_url_label_->setText(
+        QStringLiteral("Listening on: %1 (same Wi-Fi / LAN, PIN required)").arg(urls.join(QStringLiteral(", "))));
 }
 
 void SettingsPage::handleSave() {
@@ -446,6 +514,14 @@ void SettingsPage::handleSave() {
     cfg.quick_ask_auto_attach_screen = quick_ask_auto_screen_check_->isChecked();
     cfg.quick_ask_pinned = quick_ask_pinned_check_->isChecked();
     cfg.quick_ask_position = quick_ask_position_combo_->currentData().toString().toStdString();
+    cfg.web_server_enabled = web_server_enabled_check_->isChecked();
+    cfg.web_server_port = web_server_port_spin_->value();
+    QString web_pin = web_server_pin_edit_->text().trimmed();
+    if (cfg.web_server_enabled && web_pin.isEmpty()) {
+        web_pin = QString::number(QRandomGenerator::system()->bounded(100000, 1000000));
+        web_server_pin_edit_->setText(web_pin);
+    }
+    cfg.web_server_pin = web_pin.toStdString();
 
     QString autostart_err;
     if (!AutostartManager::setEnabled(start_at_login_check_->isChecked(), {}, &autostart_err) &&

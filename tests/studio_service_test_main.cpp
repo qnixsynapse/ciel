@@ -3,12 +3,16 @@
 #include "service/global_shortcut_controller.hpp"
 #include "service/tray_fallback_controller.hpp"
 #include "service/watch_daemon_manager.hpp"
+#include "service/web_server.hpp"
 #include "watch/watch_daemon.hpp"
 
 #include <QCoreApplication>
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QTcpSocket>
 #include <QTimer>
 
 #include <cassert>
@@ -664,6 +668,175 @@ void test_quick_ask_shortcut_and_config_persistence() {
     fs::remove_all(tmp);
 }
 
+struct SimpleHttpResponse {
+    int statusCode = 0;
+    QByteArray rawHeaders;
+    QByteArray body;
+};
+
+SimpleHttpResponse httpRequest(quint16 port,
+                               const QByteArray& method,
+                               const QByteArray& path,
+                               const QByteArray& body = {},
+                               const QVector<QPair<QByteArray, QByteArray>>& headers = {}) {
+    SimpleHttpResponse res;
+    QTcpSocket sock;
+    sock.connectToHost(QStringLiteral("127.0.0.1"), port);
+    assert(pumpUntil([&]() { return sock.state() == QAbstractSocket::ConnectedState; }, 2000));
+
+    QByteArray req;
+    req.append(method + " " + path + " HTTP/1.1\r\n");
+    req.append("Host: 127.0.0.1:" + QByteArray::number(port) + "\r\n");
+    for (const auto& [k, v] : headers) {
+        req.append(k + ": " + v + "\r\n");
+    }
+    if (!body.isEmpty()) {
+        req.append("Content-Type: application/json\r\n");
+        req.append("Content-Length: " + QByteArray::number(body.size()) + "\r\n");
+    }
+    req.append("Connection: close\r\n\r\n");
+    req.append(body);
+    sock.write(req);
+    sock.flush();
+
+    QByteArray raw;
+    QObject::connect(&sock, &QTcpSocket::readyRead, [&]() { raw.append(sock.readAll()); });
+    assert(pumpUntil([&]() { return sock.state() == QAbstractSocket::UnconnectedState; }, 3000));
+    raw.append(sock.readAll());
+
+    const qsizetype sep = raw.indexOf("\r\n\r\n");
+    assert(sep > 0);
+    res.rawHeaders = raw.left(sep);
+    res.body = raw.mid(sep + 4);
+    const QList<QByteArray> parts = res.rawHeaders.split('\n')[0].trimmed().split(' ');
+    assert(parts.size() >= 2);
+    res.statusCode = parts[1].toInt();
+    return res;
+}
+
+void test_web_server_pin_auth_and_remote_control() {
+    ciel::studio::WebServer server;
+    assert(!server.isRunning());
+
+    // Refuse to start without a PIN.
+    QString err;
+    assert(!server.start(0, QString(), &err));
+    assert(!server.isRunning());
+
+    QString sent_text;
+    bool cancelled = false;
+    ciel::studio::WebServerHandlers h;
+    h.sendMessage = [&](const QString& text, bool) { sent_text = text; };
+    h.cancelTurn = [&]() { cancelled = true; };
+    server.setHandlers(std::move(h));
+    server.setIndexHtml(QByteArrayLiteral("<!doctype html><html><body>Ciel Remote Test</body></html>"));
+    server.setInitialized(QStringLiteral("test-model"), QStringLiteral("high"), 100, 4096, 42.5);
+
+    assert(server.start(0, QStringLiteral("246810"), &err));
+    assert(server.isRunning());
+    const quint16 port = server.boundPort();
+    assert(port > 0);
+
+    // Public UI route works without auth.
+    const auto index_res = httpRequest(port, "GET", "/");
+    assert(index_res.statusCode == 200);
+    assert(index_res.body.contains("Ciel Remote Test"));
+
+    // Protected route rejects unauthenticated calls.
+    assert(httpRequest(port, "GET", "/api/state").statusCode == 401);
+
+    // Wrong PIN fails with 401.
+    const auto bad_auth = httpRequest(port, "POST", "/api/auth", R"({"pin":"000000"})");
+    assert(bad_auth.statusCode == 401);
+
+    // Valid PIN succeeds and returns session token + cookie.
+    const auto good_auth = httpRequest(port, "POST", "/api/auth", R"({"pin":"246810"})");
+    assert(good_auth.statusCode == 200);
+    assert(good_auth.rawHeaders.contains("Set-Cookie: ciel_session="));
+    const QJsonObject auth_json = QJsonDocument::fromJson(good_auth.body).object();
+    const QByteArray token = auth_json.value(QStringLiteral("token")).toString().toLatin1();
+    assert(!token.isEmpty());
+
+    const QVector<QPair<QByteArray, QByteArray>> auth_hdr{
+        {"Authorization", "Bearer " + token}
+    };
+
+    // Authorized state read returns mirrored state.
+    const auto state_res = httpRequest(port, "GET", "/api/state", {}, auth_hdr);
+    assert(state_res.statusCode == 200);
+    const QJsonObject st = QJsonDocument::fromJson(state_res.body).object();
+    assert(st.value(QStringLiteral("activeModel")).toString() == QStringLiteral("test-model"));
+    assert(st.value(QStringLiteral("reasoningEffort")).toString() == QStringLiteral("high"));
+
+    // Authorized send/cancel invoke handlers.
+    const auto send_res = httpRequest(port, "POST", "/api/send", R"({"text":"hello from phone"})", auth_hdr);
+    assert(send_res.statusCode == 200);
+    assert(sent_text == QStringLiteral("hello from phone"));
+
+    // Interleaved prose -> tool -> prose produces separate segments with briefs.
+    server.noteTurnStarted();
+    server.noteReasoningDelta(QStringLiteral("Checking files"));
+    server.noteProseStarted();
+    server.noteProseDelta(QStringLiteral("Let me inspect that."));
+    server.noteToolStarted(1, QStringLiteral("List directory"), QStringLiteral("ls -la"));
+    server.noteToolOutput(1, QStringLiteral("file.txt\n"));
+    server.noteToolEnded(1, true);
+    server.noteProseStarted();
+    server.noteProseDelta(QStringLiteral("Found file.txt."));
+    server.noteTurnFinished(35.0);
+
+    const auto seg_res = httpRequest(port, "GET", "/api/state", {}, auth_hdr);
+    assert(seg_res.statusCode == 200);
+    const QJsonArray seg_msgs = QJsonDocument::fromJson(seg_res.body).object().value(QStringLiteral("messages")).toArray();
+    assert(seg_msgs.size() == 2);
+    assert(seg_msgs[0].toObject().value(QStringLiteral("text")).toString() == QStringLiteral("Let me inspect that."));
+    assert(seg_msgs[0].toObject().value(QStringLiteral("summaryEvent")).toString() == QStringLiteral("Thought"));
+    assert(seg_msgs[1].toObject().value(QStringLiteral("text")).toString() == QStringLiteral("Found file.txt."));
+    assert(seg_msgs[1].toObject().value(QStringLiteral("summaryEvent")).toString() == QStringLiteral("1 tool call"));
+
+    const auto cancel_res = httpRequest(port, "POST", "/api/cancel", {}, auth_hdr);
+    assert(cancel_res.statusCode == 200);
+    assert(cancelled);
+
+    // Logout invalidates token.
+    assert(httpRequest(port, "POST", "/api/logout", {}, auth_hdr).statusCode == 200);
+    assert(httpRequest(port, "GET", "/api/state", {}, auth_hdr).statusCode == 401);
+
+    // Re-auth, then change PIN -> invalidates existing sessions.
+    const auto auth2 = httpRequest(port, "POST", "/api/auth", R"({"pin":"246810"})");
+    assert(auth2.statusCode == 200);
+    const QByteArray token2 = QJsonDocument::fromJson(auth2.body).object().value(QStringLiteral("token")).toString().toLatin1();
+    assert(server.start(port, QStringLiteral("135791"), &err));
+    assert(httpRequest(port, "GET", "/api/state", {}, {{"Authorization", "Bearer " + token2}}).statusCode == 401);
+
+    // Brute-force lockout after 5 wrong attempts.
+    for (int i = 0; i < 4; ++i) {
+        assert(httpRequest(port, "POST", "/api/auth", R"({"pin":"999999"})").statusCode == 401);
+    }
+    assert(httpRequest(port, "POST", "/api/auth", R"({"pin":"999999"})").statusCode == 429);
+    // Even correct PIN is rejected while locked out.
+    assert(httpRequest(port, "POST", "/api/auth", R"({"pin":"135791"})").statusCode == 429);
+
+    // KaTeX static asset serving + path traversal protection.
+    const fs::path katex_tmp = make_temp_dir("ciel_katex_test");
+    const fs::path katex_css = katex_tmp / "dist" / "katex.min.css";
+    fs::create_directories(katex_css.parent_path());
+    {
+        std::ofstream ofs(katex_css);
+        ofs << ".katex { display: inline; }";
+    }
+    server.setKatexDir(QString::fromStdString(katex_tmp.string()));
+    const auto katex_ok = httpRequest(port, "GET", "/katex/dist/katex.min.css");
+    assert(katex_ok.statusCode == 200);
+    assert(katex_ok.rawHeaders.contains("Content-Type: text/css"));
+    assert(katex_ok.body.contains(".katex"));
+    assert(httpRequest(port, "GET", "/katex/../secret.txt").statusCode == 403);
+    fs::remove_all(katex_tmp);
+
+    server.stop();
+    assert(!server.isRunning());
+}
+
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
 
@@ -674,6 +847,7 @@ int main(int argc, char** argv) {
     test_tray_fallback_visibility_and_live_toggle();
     test_watch_daemon_manager_pidfile_guard();
     test_quick_ask_shortcut_and_config_persistence();
+    test_web_server_pin_auth_and_remote_control();
 
     std::cout << "All ciel_studio_service tests passed!\n";
     return 0;

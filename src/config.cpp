@@ -208,6 +208,18 @@ bool load_settings(Config& cfg, const std::string& path) {
         if (j.contains("run_watch_daemon") && j["run_watch_daemon"].is_boolean()) {
             cfg.run_watch_daemon = j["run_watch_daemon"].get<bool>();
         }
+        if (j.contains("web_server_enabled") && j["web_server_enabled"].is_boolean()) {
+            cfg.web_server_enabled = j["web_server_enabled"].get<bool>();
+        }
+        if (j.contains("web_server_port") && j["web_server_port"].is_number_integer()) {
+            const int port = j["web_server_port"].get<int>();
+            if (port >= 1 && port <= 65535) {
+                cfg.web_server_port = port;
+            }
+        }
+        if (j.contains("web_server_pin") && j["web_server_pin"].is_string()) {
+            cfg.web_server_pin = trim_ws(j["web_server_pin"].get<std::string>());
+        }
         if (j.contains("quick_ask_enabled") && j["quick_ask_enabled"].is_boolean()) {
             cfg.quick_ask_enabled = j["quick_ask_enabled"].get<bool>();
         }
@@ -316,6 +328,9 @@ bool save_settings(const Config& cfg, const std::string& path) {
         j["dream_times"] = cfg.dream_times;
         j["hide_sidebar_by_default"] = cfg.hide_sidebar_by_default;
         j["run_watch_daemon"] = cfg.run_watch_daemon;
+        j["web_server_enabled"] = cfg.web_server_enabled;
+        j["web_server_port"] = cfg.web_server_port;
+        j["web_server_pin"] = cfg.web_server_pin;
         j["quick_ask_enabled"] = cfg.quick_ask_enabled;
         j["quick_ask_shortcut"] = cfg.quick_ask_shortcut;
         j["quick_ask_auto_attach_screen"] = cfg.quick_ask_auto_attach_screen;

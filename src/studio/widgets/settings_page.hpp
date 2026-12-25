@@ -7,9 +7,11 @@
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QFrame>
+#include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
 #include <QSpinBox>
+#include <QStringList>
 #include <QWidget>
 #include <array>
 
@@ -22,6 +24,7 @@ public:
     explicit SettingsPage(ThemeManager* theme, QWidget* parent = nullptr);
 
     void loadConfig(const ciel::Config& cfg);
+    void setWebServerUrls(const QStringList& urls, bool running);
 
 signals:
     void backRequested();
@@ -78,6 +81,13 @@ private:
     QComboBox* quick_ask_position_combo_ = nullptr;
     QCheckBox* quick_ask_auto_screen_check_ = nullptr;
     QCheckBox* quick_ask_pinned_check_ = nullptr;
+
+    QCheckBox* web_server_enabled_check_ = nullptr;
+    QSpinBox* web_server_port_spin_ = nullptr;
+    QLineEdit* web_server_pin_edit_ = nullptr;
+    QPushButton* web_server_pin_toggle_btn_ = nullptr;
+    QPushButton* web_server_pin_gen_btn_ = nullptr;
+    QLabel* web_server_url_label_ = nullptr;
 };
 
 } // namespace ciel::studio

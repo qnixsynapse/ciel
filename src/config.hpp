@@ -32,6 +32,9 @@ struct Config {
     int idle_event_sec = 0;       // 0 = disabled; idle seconds before emitting a proactive system event
     bool hide_sidebar_by_default = false; // studio UI: start with the left sidebar hidden
     bool run_watch_daemon = false;        // studio UI: manage `ciel-watch run` child daemon
+    bool web_server_enabled = false;      // studio UI: expose LAN remote web UI (default disabled)
+    int web_server_port = 8920;           // studio UI: HTTP port for LAN remote web UI
+    std::string web_server_pin = "";      // studio UI: PIN required to access LAN remote web UI
     bool quick_ask_enabled = true;        // studio UI: enable global Quick Ask popup shortcut
     std::string quick_ask_shortcut = "Meta+Shift+Space"; // studio UI: preferred global shortcut
     bool quick_ask_auto_attach_screen = false; // studio UI: capture screen automatically on popup open

@@ -1477,6 +1477,9 @@ void test_settings_persistence() {
     cfg_save.auto_dream_enabled = false;
     cfg_save.dream_times = {"04:30", "16:45"};
     cfg_save.run_watch_daemon = true;
+    cfg_save.web_server_enabled = true;
+    cfg_save.web_server_port = 9123;
+    cfg_save.web_server_pin = "482910";
     cfg_save.slot_save_enabled = false;
     cfg_save.slot_save_path = "/tmp/ciel-slots";
     cfg_save.slot_save_min_tokens = 4096;
@@ -1494,6 +1497,9 @@ void test_settings_persistence() {
     assert(cfg_loaded.reasoning_effort == "high");
     assert(cfg_loaded.auto_dream_enabled == false);
     assert(cfg_loaded.run_watch_daemon == true);
+    assert(cfg_loaded.web_server_enabled == true);
+    assert(cfg_loaded.web_server_port == 9123);
+    assert(cfg_loaded.web_server_pin == "482910");
     assert(cfg_loaded.slot_save_enabled == false);
     assert(cfg_loaded.slot_save_path == "/tmp/ciel-slots");
     assert(cfg_loaded.slot_save_min_tokens == 4096);
@@ -1509,6 +1515,9 @@ void test_settings_persistence() {
     ciel::Config fresh_missing;
     assert(ciel::load_settings(fresh_missing, cfg_path));
     assert(fresh_missing.run_watch_daemon == false);
+    assert(fresh_missing.web_server_enabled == false);
+    assert(fresh_missing.web_server_port == 8920);
+    assert(fresh_missing.web_server_pin.empty());
     ciel::Config pre_true;
     pre_true.run_watch_daemon = true;
     assert(ciel::load_settings(pre_true, cfg_path));
