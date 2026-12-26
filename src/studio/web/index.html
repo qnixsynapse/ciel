@@ -168,8 +168,11 @@ header {
   font-size: 12px; color: var(--muted);
   display: inline-flex; align-items: center; gap: 6px;
   padding: 3px 10px; border-radius: 999px; background: var(--surface);
-  border: 1px solid var(--border); max-width: 190px;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  border: 1px solid var(--border); max-width: min(190px, 48vw);
+  flex-shrink: 0; min-width: 0; overflow: hidden;
+}
+#status-text {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex-shrink: 0; }
 .dot.busy { background: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
@@ -179,11 +182,11 @@ header {
 
 /* Chat viewport */
 #chat-scroll {
-  flex: 1; overflow-y: auto; padding: 20px 16px 12px;
+  flex: 1; overflow-y: auto; overflow-x: hidden; padding: 20px 16px 12px;
   display: flex; flex-direction: column;
 }
 #chat-inner {
-  width: 100%; max-width: 780px; margin: 0 auto;
+  width: 100%; max-width: 780px; margin: 0 auto; min-width: 0;
   display: flex; flex-direction: column; gap: 18px; flex: 1;
 }
 .welcome {
@@ -200,15 +203,16 @@ header {
   white-space: pre-wrap; word-wrap: break-word; font-size: 14.5px;
 }
 .msg-assistant {
-  align-self: flex-start; width: 100%;
+  align-self: flex-start; width: 100%; min-width: 0;
   display: flex; flex-direction: column; gap: 6px;
 }
 .msg-assistant + .msg-assistant {
   margin-top: -8px;
 }
 .event-row {
-  display: inline-flex; align-items: center; gap: 6px;
-  align-self: flex-start; max-width: 100%;
+  display: flex; align-items: center; gap: 6px;
+  align-self: flex-start; width: 100%; max-width: 100%;
+  min-width: 0; overflow: hidden;
 }
 .event-strip {
   font-size: 12.5px; color: var(--muted);
@@ -216,14 +220,16 @@ header {
   cursor: pointer; user-select: none;
   padding: 2px 4px; border-radius: 6px;
   background: transparent; border: none;
-  max-width: 100%;
+  flex: 0 1 auto; max-width: 100%; min-width: 0; overflow: hidden;
 }
 .event-strip:hover { color: var(--text); }
 .event-strip .ev-label {
+  flex: 1 1 auto; min-width: 0;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .event-strip .ev-chev {
   font-size: 13px; line-height: 1; opacity: 0.75; transition: transform 0.15s ease;
+  flex-shrink: 0;
 }
 .event-strip.expanded .ev-chev { transform: rotate(90deg); }
 @keyframes shimmer {
@@ -380,6 +386,40 @@ header {
   font-size: 11px; color: var(--muted); text-align: center; margin-top: 4px;
   max-width: 780px; margin-left: auto; margin-right: auto;
 }
+.comp-btn {
+  width: 30px; height: 30px; border-radius: 50%; flex-shrink: 0;
+  border: 1px solid var(--border); background: var(--surface-2);
+  color: var(--muted); font-size: 15px; line-height: 1; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.comp-btn:hover { color: var(--text); border-color: var(--accent); }
+.attach-strip {
+  display: flex; gap: 6px; flex-wrap: wrap; padding: 2px 4px 0;
+}
+.attach-thumb {
+  position: relative; width: 54px; height: 54px; border-radius: 9px;
+  overflow: hidden; border: 1px solid var(--border); flex-shrink: 0;
+}
+.attach-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.attach-rm {
+  position: absolute; top: 2px; right: 2px; width: 16px; height: 16px;
+  border-radius: 50%; border: none; padding: 0; cursor: pointer;
+  background: rgba(0,0,0,0.65); color: #fff; font-size: 9px; line-height: 1;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.msg-user-col {
+  align-self: flex-end; max-width: 82%;
+  display: flex; flex-direction: column; gap: 4px; align-items: flex-end;
+}
+.msg-user-imgs { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.msg-user-imgs img {
+  max-height: 150px; max-width: 210px; object-fit: cover;
+  border-radius: 10px; border: 1px solid var(--border); display: block;
+}
+.steer-tag {
+  display: inline-block; font-size: 10px; padding: 1px 7px; margin-bottom: 4px;
+  border-radius: 6px; border: 1px solid currentColor; opacity: 0.75;
+}
 
 #toast {
   position: fixed; top: 58px; right: 14px; z-index: 50;
@@ -427,7 +467,10 @@ header {
       </div>
     </div>
     <div class="sb-bottom">
-      <button id="theme-btn" class="icon-btn" type="button" title="Toggle theme">◐</button>
+      <div style="display:flex;align-items:center;gap:4px">
+        <button id="theme-btn" class="icon-btn" type="button" title="Toggle theme">◐</button>
+        <button id="notify-btn" class="icon-btn" type="button" title="Notifications">🔕</button>
+      </div>
       <button id="logout-btn" class="sb-btn" style="flex:0 0 auto" type="button">Lock</button>
     </div>
   </aside>
@@ -448,6 +491,7 @@ header {
 
     <div class="composer-wrap">
       <div class="composer">
+        <div id="attach-strip" class="attach-strip hidden"></div>
         <textarea id="prompt" rows="1" placeholder="Write a message..."></textarea>
         <div class="composer-bar">
           <div class="meta-controls">
@@ -463,6 +507,8 @@ header {
               <option value="max">Max</option>
             </select>
           </div>
+          <button id="attach-btn" class="comp-btn" type="button" title="Attach images">+</button>
+          <input id="attach-input" type="file" accept="image/*" multiple class="hidden">
           <button id="send-btn" class="send-btn" type="button" title="Send">↑</button>
         </div>
       </div>
@@ -962,6 +1008,9 @@ header {
   };
 
   let es = null;
+  let pendingImages = []; // data: URIs staged in the composer
+  const MAX_ATTACHMENTS = 8;
+  const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024; // parity with desktop composer
   let toastTimer = null;
   let authToken = '';
 
@@ -1180,10 +1229,129 @@ header {
     return ensureActiveAssistant();
   }
 
+  const clientId = (() => {
+    try {
+      let id = localStorage.getItem('ciel_client_id');
+      if (!id) {
+        id = (crypto?.randomUUID ? crypto.randomUUID() : (Date.now().toString(36) + Math.random().toString(36).slice(2)));
+        localStorage.setItem('ciel_client_id', id);
+      }
+      return id;
+    } catch {
+      return Date.now().toString(36) + Math.random().toString(36).slice(2);
+    }
+  })();
+  const baseTitle = document.title;
+
+  function isClientVisible() {
+    return document.visibilityState === 'visible';
+  }
+
+  function updateNotifyButton() {
+    const btn = $('notify-btn');
+    if (!btn) return;
+    if (!('Notification' in window)) {
+      btn.textContent = '🔕';
+      btn.title = 'Browser notifications unavailable over HTTP; title badge active';
+      return;
+    }
+    if (Notification.permission === 'granted') {
+      btn.textContent = '🔔';
+      btn.title = 'Push notifications enabled';
+    } else if (Notification.permission === 'denied') {
+      btn.textContent = '🔕';
+      btn.title = 'Notifications blocked in browser settings';
+    } else {
+      btn.textContent = '🔔';
+      btn.title = 'Click to enable push notifications';
+    }
+  }
+
+  function reportClientVisibility() {
+    const visible = isClientVisible();
+    if (visible && document.title !== baseTitle) {
+      document.title = baseTitle;
+    }
+    if (!es) return;
+    const payload = JSON.stringify({ clientId, visible });
+    const h = { 'Content-Type': 'application/json' };
+    if (authToken) h['Authorization'] = 'Bearer ' + authToken;
+    fetch('/api/client-state', {
+      method: 'POST',
+      headers: h,
+      credentials: 'same-origin',
+      body: payload,
+      keepalive: true
+    }).catch(() => {});
+  }
+
+  document.addEventListener('visibilitychange', reportClientVisibility);
+  window.addEventListener('pagehide', () => {
+    if (!es) return;
+    const payload = JSON.stringify({ clientId, visible: false });
+    const h = { 'Content-Type': 'application/json' };
+    if (authToken) h['Authorization'] = 'Bearer ' + authToken;
+    fetch('/api/client-state', {
+      method: 'POST',
+      headers: h,
+      credentials: 'same-origin',
+      body: payload,
+      keepalive: true
+    }).catch(() => {});
+  });
+  window.addEventListener('pageshow', reportClientVisibility);
+
+  const notifyBtn = $('notify-btn');
+  if (notifyBtn) {
+    notifyBtn.onclick = async () => {
+      if (!('Notification' in window)) {
+        showToast('Browser notifications require HTTPS or localhost; tab indicator is active.');
+        return;
+      }
+      if (Notification.permission === 'default') {
+        try {
+          const perm = await Notification.requestPermission();
+          updateNotifyButton();
+          showToast(perm === 'granted' ? 'Notifications enabled.' : 'Notifications not enabled.');
+        } catch {
+          showToast('Could not request notification permission.');
+        }
+      } else if (Notification.permission === 'granted') {
+        showToast('Push notifications are already enabled.');
+      } else {
+        showToast('Notifications are blocked in your browser settings.');
+      }
+    };
+  }
+  updateNotifyButton();
+
+  function handlePushNotification(d) {
+    const title = d.title || 'Ciel Studio';
+    const body = d.body || '';
+    if (!isClientVisible()) {
+      document.title = '(•) ' + baseTitle;
+    }
+    if ('Notification' in window && Notification.permission === 'granted') {
+      try {
+        const n = new Notification(title, { body, tag: d.kind || 'ciel', renotify: true });
+        n.onclick = () => {
+          window.focus();
+          n.close();
+        };
+      } catch {}
+    } else if (isClientVisible()) {
+      showToast(body ? `${title}: ${body}` : title);
+    }
+  }
+
   function connectEvents() {
     if (es) es.close();
-    const qs = authToken ? `?token=${encodeURIComponent(authToken)}` : '';
-    es = new EventSource('/api/events' + qs, { withCredentials: true });
+    const params = new URLSearchParams();
+    if (authToken) params.set('token', authToken);
+    params.set('clientId', clientId);
+    params.set('visible', isClientVisible() ? '1' : '0');
+    es = new EventSource('/api/events?' + params.toString(), { withCredentials: true });
+    es.onopen = () => reportClientVisibility();
     es.onerror = () => {
       $('status-dot').className = 'dot offline';
       $('status-text').textContent = 'Reconnecting…';
@@ -1369,6 +1537,23 @@ header {
       ev.ok = !!d.ok; ev.running = false;
       renderMessages(false);
     });
+    es.addEventListener('prompt_progress', e => {
+      const d = JSON.parse(e.data);
+      if (!state.busy) return;
+      const total = d.total || 0;
+      if (total <= 0) return;
+      const processed = d.processed || 0;
+      const pct = Math.min(100, Math.round((processed * 100) / total));
+      let s = `Reading ${pct}% · ${processed.toLocaleString()}/${total.toLocaleString()} tok`;
+      if (d.cache > 0) s += ` · cache ${d.cache.toLocaleString()}`;
+      state.status = s;
+      renderHeaderAndComposer();
+    });
+    es.addEventListener('steer_applied', e => {
+      const d = JSON.parse(e.data || '{}');
+      state.messages.push({ role: 'user', text: d.text || '', images: d.images || [], steered: true });
+      renderMessages(true);
+    });
     es.addEventListener('stats', e => {
       const d = JSON.parse(e.data);
       state.usedTokens = d.usedTokens || 0;
@@ -1420,6 +1605,9 @@ header {
       state.pendingConfirms = state.pendingConfirms.filter(c => c.request_id !== id);
       renderConfirms();
     });
+    es.addEventListener('push_notification', e => {
+      try { handlePushNotification(JSON.parse(e.data || '{}')); } catch {}
+    });
     es.addEventListener('status', e => {
       state.status = JSON.parse(e.data).text || '';
       renderHeaderAndComposer();
@@ -1444,11 +1632,25 @@ header {
     $('status-text').textContent = state.dreaming
       ? (state.dreamStatus || 'Dreaming…')
       : (state.busy ? (state.status || 'Working…') : 'Ready');
+    updateSendButton();
+  }
+
+  function hasPendingPayload() {
+    return !!$('prompt').value.trim() || pendingImages.length > 0;
+  }
+
+  // Desktop parity: while busy, a non-empty composer sends a steering message
+  // and only an empty composer turns the button into Stop.
+  function updateSendButton() {
     const btn = $('send-btn');
-    if (state.busy) {
+    if (state.busy && !hasPendingPayload()) {
       btn.textContent = '■';
       btn.classList.add('stop');
       btn.title = 'Stop';
+    } else if (state.busy) {
+      btn.textContent = '↑';
+      btn.classList.remove('stop');
+      btn.title = 'Send as steering message';
     } else {
       btn.textContent = '↑';
       btn.classList.remove('stop');
@@ -1627,10 +1829,32 @@ header {
     const lastIdx = state.messages.length - 1;
     state.messages.forEach((m, idx) => {
       if (m.role === 'user') {
+        const col = document.createElement('div');
+        col.className = 'msg-user-col';
         const b = document.createElement('div');
         b.className = 'msg-user';
-        b.textContent = m.text || '';
-        container.appendChild(b);
+        if (m.steered) {
+          const tag = document.createElement('span');
+          tag.className = 'steer-tag';
+          tag.textContent = 'steered';
+          b.appendChild(tag);
+        }
+        b.appendChild(document.createTextNode(m.text || ''));
+        col.appendChild(b);
+        if (Array.isArray(m.images) && m.images.length) {
+          const imgs = document.createElement('div');
+          imgs.className = 'msg-user-imgs';
+          for (const uri of m.images) {
+            if (typeof uri !== 'string' || !uri.startsWith('data:image/')) continue;
+            const im = document.createElement('img');
+            im.src = uri;
+            im.alt = 'attachment';
+            im.loading = 'lazy';
+            imgs.appendChild(im);
+          }
+          if (imgs.childNodes.length) col.appendChild(imgs);
+        }
+        container.appendChild(col);
       } else if (m.role === 'dream') {
         if (m.active) hasActiveDream = true;
         container.appendChild(createDreamRow(m, false));
@@ -1781,33 +2005,93 @@ header {
   };
 
   async function submitPrompt() {
-    if (state.busy) {
-      api('POST', '/api/cancel').catch(err => showToast(err.message));
-      return;
-    }
     const ta = $('prompt');
     const text = ta.value.trim();
-    if (!text) return;
-    ta.value = '';
-    ta.style.height = 'auto';
+    if (!hasPendingPayload()) {
+      if (state.busy) api('POST', '/api/cancel').catch(err => showToast(err.message));
+      return;
+    }
+    const steer = state.busy;
     try {
-      await api('POST', '/api/send', { text });
+      await api('POST', '/api/send', { text, images: pendingImages.slice(), steer });
+      ta.value = '';
+      ta.style.height = 'auto';
+      pendingImages = [];
+      renderAttachStrip();
+      updateSendButton();
     } catch (err) {
-      ta.value = text;
+      if (!ta.value) ta.value = text;
       showToast(err.message);
     }
   }
   $('send-btn').onclick = submitPrompt;
 
+  // Image attachments
+  function renderAttachStrip() {
+    const strip = $('attach-strip');
+    strip.innerHTML = '';
+    strip.classList.toggle('hidden', pendingImages.length === 0);
+    pendingImages.forEach((uri, i) => {
+      const box = document.createElement('div');
+      box.className = 'attach-thumb';
+      const img = document.createElement('img');
+      img.src = uri;
+      img.alt = '';
+      const rm = document.createElement('button');
+      rm.type = 'button';
+      rm.className = 'attach-rm';
+      rm.textContent = '✕';
+      rm.title = 'Remove image';
+      rm.onclick = () => {
+        pendingImages.splice(i, 1);
+        renderAttachStrip();
+        updateSendButton();
+      };
+      box.append(img, rm);
+      strip.appendChild(box);
+    });
+  }
+
+  function addAttachmentFiles(fileList) {
+    for (const file of fileList) {
+      if (!file.type.startsWith('image/')) {
+        showToast('Only image files can be attached.');
+        continue;
+      }
+      if (pendingImages.length >= MAX_ATTACHMENTS) {
+        showToast(`Maximum ${MAX_ATTACHMENTS} images per message.`);
+        break;
+      }
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        showToast(`${file.name} exceeds the 10 MB limit.`);
+        continue;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        pendingImages.push(String(reader.result));
+        renderAttachStrip();
+        updateSendButton();
+      };
+      reader.onerror = () => showToast(`Could not read ${file.name}.`);
+      reader.readAsDataURL(file);
+    }
+  }
+  $('attach-btn').onclick = () => $('attach-input').click();
+  $('attach-input').onchange = e => {
+    addAttachmentFiles(e.target.files || []);
+    e.target.value = '';
+  };
+
   const ta = $('prompt');
   ta.addEventListener('input', () => {
     ta.style.height = 'auto';
     ta.style.height = Math.min(ta.scrollHeight, 160) + 'px';
+    updateSendButton();
   });
   ta.addEventListener('keydown', e => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      if (!state.busy) submitPrompt();
+      submitPrompt();
     }
   });
 

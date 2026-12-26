@@ -1,5 +1,6 @@
 #include "service/web_server.hpp"
 
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -7,6 +8,7 @@
 #include <QJsonDocument>
 #include <QNetworkInterface>
 #include <QRandomGenerator>
+#include <QStandardPaths>
 #include <QUrlQuery>
 
 #include <algorithm>
@@ -15,13 +17,24 @@ namespace ciel::studio {
 
 namespace {
 
-constexpr qsizetype kMaxRequestBytes = 256 * 1024;
+// Base64 image attachments travel inline in the JSON body (desktop parity:
+// 10 MB per image), so the cap must comfortably exceed a few megabytes.
+constexpr qsizetype kMaxRequestBytes = 48 * 1024 * 1024;
 constexpr int kMaxFailedAttempts = 5;
 constexpr int kLockoutSeconds = 60;
-constexpr int kSessionTtlHours = 24;
+constexpr int kSessionTtlDays = 30;
+constexpr qint64 kSessionTtlSeconds = static_cast<qint64>(kSessionTtlDays) * 24 * 3600;
 constexpr int kMaxSessions = 64;
 constexpr int kMaxToolOutputChars = 8192;
 constexpr int kHeartbeatIntervalMs = 15000;
+
+QString defaultSessionStorePath() {
+    const QString data_dir = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
+    if (data_dir.isEmpty()) {
+        return {};
+    }
+    return QDir(data_dir).filePath(QStringLiteral("ciel/studio/web_sessions.json"));
+}
 
 QString percentDecode(const QString& input) {
     return QString::fromUtf8(QByteArray::fromPercentEncoding(input.toUtf8()));
@@ -47,7 +60,8 @@ QByteArray mimeTypeForPath(const QString& filePath) {
 WebServer::WebServer(QObject* parent)
     : QObject(parent)
     , server_(new QTcpServer(this))
-    , heartbeat_timer_(new QTimer(this)) {
+    , heartbeat_timer_(new QTimer(this))
+    , session_store_path_(defaultSessionStorePath()) {
     connect(server_, &QTcpServer::newConnection, this, &WebServer::onNewConnection);
     heartbeat_timer_->setInterval(kHeartbeatIntervalMs);
     connect(heartbeat_timer_, &QTimer::timeout, this, &WebServer::sendHeartbeat);
@@ -90,6 +104,10 @@ void WebServer::setKatexDir(const QString& dir) {
     }
 }
 
+void WebServer::setSessionStorePath(const QString& path) {
+    session_store_path_ = path.trimmed();
+}
+
 QString WebServer::generatePin() {
     const quint32 value = QRandomGenerator::system()->bounded(100000, 1000000);
     return QString::number(value);
@@ -110,7 +128,7 @@ bool WebServer::start(int port, const QString& pin, QString* outError) {
         return false;
     }
 
-    const bool pin_changed = (pin_ != trimmed_pin);
+    const bool pin_changed = (!pin_.isEmpty() && pin_ != trimmed_pin);
     if (server_->isListening() && server_->serverPort() == static_cast<quint16>(port) && port != 0) {
         pin_ = trimmed_pin;
         if (pin_changed) {
@@ -130,6 +148,11 @@ bool WebServer::start(int port, const QString& pin, QString* outError) {
     }
 
     pin_ = trimmed_pin;
+    if (pin_changed) {
+        invalidateAllSessions();
+    } else {
+        loadSessionsFromDisk();
+    }
     failed_auth_.clear();
     heartbeat_timer_->start();
     emit stateChanged(true, server_->serverPort());
@@ -142,7 +165,7 @@ void WebServer::stop() {
         heartbeat_timer_->stop();
     }
     closeAllSseClients();
-    invalidateAllSessions();
+    sessions_.clear();
 
     const auto open_sockets = clients_.keys();
     for (QTcpSocket* sock : open_sockets) {
@@ -176,6 +199,28 @@ QString WebServer::pin() const {
 
 int WebServer::activeSseClients() const noexcept {
     return static_cast<int>(sse_clients_.size());
+}
+
+bool WebServer::hasConnectedClient() const noexcept {
+    for (const auto& client : sse_clients_) {
+        if (client && client->state() == QAbstractSocket::ConnectedState) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool WebServer::hasBackgroundClient() const noexcept {
+    for (const auto& client : sse_clients_) {
+        if (!client || client->state() != QAbstractSocket::ConnectedState) {
+            continue;
+        }
+        const auto it = clients_.constFind(client.data());
+        if (it != clients_.constEnd() && !it->visible) {
+            return true;
+        }
+    }
+    return false;
 }
 
 QStringList WebServer::localNetworkUrls() const {
@@ -428,7 +473,7 @@ void WebServer::handleRequest(QTcpSocket* socket,
         failed_auth_.remove(ip);
         const QString token = createSession();
         const QByteArray cookie = QByteArray("ciel_session=") + token.toLatin1() +
-            "; HttpOnly; SameSite=Strict; Path=/; Max-Age=" + QByteArray::number(kSessionTtlHours * 3600);
+            "; HttpOnly; SameSite=Strict; Path=/; Max-Age=" + QByteArray::number(kSessionTtlSeconds);
         sendJson(socket, 200, "OK", QJsonObject{
             {QStringLiteral("ok"), true},
             {QStringLiteral("token"), token}
@@ -438,9 +483,10 @@ void WebServer::handleRequest(QTcpSocket* socket,
     }
 
     if (method == QLatin1String("POST") && path == QLatin1String("/api/logout")) {
-        QString token;
-        if (isAuthorized(headers, query, &token)) {
-            sessions_.remove(token);
+        QString tokenHash;
+        if (isAuthorized(headers, query, &tokenHash)) {
+            sessions_.remove(tokenHash);
+            saveSessionsToDisk();
         }
         sendJson(socket, 200, "OK", QJsonObject{{QStringLiteral("ok"), true}},
                  {{"Set-Cookie", "ciel_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"}});
@@ -459,8 +505,12 @@ void WebServer::handleRequest(QTcpSocket* socket,
 
     // SSE live event stream
     if (method == QLatin1String("GET") && path == QLatin1String("/api/events")) {
+        const QString client_id = extractQueryParam(query, QStringLiteral("clientId")).trimmed();
+        const QString vis_param = extractQueryParam(query, QStringLiteral("visible")).trimmed().toLower();
         if (auto it = clients_.find(socket); it != clients_.end()) {
             it->isSse = true;
+            it->clientId = client_id;
+            it->visible = (vis_param != QLatin1String("0") && vis_param != QLatin1String("false"));
         }
         QByteArray resp;
         resp.append("HTTP/1.1 200 OK\r\n");
@@ -475,6 +525,35 @@ void WebServer::handleRequest(QTcpSocket* socket,
 
         sse_clients_.append(QPointer<QTcpSocket>(socket));
         writeSseEvent(socket, "state", stateSnapshot());
+        return;
+    }
+
+    if (method == QLatin1String("POST") && path == QLatin1String("/api/client-state")) {
+        QJsonParseError err{};
+        const QJsonDocument doc = QJsonDocument::fromJson(body, &err);
+        if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+            sendJson(socket, 400, "Bad Request", QJsonObject{{QStringLiteral("error"), QStringLiteral("Invalid JSON body.")}});
+            socket->disconnectFromHost();
+            return;
+        }
+        const QJsonObject obj = doc.object();
+        const QString client_id = obj.value(QStringLiteral("clientId")).toString().trimmed();
+        const bool visible = obj.value(QStringLiteral("visible")).toBool(true);
+        for (const auto& client : sse_clients_) {
+            if (!client || client->state() != QAbstractSocket::ConnectedState) {
+                continue;
+            }
+            auto it = clients_.find(client.data());
+            if (it == clients_.end()) continue;
+            if (client_id.isEmpty() || it->clientId == client_id) {
+                it->visible = visible;
+            }
+        }
+        sendJson(socket, 200, "OK", QJsonObject{
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("backgroundClients"), hasBackgroundClient()}
+        });
+        socket->disconnectFromHost();
         return;
     }
 
@@ -534,12 +613,29 @@ void WebServer::handleRequest(QTcpSocket* socket,
         }
         const QString text = doc.object().value(QStringLiteral("text")).toString().trimmed();
         const bool steer = doc.object().value(QStringLiteral("steer")).toBool(false);
-        if (text.isEmpty()) {
+        QStringList images;
+        const QJsonArray img_val = doc.object().value(QStringLiteral("images")).toArray();
+        bool bad_image = false;
+        for (const QJsonValue& v : img_val) {
+            const QString uri = v.toString().trimmed();
+            // Only inline image data URIs are accepted; never local paths.
+            if (!uri.startsWith(QLatin1String("data:image/"))) {
+                bad_image = true;
+                break;
+            }
+            images.append(uri);
+        }
+        if (bad_image || img_val.size() > 8) {
+            sendJson(socket, 400, "Bad Request", QJsonObject{{QStringLiteral("error"), QStringLiteral("Invalid image attachments.")}});
+            socket->disconnectFromHost();
+            return;
+        }
+        if (text.isEmpty() && images.isEmpty()) {
             sendJson(socket, 400, "Bad Request", QJsonObject{{QStringLiteral("error"), QStringLiteral("Message text is empty.")}});
             socket->disconnectFromHost();
             return;
         }
-        if (handlers_.sendMessage) handlers_.sendMessage(text, steer);
+        if (handlers_.sendMessage) handlers_.sendMessage(text, steer, images);
         sendJson(socket, 200, "OK", QJsonObject{{QStringLiteral("ok"), true}});
         socket->disconnectFromHost();
         return;
@@ -622,18 +718,10 @@ void WebServer::handleRequest(QTcpSocket* socket,
             return;
         }
 
-        // Remove from pending list
-        QJsonArray remaining;
-        for (const auto& item : pending_confirms_) {
-            if (static_cast<quint64>(item.toObject().value(QStringLiteral("request_id")).toDouble(0)) != req_id) {
-                remaining.append(item);
-            }
-        }
-        pending_confirms_ = remaining;
+        noteConfirmResolved(req_id);
         if (handlers_.resolveConfirm) {
             handlers_.resolveConfirm(req_id, approved, scope);
         }
-        broadcastSse("confirm_resolved", QJsonObject{{QStringLiteral("request_id"), static_cast<qint64>(req_id)}});
         sendJson(socket, 200, "OK", QJsonObject{{QStringLiteral("ok"), true}});
         socket->disconnectFromHost();
         return;
@@ -737,6 +825,85 @@ void WebServer::sendHeartbeat() {
 
 void WebServer::invalidateAllSessions() {
     sessions_.clear();
+    if (!session_store_path_.isEmpty()) {
+        QFile::remove(session_store_path_);
+    }
+}
+
+QString WebServer::hashToken(const QString& rawToken) const {
+    return QString::fromLatin1(
+        QCryptographicHash::hash(rawToken.toUtf8(), QCryptographicHash::Sha256).toHex());
+}
+
+QString WebServer::hashPin(const QString& rawPin) const {
+    return QString::fromLatin1(
+        QCryptographicHash::hash(QByteArray("ciel-pin-v1:") + rawPin.toUtf8(), QCryptographicHash::Sha256).toHex());
+}
+
+void WebServer::pruneExpiredSessions() const {
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    for (auto it = sessions_.begin(); it != sessions_.end();) {
+        if (!it->expiresAt.isValid() || it->expiresAt <= now) {
+            it = sessions_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void WebServer::loadSessionsFromDisk() {
+    sessions_.clear();
+    if (session_store_path_.isEmpty() || pin_.isEmpty()) {
+        return;
+    }
+    QFile f(session_store_path_);
+    if (!f.exists() || !f.open(QIODevice::ReadOnly)) {
+        return;
+    }
+    QJsonParseError err{};
+    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+        return;
+    }
+    const QJsonObject root = doc.object();
+    const QString stored_pin_hash = root.value(QStringLiteral("pinHash")).toString();
+    if (stored_pin_hash.isEmpty() || !constantTimeEqual(stored_pin_hash.toUtf8(), hashPin(pin_).toUtf8())) {
+        // PIN changed while stopped; wipe stale sessions.
+        QFile::remove(session_store_path_);
+        return;
+    }
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    const QJsonObject map = root.value(QStringLiteral("sessions")).toObject();
+    for (auto it = map.constBegin(); it != map.constEnd(); ++it) {
+        const QDateTime exp = QDateTime::fromString(it.value().toString(), Qt::ISODateWithMs).toUTC();
+        if (it.key().size() == 64 && exp.isValid() && exp > now) {
+            sessions_.insert(it.key(), SessionEntry{exp});
+        }
+    }
+}
+
+void WebServer::saveSessionsToDisk() const {
+    if (session_store_path_.isEmpty() || pin_.isEmpty()) {
+        return;
+    }
+    pruneExpiredSessions();
+    const QFileInfo fi(session_store_path_);
+    QDir().mkpath(fi.absolutePath());
+    QJsonObject map;
+    for (auto it = sessions_.constBegin(); it != sessions_.constEnd(); ++it) {
+        map.insert(it.key(), it->expiresAt.toUTC().toString(Qt::ISODateWithMs));
+    }
+    const QJsonObject root{
+        {QStringLiteral("pinHash"), hashPin(pin_)},
+        {QStringLiteral("sessions"), map}
+    };
+    QFile f(session_store_path_);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return;
+    }
+    f.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
+    f.close();
+    f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
 }
 
 void WebServer::closeAllSseClients() {
@@ -764,31 +931,25 @@ bool WebServer::isAuthorized(const QHash<QString, QString>& headers, const QStri
         return false;
     }
 
-    const auto it = sessions_.constFind(token);
+    const QString key = hashToken(token);
+    const auto it = sessions_.constFind(key);
     if (it == sessions_.constEnd()) {
         return false;
     }
     const QDateTime now = QDateTime::currentDateTimeUtc();
     if (it->expiresAt <= now) {
-        sessions_.remove(token);
+        sessions_.remove(key);
+        saveSessionsToDisk();
         return false;
     }
     if (outToken) {
-        *outToken = token;
+        *outToken = key;
     }
     return true;
 }
 
 QString WebServer::createSession() {
-    const QDateTime now = QDateTime::currentDateTimeUtc();
-    // Prune expired sessions
-    for (auto it = sessions_.begin(); it != sessions_.end();) {
-        if (it->expiresAt <= now) {
-            it = sessions_.erase(it);
-        } else {
-            ++it;
-        }
-    }
+    pruneExpiredSessions();
     if (sessions_.size() >= kMaxSessions) {
         sessions_.erase(sessions_.begin());
     }
@@ -796,7 +957,8 @@ QString WebServer::createSession() {
     QByteArray raw(32, Qt::Uninitialized);
     QRandomGenerator::system()->fillRange(reinterpret_cast<quint32*>(raw.data()), raw.size() / 4);
     const QString token = QString::fromLatin1(raw.toHex());
-    sessions_.insert(token, SessionEntry{now.addSecs(kSessionTtlHours * 3600)});
+    sessions_.insert(hashToken(token), SessionEntry{QDateTime::currentDateTimeUtc().addSecs(kSessionTtlSeconds)});
+    saveSessionsToDisk();
     return token;
 }
 
@@ -948,7 +1110,9 @@ void WebServer::setBusy(bool busy) {
 void WebServer::noteUserMessage(const QString& text, const QStringList& images) {
     QJsonArray img_arr;
     for (const QString& img : images) {
-        img_arr.append(img);
+        if (img.startsWith(QLatin1String("data:image/"))) {
+            img_arr.append(img);
+        }
     }
     QJsonObject msg{
         {QStringLiteral("role"), QStringLiteral("user")},
@@ -963,6 +1127,19 @@ void WebServer::noteUserMessage(const QString& text, const QStringList& images) 
     closeActiveReasoning();
     active_tool_event_index_.clear();
     broadcastSse("user_message", msg);
+}
+
+void WebServer::noteSteeringApplied(const QString& text, const QStringList& images) {
+    QJsonArray img_arr;
+    for (const QString& img : images) {
+        if (img.startsWith(QLatin1String("data:image/"))) {
+            img_arr.append(img);
+        }
+    }
+    broadcastSse("steer_applied", QJsonObject{
+        {QStringLiteral("text"), text},
+        {QStringLiteral("images"), img_arr}
+    });
 }
 
 void WebServer::noteTurnStarted() {
@@ -1262,6 +1439,11 @@ void WebServer::setJobs(const QJsonArray& jobs) {
 }
 
 void WebServer::noteConfirmRequested(quint64 requestId, const QString& action, const QString& path, const QString& workspace) {
+    for (const auto& existing : pending_confirms_) {
+        if (static_cast<quint64>(existing.toObject().value(QStringLiteral("request_id")).toDouble(0)) == requestId) {
+            return;
+        }
+    }
     QJsonObject item{
         {QStringLiteral("request_id"), static_cast<qint64>(requestId)},
         {QStringLiteral("action"), action},
@@ -1270,6 +1452,35 @@ void WebServer::noteConfirmRequested(quint64 requestId, const QString& action, c
     };
     pending_confirms_.append(item);
     broadcastSse("confirm_requested", item);
+}
+
+void WebServer::noteConfirmResolved(quint64 requestId) {
+    QJsonArray remaining;
+    bool removed = false;
+    for (const auto& item : pending_confirms_) {
+        if (static_cast<quint64>(item.toObject().value(QStringLiteral("request_id")).toDouble(0)) == requestId) {
+            removed = true;
+            continue;
+        }
+        remaining.append(item);
+    }
+    pending_confirms_ = remaining;
+    if (removed) {
+        broadcastSse("confirm_resolved", QJsonObject{{QStringLiteral("request_id"), static_cast<qint64>(requestId)}});
+    }
+}
+
+void WebServer::sendPushNotification(const QString& title,
+                                     const QString& body,
+                                     const QString& kind,
+                                     const QString& threadId) {
+    broadcastSse("push_notification", QJsonObject{
+        {QStringLiteral("title"), title},
+        {QStringLiteral("body"), body},
+        {QStringLiteral("kind"), kind},
+        {QStringLiteral("threadId"), threadId},
+        {QStringLiteral("timestamp"), QDateTime::currentDateTimeUtc().toMSecsSinceEpoch()}
+    });
 }
 
 void WebServer::noteStatusMessage(const QString& status) {

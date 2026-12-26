@@ -19,7 +19,7 @@
 namespace ciel::studio {
 
 struct WebServerHandlers {
-    std::function<void(const QString& text, bool steer)> sendMessage;
+    std::function<void(const QString& text, bool steer, const QStringList& images)> sendMessage;
     std::function<void()> cancelTurn;
     std::function<void()> newChat;
     std::function<void(const QString& threadId)> selectThread;
@@ -51,6 +51,8 @@ public:
     [[nodiscard]] quint16 boundPort() const noexcept;
     [[nodiscard]] QString pin() const;
     [[nodiscard]] int activeSseClients() const noexcept;
+    [[nodiscard]] bool hasConnectedClient() const noexcept;
+    [[nodiscard]] bool hasBackgroundClient() const noexcept;
     [[nodiscard]] QStringList localNetworkUrls() const;
 
     /// Generates a cryptographically random 6-digit PIN string.
@@ -62,10 +64,15 @@ public:
     /// Sets local directory containing KaTeX assets served under /katex/.
     void setKatexDir(const QString& dir);
 
+    /// Sets the file path used to persist hashed session cookies across restarts.
+    /// Defaults to ~/.local/share/ciel/studio/web_sessions.json. Pass empty path to disable persistence.
+    void setSessionStorePath(const QString& path);
+
     /// State mirror slots fed by AgentBridge (UI thread).
     void setInitialized(const QString& activeModel, const QString& effort, int usedTokens, int maxTokens, double tps);
     void setBusy(bool busy);
     void noteUserMessage(const QString& text, const QStringList& images = {});
+    void noteSteeringApplied(const QString& text, const QStringList& images = {});
     void noteTurnStarted();
     void noteTurnFinished(double tps);
     void noteProseStarted();
@@ -87,6 +94,11 @@ public:
     void setReasoningEffort(const QString& effort);
     void setJobs(const QJsonArray& jobs);
     void noteConfirmRequested(quint64 requestId, const QString& action, const QString& path, const QString& workspace);
+    void noteConfirmResolved(quint64 requestId);
+    void sendPushNotification(const QString& title,
+                              const QString& body,
+                              const QString& kind = QStringLiteral("turn"),
+                              const QString& threadId = QString());
     void noteStatusMessage(const QString& status);
     void noteNoticeMessage(const QString& notice);
     void noteErrorMessage(const QString& error);
@@ -112,6 +124,8 @@ private:
         qint64 contentLength = 0;
         qsizetype headerEnd = -1;
         bool isSse = false;
+        QString clientId;
+        bool visible = true;
     };
 
     struct SessionEntry {
@@ -144,6 +158,11 @@ private:
     void invalidateAllSessions();
     void closeAllSseClients();
     void loadDefaultIndexHtml();
+    void loadSessionsFromDisk();
+    void saveSessionsToDisk() const;
+    [[nodiscard]] QString hashToken(const QString& rawToken) const;
+    [[nodiscard]] QString hashPin(const QString& rawPin) const;
+    void pruneExpiredSessions() const;
 
     [[nodiscard]] bool isAuthorized(const QHash<QString, QString>& headers, const QString& queryString, QString* outToken = nullptr) const;
     [[nodiscard]] QString createSession();
@@ -161,6 +180,7 @@ private:
     QTimer* heartbeat_timer_ = nullptr;
     WebServerHandlers handlers_;
     QString pin_;
+    QString session_store_path_;
     QByteArray index_html_;
     QString katex_dir_;
 

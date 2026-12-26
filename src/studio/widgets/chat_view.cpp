@@ -1294,7 +1294,7 @@ OutsideWorkspaceConfirmCard::~OutsideWorkspaceConfirmCard() {
     }
 }
 
-void OutsideWorkspaceConfirmCard::resolve(State state) {
+void OutsideWorkspaceConfirmCard::resolve(State state, bool emit_signal) {
     if (state_ != State::Pending || state == State::Pending) {
         return;
     }
@@ -1312,9 +1312,11 @@ void OutsideWorkspaceConfirmCard::resolve(State state) {
 
     applyTheme();
 
-    const bool approved = (state_ == State::AllowedCall || state_ == State::AllowedThread);
-    const bool allow_in_thread = (state_ == State::AllowedThread);
-    emit decisionMade(request_id_, approved, allow_in_thread);
+    if (emit_signal) {
+        const bool approved = (state_ == State::AllowedCall || state_ == State::AllowedThread);
+        const bool allow_in_thread = (state_ == State::AllowedThread);
+        emit decisionMade(request_id_, approved, allow_in_thread);
+    }
 }
 
 void OutsideWorkspaceConfirmCard::toggleExpanded() {
@@ -2748,6 +2750,25 @@ void ChatView::onOutsideWorkspaceConfirmRequested(quint64 request_id,
     }
     scrollToBottom();
     QTimer::singleShot(10, this, &ChatView::syncOrbPosition);
+}
+
+void ChatView::resolveOutsideWorkspaceConfirmFromRemote(quint64 request_id,
+                                                        bool approved,
+                                                        bool allow_in_thread) {
+    auto card = pending_confirm_cards_.take(request_id);
+    if (!card) {
+        return;
+    }
+    const auto new_state = !approved
+        ? OutsideWorkspaceConfirmCard::State::Denied
+        : (allow_in_thread
+            ? OutsideWorkspaceConfirmCard::State::AllowedThread
+            : OutsideWorkspaceConfirmCard::State::AllowedCall);
+    card->resolve(new_state, false);
+    if (approved && pending_confirm_cards_.isEmpty() && active_turn_.event_strip && is_generating_) {
+        active_turn_.event_strip->setText(QStringLiteral("Running tool..."));
+        static_cast<ShimmerStripButton*>(active_turn_.event_strip.data())->setShimmerActive(true);
+    }
 }
 
 void ChatView::onProseStart() {

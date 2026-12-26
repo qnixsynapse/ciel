@@ -137,7 +137,7 @@ public:
 
     [[nodiscard]] quint64 requestId() const noexcept { return request_id_; }
     [[nodiscard]] State state() const noexcept { return state_; }
-    void resolve(State state);
+    void resolve(State state, bool emit_signal = true);
 
 signals:
     void decisionMade(quint64 request_id, bool approved, bool allow_in_thread);
@@ -204,6 +204,7 @@ public:
     void onToolDiffs(qulonglong call_idx, const QVector<ToolDiffItem>& diffs);
     void onToolEnd(qulonglong call_idx, bool ok);
     void onOutsideWorkspaceConfirmRequested(quint64 request_id, const QString& action, const QString& path, const QString& workspace);
+    void resolveOutsideWorkspaceConfirmFromRemote(quint64 request_id, bool approved, bool allow_in_thread);
     void onProseStart();
     void onProseDelta(const QString& delta);
     void onProseEnd();

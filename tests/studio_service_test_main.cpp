@@ -715,7 +715,11 @@ SimpleHttpResponse httpRequest(quint16 port,
 }
 
 void test_web_server_pin_auth_and_remote_control() {
+    const fs::path sess_tmp = make_temp_dir("ciel_web_sess_test");
+    const QString sess_path = QString::fromStdString((sess_tmp / "web_sessions.json").string());
+
     ciel::studio::WebServer server;
+    server.setSessionStorePath(sess_path);
     assert(!server.isRunning());
 
     // Refuse to start without a PIN.
@@ -724,9 +728,15 @@ void test_web_server_pin_auth_and_remote_control() {
     assert(!server.isRunning());
 
     QString sent_text;
+    QStringList sent_images;
+    bool sent_steer = false;
     bool cancelled = false;
     ciel::studio::WebServerHandlers h;
-    h.sendMessage = [&](const QString& text, bool) { sent_text = text; };
+    h.sendMessage = [&](const QString& text, bool steer, const QStringList& images) {
+        sent_text = text;
+        sent_steer = steer;
+        sent_images = images;
+    };
     h.cancelTurn = [&]() { cancelled = true; };
     server.setHandlers(std::move(h));
     server.setIndexHtml(QByteArrayLiteral("<!doctype html><html><body>Ciel Remote Test</body></html>"));
@@ -768,10 +778,24 @@ void test_web_server_pin_auth_and_remote_control() {
     assert(st.value(QStringLiteral("activeModel")).toString() == QStringLiteral("test-model"));
     assert(st.value(QStringLiteral("reasoningEffort")).toString() == QStringLiteral("high"));
 
-    // Authorized send/cancel invoke handlers.
+    // Authorized send/cancel invoke handlers (including inline image attachments & steer).
     const auto send_res = httpRequest(port, "POST", "/api/send", R"({"text":"hello from phone"})", auth_hdr);
     assert(send_res.statusCode == 200);
     assert(sent_text == QStringLiteral("hello from phone"));
+    assert(!sent_steer);
+    assert(sent_images.isEmpty());
+
+    const auto bad_img_res = httpRequest(port, "POST", "/api/send", R"({"text":"hi","images":["/etc/passwd"]})", auth_hdr);
+    assert(bad_img_res.statusCode == 400);
+
+    const auto img_res = httpRequest(
+        port, "POST", "/api/send",
+        R"({"text":"","steer":true,"images":["data:image/png;base64,iVBORw0KGgo="]})",
+        auth_hdr);
+    assert(img_res.statusCode == 200);
+    assert(sent_steer);
+    assert(sent_images.size() == 1);
+    assert(sent_images[0] == QStringLiteral("data:image/png;base64,iVBORw0KGgo="));
 
     // Interleaved prose -> tool -> prose produces separate segments with briefs.
     server.noteTurnStarted();
@@ -850,6 +874,26 @@ void test_web_server_pin_auth_and_remote_control() {
     assert(!sse_buf.contains("event: tool_started\n"));
     assert(!sse_buf.contains("event: tool_output\n"));
     assert(!sse_buf.contains("event: tool_ended\n"));
+
+    // Confirm request deduplication and bidirectional resolution event.
+    server.noteConfirmRequested(42, QStringLiteral("modify"), QStringLiteral("/tmp/a.txt"), QStringLiteral("/ws"));
+    server.noteConfirmRequested(42, QStringLiteral("modify"), QStringLiteral("/tmp/a.txt"), QStringLiteral("/ws"));
+    assert(server.stateSnapshot().value(QStringLiteral("pendingConfirms")).toArray().size() == 1);
+    server.noteConfirmResolved(42);
+    assert(server.stateSnapshot().value(QStringLiteral("pendingConfirms")).toArray().isEmpty());
+    assert(pumpUntil([&]() { return sse_buf.contains("event: confirm_resolved\n"); }, 2000));
+
+    // Client background state tracking + push notification SSE delivery.
+    assert(server.hasConnectedClient());
+    assert(!server.hasBackgroundClient());
+    const auto bg_res = httpRequest(port, "POST", "/api/client-state", R"({"visible":false})", auth_hdr);
+    assert(bg_res.statusCode == 200);
+    assert(server.hasBackgroundClient());
+    server.sendPushNotification(QStringLiteral("Ciel Studio"), QStringLiteral("Done!"), QStringLiteral("turn"), QStringLiteral("t1"));
+    assert(pumpUntil([&]() { return sse_buf.contains("event: push_notification\n"); }, 2000));
+    const auto fg_res = httpRequest(port, "POST", "/api/client-state", R"({"visible":true})", auth_hdr);
+    assert(fg_res.statusCode == 200);
+    assert(!server.hasBackgroundClient());
     sse_sock.disconnectFromHost();
 
     // Thread switch while dreaming keeps top-level dreaming state alive for /api/state.
@@ -869,10 +913,15 @@ void test_web_server_pin_auth_and_remote_control() {
     assert(httpRequest(port, "POST", "/api/logout", {}, auth_hdr).statusCode == 200);
     assert(httpRequest(port, "GET", "/api/state", {}, auth_hdr).statusCode == 401);
 
-    // Re-auth, then change PIN -> invalidates existing sessions.
+    // Re-auth, restart with SAME PIN -> persisted session cookie stays valid.
     const auto auth2 = httpRequest(port, "POST", "/api/auth", R"({"pin":"246810"})");
     assert(auth2.statusCode == 200);
     const QByteArray token2 = QJsonDocument::fromJson(auth2.body).object().value(QStringLiteral("token")).toString().toLatin1();
+    server.stop();
+    assert(server.start(port, QStringLiteral("246810"), &err));
+    assert(httpRequest(port, "GET", "/api/state", {}, {{"Authorization", "Bearer " + token2}}).statusCode == 200);
+
+    // Change PIN -> invalidates existing sessions (including on disk).
     assert(server.start(port, QStringLiteral("135791"), &err));
     assert(httpRequest(port, "GET", "/api/state", {}, {{"Authorization", "Bearer " + token2}}).statusCode == 401);
 
@@ -902,6 +951,7 @@ void test_web_server_pin_auth_and_remote_control() {
 
     server.stop();
     assert(!server.isRunning());
+    fs::remove_all(sess_tmp);
 }
 
 int main(int argc, char** argv) {

@@ -418,6 +418,9 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
     });
     connect(quick_ask_popup_, &QuickAskPopup::outsideWorkspaceConfirmResolved,
             this, [this](quint64 confirm_id, bool approved, ciel::OutsideWorkspaceScope scope) {
+        if (web_server_) {
+            web_server_->noteConfirmResolved(confirm_id);
+        }
         bridge_->resolveOutsideWorkspaceConfirm(confirm_id, approved, scope);
         if (quick_ask_active_) {
             updateTrayActivity(OrbState::ToolCalling, QStringLiteral("Tool calling"), QStringLiteral("Quick Ask"));
@@ -937,6 +940,9 @@ void MainWindow::wireSignals() {
     });
     connect(chat_view_, &ChatView::outsideWorkspaceConfirmResolved, this,
             [this](quint64 request_id, bool approved, bool allow_in_thread) {
+        if (web_server_) {
+            web_server_->noteConfirmResolved(request_id);
+        }
         bridge_->resolveOutsideWorkspaceConfirm(
             request_id,
             approved,
@@ -973,6 +979,12 @@ void MainWindow::wireSignals() {
         chat_view_->onCompacted(summary, reason, covered_count, compacted_at);
     });
     connect(bridge_, &AgentBridge::steeringApplied, chat_view_, &ChatView::onSteeringApplied);
+    connect(bridge_, &AgentBridge::steeringApplied, this,
+            [this](const QString& text, const QStringList& image_uris) {
+        if (web_server_) {
+            web_server_->noteSteeringApplied(text, image_uris);
+        }
+    });
     connect(bridge_, &AgentBridge::systemEventReceived, chat_view_, &ChatView::onSystemEvent);
     connect(bridge_, &AgentBridge::dreamStarted, this, [this]() {
         chat_view_->onDreamStart();
@@ -1086,15 +1098,27 @@ void MainWindow::wireSignals() {
         syncTrayWithCliIfIdle();
     });
     connect(bridge_, &AgentBridge::turnNotificationRequested, this, [this](const QString& body) {
+        const QString fallback = title_label_->text().isEmpty()
+            ? QStringLiteral("Response ready")
+            : title_label_->text();
+        const QString summary = !body.isEmpty() ? body : fallback;
+        const QString tid = bridge_ ? bridge_->currentThreadId() : QString();
+
+        // If a remote WebUI client is connected and currently in the background,
+        // push the notification to that client and pause the desktop notification.
+        if (web_server_ && web_server_->hasBackgroundClient()) {
+            web_server_->sendPushNotification(
+                QStringLiteral("Ciel Studio"),
+                summary,
+                QStringLiteral("turn"),
+                tid);
+            return;
+        }
+
         // Defer system bell so platform audio wake-up never stalls the final render frame.
         QTimer::singleShot(0, this, []() { QApplication::beep(); });
         if (!isActiveWindow()) {
             QApplication::alert(this, 0);
-            const QString fallback = title_label_->text().isEmpty()
-                ? QStringLiteral("Response ready")
-                : title_label_->text();
-            const QString summary = !body.isEmpty() ? body : fallback;
-            const QString tid = bridge_ ? bridge_->currentThreadId() : QString();
             sendDesktopNotification(
                 QStringLiteral("Ciel Studio"),
                 summary,
@@ -1314,18 +1338,18 @@ void MainWindow::wireWebServer() {
     }
 
     WebServerHandlers handlers;
-    handlers.sendMessage = [this](const QString& text, bool steer) {
+    handlers.sendMessage = [this](const QString& text, bool steer, const QStringList& images) {
         if (!bridge_) return;
         if (steer && bridge_->isBusy()) {
-            bridge_->steerUserTurn(text);
+            bridge_->steerUserTurn(text, images);
         } else {
             if (chat_view_) {
-                chat_view_->beginUserAndAssistantTurn(text);
+                chat_view_->beginUserAndAssistantTurn(text, images);
             }
             if (web_server_) {
-                web_server_->noteUserMessage(text);
+                web_server_->noteUserMessage(text, images);
             }
-            bridge_->sendUserTurn(text);
+            bridge_->sendUserTurn(text, images);
         }
     };
     handlers.cancelTurn = [this]() {
@@ -1351,10 +1375,14 @@ void MainWindow::wireWebServer() {
     };
     handlers.resolveConfirm = [this](quint64 requestId, bool approved, const QString& scopeStr) {
         if (!bridge_) return;
-        ciel::OutsideWorkspaceScope scope = ciel::OutsideWorkspaceScope::Call;
-        if (scopeStr == QLatin1String("session") || scopeStr == QLatin1String("thread")) {
-            scope = ciel::OutsideWorkspaceScope::Thread;
+        const bool allow_in_thread =
+            (scopeStr == QLatin1String("session") || scopeStr == QLatin1String("thread"));
+        if (chat_view_) {
+            chat_view_->resolveOutsideWorkspaceConfirmFromRemote(requestId, approved, allow_in_thread);
         }
+        const ciel::OutsideWorkspaceScope scope = allow_in_thread
+            ? ciel::OutsideWorkspaceScope::Thread
+            : ciel::OutsideWorkspaceScope::Call;
         bridge_->resolveOutsideWorkspaceConfirm(requestId, approved, scope);
     };
     handlers.refreshThreads = [this]() {
@@ -1443,11 +1471,19 @@ void MainWindow::wireWebServer() {
                     {QStringLiteral("ok"), ev.ok}
                 });
             }
+            QJsonArray imgs;
+            for (const QString& img : m.images) {
+                // Only inline data URIs are serializable for remote clients.
+                if (img.startsWith(QLatin1String("data:image/"))) {
+                    imgs.append(img);
+                }
+            }
             arr.append(QJsonObject{
                 {QStringLiteral("role"), m.role},
                 {QStringLiteral("text"), m.text},
                 {QStringLiteral("summaryEvent"), m.summaryEvent},
                 {QStringLiteral("events"), evs},
+                {QStringLiteral("images"), imgs},
                 {QStringLiteral("tps"), m.tps}
             });
         }
@@ -1492,6 +1528,14 @@ void MainWindow::wireWebServer() {
     connect(bridge_, &AgentBridge::outsideWorkspaceConfirmRequested, this,
             [this](quint64 req_id, const QString& action, const QString& path, const QString& workspace) {
         web_server_->noteConfirmRequested(req_id, action, path, workspace);
+        if (web_server_->hasBackgroundClient()) {
+            const QString target = QFileInfo(path).fileName().isEmpty() ? path : QFileInfo(path).fileName();
+            web_server_->sendPushNotification(
+                QStringLiteral("Permission required"),
+                QStringLiteral("Allow outside-workspace %1 on %2?").arg(action, target),
+                QStringLiteral("confirm"),
+                bridge_ ? bridge_->currentThreadId() : QString());
+        }
     });
     connect(bridge_, &AgentBridge::statusMessage, this, [this](const QString& s) {
         web_server_->noteStatusMessage(s);
