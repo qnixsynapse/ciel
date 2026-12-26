@@ -338,6 +338,36 @@ void test_python_shell_isolated_venv_and_state() {
     assert(r2.output.find("42") != std::string::npos);
     assert(r2.output.find(tmp.string()) != std::string::npos);
 
+    // Leading `!` inside triple-quoted strings must NOT be treated as shell magic
+    auto r_bang_str = shell.execute(
+        "part2 = \"\"\"\n"
+        "if (x) {\n"
+        "  !not_a_shell_cmd\n"
+        "}\n"
+        "\"\"\"\n"
+        "print('len=', len(part2), 'has_bang=', '!not_a_shell_cmd' in part2)\n",
+        nullptr
+    );
+    assert(r_bang_str.ok);
+    assert(r_bang_str.output.find("has_bang= True") != std::string::npos);
+
+    // Mixed real `!echo` shell magic with `!` inside triple-quoted string, comment, and single-line quotes
+    auto r_bang_mixed = shell.execute(
+        "!echo shell_first\n"
+        "q = '\"\"\"'  # comment with \"\"\"\n"
+        "s = '''\n"
+        "  !echo must_not_run\n"
+        "'''\n"
+        "print('ok', '!echo must_not_run' in s)\n"
+        "!echo shell_last\n",
+        nullptr
+    );
+    assert(r_bang_mixed.ok);
+    assert(r_bang_mixed.output.find("shell_first") != std::string::npos);
+    assert(r_bang_mixed.output.find("ok True") != std::string::npos);
+    assert(r_bang_mixed.output.find("shell_last") != std::string::npos);
+    assert(r_bang_mixed.output.find("\nmust_not_run") == std::string::npos);
+
     // Preloaded `file` helper: write, edit, and safety checks
     fs::path orig_cwd = fs::current_path();
     fs::path ws_dir = tmp / "ws";

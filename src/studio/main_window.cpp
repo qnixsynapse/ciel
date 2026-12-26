@@ -1502,6 +1502,16 @@ void MainWindow::wireWebServer() {
     connect(bridge_, &AgentBridge::errorMessage, this, [this](const QString& e) {
         web_server_->noteErrorMessage(e);
     });
+    connect(bridge_, &AgentBridge::dreamStarted, this, [this]() {
+        web_server_->noteDreamStarted();
+    });
+    connect(bridge_, &AgentBridge::dreamStatus, this, [this](const QString& status) {
+        web_server_->noteDreamStatus(status);
+    });
+    connect(bridge_, &AgentBridge::dreamEnded, this, [this]() {
+        web_server_->noteDreamEnded();
+    });
+    // AgentBridge::dreamToken only drives desktop shimmer timing; omit from SSE to avoid LAN noise.
 }
 
 void MainWindow::applyQuickAskSettings(const ciel::Config& cfg) {

@@ -1434,33 +1434,83 @@ def _check_shell_command_outside_workspace(cmd: str):
             for arg in args:
                 _confirm_outside_workspace("shell:tee", arg)
 
+def _find_unquoted_triple_quote(line: str, state):
+    """Scan one line of Python code and return the updated triple-quote state (None, '\"\"\"', or \"'''\")."""
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if state is not None:
+            if ch == "\\":
+                i += 2
+                continue
+            if line.startswith(state, i):
+                state = None
+                i += 3
+                continue
+            i += 1
+            continue
+        if ch == "#":
+            break
+        if ch in ("'", '"'):
+            if line.startswith(ch * 3, i):
+                state = ch * 3
+                i += 3
+                continue
+            quote = ch
+            i += 1
+            while i < n:
+                c = line[i]
+                if c == "\\":
+                    i += 2
+                    continue
+                if c == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        i += 1
+    return state
+
+def _split_shell_magics(code: str):
+    """Split code into ('py', ...) and ('shell', ...) segments, ignoring '!' lines inside triple-quoted strings."""
+    segments = []
+    py_buf = []
+    quote_state = None
+    for line in code.splitlines():
+        if quote_state is None and line.lstrip().startswith("!"):
+            if py_buf:
+                segments.append(("py", "\n".join(py_buf)))
+                py_buf.clear()
+            segments.append(("shell", line.lstrip()[1:].strip()))
+        else:
+            py_buf.append(line)
+            quote_state = _find_unquoted_triple_quote(line, quote_state)
+    if py_buf:
+        segments.append(("py", "\n".join(py_buf)))
+    return segments
+
 def run_code(code: str) -> bool:
     lines = code.splitlines()
-    # Support mixed or pure `!shell` magic lines (e.g. `!pip install ...`)
+    # Support mixed or pure `!shell` magic lines (e.g. `!pip install ...`),
+    # ignoring `!` lines inside multiline string literals.
     if any(line.lstrip().startswith("!") for line in lines):
-        py_buf = []
+        segments = _split_shell_magics(code)
+        if not any(kind == "shell" for kind, _ in segments):
+            return exec_python(code)
         ok = True
-        for line in lines:
-            stripped = line.lstrip()
-            if stripped.startswith("!"):
-                if py_buf:
-                    if not exec_python("\n".join(py_buf)):
-                        return False
-                    py_buf.clear()
-                cmd = stripped[1:].strip()
-                if cmd:
-                    _check_shell_command_outside_workspace(cmd)
-                    proc = subprocess.run(cmd, shell=True, stdout=sys.stdout, stderr=sys.stderr)
-                    sys.stdout.flush()
-                    sys.stderr.flush()
-                    if proc.returncode != 0:
-                        print(f"[exit code {proc.returncode}]", file=sys.stderr, flush=True)
-                        ok = False
-            else:
-                py_buf.append(line)
-        if py_buf:
-            if not exec_python("\n".join(py_buf)):
-                return False
+        for kind, chunk in segments:
+            if kind == "py":
+                if not exec_python(chunk):
+                    return False
+            elif chunk:
+                _check_shell_command_outside_workspace(chunk)
+                proc = subprocess.run(chunk, shell=True, stdout=sys.stdout, stderr=sys.stderr)
+                sys.stdout.flush()
+                sys.stderr.flush()
+                if proc.returncode != 0:
+                    print(f"[exit code {proc.returncode}]", file=sys.stderr, flush=True)
+                    ok = False
         return ok
     return exec_python(code)
 

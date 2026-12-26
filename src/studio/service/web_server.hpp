@@ -90,6 +90,9 @@ public:
     void noteStatusMessage(const QString& status);
     void noteNoticeMessage(const QString& notice);
     void noteErrorMessage(const QString& error);
+    void noteDreamStarted();
+    void noteDreamStatus(const QString& status);
+    void noteDreamEnded();
 
     [[nodiscard]] QJsonObject stateSnapshot() const;
 
@@ -192,6 +195,11 @@ private:
     QDateTime reasoning_started_at_;
     int active_reasoning_event_index_ = -1;
     QHash<qulonglong, int> active_tool_event_index_;
+    bool dreaming_ = false;
+    QString dream_status_;
+    QString dream_started_at_;
+    QDateTime dream_started_utc_;
+    int active_dream_index_ = -1;
 };
 
 } // namespace ciel::studio

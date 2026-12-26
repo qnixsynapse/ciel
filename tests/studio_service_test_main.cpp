@@ -794,6 +794,73 @@ void test_web_server_pin_auth_and_remote_control() {
     assert(seg_msgs[1].toObject().value(QStringLiteral("text")).toString() == QStringLiteral("Found file.txt."));
     assert(seg_msgs[1].toObject().value(QStringLiteral("summaryEvent")).toString() == QStringLiteral("1 tool call"));
 
+    // Dream events: /api/state reflects active dream, raw tool calls are suppressed,
+    // consecutive dream starts collapse, and SSE clients receive dream_* events.
+    QTcpSocket sse_sock;
+    QByteArray sse_buf;
+    QObject::connect(&sse_sock, &QTcpSocket::readyRead, [&]() { sse_buf.append(sse_sock.readAll()); });
+    sse_sock.connectToHost(QStringLiteral("127.0.0.1"), port);
+    assert(pumpUntil([&]() { return sse_sock.state() == QAbstractSocket::ConnectedState; }, 2000));
+    sse_sock.write(
+        "GET /api/events HTTP/1.1\r\n"
+        "Host: 127.0.0.1:" + QByteArray::number(port) + "\r\n"
+        "Authorization: Bearer " + token + "\r\n\r\n");
+    sse_sock.flush();
+    assert(pumpUntil([&]() { return sse_buf.contains("event: state\n"); }, 2000));
+
+    server.noteDreamStarted();
+    server.noteDreamStatus(QStringLiteral("Consolidating episodic memories..."));
+    server.noteToolStarted(99, QStringLiteral("Read memory"), QStringLiteral("cat memory.md"));
+    server.noteToolOutput(99, QStringLiteral("secret dream tool output"));
+    server.noteToolEnded(99, true);
+
+    const auto dream_mid_res = httpRequest(port, "GET", "/api/state", {}, auth_hdr);
+    assert(dream_mid_res.statusCode == 200);
+    const QJsonObject dm = QJsonDocument::fromJson(dream_mid_res.body).object();
+    assert(dm.value(QStringLiteral("dreaming")).toBool() == true);
+    assert(dm.value(QStringLiteral("dreamStatus")).toString() == QStringLiteral("Consolidating episodic memories..."));
+    assert(!dm.value(QStringLiteral("dreamStartedAt")).toString().isEmpty());
+    assert(dm.value(QStringLiteral("dreamStartedMs")).toDouble() > 0);
+    const QJsonArray dm_msgs = dm.value(QStringLiteral("messages")).toArray();
+    assert(dm_msgs.size() == 3); // 2 prior assistant segments + 1 dream row (no raw tool message)
+    assert(dm_msgs[2].toObject().value(QStringLiteral("role")).toString() == QStringLiteral("dream"));
+    assert(dm_msgs[2].toObject().value(QStringLiteral("active")).toBool() == true);
+    assert(dm_msgs[2].toObject().value(QStringLiteral("status")).toString() ==
+           QStringLiteral("Consolidating episodic memories..."));
+
+    // Consecutive dream start collapses into the single dream row.
+    server.noteDreamStarted();
+    assert(server.stateSnapshot().value(QStringLiteral("messages")).toArray().size() == 3);
+    server.noteDreamEnded();
+
+    const auto dream_end_res = httpRequest(port, "GET", "/api/state", {}, auth_hdr);
+    assert(dream_end_res.statusCode == 200);
+    const QJsonObject de = QJsonDocument::fromJson(dream_end_res.body).object();
+    assert(de.value(QStringLiteral("dreaming")).toBool() == false);
+    assert(de.value(QStringLiteral("dreamStatus")).toString().isEmpty());
+    const QJsonArray de_msgs = de.value(QStringLiteral("messages")).toArray();
+    assert(de_msgs.size() == 3);
+    assert(de_msgs[2].toObject().value(QStringLiteral("active")).toBool() == false);
+    assert(de_msgs[2].toObject().value(QStringLiteral("text")).toString().startsWith(QStringLiteral("Dreamed · ")));
+
+    assert(pumpUntil([&]() { return sse_buf.contains("event: dream_ended\n"); }, 2000));
+    assert(sse_buf.contains("event: dream_started\n"));
+    assert(sse_buf.contains("event: dream_status\n"));
+    assert(sse_buf.contains("event: dream_ended\n"));
+    assert(!sse_buf.contains("event: tool_started\n"));
+    assert(!sse_buf.contains("event: tool_output\n"));
+    assert(!sse_buf.contains("event: tool_ended\n"));
+    sse_sock.disconnectFromHost();
+
+    // Thread switch while dreaming keeps top-level dreaming state alive for /api/state.
+    server.noteDreamStarted();
+    server.setThreadLoaded(QStringLiteral("t1"), QStringLiteral("Loaded"), QJsonArray{});
+    const QJsonObject after_load = server.stateSnapshot();
+    assert(after_load.value(QStringLiteral("dreaming")).toBool() == true);
+    server.noteDreamStatus(QStringLiteral("Pruning stale items..."));
+    server.noteDreamEnded();
+    assert(server.stateSnapshot().value(QStringLiteral("dreaming")).toBool() == false);
+
     const auto cancel_res = httpRequest(port, "POST", "/api/cancel", {}, auth_hdr);
     assert(cancel_res.statusCode == 200);
     assert(cancelled);

@@ -857,7 +857,11 @@ QJsonObject WebServer::stateSnapshot() const {
         {QStringLiteral("models"), models_},
         {QStringLiteral("modelsError"), models_error_},
         {QStringLiteral("jobs"), jobs_},
-        {QStringLiteral("pendingConfirms"), pending_confirms_}
+        {QStringLiteral("pendingConfirms"), pending_confirms_},
+        {QStringLiteral("dreaming"), dreaming_},
+        {QStringLiteral("dreamStatus"), dream_status_},
+        {QStringLiteral("dreamStartedAt"), dream_started_at_},
+        {QStringLiteral("dreamStartedMs"), dream_started_utc_.isValid() ? dream_started_utc_.toMSecsSinceEpoch() : 0}
     };
 }
 
@@ -1071,6 +1075,9 @@ void WebServer::noteReasoningCleared() {
 }
 
 void WebServer::noteToolStarted(qulonglong callIdx, const QString& description, const QString& command) {
+    if (dreaming_) {
+        return;
+    }
     startNewSegmentIfNeeded();
     closeActiveReasoning();
     ensureAssistantMessageExists();
@@ -1105,6 +1112,9 @@ void WebServer::noteToolStarted(qulonglong callIdx, const QString& description, 
 }
 
 void WebServer::noteToolUpdated(qulonglong callIdx, const QString& description, const QString& command) {
+    if (dreaming_ && !active_tool_event_index_.contains(callIdx)) {
+        return;
+    }
     if (active_assistant_index_ >= 0 && active_assistant_index_ < messages_.size() &&
         active_tool_event_index_.contains(callIdx)) {
         const int idx = active_tool_event_index_.value(callIdx);
@@ -1127,6 +1137,9 @@ void WebServer::noteToolUpdated(qulonglong callIdx, const QString& description, 
 }
 
 void WebServer::noteToolOutput(qulonglong callIdx, const QString& chunk) {
+    if (dreaming_ && !active_tool_event_index_.contains(callIdx)) {
+        return;
+    }
     if (active_assistant_index_ >= 0 && active_assistant_index_ < messages_.size() &&
         active_tool_event_index_.contains(callIdx)) {
         const int idx = active_tool_event_index_.value(callIdx);
@@ -1151,6 +1164,9 @@ void WebServer::noteToolOutput(qulonglong callIdx, const QString& chunk) {
 }
 
 void WebServer::noteToolEnded(qulonglong callIdx, bool ok) {
+    if (dreaming_ && !active_tool_event_index_.contains(callIdx)) {
+        return;
+    }
     if (active_assistant_index_ >= 0 && active_assistant_index_ < messages_.size() &&
         active_tool_event_index_.contains(callIdx)) {
         const int idx = active_tool_event_index_.value(callIdx);
@@ -1204,6 +1220,7 @@ void WebServer::setThreadLoaded(const QString& threadId, const QString& title, c
     active_assistant_index_ = -1;
     active_reasoning_.clear();
     active_tool_event_index_.clear();
+    active_dream_index_ = -1;
     broadcastSse("thread_loaded", QJsonObject{
         {QStringLiteral("threadId"), threadId},
         {QStringLiteral("title"), title},
@@ -1216,6 +1233,7 @@ void WebServer::noteThreadDeletedActive() {
     current_thread_title_.clear();
     messages_ = QJsonArray{};
     active_assistant_index_ = -1;
+    active_dream_index_ = -1;
     broadcastSse("thread_deleted_active", QJsonObject{});
 }
 
@@ -1265,6 +1283,90 @@ void WebServer::noteNoticeMessage(const QString& notice) {
 
 void WebServer::noteErrorMessage(const QString& error) {
     broadcastSse("error", QJsonObject{{QStringLiteral("text"), error}});
+}
+
+void WebServer::noteDreamStarted() {
+    dreaming_ = true;
+    dream_started_utc_ = QDateTime::currentDateTimeUtc();
+    dream_started_at_ = QTime::currentTime().toString(QStringLiteral("HH:mm:ss"));
+    dream_status_ = QStringLiteral("Dreaming...");
+    const qint64 started_ms = dream_started_utc_.toMSecsSinceEpoch();
+
+    QJsonObject msg{
+        {QStringLiteral("role"), QStringLiteral("dream")},
+        {QStringLiteral("text"), dream_status_},
+        {QStringLiteral("status"), dream_status_},
+        {QStringLiteral("timestamp"), dream_started_at_},
+        {QStringLiteral("startedAt"), started_ms},
+        {QStringLiteral("active"), true},
+        {QStringLiteral("elapsedSec"), 0}
+    };
+
+    // Collapse consecutive back-to-back dream rows into a single notice.
+    if (!messages_.isEmpty() &&
+        messages_.last().toObject().value(QStringLiteral("role")).toString() == QLatin1String("dream")) {
+        active_dream_index_ = static_cast<int>(messages_.size() - 1);
+        messages_[active_dream_index_] = msg;
+    } else {
+        active_dream_index_ = static_cast<int>(messages_.size());
+        messages_.append(msg);
+    }
+
+    broadcastSse("dream_started", QJsonObject{
+        {QStringLiteral("timestamp"), dream_started_at_},
+        {QStringLiteral("startedAt"), started_ms},
+        {QStringLiteral("text"), dream_status_}
+    });
+}
+
+void WebServer::noteDreamStatus(const QString& status) {
+    const QString trimmed = status.trimmed();
+    if (!dreaming_ || trimmed.isEmpty()) {
+        return;
+    }
+    dream_status_ = trimmed;
+    if (active_dream_index_ >= 0 && active_dream_index_ < messages_.size()) {
+        QJsonObject msg = messages_[active_dream_index_].toObject();
+        if (msg.value(QStringLiteral("role")).toString() == QLatin1String("dream")) {
+            msg.insert(QStringLiteral("text"), dream_status_);
+            msg.insert(QStringLiteral("status"), dream_status_);
+            messages_[active_dream_index_] = msg;
+        }
+    }
+    broadcastSse("dream_status", QJsonObject{
+        {QStringLiteral("text"), dream_status_}
+    });
+}
+
+void WebServer::noteDreamEnded() {
+    if (!dreaming_) {
+        return;
+    }
+    const qint64 elapsed_sec = dream_started_utc_.isValid()
+        ? std::max<qint64>(1, dream_started_utc_.msecsTo(QDateTime::currentDateTimeUtc()) / 1000)
+        : 1;
+    const QString summary = QStringLiteral("Dreamed · %1s").arg(elapsed_sec);
+
+    dreaming_ = false;
+    dream_status_.clear();
+    dream_started_at_.clear();
+    dream_started_utc_ = QDateTime{};
+
+    if (active_dream_index_ >= 0 && active_dream_index_ < messages_.size()) {
+        QJsonObject msg = messages_[active_dream_index_].toObject();
+        if (msg.value(QStringLiteral("role")).toString() == QLatin1String("dream")) {
+            msg.insert(QStringLiteral("active"), false);
+            msg.insert(QStringLiteral("elapsedSec"), static_cast<qint64>(elapsed_sec));
+            msg.insert(QStringLiteral("text"), summary);
+            msg.insert(QStringLiteral("status"), summary);
+            messages_[active_dream_index_] = msg;
+        }
+    }
+
+    broadcastSse("dream_ended", QJsonObject{
+        {QStringLiteral("elapsedSec"), static_cast<qint64>(elapsed_sec)},
+        {QStringLiteral("text"), summary}
+    });
 }
 
 } // namespace ciel::studio

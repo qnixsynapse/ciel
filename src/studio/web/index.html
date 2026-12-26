@@ -21,6 +21,7 @@
   --danger: #e05252;
   --ok: #3dbb78;
   --warn: #e0a53e;
+  --dream: #818cf8;
   --code-bg: #101013;
   --radius: 14px;
   --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
@@ -172,6 +173,7 @@ header {
 }
 .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex-shrink: 0; }
 .dot.busy { background: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
+.dot.dreaming { background: var(--dream); animation: pulse 1.2s ease-in-out infinite; }
 .dot.offline { background: var(--danger); }
 @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.35} }
 
@@ -235,6 +237,34 @@ header {
   background-clip: text;
   color: transparent;
   animation: shimmer 1.8s linear infinite;
+}
+.dream-row {
+  display: flex; align-items: center; gap: 6px;
+  width: 100%; padding: 2px 4px 2px 0; min-height: 26px;
+}
+.dream-row.in-welcome {
+  max-width: 420px; margin-top: 4px;
+}
+.dream-dot {
+  width: 7px; height: 7px; border-radius: 50%;
+  background: var(--dream); flex-shrink: 0; margin: 0 9px;
+}
+.dream-strip {
+  font-size: 13px; font-weight: 400; color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  min-width: 0;
+}
+.dream-strip.shimmer {
+  background: linear-gradient(90deg, var(--muted) 20%, var(--dream) 50%, var(--muted) 80%);
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: shimmer 1.8s linear infinite;
+}
+.dream-time {
+  margin-left: auto; flex-shrink: 0;
+  font-family: var(--mono); font-size: 10.5px; color: var(--muted);
 }
 .events-detail {
   background: var(--surface); border: 1px solid var(--border);
@@ -582,6 +612,16 @@ header {
         targetScale = 1.0 + Math.sin(this.time * 5.0) * 0.08;
         this.sonarPhase = (this.sonarPhase + dt * 1.25) % 1.0;
         this.ffnFireTimer -= dt * 4.0;
+      } else if (st === 'Dreaming') {
+        this.targetGazeX = Math.sin(this.time * 0.45) * 0.22;
+        this.targetGazeY = -0.10 + Math.cos(this.time * 0.38) * 0.08;
+        targetTilt = Math.sin(this.time * 0.7) * 0.09;
+        targetScale = 1.0 + Math.sin(this.time * 1.4) * 0.05;
+        this.attnSweepPhase = (this.attnSweepPhase + dt * 0.9) % 4;
+        const r = Math.floor(this.attnSweepPhase);
+        const c = Math.floor(Math.random() * (r + 1));
+        this.attn[r][c] = Math.max(this.attn[r][c], 0.78);
+        this.ffnFireTimer -= dt * 2.4;
       } else if (st === 'Streaming') {
         this.targetGazeX = 0.25 + Math.sin(this.time * 3.2) * 0.18;
         this.targetGazeY = 0.06;
@@ -636,6 +676,7 @@ header {
       if (this.state === 'Reasoning') { eyeRGB = '251,191,36'; ffnRGB = '245,158,11'; }
       else if (this.state === 'ToolCalling') { eyeRGB = '52,211,153'; ffnRGB = '16,185,129'; }
       else if (this.state === 'Prefill') { eyeRGB = '56,189,248'; ffnRGB = '129,140,248'; }
+      else if (this.state === 'Dreaming') { eyeRGB = '129,140,248'; ffnRGB = '167,139,250'; }
 
       ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
       ctx.clearRect(0, 0, this.box, this.box);
@@ -767,6 +808,7 @@ header {
       if (this.state === 'Prefill') { openL = openR = 1.24; }
       else if (this.state === 'Reasoning') { openL = 0.62; openR = 1.12; browL = 0.22; browR = -0.14; sqL = 0.22; }
       else if (this.state === 'ToolCalling') { openL = openR = 0.68; sqL = sqR = 0.26; }
+      else if (this.state === 'Dreaming') { openL = openR = 0.52; sqL = sqR = 0.18; }
       else if (this.state === 'Streaming') { openL = openR = 0.96; }
 
       const eyeY = -R * 0.02 + this.gazeY * R * 0.14;
@@ -836,6 +878,7 @@ header {
   let headerOrb = null;
   let welcomeOrb = null;
   let inlineOrb = null;
+  let dreamOrb = null;
   let lastOrbFrameMs = performance.now();
 
   function getOrCreateOrb(id, canvas, radius) {
@@ -849,6 +892,7 @@ header {
   }
 
   function currentOrbState() {
+    if (state.dreaming) return 'Dreaming';
     if (!state.busy) return 'Resting';
     const s = (state.status || '').toLowerCase();
     if (s.includes('tool') || s.includes('run')) return 'ToolCalling';
@@ -873,7 +917,7 @@ header {
         headerOrb.draw();
       }
       if (welcomeOrb && welcomeOrb.canvas.isConnected) {
-        welcomeOrb.setState('Resting');
+        welcomeOrb.setState(state.dreaming ? 'Dreaming' : 'Resting');
         welcomeOrb.step(dt);
         welcomeOrb.draw();
       }
@@ -881,6 +925,11 @@ header {
         inlineOrb.setState(targetState);
         inlineOrb.step(dt);
         inlineOrb.draw();
+      }
+      if (dreamOrb && dreamOrb.canvas.isConnected) {
+        dreamOrb.setState('Dreaming');
+        dreamOrb.step(dt);
+        dreamOrb.draw();
       }
     }
     requestAnimationFrame(tickOrbs);
@@ -900,6 +949,10 @@ header {
     cacheTokens: 0,
     tps: 0,
     status: '',
+    dreaming: false,
+    dreamStatus: '',
+    dreamStartedAt: '',
+    dreamStartedMs: 0,
     messages: [],
     threads: [],
     models: [],
@@ -1069,6 +1122,11 @@ header {
     connectEvents();
   }
 
+  function formatClockTime(date = new Date()) {
+    const pad = n => String(n).padStart(2, '0');
+    return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  }
+
   function applySnapshot(snap) {
     state.busy = !!snap.busy;
     state.currentThreadId = snap.currentThreadId || '';
@@ -1080,6 +1138,10 @@ header {
     state.cacheTokens = snap.cacheTokens || 0;
     state.tps = snap.tps || 0;
     state.status = snap.status || '';
+    state.dreaming = !!snap.dreaming;
+    state.dreamStatus = snap.dreamStatus || '';
+    state.dreamStartedAt = snap.dreamStartedAt || '';
+    state.dreamStartedMs = snap.dreamStartedMs || 0;
     state.messages = Array.isArray(snap.messages) ? snap.messages : [];
     state.threads = Array.isArray(snap.threads) ? snap.threads : [];
     state.models = Array.isArray(snap.models) ? snap.models : [];
@@ -1200,7 +1262,70 @@ header {
         (last.events || []).forEach(ev => { if (!ev.isTool) ev.running = false; });
       }
     });
+    function findToolEvent(callIdx) {
+      for (let i = state.messages.length - 1; i >= 0; i--) {
+        const ev = (state.messages[i].events || []).find(x => x.callIdx === callIdx);
+        if (ev) return ev;
+      }
+      return null;
+    }
+    es.addEventListener('dream_started', e => {
+      const d = JSON.parse(e.data || '{}');
+      const ts = d.timestamp || formatClockTime();
+      const text = d.text || 'Dreaming...';
+      const startedAt = d.startedAt || Date.now();
+      state.dreaming = true;
+      state.dreamStatus = text;
+      state.dreamStartedAt = ts;
+      state.dreamStartedMs = startedAt;
+      const last = state.messages[state.messages.length - 1];
+      const msg = { role: 'dream', text, status: text, timestamp: ts, startedAt, active: true, elapsedSec: 0 };
+      if (last && last.role === 'dream') {
+        state.messages[state.messages.length - 1] = msg;
+      } else {
+        state.messages.push(msg);
+      }
+      renderHeaderAndComposer();
+      renderMessages(true);
+    });
+    es.addEventListener('dream_status', e => {
+      if (!state.dreaming) return;
+      const d = JSON.parse(e.data || '{}');
+      const text = String(d.text || '').trim();
+      if (!text) return;
+      state.dreamStatus = text;
+      for (let i = state.messages.length - 1; i >= 0; i--) {
+        if (state.messages[i].role === 'dream') {
+          state.messages[i].text = text;
+          state.messages[i].status = text;
+          break;
+        }
+      }
+      renderHeaderAndComposer();
+      renderMessages(false);
+    });
+    es.addEventListener('dream_ended', e => {
+      const d = JSON.parse(e.data || '{}');
+      const elapsed = d.elapsedSec || (state.dreamStartedMs ? Math.max(1, Math.floor((Date.now() - state.dreamStartedMs) / 1000)) : 1);
+      const text = d.text || `Dreamed · ${elapsed}s`;
+      state.dreaming = false;
+      state.dreamStatus = '';
+      state.dreamStartedAt = '';
+      state.dreamStartedMs = 0;
+      for (let i = state.messages.length - 1; i >= 0; i--) {
+        if (state.messages[i].role === 'dream') {
+          state.messages[i].active = false;
+          state.messages[i].elapsedSec = elapsed;
+          state.messages[i].text = text;
+          state.messages[i].status = text;
+          break;
+        }
+      }
+      renderHeaderAndComposer();
+      renderMessages(false);
+    });
     es.addEventListener('tool_started', e => {
+      if (state.dreaming) return;
       const d = JSON.parse(e.data);
       const msg = startNewSegmentIfNeeded();
       if (!msg.events) msg.events = [];
@@ -1215,32 +1340,33 @@ header {
     });
     es.addEventListener('tool_updated', e => {
       const d = JSON.parse(e.data);
-      const msg = ensureActiveAssistant();
-      const ev = (msg.events || []).find(x => x.callIdx === d.callIdx);
-      if (ev) {
-        ev.title = d.title || ev.title;
-        ev.command = d.command || ev.command;
-      }
+      const ev = state.dreaming ? findToolEvent(d.callIdx) : (ensureActiveAssistant().events || []).find(x => x.callIdx === d.callIdx);
+      if (!ev) return;
+      ev.title = d.title || ev.title;
+      ev.command = d.command || ev.command;
       const label = d.title || (d.command || '').slice(0, 48);
-      if (label && msg._live && !msg._streamingProse) {
-        msg._liveLabel = label;
-        state.status = label;
-        renderHeaderAndComposer();
+      if (label && !state.dreaming) {
+        const msg = ensureActiveAssistant();
+        if (msg._live && !msg._streamingProse) {
+          msg._liveLabel = label;
+          state.status = label;
+          renderHeaderAndComposer();
+        }
       }
       renderMessages(false);
     });
     es.addEventListener('tool_output', e => {
       const d = JSON.parse(e.data);
-      const msg = ensureActiveAssistant();
-      const ev = (msg.events || []).find(x => x.callIdx === d.callIdx);
-      if (ev) ev.output = ((ev.output || '') + (d.chunk || '')).slice(-8192);
+      const ev = state.dreaming ? findToolEvent(d.callIdx) : (ensureActiveAssistant().events || []).find(x => x.callIdx === d.callIdx);
+      if (!ev) return;
+      ev.output = ((ev.output || '') + (d.chunk || '')).slice(-8192);
       renderMessages(false);
     });
     es.addEventListener('tool_ended', e => {
       const d = JSON.parse(e.data);
-      const msg = ensureActiveAssistant();
-      const ev = (msg.events || []).find(x => x.callIdx === d.callIdx);
-      if (ev) { ev.ok = !!d.ok; ev.running = false; }
+      const ev = state.dreaming ? findToolEvent(d.callIdx) : (ensureActiveAssistant().events || []).find(x => x.callIdx === d.callIdx);
+      if (!ev) return;
+      ev.ok = !!d.ok; ev.running = false;
       renderMessages(false);
     });
     es.addEventListener('stats', e => {
@@ -1314,8 +1440,10 @@ header {
   function renderHeaderAndComposer() {
     $('header-title').textContent = state.currentThreadTitle || 'Ciel';
     const dot = $('status-dot');
-    dot.className = 'dot' + (state.busy ? ' busy' : '');
-    $('status-text').textContent = state.busy ? (state.status || 'Working…') : 'Ready';
+    dot.className = 'dot' + (state.dreaming ? ' dreaming' : (state.busy ? ' busy' : ''));
+    $('status-text').textContent = state.dreaming
+      ? (state.dreamStatus || 'Dreaming…')
+      : (state.busy ? (state.status || 'Working…') : 'Ready');
     const btn = $('send-btn');
     if (state.busy) {
       btn.textContent = '■';
@@ -1427,6 +1555,34 @@ header {
     }
   }
 
+  function createDreamRow(m, inWelcome = false) {
+    const active = !!m.active;
+    const row = document.createElement('div');
+    row.className = 'dream-row' + (inWelcome ? ' in-welcome' : '');
+    if (active) {
+      const cv = document.createElement('canvas');
+      cv.className = 'orb-canvas';
+      row.appendChild(cv);
+      dreamOrb = getOrCreateOrb('dream', cv, 9);
+    } else {
+      const dot = document.createElement('span');
+      dot.className = 'dream-dot';
+      row.appendChild(dot);
+    }
+    const strip = document.createElement('span');
+    strip.className = 'dream-strip' + (active ? ' shimmer' : '');
+    strip.textContent = m.status || m.text || (active ? 'Dreaming...' : 'Dreamed');
+    row.appendChild(strip);
+    const ts = m.timestamp || (active ? state.dreamStartedAt : '');
+    if (ts) {
+      const time = document.createElement('span');
+      time.className = 'dream-time';
+      time.textContent = ts;
+      row.appendChild(time);
+    }
+    return row;
+  }
+
   function renderMessages(scrollToBottom) {
     const container = $('chat-inner');
     const scroller = $('chat-scroll');
@@ -1434,8 +1590,10 @@ header {
     container.innerHTML = '';
     welcomeOrb = null;
     inlineOrb = null;
+    dreamOrb = null;
 
-    if (!state.messages.length) {
+    const hasConversation = state.messages.some(m => m.role !== 'dream');
+    if (!hasConversation) {
       const w = document.createElement('div');
       w.className = 'welcome';
       const cv = document.createElement('canvas');
@@ -1445,11 +1603,27 @@ header {
       const p = document.createElement('p');
       p.textContent = 'Connected remotely to Ciel Studio.';
       w.append(cv, h2, p);
+      let hasActiveDream = false;
+      for (const m of state.messages) {
+        if (m.role === 'dream') {
+          if (m.active) hasActiveDream = true;
+          w.appendChild(createDreamRow(m, true));
+        }
+      }
+      if (state.dreaming && !hasActiveDream) {
+        w.appendChild(createDreamRow({
+          role: 'dream',
+          active: true,
+          status: state.dreamStatus || 'Dreaming...',
+          timestamp: state.dreamStartedAt || formatClockTime()
+        }, true));
+      }
       container.appendChild(w);
       welcomeOrb = getOrCreateOrb('welcome', cv, 24);
       return;
     }
 
+    let hasActiveDream = false;
     const lastIdx = state.messages.length - 1;
     state.messages.forEach((m, idx) => {
       if (m.role === 'user') {
@@ -1457,6 +1631,9 @@ header {
         b.className = 'msg-user';
         b.textContent = m.text || '';
         container.appendChild(b);
+      } else if (m.role === 'dream') {
+        if (m.active) hasActiveDream = true;
+        container.appendChild(createDreamRow(m, false));
       } else if (m.role === 'compaction') {
         const d = document.createElement('div');
         d.style.cssText = 'text-align:center;font-size:12px;color:var(--muted);padding:4px 0;';
@@ -1541,6 +1718,15 @@ header {
         container.appendChild(wrap);
       }
     });
+
+    if (state.dreaming && !hasActiveDream) {
+      container.appendChild(createDreamRow({
+        role: 'dream',
+        active: true,
+        status: state.dreamStatus || 'Dreaming...',
+        timestamp: state.dreamStartedAt || formatClockTime()
+      }, false));
+    }
 
     if (scrollToBottom || nearBottom) {
       scroller.scrollTop = scroller.scrollHeight;
