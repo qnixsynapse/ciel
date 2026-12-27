@@ -3125,14 +3125,41 @@ void ChatView::onSystemEvent(const QString& text, const QString& timestamp) {
     if (is_empty_mode_) {
         setLayoutEmptyMode(false);
     }
+    const bool was_generating = is_generating_;
+    render_throttle_.stop();
+    render_dirty_ = false;
+    reasoning_render_throttle_.stop();
+    active_tools_.clear();
+
     if (active_turn_.container) {
-        finalizeActiveTurnVisuals(0.0, false);
+        const bool empty_turn = !has_emitted_prose_
+            && active_prose_raw_.isEmpty()
+            && full_turn_prose_raw_.isEmpty()
+            && reasoning_ms_ == 0
+            && !in_reasoning_
+            && tool_call_count_ == 0
+            && !active_turn_.active_reasoning_label
+            && (!active_turn_.timeline_layout || active_turn_.timeline_layout->count() == 0);
+        if (empty_turn) {
+            QWidget* orphan = active_turn_.container.data();
+            thread_layout_->removeWidget(orphan);
+            orphan->hide();
+            orphan->deleteLater();
+        } else {
+            finalizeActiveTurnVisuals(0.0, false);
+        }
         active_turn_ = {};
     }
     const QString ts = timestamp.trimmed().isEmpty()
         ? QTime::currentTime().toString(QStringLiteral("HH:mm:ss"))
         : timestamp.trimmed();
     appendSystemEventRow(text, ts);
+    if (was_generating) {
+        beginSystemEventTurn();
+        if (composer_) {
+            composer_->setGenerating(true);
+        }
+    }
     scrollToBottom(true);
 }
 
