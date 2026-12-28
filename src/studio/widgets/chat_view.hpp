@@ -138,6 +138,11 @@ public:
     [[nodiscard]] quint64 requestId() const noexcept { return request_id_; }
     [[nodiscard]] State state() const noexcept { return state_; }
     void resolve(State state, bool emit_signal = true);
+    // Once decided, the card collapses into the CoT timeline drawer as a step row.
+    void setCoTDrawerTarget(QFrame* drawer, QVBoxLayout* timeline_layout) {
+        cot_drawer_ = drawer;
+        cot_timeline_ = timeline_layout;
+    }
 
 signals:
     void decisionMade(quint64 request_id, bool approved, bool allow_in_thread);
@@ -147,6 +152,8 @@ private slots:
     void applyTheme();
 
 private:
+    void collapseIntoCoT();
+
     ThemeManager* theme_ = nullptr;
     quint64 request_id_ = 0;
     QString action_;
@@ -169,6 +176,8 @@ private:
     QPushButton* deny_btn_ = nullptr;
     QPushButton* allow_btn_ = nullptr;
     QPushButton* allow_thread_btn_ = nullptr;
+    QPointer<QFrame> cot_drawer_;
+    QVBoxLayout* cot_timeline_ = nullptr;
 };
 
 class ChatView final : public QWidget {

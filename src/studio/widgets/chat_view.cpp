@@ -1246,9 +1246,9 @@ OutsideWorkspaceConfirmCard::OutsideWorkspaceConfirmCard(
         grid->addWidget(val_lbl, row, 1);
     };
 
-    addRow(0, QStringLiteral("Action"), action_val_label_);
-    addRow(1, QStringLiteral("Target"), path_val_label_);
-    addRow(2, QStringLiteral("Workspace"), workspace_val_label_);
+    addRow(0, QStringLiteral("ACTION"), action_val_label_);
+    addRow(1, QStringLiteral("TARGET"), path_val_label_);
+    addRow(2, QStringLiteral("WORKSPACE"), workspace_val_label_);
     action_val_label_->setText(action_);
     path_val_label_->setText(path_.isEmpty() ? QStringLiteral("(unknown)") : path_);
     workspace_val_label_->setText(workspace_.isEmpty() ? QStringLiteral("(none)") : workspace_);
@@ -1264,7 +1264,7 @@ OutsideWorkspaceConfirmCard::OutsideWorkspaceConfirmCard(
     deny_btn_->setCursor(Qt::PointingHandCursor);
     deny_btn_->setToolTip(QStringLiteral("Block this outside-workspace action"));
 
-    allow_btn_ = new QPushButton(QStringLiteral("Allow"), actions_row_);
+    allow_btn_ = new QPushButton(QStringLiteral("Allow once"), actions_row_);
     allow_btn_->setCursor(Qt::PointingHandCursor);
     allow_btn_->setToolTip(QStringLiteral("Allow for this tool call only"));
 
@@ -1272,9 +1272,9 @@ OutsideWorkspaceConfirmCard::OutsideWorkspaceConfirmCard(
     allow_thread_btn_->setCursor(Qt::PointingHandCursor);
     allow_thread_btn_->setToolTip(QStringLiteral("Allow this path for all tool calls in the current thread"));
 
+    act_h->addWidget(allow_thread_btn_);
     act_h->addWidget(deny_btn_);
     act_h->addWidget(allow_btn_);
-    act_h->addWidget(allow_thread_btn_);
     body_lay->addWidget(actions_row_);
 
     root->addWidget(body_widget_);
@@ -1312,6 +1312,7 @@ void OutsideWorkspaceConfirmCard::resolve(State state, bool emit_signal) {
     header_btn_->setCursor(Qt::PointingHandCursor);
 
     applyTheme();
+    collapseIntoCoT();
 
     if (emit_signal) {
         const bool approved = (state_ == State::AllowedCall || state_ == State::AllowedThread);
@@ -1329,18 +1330,38 @@ void OutsideWorkspaceConfirmCard::toggleExpanded() {
     chevron_label_->setText(expanded_ ? QStringLiteral("⌄") : QStringLiteral("›"));
 }
 
+void OutsideWorkspaceConfirmCard::collapseIntoCoT() {
+    if (!cot_drawer_ || !cot_timeline_) {
+        return;
+    }
+    QWidget* pw = parentWidget();
+    if (pw == cot_drawer_) {
+        return;
+    }
+    if (pw && pw->layout()) {
+        pw->layout()->removeWidget(this);
+    }
+    setParent(cot_drawer_);
+    cot_timeline_->addWidget(this);
+    // Tighten margins so the header dot lands on the drawer's rail column (x=7)
+    if (auto* root_lay = qobject_cast<QVBoxLayout*>(layout())) {
+        root_lay->setContentsMargins(2, 4, 8, 4);
+    }
+    if (header_btn_ && header_btn_->layout()) {
+        header_btn_->layout()->setContentsMargins(0, 2, 2, 2);
+    }
+}
+
 void OutsideWorkspaceConfirmCard::applyTheme() {
     const auto& pal = theme_->palette();
-    const bool dark = (pal.mode == ThemeMode::Dark);
-    const QString allow_fg = dark ? QStringLiteral("#4ade80") : QStringLiteral("#15803d");
-    const QString deny_fg = dark ? QStringLiteral("#f87171") : QStringLiteral("#b91c1c");
-    const QString warn_fg = dark ? QStringLiteral("#fbbf24") : QStringLiteral("#b45309");
-
+    // Design tokens: pending = neutral slate border + amber dot; the decision paints
+    // the border - green (toolColor) when allowed, amber (reasoningColor) when denied.
+    const QColor pending_border = ThemeManager::withAlpha(pal.textMuted, 0.45);
     const QColor border_col = (state_ == State::Pending)
-        ? ThemeManager::withAlpha(pal.reasoningColor, 0.55)
-        : pal.borderSubtle;
+        ? pending_border
+        : (state_ == State::Denied ? pal.reasoningColor : pal.toolColor);
     setStyleSheet(QStringLiteral(
-        "#outsideWorkspaceConfirmCard { background-color: %1; border: 1px solid %2; border-radius: 10px; }"
+        "#outsideWorkspaceConfirmCard { background-color: %1; border: 1px solid %2; border-radius: 12px; }"
     ).arg(pal.surfaceBg.name(), border_col.name(QColor::HexArgb)));
 
     const QString hdr_hover = (state_ == State::Pending) ? QStringLiteral("transparent") : pal.hoverBg.name();
@@ -1356,9 +1377,9 @@ void OutsideWorkspaceConfirmCard::applyTheme() {
         }
     )").arg(hdr_hover));
 
-    const QColor dot_col = (state_ == State::Pending)
+    const QColor dot_col = (state_ == State::Denied || state_ == State::Pending)
         ? pal.reasoningColor
-        : (state_ == State::Denied ? QColor(239, 68, 68) : QColor(34, 197, 94));
+        : pal.toolColor;
     if (dot_widget_) {
         static_cast<DotWidget*>(dot_widget_)->setColor(dot_col);
     }
@@ -1367,27 +1388,27 @@ void OutsideWorkspaceConfirmCard::applyTheme() {
     const QString short_target = file_name.isEmpty() ? path_ : file_name;
     QString title_text;
     QString badge_text;
-    QString badge_fg;
+    QColor badge_fg;
     switch (state_) {
     case State::Pending:
         title_text = QStringLiteral("Confirm outside-workspace %1").arg(action_);
         badge_text = QStringLiteral("PENDING");
-        badge_fg = warn_fg;
+        badge_fg = pal.reasoningColor;
         break;
     case State::AllowedCall:
         title_text = QStringLiteral("Allowed (this call) · %1 · %2").arg(action_, short_target);
         badge_text = QStringLiteral("ALLOWED");
-        badge_fg = allow_fg;
+        badge_fg = pal.toolColor;
         break;
     case State::AllowedThread:
         title_text = QStringLiteral("Allowed in thread · %1 · %2").arg(action_, short_target);
         badge_text = QStringLiteral("THREAD");
-        badge_fg = pal.accentFg.name();
+        badge_fg = pal.accentFg;
         break;
     case State::Denied:
         title_text = QStringLiteral("Denied · %1 · %2").arg(action_, short_target);
         badge_text = QStringLiteral("DENIED");
-        badge_fg = deny_fg;
+        badge_fg = pal.reasoningColor;
         break;
     }
 
@@ -1399,34 +1420,33 @@ void OutsideWorkspaceConfirmCard::applyTheme() {
         ? pal.textPrimary
         : (state_ == State::Denied ? pal.textMuted : pal.textSecondary);
     title_label_->setStyleSheet(QStringLiteral(
-        "background: transparent; border: none; font-size: 12.5px; font-weight: %1; color: %2;"
+        "background: transparent; border: none; font-size: 13px; font-weight: %1; color: %2;"
     ).arg(state_ == State::Pending ? 600 : 400).arg(title_col.name()));
 
     status_badge_->setText(badge_text);
     status_badge_->setStyleSheet(QStringLiteral(
-        "background-color: %1; border: 1px solid %2; border-radius: 5px; padding: 1px 6px; "
-        "font-family: \"JetBrains Mono\", \"Fira Code\", monospace; font-size: 10px; font-weight: 700; color: %3;"
-    ).arg(pal.windowBg.name(), pal.borderSubtle.name(), badge_fg));
+        "background: transparent; border: none; font-size: 10px; font-weight: 700; color: %1;"
+    ).arg(badge_fg.name()));
     chevron_label_->setStyleSheet(QStringLiteral("background: transparent; border: none; font-size: 12px; color: %1;").arg(pal.textMuted.name()));
 
     if (auto* details_box = body_widget_->findChild<QFrame*>(QStringLiteral("confirmDetailsBox"))) {
         details_box->setStyleSheet(QStringLiteral(
-            "#confirmDetailsBox { background-color: %1; border: 1px solid %2; border-radius: 8px; }"
-        ).arg(pal.windowBg.name(), pal.borderSubtle.name()));
+            "#confirmDetailsBox { background-color: %1; border: none; border-radius: 8px; }"
+        ).arg(pal.elevatedBg.name()));
     }
     for (QLabel* k : field_key_labels_) {
         k->setStyleSheet(QStringLiteral(
-            "background: transparent; border: none; font-size: 11px; font-weight: 600; color: %1;"
+            "background: transparent; border: none; font-size: 10px; font-weight: 600; color: %1;"
         ).arg(pal.textMuted.name()));
     }
     action_val_label_->setStyleSheet(QStringLiteral(
         "background: transparent; border: none; font-family: \"JetBrains Mono\", \"Fira Code\", monospace; "
-        "font-size: 11.5px; font-weight: 600; color: %1;"
-    ).arg(pal.textPrimary.name()));
+        "font-size: 11.5px; color: %1;"
+    ).arg(pal.textSecondary.name()));
     path_val_label_->setStyleSheet(QStringLiteral(
         "background: transparent; border: none; font-family: \"JetBrains Mono\", \"Fira Code\", monospace; "
         "font-size: 11.5px; color: %1;"
-    ).arg(state_ == State::Pending ? warn_fg : pal.textSecondary.name()));
+    ).arg(pal.textSecondary.name()));
     workspace_val_label_->setStyleSheet(QStringLiteral(
         "background: transparent; border: none; font-family: \"JetBrains Mono\", \"Fira Code\", monospace; "
         "font-size: 11px; color: %1;"
@@ -1434,21 +1454,21 @@ void OutsideWorkspaceConfirmCard::applyTheme() {
 
     deny_btn_->setStyleSheet(QStringLiteral(
         "QPushButton { background: transparent; color: %1; border: 1px solid %2; "
-        "border-radius: 6px; padding: 4px 12px; font-size: 12px; font-weight: 500; }"
+        "border-radius: 8px; padding: 4px 12px; font-size: 12px; font-weight: 500; }"
         "QPushButton:hover { background-color: %3; }"
-    ).arg(deny_fg, pal.border.name(), pal.hoverBg.name()));
+    ).arg(pal.dangerColor.name(), pal.border.name(), pal.hoverBg.name()));
 
     allow_btn_->setStyleSheet(QStringLiteral(
         "QPushButton { background-color: %1; color: %2; border: 1px solid %3; "
-        "border-radius: 6px; padding: 4px 12px; font-size: 12px; font-weight: 500; }"
+        "border-radius: 8px; padding: 4px 12px; font-size: 12px; font-weight: 500; }"
         "QPushButton:hover { background-color: %4; }"
-    ).arg(pal.elevatedBg.name(), pal.textPrimary.name(), pal.border.name(), pal.hoverBg.name()));
+    ).arg(pal.elevatedBg.name(), pal.textPrimary.name(), pending_border.name(QColor::HexArgb), pal.hoverBg.name()));
 
     allow_thread_btn_->setStyleSheet(QStringLiteral(
-        "QPushButton { background-color: %1; color: %2; border: 1px solid %1; "
-        "border-radius: 6px; padding: 4px 12px; font-size: 12px; font-weight: 600; }"
-        "QPushButton:hover { background-color: %3; border-color: %3; }"
-    ).arg(pal.accent.name(), pal.accentText.name(), pal.accentHover.name()));
+        "QPushButton { background: transparent; color: %1; border: none; "
+        "padding: 4px 8px; font-size: 12px; font-weight: 500; }"
+        "QPushButton:hover { color: %2; }"
+    ).arg(pal.textMuted.name(), pal.textPrimary.name()));
 }
 
 // ============================================================================
@@ -2738,12 +2758,21 @@ void ChatView::onOutsideWorkspaceConfirmRequested(quint64 request_id,
     QWidget* parent_w = active_turn_.container ? active_turn_.container.data() : thread_container_;
     auto* card = new OutsideWorkspaceConfirmCard(theme_, request_id, action, path, workspace, parent_w);
     pending_confirm_cards_.insert(request_id, card);
+    card->setCoTDrawerTarget(active_turn_.react_drawer.data(), active_turn_.timeline_layout);
     connect(card, &OutsideWorkspaceConfirmCard::decisionMade, this,
             [this](quint64 rid, bool approved, bool allow_in_thread) {
         pending_confirm_cards_.remove(rid);
         if (approved && active_turn_.event_strip && is_generating_) {
             active_turn_.event_strip->setText(QStringLiteral("Running tool..."));
             static_cast<ShimmerStripButton*>(active_turn_.event_strip.data())->setShimmerActive(true);
+        } else if (!approved && pending_confirm_cards_.isEmpty()
+                   && active_turn_.event_strip && is_generating_) {
+            static_cast<ShimmerStripButton*>(active_turn_.event_strip.data())->setShimmerActive(false);
+            active_turn_.event_strip->setText(QStringLiteral("Confirmation denied"));
+        }
+        if (active_turn_.event_chevron && active_turn_.timeline_layout
+            && active_turn_.timeline_layout->count() > 0) {
+            active_turn_.event_chevron->show();
         }
         emit outsideWorkspaceConfirmResolved(rid, approved, allow_in_thread);
     });
@@ -2779,6 +2808,10 @@ void ChatView::resolveOutsideWorkspaceConfirmFromRemote(quint64 request_id,
     if (approved && pending_confirm_cards_.isEmpty() && active_turn_.event_strip && is_generating_) {
         active_turn_.event_strip->setText(QStringLiteral("Running tool..."));
         static_cast<ShimmerStripButton*>(active_turn_.event_strip.data())->setShimmerActive(true);
+    }
+    if (active_turn_.event_chevron && active_turn_.timeline_layout
+        && active_turn_.timeline_layout->count() > 0) {
+        active_turn_.event_chevron->show();
     }
 }
 
