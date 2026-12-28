@@ -1208,6 +1208,22 @@ void Tui::clear_transient_status() {
     notify_redraw();
 }
 
+void Tui::set_input_disabled(bool disabled, const std::string& reason) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::string next_reason = disabled ? reason : std::string();
+        if (input_disabled_ == disabled && input_disabled_reason_ == next_reason) return;
+        input_disabled_ = disabled;
+        input_disabled_reason_ = std::move(next_reason);
+    }
+    notify_redraw();
+}
+
+bool Tui::is_input_disabled() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return input_disabled_;
+}
+
 void Tui::set_header(const TuiHeaderState& header) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -1621,7 +1637,15 @@ void Tui::render_visible() {
     (void)total_in_cols;
 
     std::string vis_input = input_buf_.substr(vis_start, vis_end - vis_start);
-    frame << "\x1b[" << in_row << ";1H\x1b[2K\x1b[96m" << prompt << "\x1b[0m" << vis_input;
+    if (input_disabled_) {
+        std::string msg = input_disabled_reason_.empty()
+            ? std::string("Input disabled...")
+            : input_disabled_reason_;
+        msg = truncate_command(msg, avail);
+        frame << "\x1b[" << in_row << ";1H\x1b[2K\x1b[90m" << prompt << msg << "\x1b[0m";
+    } else {
+        frame << "\x1b[" << in_row << ";1H\x1b[2K\x1b[96m" << prompt << "\x1b[0m" << vis_input;
+    }
 
     if (picker_open_ && rows_ >= 8 && cols_ >= 24) {
         int box_w = std::min(cols_ - 4, 78);
@@ -2017,6 +2041,8 @@ void Tui::render_visible() {
               << clipped_hint << "\x1b[36m";
         for (int i = 0; i < bot_dashes; ++i) frame << "─";
         frame << "┘\x1b[0m";
+        frame << "\x1b[?25l\x1b[?2026l";
+    } else if (input_disabled_) {
         frame << "\x1b[?25l\x1b[?2026l";
     } else {
         // Inline slash command popup menu right above the separator line
@@ -2783,7 +2809,7 @@ void Tui::commit_pasted_text(const std::string& raw_paste) {
             toolsets_add_input_ += single_line;
             return;
         }
-        if (toolsets_view_open_ || jobs_view_open_ || picker_open_ || confirm_open_) {
+        if (toolsets_view_open_ || jobs_view_open_ || picker_open_ || confirm_open_ || input_disabled_) {
             return;
         }
     }
@@ -3104,6 +3130,14 @@ bool Tui::handle_input_byte_seq(
     if (seq.size() == 1 && seq[0] == 15) {
         toggle_expand_tools();
         return true;
+    }
+
+    // Ignore all other input while disabled (e.g., during context compaction).
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (input_disabled_) {
+            return true;
+        }
     }
 
     // Tab (0x09): auto-complete highlighted item from slash command popup

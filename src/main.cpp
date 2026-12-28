@@ -901,9 +901,11 @@ int main(int argc, char** argv) {
     };
     cbs.on_compact_start = [&](const std::string& reason) {
         tui.set_transient_status("Compacting context (" + reason + ")...");
+        tui.set_input_disabled(true, "Compacting context (" + reason + ")...");
         set_header_status("Compacting");
     };
     cbs.on_compact_end = [&]() {
+        tui.set_input_disabled(false);
         tui.clear_transient_status();
         restore_base_status();
     };

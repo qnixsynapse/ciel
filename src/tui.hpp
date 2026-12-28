@@ -173,6 +173,8 @@ public:
     void record_reasoning_chunk();
     void set_transient_status(const std::string& text);
     void clear_transient_status();
+    void set_input_disabled(bool disabled, const std::string& reason = "");
+    bool is_input_disabled() const;
 
     void set_header(const TuiHeaderState& header);
 
@@ -325,6 +327,8 @@ private:
 
     std::string input_buf_;
     size_t input_cursor_ = 0; // byte offset in input_buf_
+    bool input_disabled_ = false;
+    std::string input_disabled_reason_;
     std::vector<PasteSpan> paste_spans_;
     size_t next_image_id_ = 1;
     bool enforce_modalities_ = false;
