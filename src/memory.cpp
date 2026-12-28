@@ -3520,7 +3520,22 @@ bool compact_dream_messages(
             break;
         }
         if (provider.is_context_exceeded_error(stream_res.response) && sum_prefix.size() > 2) {
-            sum_prefix.erase(sum_prefix.begin() + 1);
+            // Pop from the tail instead of index 1 to preserve the KV-cached prefix.
+            if (sum_prefix.back().is_object() && sum_prefix.back().value("role", "") == "tool") {
+                while (sum_prefix.size() > 2 &&
+                       sum_prefix.back().is_object() &&
+                       sum_prefix.back().value("role", "") == "tool") {
+                    sum_prefix.pop_back();
+                }
+                if (sum_prefix.size() > 2 &&
+                    sum_prefix.back().is_object() &&
+                    sum_prefix.back().value("role", "") == "assistant" &&
+                    sum_prefix.back().contains("tool_calls")) {
+                    sum_prefix.pop_back();
+                }
+            } else {
+                sum_prefix.pop_back();
+            }
             continue;
         }
         break;

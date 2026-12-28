@@ -313,6 +313,7 @@ private:
     void slot_save_worker_loop();
     void cancel_and_wait_idle_slot_save();
     void invalidate_current_thread_slot_state();
+    [[nodiscard]] nlohmann::json get_or_init_cached_tools();
     std::optional<int> maybe_restore_slot_before_inference();
     bool execute_idle_slot_save(const SlotSaveSnapshot& snap);
     [[nodiscard]] bool is_slot_save_unsupported_locked(const std::string& prov, const std::string& url) const;
@@ -338,6 +339,7 @@ private:
     bool cached_mod_has_status_ = false;
     bool cached_mod_is_loaded_ = false;
     std::string cached_mod_status_;
+    std::optional<nlohmann::json> cached_tools_;
     std::string reasoning_effort_;
     int max_tokens_ = 32768;
     int used_tokens_ = 0;

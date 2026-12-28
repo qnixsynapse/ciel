@@ -1509,20 +1509,21 @@ void test_reasoning_effort_and_compaction_request() {
 
     auto req_compact_default = ciel::Agent::build_compaction_request(msgs, "my-model");
     assert(!req_compact_default.contains("reasoning_effort"));
-    assert(req_compact_default["tool_choice"] == "none");
+    assert(!req_compact_default.contains("tool_choice"));
     assert(req_compact_default["stream"] == true);
     assert(req_compact_default["return_progress"] == true);
 
     auto req_compact_high = ciel::Agent::build_compaction_request(msgs, "my-model", "high");
-    // compaction must send the same reasoning_effort as chat requests to hit the KV cache
+    // compaction must send the same reasoning_effort and omit tool_choice to match chat requests and hit the KV cache
     assert(req_compact_high["reasoning_effort"] == "high");
-    assert(req_compact_high["tool_choice"] == "none");
+    assert(!req_compact_high.contains("tool_choice"));
     assert(req_compact_high["stream"] == true);
     assert(req_compact_high["return_progress"] == true);
 
     auto llama_prov = ciel::Provider::create("http://127.0.0.1:1", "llama");
     auto prov_compact = llama_prov->build_compaction_request(msgs, tools, "my-model", "medium");
     assert(prov_compact["reasoning_effort"] == "medium");
+    assert(!prov_compact.contains("tool_choice"));
     assert(prov_compact["return_progress"] == true);
 
     ciel::MemoryManager mem_mgr("/tmp/ciel_test_mem_effort_unused", "http://127.0.0.1:1", {}, false);
@@ -7186,7 +7187,7 @@ int main() {
         assert(req["input"][3]["call_id"] == "call_1");
 
         const auto comp_req = prov->build_compaction_request(msgs, tools, "gpt-4.1", "none");
-        assert(comp_req["tool_choice"] == "none");
+        assert(!comp_req.contains("tool_choice"));
         assert(!comp_req.contains("reasoning"));
 
         std::string content_acc;
@@ -7292,7 +7293,7 @@ int main() {
         assert(req["messages"][2]["content"][1]["tool_use_id"] == "tu_2");
 
         const auto comp_req = prov->build_compaction_request(msgs, tools, "claude-sonnet-4-20250514", "none");
-        assert(comp_req["tool_choice"]["type"] == "none");
+        assert(!comp_req.contains("tool_choice"));
         assert(!comp_req.contains("thinking"));
 
         std::string content_acc;

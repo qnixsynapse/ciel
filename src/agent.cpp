@@ -309,7 +309,6 @@ json Agent::build_compaction_request(
     json req = {
         {"messages", summarize_messages},
         {"tools", build_tool_schema()},
-        {"tool_choice", "none"},
         {"return_progress", true},
         {"stream", true},
         {"stream_options", {{"include_usage", true}}}
@@ -1219,6 +1218,7 @@ void Agent::reset_conversation() {
         resumed_from_disk_ = false;
         last_used_slot_id_ = -1;
         last_saved_prefix_hash_.clear();
+        cached_tools_.reset();
     }
     reload_session_memory();
     refresh_system_prompt();
@@ -1390,6 +1390,7 @@ bool Agent::resume_thread(const std::string& thread_id_or_filename, std::string*
         resumed_from_disk_ = true;
         last_used_slot_id_ = -1;
         last_saved_prefix_hash_.clear();
+        cached_tools_.reset();
     }
 
     if (callbacks_.on_stats_updated) {
@@ -1474,6 +1475,7 @@ bool Agent::rewind_to_user_turn(size_t user_turn_idx) {
         resumed_from_disk_ = false;
         last_used_slot_id_ = -1;
         last_saved_prefix_hash_.clear();
+        cached_tools_.reset();
     }
     invalidate_current_thread_slot_state();
     persist_thread();
@@ -1770,6 +1772,7 @@ void Agent::set_model(const std::string& model) {
         resumed_from_disk_ = false;
         last_used_slot_id_ = -1;
         last_saved_prefix_hash_.clear();
+        cached_tools_.reset();
     }
     memory_.set_preferred_model(new_model);
     bool should_refresh_prompt = false;
@@ -1807,6 +1810,7 @@ void Agent::set_provider(const std::string& provider_name) {
         resumed_from_disk_ = false;
         last_used_slot_id_ = -1;
         last_saved_prefix_hash_.clear();
+        cached_tools_.reset();
         slot_save_unsupported_ = false;
         slot_support_checked_provider_.clear();
         slot_support_checked_url_.clear();
@@ -1879,6 +1883,7 @@ void Agent::apply_runtime_config(const Config& cfg) {
         resumed_from_disk_ = false;
         last_used_slot_id_ = -1;
         last_saved_prefix_hash_.clear();
+        cached_tools_.reset();
         slot_save_unsupported_ = false;
         slot_support_checked_provider_.clear();
         slot_support_checked_url_.clear();
@@ -2115,10 +2120,7 @@ void Agent::run_turn_with_message(json initial_message) {
     }
 
     const std::optional<int> pinned_slot_id = maybe_restore_slot_before_inference();
-    json tools = build_tool_schema(active_model_modalities());
-    for (const auto& t : toolsets_.build_tool_schemas()) {
-        tools.push_back(t);
-    }
+    const json tools = get_or_init_cached_tools();
     int continuation_nudges = 0;
     bool exited_early = false;
 
@@ -2391,6 +2393,7 @@ void Agent::run_turn_with_message(json initial_message) {
                     slot_evaluated_on_server_ = false;
                     resumed_from_disk_ = false;
                     last_saved_prefix_hash_.clear();
+                    cached_tools_.reset();
                 }
                 invalidate_current_thread_slot_state();
                 if (callbacks_.on_compact_end) {
@@ -3065,17 +3068,47 @@ bool Agent::run_compaction(const std::string& reason, bool clear_cancel_flag) {
 
     HttpResponse resp;
     std::string summary;
+    std::vector<json> compact_tool_turns;
+    int compact_tool_iter = 0;
     int error_retries = 0;
-    const json tools = build_tool_schema(active_model_modalities());
+    const json tools = get_or_init_cached_tools();
+    int slot_id = -1;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        slot_id = last_used_slot_id_;
+    }
     while (!is_cancelled()) {
         summary.clear();
+        std::string reasoning_text;
+        std::string reasoning_key;
+        struct CompactToolCallAcc {
+            std::string id;
+            std::string name;
+            std::string arguments;
+        };
+        std::vector<CompactToolCallAcc> tool_calls;
+
         const bool use_sys_role = system_events_supported_.load();
         if (!use_sys_role) {
             downgrade_non_initial_system_messages(sum_prefix);
         }
         auto summarize_msgs = build_summarize_messages(sum_prefix, use_sys_role);
+        for (const auto& m : compact_tool_turns) {
+            summarize_msgs.push_back(m);
+        }
         json req = provider_->build_compaction_request(summarize_msgs, tools, model, reasoning_effort_);
+        if (provider_->name() == "llama") {
+            req["temperature"] = config_.sampler_temperature;
+            req["top_p"] = config_.sampler_top_p;
+            req["top_k"] = config_.sampler_top_k;
+            req["min_p"] = config_.sampler_min_p;
+            req["repeat_penalty"] = config_.sampler_repeat_penalty;
+            req["timings_per_token"] = true;
+        }
         if (provider_->capabilities().supports_slots && !model.empty() && !provider_->base_url().empty()) {
+            if (slot_id >= 0) {
+                req["id_slot"] = slot_id;
+            }
             SlotStateStore store_copy("", "");
             std::string tid_copy;
             {
@@ -3084,15 +3117,34 @@ bool Agent::run_compaction(const std::string& reason, bool clear_cancel_flag) {
                 tid_copy = thread_id_;
             }
             if (!tid_copy.empty()) {
-                store_copy.claim_slot_owner(provider_->base_url(), model, tid_copy, "compact", 0);
+                store_copy.claim_slot_owner(
+                    provider_->base_url(), model, tid_copy, "compact", slot_id >= 0 ? slot_id : 0);
             }
         }
 
         ProviderStreamCallbacks stream_cbs;
+        stream_cbs.on_reasoning_delta = [&](const std::string& rk, const std::string& rtok) {
+            if (reasoning_key.empty()) reasoning_key = rk;
+            reasoning_text += rtok;
+        };
         stream_cbs.on_content_delta = [&](const std::string& tok) {
             summary += tok;
             if (callbacks_.on_compact_token) {
                 callbacks_.on_compact_token();
+            }
+        };
+        stream_cbs.on_tool_call_delta = [&](size_t idx, const std::string& id, const std::string& name, const std::string& args) {
+            if (idx >= tool_calls.size()) {
+                tool_calls.resize(idx + 1);
+            }
+            if (!id.empty()) {
+                tool_calls[idx].id = id;
+            }
+            if (!name.empty()) {
+                tool_calls[idx].name += name;
+            }
+            if (!args.empty()) {
+                tool_calls[idx].arguments += args;
             }
         };
         auto stream_res = provider_->stream_chat_completion(
@@ -3103,6 +3155,45 @@ bool Agent::run_compaction(const std::string& reason, bool clear_cancel_flag) {
         );
         resp = std::move(stream_res.response);
         if (resp.ok()) {
+            if (!tool_calls.empty()) {
+                json tc_json = json::array();
+                for (size_t i = 0; i < tool_calls.size(); ++i) {
+                    if (tool_calls[i].id.empty()) {
+                        tool_calls[i].id = "call_compact_" + std::to_string(compact_tool_iter) + "_" + std::to_string(i);
+                    }
+                    const std::string& raw_args = tool_calls[i].arguments;
+                    std::string safe_args = (!raw_args.empty() && json::accept(raw_args))
+                        ? raw_args
+                        : (raw_args.empty() ? std::string("{}") : json({{"_invalid_arguments", raw_args}}).dump());
+                    tc_json.push_back({
+                        {"id", tool_calls[i].id},
+                        {"type", "function"},
+                        {"function", {
+                            {"name", tool_calls[i].name},
+                            {"arguments", std::move(safe_args)}
+                        }}
+                    });
+                }
+                ++compact_tool_iter;
+                json amsg = {{"role", "assistant"}, {"tool_calls", std::move(tc_json)}};
+                if (!summary.empty()) {
+                    amsg["content"] = summary;
+                } else {
+                    amsg["content"] = nullptr;
+                }
+                if (!reasoning_text.empty()) {
+                    amsg[reasoning_key.empty() ? "reasoning_content" : reasoning_key] = std::move(reasoning_text);
+                }
+                compact_tool_turns.push_back(std::move(amsg));
+                for (const auto& tc : tool_calls) {
+                    compact_tool_turns.push_back({
+                        {"role", "tool"},
+                        {"tool_call_id", tc.id},
+                        {"content", "Error: you cannot call a tool, you are in compaction mode"}
+                    });
+                }
+                continue;
+            }
             break;
         }
         if (is_cancelled() || resp.error == "Cancelled") {
@@ -3112,8 +3203,35 @@ bool Agent::run_compaction(const std::string& reason, bool clear_cancel_flag) {
             }
             return false;
         }
-        if (provider_->is_context_exceeded_error(resp) && sum_prefix.size() > 2) {
-            sum_prefix.erase(sum_prefix.begin() + 1);
+        if (provider_->is_context_exceeded_error(resp) && (sum_prefix.size() > 2 || !compact_tool_turns.empty())) {
+            // Pop from the tail instead of index 1 to preserve the KV-cached prefix.
+            if (!compact_tool_turns.empty()) {
+                while (!compact_tool_turns.empty() &&
+                       compact_tool_turns.back().is_object() &&
+                       compact_tool_turns.back().value("role", "") == "tool") {
+                    compact_tool_turns.pop_back();
+                }
+                if (!compact_tool_turns.empty() &&
+                    compact_tool_turns.back().is_object() &&
+                    compact_tool_turns.back().value("role", "") == "assistant" &&
+                    compact_tool_turns.back().contains("tool_calls")) {
+                    compact_tool_turns.pop_back();
+                }
+            } else if (sum_prefix.back().is_object() && sum_prefix.back().value("role", "") == "tool") {
+                while (sum_prefix.size() > 2 &&
+                       sum_prefix.back().is_object() &&
+                       sum_prefix.back().value("role", "") == "tool") {
+                    sum_prefix.pop_back();
+                }
+                if (sum_prefix.size() > 2 &&
+                    sum_prefix.back().is_object() &&
+                    sum_prefix.back().value("role", "") == "assistant" &&
+                    sum_prefix.back().contains("tool_calls")) {
+                    sum_prefix.pop_back();
+                }
+            } else {
+                sum_prefix.pop_back();
+            }
             continue;
         }
         if (provider_->is_invalid_tool_json_error(resp) &&
@@ -3253,6 +3371,7 @@ bool Agent::run_compaction(const std::string& reason, bool clear_cancel_flag) {
             resumed_from_disk_ = false;
             last_used_slot_id_ = -1;
             last_saved_prefix_hash_.clear();
+            cached_tools_.reset();
         } else {
             if (callbacks_.on_compact_end) callbacks_.on_compact_end();
             return false;
@@ -3296,6 +3415,26 @@ void Agent::mark_slot_save_unsupported(const std::string& prov, const std::strin
         slot_save_unsupported_ = true;
         slot_support_checked_provider_ = prov;
         slot_support_checked_url_ = url;
+    }
+}
+
+nlohmann::json Agent::get_or_init_cached_tools() {
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (cached_tools_.has_value()) {
+            return *cached_tools_;
+        }
+    }
+    json tools = build_tool_schema(active_model_modalities());
+    for (const auto& t : toolsets_.build_tool_schemas()) {
+        tools.push_back(t);
+    }
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (!cached_tools_.has_value()) {
+            cached_tools_ = tools;
+        }
+        return *cached_tools_;
     }
 }
 

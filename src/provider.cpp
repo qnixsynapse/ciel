@@ -451,7 +451,6 @@ nlohmann::json Provider::build_compaction_request(
     nlohmann::json req = {
         {"messages", summarize_messages},
         {"tools", tools},
-        {"tool_choice", "none"},
         {"stream", true},
         {"stream_options", {{"include_usage", true}}},
         {"return_progress", true}

@@ -278,9 +278,7 @@ nlohmann::json OpenAIResponsesProvider::build_compaction_request(
     const std::string& model,
     const std::string& reasoning_effort
 ) const {
-    nlohmann::json req = build_chat_request(summarize_messages, tools, model, reasoning_effort);
-    req["tool_choice"] = "none";
-    return req;
+    return build_chat_request(summarize_messages, tools, model, reasoning_effort);
 }
 
 void OpenAIResponsesProvider::parse_responses_event(
