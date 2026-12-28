@@ -3419,6 +3419,10 @@ void AgentBridge::setToolsetEnabled(const QString& name, bool enabled) {
         agent_->set_toolset_enabled(target, enabled);
     }
     refreshToolsets();
+    if (enabled) {
+        // Attempt connection right away so auth is only demanded if the server 401s.
+        connectToolset(name);
+    }
 }
 
 void AgentBridge::authenticateToolset(const QString& name) {

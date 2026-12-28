@@ -255,7 +255,9 @@ void ToolsetsPage::rebuildList() {
     // Update attention banner
     QVector<const ToolsetItem*> needing_attention;
     for (const auto& item : items_) {
-        const bool needs_auth = (item.enabled && item.authMode == QStringLiteral("oauth") && !item.authenticated);
+        // Auth is only "needed" if the server is not connected without it: many free
+        // MCP servers work unauthenticated, and connected servers never nag.
+        const bool needs_auth = (item.enabled && !item.connected && item.authMode == QStringLiteral("oauth") && !item.authenticated);
         const bool has_err = (item.enabled && !item.lastError.isEmpty());
         if (needs_auth || has_err) {
             needing_attention.push_back(&item);
@@ -300,7 +302,7 @@ void ToolsetsPage::rebuildList() {
 
         // Status dot
         const bool needs_attention = !item.lastError.isEmpty() ||
-            (item.enabled && item.authMode == QStringLiteral("oauth") && !item.authenticated);
+            (item.enabled && !item.connected && item.authMode == QStringLiteral("oauth") && !item.authenticated);
         const QColor dot_color = item.connected
             ? p.toolColor
             : (needs_attention ? p.reasoningColor : p.textMuted);
@@ -357,7 +359,7 @@ void ToolsetsPage::rebuildList() {
         row->addWidget(count_lbl);
 
         // Contextual action button (only if disconnected or needs OAuth)
-        if (item.authMode == QStringLiteral("oauth") && !item.authenticated) {
+        if (item.authMode == QStringLiteral("oauth") && !item.authenticated && !item.connected) {
             auto* auth_btn = new QPushButton(QStringLiteral("Authorize"), card);
             auth_btn->setObjectName(QStringLiteral("toolsetsSecondaryBtn"));
             auth_btn->setCursor(Qt::PointingHandCursor);

@@ -1321,6 +1321,12 @@ int main(int argc, char** argv) {
                             }
                             ciel::save_settings(cfg);
                             agent.set_toolset_enabled(name, en);
+                            if (en) {
+                                // Try connecting immediately so auth is only demanded if the server 401s.
+                                std::thread([&, name]() {
+                                    agent.toolsets().connect_toolset(name, ciel::OAuthCallbacks{}, nullptr);
+                                }).detach();
+                            }
                         };
                         tcb.add = [&](const std::string& name, const std::string& url, const std::string& auth_mode, const std::string& token) {
                             ciel::ToolsetConfig ts;
@@ -1446,6 +1452,17 @@ int main(int argc, char** argv) {
                         ciel::save_settings(cfg);
                         agent.set_toolset_enabled(name, en);
                         tui.add_notice("Toolset '" + name + "' " + (en ? "enabled" : "disabled"));
+                        if (en) {
+                            std::thread([&, name]() {
+                                std::string err;
+                                const bool ok = agent.toolsets().connect_toolset(name, ciel::OAuthCallbacks{}, &err);
+                                if (ok) {
+                                    tui.add_notice("Connected to '" + name + "'");
+                                } else {
+                                    tui.add_notice("Connect '" + name + "' failed: " + err);
+                                }
+                            }).detach();
+                        }
                         return;
                     }
                     if (sub == "auth" && toks.size() >= 3) {
