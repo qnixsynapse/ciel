@@ -6,6 +6,7 @@
 #include <QHash>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QListWidget>
 #include <QPair>
 #include <QProgressBar>
@@ -44,7 +45,6 @@ signals:
     void toolsetsRequested();
     void settingsRequested();
     void jobsPanelRequested();
-    void themeToggleRequested();
     void quitRequested();
 
 private slots:
@@ -58,6 +58,7 @@ private:
     void addFinishedToggleRow(int total, int killed, int failed, int done);
 
     ThemeManager* theme_ = nullptr;
+    QMenu* theme_menu_ = nullptr;
     QWidget* brand_dot_ = nullptr;
     QLabel* brand_title_ = nullptr;
     QLineEdit* search_edit_ = nullptr;

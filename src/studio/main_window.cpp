@@ -691,7 +691,6 @@ void MainWindow::wireSignals() {
     });
     connect(sidebar_, &SidebarWidget::threadDeleteRequested, bridge_, &AgentBridge::deleteThread);
     connect(bridge_, &AgentBridge::threadDeletedActive, this, &MainWindow::handleNewChat);
-    connect(sidebar_, &SidebarWidget::themeToggleRequested, theme_, &ThemeManager::toggleMode);
     connect(sidebar_, &SidebarWidget::quitRequested, this, &MainWindow::handleQuitRequested);
 
     // In-app watch service & unified tray

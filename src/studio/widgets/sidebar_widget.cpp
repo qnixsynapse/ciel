@@ -254,9 +254,22 @@ SidebarWidget::SidebarWidget(ThemeManager* theme, QWidget* parent)
 
     theme_btn_ = new QPushButton(this);
     theme_btn_->setCursor(Qt::PointingHandCursor);
-    theme_btn_->setFixedHeight(32);
-    theme_btn_->setToolTip(QStringLiteral("Toggle light/dark theme"));
-    connect(theme_btn_, &QPushButton::clicked, this, &SidebarWidget::themeToggleRequested);
+    theme_btn_->setFixedSize(32, 32); // icon-only toggle; menu carries Auto/Dark/Light
+    theme_btn_->setToolTip(QStringLiteral("Theme: Auto (System) / Dark / Light"));
+    theme_menu_ = new QMenu(this);
+    const std::pair<ThemePreference, QString> theme_entries[] = {
+        {ThemePreference::Auto, QStringLiteral("Auto (System)")},
+        {ThemePreference::Dark, QStringLiteral("Dark")},
+        {ThemePreference::Light, QStringLiteral("Light")},
+    };
+    for (const auto& entry : theme_entries) {
+        auto* act = theme_menu_->addAction(entry.second, this, [this, pref = entry.first]() {
+            theme_->setPreference(pref);
+        });
+        act->setData(static_cast<int>(entry.first));
+        act->setCheckable(true);
+    }
+    theme_btn_->setMenu(theme_menu_);
 
     quit_btn_ = new QPushButton(QStringLiteral("Quit"), this);
     quit_btn_->hide();
@@ -865,15 +878,25 @@ void SidebarWidget::applyTheme() {
             background-color: transparent;
             border: none;
             border-radius: 9px;
-            font-size: 17px;
+            font-size: 16px;
             color: %1;
         }
         QPushButton:hover {
             background-color: %2;
             color: %3;
         }
-    )").arg(pal.textPrimary.name(), pal.hoverBg.name(), pal.textPrimary.name()));
-    theme_btn_->setText(theme_->isDark() ? QStringLiteral("\u2600  Dark") : QStringLiteral("\u263E  Light"));
+    )").arg(pal.textSecondary.name(), pal.hoverBg.name(), pal.textPrimary.name()));
+    for (QAction* act : theme_menu_->actions()) {
+        act->setChecked(act->data().toInt() == static_cast<int>(theme_->preference()));
+    }
+    const auto pref = theme_->preference();
+    if (pref == ThemePreference::Auto) {
+        theme_btn_->setText(QStringLiteral("\u25D0")); // ◐
+    } else if (theme_->isDark()) {
+        theme_btn_->setText(QStringLiteral("\u263E")); // ☾
+    } else {
+        theme_btn_->setText(QStringLiteral("\u2600")); // ☀
+    }
 
     quit_btn_->setStyleSheet(QStringLiteral(R"(
         QPushButton {
