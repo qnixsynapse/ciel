@@ -42,6 +42,7 @@ void AgentBridge::initBridge(bool load_from_settings) {
     qRegisterMetaType<ChatMessageItem>("ciel::studio::ChatMessageItem");
     qRegisterMetaType<ModelItem>("ciel::studio::ModelItem");
     qRegisterMetaType<JobSummary>("ciel::studio::JobSummary");
+    qRegisterMetaType<ToolsetItem>("ciel::studio::ToolsetItem");
     qRegisterMetaType<CliSessionSnapshot>("ciel::studio::CliSessionSnapshot");
     qRegisterMetaType<ciel::ModelInputModalities>("ciel::ModelInputModalities");
     qRegisterMetaType<QVector<ThreadSummary>>("QVector<ciel::studio::ThreadSummary>");
@@ -49,6 +50,7 @@ void AgentBridge::initBridge(bool load_from_settings) {
     qRegisterMetaType<QVector<ChatMessageItem>>("QVector<ciel::studio::ChatMessageItem>");
     qRegisterMetaType<QVector<ModelItem>>("QVector<ciel::studio::ModelItem>");
     qRegisterMetaType<QVector<JobSummary>>("QVector<ciel::studio::JobSummary>");
+    qRegisterMetaType<QVector<ToolsetItem>>("QVector<ciel::studio::ToolsetItem>");
 
     if (load_from_settings) {
         ciel::load_settings(config_);
@@ -468,6 +470,14 @@ void AgentBridge::start() {
     enqueueTask([this]() {
         agent_->initialize();
         agent_->touch_activity("studio");
+        // Auto-connect enabled remote MCP toolsets in the background so startup never blocks.
+        std::thread([this]() {
+            if (!agent_) return;
+            agent_->toolsets().connect_enabled();
+            QMetaObject::invokeMethod(this, [this]() {
+                refreshToolsets();
+            }, Qt::QueuedConnection);
+        }).detach();
         const QString model = QString::fromStdString(agent_->active_model());
         const auto mods = agent_->active_model_modalities();
         const QString effort = QString::fromStdString(agent_->reasoning_effort());
@@ -3307,6 +3317,145 @@ void AgentBridge::pollCliSessionsAndThreads(bool reload_active_cli_thread) {
     } else if (snap_changed && !busy_.load()) {
         refreshThreads();
     }
+}
+
+namespace {
+
+QVector<ToolsetItem> snapshotToolsetItems(const ciel::Agent* agent) {
+    QVector<ToolsetItem> out;
+    if (!agent) return out;
+    const auto statuses = agent->toolsets().statuses();
+    out.reserve(static_cast<int>(statuses.size()));
+    for (const auto& st : statuses) {
+        ToolsetItem item;
+        item.name = QString::fromStdString(st.config.name);
+        item.url = QString::fromStdString(st.config.url);
+        item.description = QString::fromStdString(st.config.description);
+        item.enabled = st.config.enabled;
+        item.authMode = QString::fromStdString(ciel::toolset_auth_mode_to_string(st.config.auth_mode));
+        item.connected = st.connected;
+        item.authenticated = st.authenticated;
+        item.toolCount = static_cast<int>(st.tool_count);
+        item.lastError = QString::fromStdString(st.last_error);
+        out.push_back(std::move(item));
+    }
+    return out;
+}
+
+} // namespace
+
+void AgentBridge::refreshToolsets() {
+    QVector<ToolsetItem> items;
+    if (agent_) {
+        items = snapshotToolsetItems(agent_.get());
+    }
+    emit toolsetsUpdated(items);
+}
+
+void AgentBridge::upsertToolset(const ciel::ToolsetConfig& ts) {
+    ciel::Config updated;
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        bool replaced = false;
+        for (auto& existing : config_.toolsets) {
+            if (existing.name == ts.name) {
+                existing = ts;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) {
+            config_.toolsets.push_back(ts);
+        }
+        updated = config_;
+    }
+    ciel::save_settings(updated);
+    if (agent_) {
+        agent_->toolsets().set_configs(updated.toolsets);
+    }
+    refreshToolsets();
+    if (ts.enabled) {
+        connectToolset(QString::fromStdString(ts.name));
+    }
+}
+
+void AgentBridge::removeToolset(const QString& name) {
+    const std::string target = name.toStdString();
+    ciel::Config updated;
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        auto& list = config_.toolsets;
+        list.erase(std::remove_if(list.begin(), list.end(),
+                                  [&](const auto& t) { return t.name == target; }),
+                   list.end());
+        updated = config_;
+    }
+    ciel::save_settings(updated);
+    if (agent_) {
+        agent_->toolsets().set_configs(updated.toolsets);
+    }
+    refreshToolsets();
+}
+
+void AgentBridge::setToolsetEnabled(const QString& name, bool enabled) {
+    const std::string target = name.toStdString();
+    ciel::Config updated;
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        for (auto& t : config_.toolsets) {
+            if (t.name == target) {
+                t.enabled = enabled;
+                break;
+            }
+        }
+        updated = config_;
+    }
+    ciel::save_settings(updated);
+    if (agent_) {
+        agent_->set_toolset_enabled(target, enabled);
+    }
+    refreshToolsets();
+}
+
+void AgentBridge::authenticateToolset(const QString& name) {
+    if (!agent_) return;
+    const std::string target = name.toStdString();
+    std::thread([this, name, target]() {
+        ciel::OAuthCallbacks cb;
+        cb.on_status = [this, name](ciel::OAuthStatus, const std::string& detail) {
+            const QString msg = QString::fromStdString(detail);
+            QMetaObject::invokeMethod(this, [this, name, msg]() {
+                emit toolsetOAuthStatus(name, msg, false, true);
+            }, Qt::QueuedConnection);
+        };
+        cb.on_authorize_url = [this, name](const std::string& url) {
+            const QString qurl = QString::fromStdString(url);
+            QMetaObject::invokeMethod(this, [this, name, qurl]() {
+                emit toolsetOAuthUrlRequested(name, qurl);
+            }, Qt::QueuedConnection);
+        };
+        std::string err;
+        const bool ok = agent_->toolsets().authenticate(target, cb, &err);
+        const QString final_msg = ok ? QStringLiteral("Authenticated") : QString::fromStdString(err);
+        QMetaObject::invokeMethod(this, [this, name, final_msg, ok]() {
+            emit toolsetOAuthStatus(name, final_msg, true, ok);
+            refreshToolsets();
+        }, Qt::QueuedConnection);
+    }).detach();
+}
+
+void AgentBridge::connectToolset(const QString& name) {
+    if (!agent_) return;
+    const std::string target = name.toStdString();
+    std::thread([this, name, target]() {
+        std::string err;
+        const bool ok = agent_->toolsets().connect_toolset(target, ciel::OAuthCallbacks{}, &err);
+        const QString msg = ok ? QStringLiteral("Connected") : QString::fromStdString(err);
+        QMetaObject::invokeMethod(this, [this, name, msg, ok]() {
+            emit toolsetOAuthStatus(name, msg, true, ok);
+            refreshToolsets();
+        }, Qt::QueuedConnection);
+    }).detach();
 }
 
 } // namespace ciel::studio

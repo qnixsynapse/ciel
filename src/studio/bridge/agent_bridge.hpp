@@ -96,6 +96,18 @@ struct JobSummary {
     QString outputTail;
 };
 
+struct ToolsetItem {
+    QString name;
+    QString url;
+    QString description;
+    bool enabled = true;
+    QString authMode; // "oauth", "bearer", or "none"
+    bool connected = false;
+    bool authenticated = false;
+    int toolCount = 0;
+    QString lastError;
+};
+
 struct CliSessionSnapshot {
     QStringList ownedThreadIds;
     bool anyBusy = false;
@@ -153,6 +165,12 @@ public:
     void reloadUserProfile();
     void killJob(int job_id);
     void refreshJobs();
+    void refreshToolsets();
+    void upsertToolset(const ciel::ToolsetConfig& cfg);
+    void removeToolset(const QString& name);
+    void setToolsetEnabled(const QString& name, bool enabled);
+    void authenticateToolset(const QString& name);
+    void connectToolset(const QString& name);
     void triggerDream();
     void requestDreamViewCheck();
     void triggerCompact();
@@ -217,6 +235,9 @@ signals:
     void modelsRefreshed(const QVector<ciel::studio::ModelItem>& models, const QString& error);
     void modelActionFinished(const QString& model, bool is_load, bool ok, const QString& error);
     void jobsUpdated(const QVector<ciel::studio::JobSummary>& jobs);
+    void toolsetsUpdated(const QVector<ciel::studio::ToolsetItem>& items);
+    void toolsetOAuthUrlRequested(const QString& name, const QString& url);
+    void toolsetOAuthStatus(const QString& name, const QString& status, bool done, bool ok);
     void modelChanged(const QString& model);
     void activeModalitiesChanged(const ciel::ModelInputModalities& modalities, const QString& model);
     void effortChanged(const QString& effort);
@@ -399,9 +420,11 @@ Q_DECLARE_METATYPE(ciel::studio::ReActEventItem)
 Q_DECLARE_METATYPE(ciel::studio::ChatMessageItem)
 Q_DECLARE_METATYPE(ciel::studio::ModelItem)
 Q_DECLARE_METATYPE(ciel::studio::JobSummary)
+Q_DECLARE_METATYPE(ciel::studio::ToolsetItem)
 Q_DECLARE_METATYPE(ciel::studio::CliSessionSnapshot)
 Q_DECLARE_METATYPE(ciel::ModelInputModalities)
 Q_DECLARE_METATYPE(QVector<ciel::studio::ThreadSummary>)
 Q_DECLARE_METATYPE(QVector<ciel::studio::ChatMessageItem>)
 Q_DECLARE_METATYPE(QVector<ciel::studio::ModelItem>)
 Q_DECLARE_METATYPE(QVector<ciel::studio::JobSummary>)
+Q_DECLARE_METATYPE(QVector<ciel::studio::ToolsetItem>)

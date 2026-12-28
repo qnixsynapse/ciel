@@ -36,6 +36,7 @@ signals:
     void telemetryToggled(bool checked);
     void threadSelected(const QString& thread_id);
     void threadDeleteRequested(const QString& thread_id);
+    void toolsetsRequested();
     void settingsRequested();
     void jobsPanelRequested();
     void themeToggleRequested();
@@ -76,6 +77,8 @@ private:
     QVBoxLayout* jobs_layout_ = nullptr;
 
     QListWidget* chats_list_ = nullptr;
+    QPushButton* toolsets_btn_ = nullptr;
+    QLabel* toolsets_icon_ = nullptr;
     QPushButton* settings_btn_ = nullptr;
     QLabel* settings_icon_ = nullptr;
     QPushButton* theme_btn_ = nullptr;

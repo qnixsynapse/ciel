@@ -14,6 +14,7 @@
 #include "widgets/settings_page.hpp"
 #include "widgets/sidebar_widget.hpp"
 #include "widgets/telemetry_dashboard.hpp"
+#include "widgets/toolsets_page.hpp"
 
 #include <QEvent>
 #include <QFrame>
@@ -123,6 +124,7 @@ private:
     QStackedWidget* stack_ = nullptr;
     ChatView* chat_view_ = nullptr;
     SettingsPage* settings_page_ = nullptr;
+    ToolsetsPage* toolsets_page_ = nullptr;
 
     QWidget* toast_layer_ = nullptr;
     QVBoxLayout* toast_layout_ = nullptr;

@@ -282,6 +282,16 @@ bool load_settings(Config& cfg, const std::string& path) {
                 cfg.dream_times = std::move(times);
             }
         }
+        if (j.contains("toolsets") && j["toolsets"].is_array()) {
+            std::vector<ToolsetConfig> loaded_toolsets;
+            for (const auto& item : j["toolsets"]) {
+                ToolsetConfig ts;
+                if (toolset_config_from_json(item, ts)) {
+                    loaded_toolsets.push_back(std::move(ts));
+                }
+            }
+            cfg.toolsets = std::move(loaded_toolsets);
+        }
         return true;
     } catch (...) {
         return false;
@@ -326,6 +336,13 @@ bool save_settings(const Config& cfg, const std::string& path) {
         j["reasoning_effort"] = cfg.reasoning_effort;
         j["auto_dream_enabled"] = cfg.auto_dream_enabled;
         j["dream_times"] = cfg.dream_times;
+        if (!cfg.toolsets.empty()) {
+            nlohmann::json ts_arr = nlohmann::json::array();
+            for (const auto& ts : cfg.toolsets) {
+                ts_arr.push_back(toolset_config_to_json(ts));
+            }
+            j["toolsets"] = std::move(ts_arr);
+        }
         j["hide_sidebar_by_default"] = cfg.hide_sidebar_by_default;
         j["run_watch_daemon"] = cfg.run_watch_daemon;
         j["web_server_enabled"] = cfg.web_server_enabled;

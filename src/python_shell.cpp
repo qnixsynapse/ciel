@@ -42,6 +42,7 @@ import sys
 import tempfile
 import time
 import traceback
+import types
 
 os.environ.setdefault("MPLBACKEND", "Agg")
 
@@ -1390,6 +1391,188 @@ class _File:
 
 file = _File()
 
+_SKILLS_API_DOCS = {
+    "file": {
+        "summary": "Line-numbered reads, exact anchor-based edits, and atomic writes.",
+        "description": (
+            "file (preloaded global; no import needed)\n"
+            "- file.read(path, start_line=1, end_line=None, numbered=True)\n"
+            "  Line-numbered file read; returns an unnumbered str slice (or '' on empty/EOF) without printing.\n"
+            "  Auto-displays a numbered view when it is the last expression of a cell.\n"
+            "  Default cap 400 lines, max 800 per call.\n"
+            "- file.edit(path, old_string, new_string, replace_all=False)\n"
+            "  Exact anchor-based replacement; errors on 0 or >1 matches (unless replace_all=True).\n"
+            "  Writes atomically and prints a single-line edit summary.\n"
+            "- file.edits(path, [(old, new), ...], replace_all=False)\n"
+            "  Applies multiple exact anchor-based replacements atomically.\n"
+            "- file.write(path, content, overwrite=False, force=False)\n"
+            "  Full-file write; refuses implicit clobbers and empty/truncated payloads unless explicit.\n"
+            "  Snapshots previous bytes on overwrite and prints a single-line write summary."
+        ),
+    },
+    "jobs": {
+        "summary": "Managed background shell jobs that persist across context compaction.",
+        "description": (
+            "jobs (preloaded global; no import needed)\n"
+            "- Avoid subprocess and bash overuse.\n"
+            "- Job IDs persist across context compaction; call jobs.list() to re-orient.\n"
+            "- jobs.list(): list active and recent background jobs.\n"
+            "- jobs.spawn(cmd, task=..., cwd=None, env=None, shell=None): spawn a managed background job without detaching the REPL.\n"
+            "- jobs.status(job_id) / jobs.logs(job_id, ...) / jobs.kill(job_id): inspect or stop a job.\n"
+            "- For long-running work, either use jobs.spawn(...) or pass call-level timeout=0 on python_shell with a plain blocking inner call (detaches the worker).\n"
+            "- Never pass timeout<=0 to an inner subprocess call (blocked; CPython would kill the child with TimeoutExpired)."
+        ),
+    },
+    "memory": {
+        "summary": "Search topic pages, record episodic notes, and read past threads.",
+        "description": (
+            "memory (preloaded global; no import needed; core memory.md is already in the system prompt)\n"
+            "- memory.search(query): searches across topic pages, active journal notes, and past conversation threads.\n"
+            "- memory.read_topic(filename, start_line=1, end_line=None): reads a topic page from topics/.\n"
+            "- memory.record_note(content, category='fact', importance='normal'): records an enduring fact, preference, project detail, instruction, or insight (importance: 'normal'|'high'|'critical') to the episodic journal for future dream consolidation.\n"
+            "- memory.search_threads(query='', limit=10): lists recent threads or searches past conversation threads by keyword (returning thread IDs and matching [#msg] indices).\n"
+            "- memory.read_thread(id, section=None): returns a compact, agent-friendly formatted thread (section: None/'overview', 'head', 'tail', 'compaction', '<start>-<end>', or '<idx>')."
+        ),
+    },
+    "watch": {
+        "summary": "Configure log monitors and webhook routes for ciel-watch.",
+        "description": (
+            "watch (preloaded global; no import needed; auto hot-reloaded by ciel-watch, optional per-monitor model override)\n"
+            "- watch.list()\n"
+            "- watch.configure(...)\n"
+            "- watch.add_log_monitor(path, pattern='', match_mode='contains', source='log', severity='warn', debounce_sec=30, start_from_end=True, prompt='', model='')\n"
+            "  match_mode: 'contains'|'icase'|'regex'\n"
+            "- watch.remove_log_monitor(id_or_path)\n"
+            "- watch.add_webhook(path, source='webhook', secret='', severity='info', debounce_sec=5, prompt='', model='')\n"
+            "- watch.remove_webhook(id_or_path)"
+        ),
+    },
+    "calendar": {
+        "summary": "Schedule reminders and calendar events (auto hot-reloaded by ciel-watch).",
+        "description": (
+            "calendar (preloaded global; note: stdlib 'import calendar' is intentionally NOT shadowed)\n"
+            "- calendar.list(include_past=False)\n"
+            "- calendar.add(title, start_at, description='', end_at='', location='', category='schedule', reminder_minutes_before=0, repeat='none', notify=True, prompt='', model='')\n"
+            "  repeat: 'none'|'daily'|'weekly'|'monthly'\n"
+            "- calendar.update(id, ...)\n"
+            "- calendar.remove(id)\n"
+            "Note: if you run `import calendar`, Python loads the stdlib calendar module and replaces the global name in this cell; access Ciel's helper directly without importing."
+        ),
+    },
+    "media": {
+        "summary": "Attach images, audio, or video (when supported by active model).",
+        "description": (
+            "media helpers (preloaded globals; no import needed)\n"
+            "- attach_media(path_or_bytes, mime=None): attaches supported media (image/audio/video) to the tool result.\n"
+            "- display_image(path_or_bytes, ...): attaches an image to the tool result.\n"
+            "- Objects implementing _repr_png_() / _repr_jpeg_() and matplotlib.pyplot.show() also attach images automatically when image input is supported."
+        ),
+    },
+    "skills": {
+        "summary": "Inspect harness helper APIs and documentation on demand.",
+        "description": (
+            "skills (preloaded global; no import needed)\n"
+            "- skills.api.list(): list all available harness helpers with one-line summaries.\n"
+            "- skills.api.description(target): return full API documentation for a helper object or name, e.g. skills.api.description(file) or skills.api.description('memory')."
+        ),
+    },
+}
+
+_SKILLS_API_ALIASES = {
+    "attach_media": "media",
+    "display_image": "media",
+    "skills.api": "skills",
+}
+
+class _SkillDocStr(str):
+    def __repr__(self):
+        return str(self)
+
+class _SkillsApi:
+    @staticmethod
+    def _resolve_name(target):
+        if target is None:
+            return None
+        if isinstance(target, str):
+            key = target.strip().lower()
+            return _SKILLS_API_ALIASES.get(key, key)
+        unwrapped = getattr(target, "_ciel_global_target", target)
+        key = getattr(target, "_ciel_global_name", None) or getattr(unwrapped, "_ciel_global_name", None)
+        if key:
+            return _SKILLS_API_ALIASES.get(key, key)
+        obj_id = id(unwrapped)
+        for name, obj in _PRELOADED_GLOBAL_TARGETS.items():
+            if id(obj) == obj_id:
+                return _SKILLS_API_ALIASES.get(name, name)
+        return None
+
+    def list(self):
+        lines = ["Available harness helper APIs (use skills.api.description(<name_or_obj>) for details):"]
+        for name, entry in _SKILLS_API_DOCS.items():
+            lines.append(f"- {name}: {entry['summary']}")
+        return _SkillDocStr("\n".join(lines))
+
+    def description(self, target):
+        key = self._resolve_name(target)
+        if key and key in _SKILLS_API_DOCS:
+            return _SkillDocStr(_SKILLS_API_DOCS[key]["description"])
+        available = ", ".join(_SKILLS_API_DOCS.keys())
+        return _SkillDocStr(
+            f"Unknown harness API {target!r}. Available: {available}. "
+            "Use skills.api.list() to inspect all helpers."
+        )
+
+class _Skills:
+    def __init__(self):
+        self.api = _SkillsApi()
+
+skills = _Skills()
+
+_PRELOADED_GLOBAL_TARGETS = {
+    "attach_media": attach_media,
+    "display_image": display_image,
+    "calendar": calendar,
+    "file": file,
+    "jobs": jobs,
+    "memory": memory,
+    "skills": skills,
+    "watch": watch,
+}
+
+_IMPORT_PROXY_NAMES = ("file", "jobs", "memory", "watch", "skills")
+_IMPORT_NOTE_EMITTED = set()
+_real_import = builtins.__import__
+
+def _make_global_proxy_module(name: str, target):
+    mod = types.ModuleType(name)
+    mod.__doc__ = _SKILLS_API_DOCS.get(name, {}).get("description", "")
+    mod._ciel_global_name = name
+    mod._ciel_global_target = target
+
+    def _proxy_getattr(attr: str):
+        return getattr(target, attr)
+
+    def _proxy_dir():
+        return sorted(set(dir(target)))
+
+    mod.__getattr__ = _proxy_getattr
+    mod.__dir__ = _proxy_dir
+    return mod
+
+def _guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+    if level == 0 and isinstance(name, str):
+        top = name.split(".", 1)[0]
+        if top in _IMPORT_PROXY_NAMES and top in _PRELOADED_GLOBAL_TARGETS:
+            if top not in _IMPORT_NOTE_EMITTED:
+                _IMPORT_NOTE_EMITTED.add(top)
+                print(f"note: '{top}' is a preloaded global; no import needed.", flush=True)
+            return sys.modules[top]
+    return _real_import(name, globals, locals, fromlist, level)
+
+for _proxy_name in _IMPORT_PROXY_NAMES:
+    sys.modules[_proxy_name] = _make_global_proxy_module(_proxy_name, _PRELOADED_GLOBAL_TARGETS[_proxy_name])
+builtins.__import__ = _guarded_import
+
 env_globals = {
     "__name__": "__main__",
     "attach_media": attach_media,
@@ -1398,6 +1581,7 @@ env_globals = {
     "file": file,
     "jobs": jobs,
     "memory": memory,
+    "skills": skills,
     "watch": watch,
 }
 

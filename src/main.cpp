@@ -44,6 +44,7 @@ void print_usage(const char* prog) {
               << "  --no-slot-save             Disable idle KV slot save/restore\n"
               << "  --slot-save-path <dir>     Optional local path matching llama-server --slot-save-path\n"
               << "  --slot-save-min-tokens <n> Minimum tokens before saving slot on idle (default: 2048)\n"
+              << "  toolset <cmd> [...]        Manage remote MCP toolsets (list, add, remove, enable, disable, auth)\n"
               << "  -h, --help                 Show this help\n";
 }
 
@@ -315,10 +316,141 @@ int run_dream_cli(const ciel::Config& cfg) {
 
 } // namespace
 
+int run_toolset_cli(ciel::Config& cfg, int argc, char** argv, int start_idx) {
+    if (start_idx >= argc || std::string(argv[start_idx]) == "list") {
+        ciel::ToolsetManager mgr;
+        mgr.set_configs(cfg.toolsets);
+        std::cout << mgr.build_compact_index();
+        if (cfg.toolsets.empty()) std::cout << "\n";
+        for (const auto& st : mgr.statuses()) {
+            std::cout << "  auth=" << ciel::toolset_auth_mode_to_string(st.config.auth_mode)
+                      << (st.authenticated ? " (authenticated)" : " (not authenticated)")
+                      << " url=" << st.config.url << "\n";
+        }
+        return 0;
+    }
+
+    const std::string sub = argv[start_idx];
+    if (sub == "add") {
+        if (start_idx + 2 >= argc) {
+            std::cerr << "Usage: toolset add <name> <url> [--desc TEXT] [--auth oauth|bearer|none] [--token TOKEN]\n";
+            return 1;
+        }
+        ciel::ToolsetConfig ts;
+        ts.name = argv[start_idx + 1];
+        ts.url = argv[start_idx + 2];
+        for (int i = start_idx + 3; i < argc; ++i) {
+            std::string opt = argv[i];
+            if (opt == "--desc" && i + 1 < argc) ts.description = argv[++i];
+            else if (opt == "--auth" && i + 1 < argc) ts.auth_mode = ciel::toolset_auth_mode_from_string(argv[++i]);
+            else if (opt == "--token" && i + 1 < argc) {
+                ts.bearer_token = argv[++i];
+                ts.auth_mode = ciel::ToolsetAuthMode::Bearer;
+            }
+        }
+        bool updated = false;
+        for (auto& existing : cfg.toolsets) {
+            if (existing.name == ts.name) {
+                existing = ts;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) cfg.toolsets.push_back(ts);
+        if (!ciel::save_settings(cfg)) {
+            std::cerr << "Failed to save settings\n";
+            return 1;
+        }
+        std::cout << (updated ? "Updated" : "Added") << " toolset '" << ts.name << "'\n";
+        return 0;
+    }
+
+    if (sub == "remove" || sub == "rm") {
+        if (start_idx + 1 >= argc) {
+            std::cerr << "Usage: toolset remove <name>\n";
+            return 1;
+        }
+        const std::string name = argv[start_idx + 1];
+        auto it = std::remove_if(cfg.toolsets.begin(), cfg.toolsets.end(),
+                                 [&](const auto& t) { return t.name == name; });
+        if (it == cfg.toolsets.end()) {
+            std::cerr << "Unknown toolset: " << name << "\n";
+            return 1;
+        }
+        cfg.toolsets.erase(it, cfg.toolsets.end());
+        if (!ciel::save_settings(cfg)) {
+            std::cerr << "Failed to save settings\n";
+            return 1;
+        }
+        std::cout << "Removed toolset '" << name << "'\n";
+        return 0;
+    }
+
+    if (sub == "enable" || sub == "disable") {
+        if (start_idx + 1 >= argc) {
+            std::cerr << "Usage: toolset " << sub << " <name>\n";
+            return 1;
+        }
+        const std::string name = argv[start_idx + 1];
+        const bool enable = (sub == "enable");
+        bool found = false;
+        for (auto& ts : cfg.toolsets) {
+            if (ts.name == name) {
+                ts.enabled = enable;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            std::cerr << "Unknown toolset: " << name << "\n";
+            return 1;
+        }
+        if (!ciel::save_settings(cfg)) {
+            std::cerr << "Failed to save settings\n";
+            return 1;
+        }
+        std::cout << "Toolset '" << name << "' " << (enable ? "enabled" : "disabled") << "\n";
+        return 0;
+    }
+
+    if (sub == "auth") {
+        if (start_idx + 1 >= argc) {
+            std::cerr << "Usage: toolset auth <name>\n";
+            return 1;
+        }
+        const std::string name = argv[start_idx + 1];
+        ciel::ToolsetManager mgr;
+        mgr.set_configs(cfg.toolsets);
+        ciel::OAuthCallbacks cb;
+        cb.on_status = [](ciel::OAuthStatus, const std::string& detail) {
+            std::cout << "[oauth] " << detail << "\n" << std::flush;
+        };
+        cb.on_authorize_url = [](const std::string& url) {
+            std::cout << "Authorize in browser:\n  " << url << "\n" << std::flush;
+            std::string cmd = "xdg-open '" + url + "' >/dev/null 2>&1 &";
+            (void)std::system(cmd.c_str());
+        };
+        std::string err;
+        if (!mgr.authenticate(name, cb, &err)) {
+            std::cerr << "OAuth failed: " << err << "\n";
+            return 1;
+        }
+        std::cout << "Authenticated toolset '" << name << "'\n";
+        return 0;
+    }
+
+    std::cerr << "Unknown toolset subcommand: " << sub << "\n"
+              << "Usage: toolset <list|add|remove|enable|disable|auth> [...]\n";
+    return 1;
+}
+
 int main(int argc, char** argv) {
     ciel::Config cfg;
     cfg.settings_path = ciel::default_cli_settings_path();
     ciel::load_settings(cfg);
+    if (argc >= 2 && std::string(argv[1]) == "toolset") {
+        return run_toolset_cli(cfg, argc, argv, 2);
+    }
     auto last_settings_mtime = ciel::settings_mtime(cfg);
     std::string cli_prompt;
     bool cli_is_system_event = false;
@@ -1152,7 +1284,190 @@ int main(int argc, char** argv) {
                     return;
                 }
                 if (input.text == "/help") {
-                    tui.add_notice("Commands: /help, /jobs [kill <id>], /new, /expand (or Ctrl+O), /image|/audio|/video <path> (or Ctrl+V / drag-and-drop), /models [id|number|auto], /efforts [level], /compact, /dream, /clear, /quit");
+                    tui.add_notice("Commands: /help, /jobs [kill <id>], /toolsets [list|add|remove|enable|disable|auth], /new, /expand (or Ctrl+O), /image|/audio|/video <path> (or Ctrl+V / drag-and-drop), /models [id|number|auto], /efforts [level], /compact, /dream, /clear, /quit");
+                    return;
+                }
+                if (input.text == "/toolsets" || input.text.rfind("/toolsets ", 0) == 0) {
+                    std::istringstream iss(input.text);
+                    std::vector<std::string> toks;
+                    std::string tok;
+                    while (iss >> tok) toks.push_back(tok);
+                    if (toks.size() == 1) {
+                        ciel::Tui::TuiToolsetCallbacks tcb;
+                        tcb.fetch = [&]() {
+                            std::vector<ciel::Tui::TuiToolsetItem> items;
+                            for (const auto& st : agent.toolsets().statuses()) {
+                                ciel::Tui::TuiToolsetItem it;
+                                it.name = st.config.name;
+                                it.url = st.config.url;
+                                it.auth_mode = ciel::toolset_auth_mode_to_string(st.config.auth_mode);
+                                it.enabled = st.config.enabled;
+                                it.connected = st.connected;
+                                it.authenticated = st.authenticated;
+                                it.tool_count = st.tool_count;
+                                it.last_error = st.last_error;
+                                items.push_back(std::move(it));
+                            }
+                            return items;
+                        };
+                        tcb.set_enabled = [&](const std::string& name, bool en) {
+                            for (auto& ts : cfg.toolsets) {
+                                if (ts.name == name) {
+                                    ts.enabled = en;
+                                    break;
+                                }
+                            }
+                            ciel::save_settings(cfg);
+                            agent.set_toolset_enabled(name, en);
+                        };
+                        tcb.add = [&](const std::string& name, const std::string& url, const std::string& auth_mode, const std::string& token) {
+                            ciel::ToolsetConfig ts;
+                            ts.name = name;
+                            ts.url = url;
+                            ts.enabled = true;
+                            ts.auth_mode = ciel::toolset_auth_mode_from_string(auth_mode);
+                            if (ts.auth_mode == ciel::ToolsetAuthMode::Bearer) {
+                                ts.bearer_token = token;
+                            }
+                            bool updated = false;
+                            for (auto& existing : cfg.toolsets) {
+                                if (existing.name == ts.name) {
+                                    existing = ts;
+                                    updated = true;
+                                    break;
+                                }
+                            }
+                            if (!updated) cfg.toolsets.push_back(ts);
+                            ciel::save_settings(cfg);
+                            agent.toolsets().set_configs(cfg.toolsets);
+                            std::thread([&, name]() {
+                                agent.toolsets().connect_toolset(name, ciel::OAuthCallbacks{}, nullptr);
+                                tui.notify_redraw();
+                            }).detach();
+                        };
+                        tcb.remove = [&](const std::string& name) {
+                            auto it = std::remove_if(cfg.toolsets.begin(), cfg.toolsets.end(),
+                                                     [&](const auto& t) { return t.name == name; });
+                            if (it != cfg.toolsets.end()) {
+                                cfg.toolsets.erase(it, cfg.toolsets.end());
+                                ciel::save_settings(cfg);
+                                agent.toolsets().set_configs(cfg.toolsets);
+                            }
+                        };
+                        tcb.refresh = [&](const std::string& name) {
+                            std::thread([&, name]() {
+                                std::string err;
+                                if (agent.toolsets().connect_toolset(name, ciel::OAuthCallbacks{}, &err)) {
+                                    tui.add_notice("Toolset '" + name + "' connected");
+                                } else {
+                                    tui.add_notice("Toolset '" + name + "' failed: " + err);
+                                }
+                                tui.notify_redraw();
+                            }).detach();
+                        };
+                        tcb.auth = [&](const std::string& name) {
+                            std::thread([&, name]() {
+                                ciel::OAuthCallbacks cb;
+                                cb.on_status = [&](ciel::OAuthStatus, const std::string& detail) {
+                                    tui.add_notice("[oauth:" + name + "] " + detail);
+                                };
+                                cb.on_authorize_url = [&](const std::string& url) {
+                                    tui.add_notice("[oauth:" + name + "] Open URL: " + url);
+                                    std::string cmd = "xdg-open '" + url + "' >/dev/null 2>&1 &";
+                                    (void)std::system(cmd.c_str());
+                                };
+                                std::string err;
+                                if (agent.toolsets().authenticate(name, cb, &err)) {
+                                    agent.toolsets().connect_toolset(name, cb, nullptr);
+                                    tui.add_notice("[oauth:" + name + "] Authenticated");
+                                } else {
+                                    tui.add_notice("[oauth:" + name + "] Failed: " + err);
+                                }
+                                tui.notify_redraw();
+                            }).detach();
+                        };
+                        tui.open_toolsets_view(std::move(tcb));
+                        return;
+                    }
+                    if (toks[1] == "list") {
+                        tui.add_notice(agent.toolsets().build_compact_index());
+                        return;
+                    }
+                    const std::string& sub = toks[1];
+                    if (sub == "add" && toks.size() >= 4) {
+                        ciel::ToolsetConfig ts;
+                        ts.name = toks[2];
+                        ts.url = toks[3];
+                        bool updated = false;
+                        for (auto& existing : cfg.toolsets) {
+                            if (existing.name == ts.name) {
+                                existing = ts;
+                                updated = true;
+                                break;
+                            }
+                        }
+                        if (!updated) cfg.toolsets.push_back(ts);
+                        ciel::save_settings(cfg);
+                        agent.toolsets().set_configs(cfg.toolsets);
+                        tui.add_notice(std::string(updated ? "Updated" : "Added") + " toolset '" + ts.name + "'");
+                        return;
+                    }
+                    if ((sub == "remove" || sub == "rm") && toks.size() >= 3) {
+                        const std::string& name = toks[2];
+                        auto it = std::remove_if(cfg.toolsets.begin(), cfg.toolsets.end(),
+                                                 [&](const auto& t) { return t.name == name; });
+                        if (it == cfg.toolsets.end()) {
+                            tui.add_notice("Unknown toolset: " + name);
+                            return;
+                        }
+                        cfg.toolsets.erase(it, cfg.toolsets.end());
+                        ciel::save_settings(cfg);
+                        agent.toolsets().set_configs(cfg.toolsets);
+                        tui.add_notice("Removed toolset '" + name + "'");
+                        return;
+                    }
+                    if ((sub == "enable" || sub == "disable") && toks.size() >= 3) {
+                        const std::string& name = toks[2];
+                        const bool en = (sub == "enable");
+                        bool found = false;
+                        for (auto& ts : cfg.toolsets) {
+                            if (ts.name == name) {
+                                ts.enabled = en;
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found) {
+                            tui.add_notice("Unknown toolset: " + name);
+                            return;
+                        }
+                        ciel::save_settings(cfg);
+                        agent.set_toolset_enabled(name, en);
+                        tui.add_notice("Toolset '" + name + "' " + (en ? "enabled" : "disabled"));
+                        return;
+                    }
+                    if (sub == "auth" && toks.size() >= 3) {
+                        const std::string name = toks[2];
+                        std::thread([&, name]() {
+                            ciel::OAuthCallbacks cb;
+                            cb.on_status = [&](ciel::OAuthStatus, const std::string& detail) {
+                                tui.add_notice("[oauth:" + name + "] " + detail);
+                            };
+                            cb.on_authorize_url = [&](const std::string& url) {
+                                tui.add_notice("[oauth:" + name + "] Open URL: " + url);
+                                std::string cmd = "xdg-open '" + url + "' >/dev/null 2>&1 &";
+                                (void)std::system(cmd.c_str());
+                            };
+                            std::string err;
+                            if (!agent.toolsets().authenticate(name, cb, &err)) {
+                                tui.add_notice("[oauth:" + name + "] Failed: " + err);
+                            } else {
+                                tui.add_notice("[oauth:" + name + "] Authenticated");
+                            }
+                        }).detach();
+                        return;
+                    }
+                    tui.add_notice("Usage: /toolsets [list | add <name> <url> | remove <name> | enable <name> | disable <name> | auth <name>]");
                     return;
                 }
                 if (input.text == "/jobs") {

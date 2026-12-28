@@ -13,6 +13,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 include(GNUInstallDirs)
 
 find_package(CURL REQUIRED)
+find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
 find_package(PkgConfig QUIET)
 if(PkgConfig_FOUND)
@@ -41,6 +42,10 @@ add_library(ciel_core STATIC
     src/provider/llama-provider.cpp
     src/provider/openai-responses-provider.cpp
     src/slot_state.cpp
+    src/toolset_config.cpp
+    src/toolset_manager.cpp
+    src/toolset_mcp_client.cpp
+    src/toolset_oauth.cpp
     src/tts.cpp
     src/agent.cpp
     src/tui.cpp
@@ -67,6 +72,8 @@ target_link_libraries(ciel_core
         CURL::libcurl
         Threads::Threads
         nlohmann_json::nlohmann_json
+    PRIVATE
+        OpenSSL::Crypto
 )
 
 if(LIBSYSTEMD_FOUND)
@@ -117,3 +124,17 @@ add_executable(ciel_watch_tests
 target_link_libraries(ciel_watch_tests PRIVATE ciel_core)
 target_compile_options(ciel_watch_tests PRIVATE -Wall -Wextra -Wpedantic -UNDEBUG -g)
 add_test(NAME ciel_watch_tests COMMAND ciel_watch_tests)
+
+add_executable(ciel_toolset_oauth_tests
+    tests/toolset_oauth_test_main.cpp
+)
+target_link_libraries(ciel_toolset_oauth_tests PRIVATE ciel_core)
+target_compile_options(ciel_toolset_oauth_tests PRIVATE -Wall -Wextra -Wpedantic -UNDEBUG -g)
+add_test(NAME ciel_toolset_oauth_tests COMMAND ciel_toolset_oauth_tests)
+
+add_executable(ciel_toolset_mcp_tests
+    tests/toolset_mcp_test_main.cpp
+)
+target_link_libraries(ciel_toolset_mcp_tests PRIVATE ciel_core)
+target_compile_options(ciel_toolset_mcp_tests PRIVATE -Wall -Wextra -Wpedantic -UNDEBUG -g)
+add_test(NAME ciel_toolset_mcp_tests COMMAND ciel_toolset_mcp_tests)

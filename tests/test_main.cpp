@@ -55,18 +55,21 @@ void test_tool_schema() {
     std::string desc = schema[0]["function"]["description"];
     assert(desc.find("REPL") != std::string::npos);
     assert(desc.find("CodeAct") != std::string::npos);
-    assert(desc.find("jobs.list()") != std::string::npos);
+    assert(desc.find("skills.api.list()") != std::string::npos);
+    assert(desc.find("skills.api.description(") != std::string::npos);
     assert(desc.find("jobs.spawn") != std::string::npos);
     assert(desc.find("TimeoutExpired") != std::string::npos);
     assert(desc.find("timeout=0") != std::string::npos);
     assert(desc.find("Avoid `subprocess`") != std::string::npos);
 
     assert(schema.size() == 1);
-    assert(desc.find("memory.search") != std::string::npos);
-    assert(desc.find("memory.read_topic") != std::string::npos);
-    assert(desc.find("memory.record_note") != std::string::npos);
-    assert(desc.find("memory.search_threads") != std::string::npos);
-    assert(desc.find("memory.read_thread") != std::string::npos);
+    assert(desc.find("file") != std::string::npos);
+    assert(desc.find("memory") != std::string::npos);
+    assert(desc.find("watch") != std::string::npos);
+    assert(desc.find("calendar") != std::string::npos);
+    // Detailed per-method docs now live in skills.api rather than bloating the tool schema
+    assert(desc.find("memory.read_topic") == std::string::npos);
+    assert(desc.find("memory.search_threads") == std::string::npos);
 
     // Dynamic python_shell description based on ModelInputModalities
     assert(desc.find("attach_media") == std::string::npos);
@@ -338,6 +341,52 @@ void test_python_shell_isolated_venv_and_state() {
     assert(r2.output.find("42") != std::string::npos);
     assert(r2.output.find(tmp.string()) != std::string::npos);
 
+    // skills.api.list() & skills.api.description() work with both live objects and string names
+    auto r_skills_list = shell.execute("skills.api.list()", nullptr);
+    assert(r_skills_list.ok);
+    assert(r_skills_list.output.find("- file:") != std::string::npos);
+    assert(r_skills_list.output.find("- memory:") != std::string::npos);
+    assert(r_skills_list.output.find("- jobs:") != std::string::npos);
+    assert(r_skills_list.output.find("- watch:") != std::string::npos);
+    assert(r_skills_list.output.find("- calendar:") != std::string::npos);
+    assert(r_skills_list.output.find("- skills:") != std::string::npos);
+
+    auto r_skills_obj = shell.execute("skills.api.description(file)", nullptr);
+    assert(r_skills_obj.ok);
+    assert(r_skills_obj.output.find("file.read(") != std::string::npos);
+    assert(r_skills_obj.output.find("file.edit(") != std::string::npos);
+
+    auto r_skills_str = shell.execute("skills.api.description('memory')", nullptr);
+    assert(r_skills_str.ok);
+    assert(r_skills_str.output.find("memory.search(") != std::string::npos);
+
+    auto r_skills_unk = shell.execute("skills.api.description('no_such_helper')", nullptr);
+    assert(r_skills_unk.ok);
+    assert(r_skills_unk.output.find("Unknown harness API") != std::string::npos);
+
+    // Preloaded global import guards: no error, one-line note once per helper, proxy still works
+    auto r_imp_mem1 = shell.execute("import memory\nprint('has_search=', hasattr(memory, 'search'))", nullptr);
+    assert(r_imp_mem1.ok);
+    assert(r_imp_mem1.output.find("note: 'memory' is a preloaded global; no import needed.") != std::string::npos);
+    assert(r_imp_mem1.output.find("has_search= True") != std::string::npos);
+
+    // Note is emitted only once per helper per worker session
+    auto r_imp_mem2 = shell.execute("import memory\nprint('ok2')", nullptr);
+    assert(r_imp_mem2.ok);
+    assert(r_imp_mem2.output.find("note: 'memory'") == std::string::npos);
+    assert(r_imp_mem2.output.find("ok2") != std::string::npos);
+
+    // `from file import read` works seamlessly and skills.api.description(file) still resolves proxy
+    auto r_imp_file = shell.execute("from file import read\nprint('callable=', callable(read))", nullptr);
+    assert(r_imp_file.ok);
+    assert(r_imp_file.output.find("note: 'file' is a preloaded global; no import needed.") != std::string::npos);
+    assert(r_imp_file.output.find("callable= True") != std::string::npos);
+
+    // Stdlib `calendar` is intentionally not shadowed
+    auto r_imp_cal = shell.execute("import calendar as stdcal\nprint('leap=', stdcal.isleap(2024))", nullptr);
+    assert(r_imp_cal.ok);
+    assert(r_imp_cal.output.find("leap= True") != std::string::npos);
+
     // Leading `!` inside triple-quoted strings must NOT be treated as shell magic
     auto r_bang_str = shell.execute(
         "part2 = \"\"\"\n"
@@ -565,13 +614,16 @@ void test_python_shell_isolated_venv_and_state() {
     assert(r_raw_tip.ok);
     assert(r_raw_tip.output.find("[ciel] Tip: prefer file.edit") != std::string::npos);
 
-    // Tool schema documents file.read, file.edit, file.edits and file.write
+    // Tool schema points to skills.api, and skills.api.description(file) documents file.read/edit/edits/write
     auto schema = ciel::Agent::build_tool_schema();
     std::string py_desc = schema[0]["function"]["description"].get<std::string>();
-    assert(py_desc.find("file.read(") != std::string::npos);
-    assert(py_desc.find("file.edit(") != std::string::npos);
-    assert(py_desc.find("file.edits(") != std::string::npos);
-    assert(py_desc.find("file.write(") != std::string::npos);
+    assert(py_desc.find("skills.api.description(") != std::string::npos);
+    auto r_file_doc = shell.execute("skills.api.description(file)", nullptr);
+    assert(r_file_doc.ok);
+    assert(r_file_doc.output.find("file.read(") != std::string::npos);
+    assert(r_file_doc.output.find("file.edit(") != std::string::npos);
+    assert(r_file_doc.output.find("file.edits(") != std::string::npos);
+    assert(r_file_doc.output.find("file.write(") != std::string::npos);
 
     shell.shutdown();
     fs::current_path(orig_cwd, ec);

@@ -314,6 +314,26 @@ SidebarWidget::SidebarWidget(ThemeManager* theme, QWidget* parent)
     quit_btn_->setToolTip(QStringLiteral("Quit Ciel Studio and stop background services (Ctrl+Q)"));
     connect(quit_btn_, &QPushButton::clicked, this, &SidebarWidget::quitRequested);
 
+    toolsets_btn_ = new QPushButton(this);
+    toolsets_btn_->setCursor(Qt::PointingHandCursor);
+    toolsets_btn_->setFixedHeight(32);
+    toolsets_btn_->setToolTip(QStringLiteral("Manage remote MCP toolsets & OAuth 2.1"));
+    auto* ts_layout = new QHBoxLayout(toolsets_btn_);
+    ts_layout->setContentsMargins(8, 4, 8, 4);
+    ts_layout->setSpacing(9);
+
+    toolsets_icon_ = new QLabel(QStringLiteral("\u25C8"), toolsets_btn_); // ◈
+    toolsets_icon_->setFixedSize(22, 22);
+    toolsets_icon_->setAlignment(Qt::AlignCenter);
+
+    auto* ts_label = new QLabel(QStringLiteral("Toolsets"), toolsets_btn_);
+    ts_label->setStyleSheet(QStringLiteral("background: transparent; font-size: 13px; font-weight: 500;"));
+
+    ts_layout->addWidget(toolsets_icon_);
+    ts_layout->addWidget(ts_label, 1);
+    connect(toolsets_btn_, &QPushButton::clicked, this, &SidebarWidget::toolsetsRequested);
+    root->addWidget(toolsets_btn_);
+
     footer_row->addWidget(settings_btn_, 1);
     footer_row->addWidget(theme_btn_);
     footer_row->addWidget(quit_btn_);
@@ -766,6 +786,19 @@ void SidebarWidget::applyTheme() {
     )").arg(pal.hoverBg.name(), ThemeManager::withAlpha(pal.accent, 0.14).name(QColor::HexArgb)));
     telemetry_badge_->setStyleSheet(icon_css);
     telemetry_shortcut_->setStyleSheet(shortcut_css);
+
+    toolsets_icon_->setStyleSheet(icon_css);
+    toolsets_btn_->setStyleSheet(QStringLiteral(R"(
+        QPushButton {
+            background-color: transparent;
+            border: none;
+            border-radius: 9px;
+            text-align: left;
+        }
+        QPushButton:hover {
+            background-color: %1;
+        }
+    )").arg(pal.hoverBg.name()));
 
     settings_icon_->setStyleSheet(icon_css);
 

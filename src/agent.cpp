@@ -175,6 +175,7 @@ Agent::Agent(Config config, AgentCallbacks callbacks)
     while (!config_.remote_url.empty() && config_.remote_url.back() == '/') {
         config_.remote_url.pop_back();
     }
+    toolsets_.set_configs(config_.toolsets);
     if (config_.api_key.empty()) {
         if (config_.provider == "anthropic" || config_.provider == "anthropic-messages" ||
             config_.provider == "anthropic_messages" || config_.provider == "claude") {
@@ -325,31 +326,16 @@ json Agent::build_compaction_request(
 static std::string build_python_shell_description(const ModelInputModalities& modalities) {
     std::string desc =
         "Stateful Python REPL (CodeAct) in an isolated virtual environment; variables, functions, and imports persist across calls. "
-        "Use it to perform calculations, inspect or edit files with global helpers, and launch or manage long-running work.\n"
+        "Use it to perform calculations, inspect or edit files, search memory, and manage background jobs.\n"
         "\n"
-        "Prefer native Python and the preloaded globals helpers below (`file`, `jobs`, `memory`; already available, no import needed):\n"
-        "- `file.read(path, start_line=1, end_line=None, numbered=True)`: line-numbered file read; returns an unnumbered slice `str` or `''` on empty/EOF without printing; auto-displays a numbered view when it is the last expression of a cell; default cap 400 lines, max 800 per call.\n"
-        "- `file.edit(path, old_string, new_string, replace_all=False)` / `file.edits(path, [(old, new), ...], replace_all=False)`: exact anchor-based replacements (errors on 0 or >1 matches, atomic write, returns a single-line edit summary).\n"
-        "- `file.write(path, content, overwrite=False, force=False)`: full-file writes (refuses implicit clobbers and empty/truncated payloads unless explicit; snapshots previous bytes on overwrite, returns a single-line write summary).\n"
+        "Preloaded globals (already available, no import needed): `file`, `jobs`, `memory`, `watch`, `calendar`, `skills`.\n"
+        "To inspect helper APIs on demand, call `skills.api.list()` or `skills.api.description(<helper_or_name>)` "
+        "(e.g. `skills.api.description(file)` or `skills.api.description('memory')`).\n"
         "\n"
-        "Shell and background jobs:\n"
-        "- Avoid `subprocess` and bash overuse.\n"
-        "- Job IDs persist across context compaction; call `jobs.list()` to re-orient.\n"
-        "- For long-running work, either pass call-level `timeout=0` on `python_shell` with a plain blocking inner call (detaches the worker), or call `jobs.spawn(cmd, task=..., cwd=None, env=None, shell=None)` (spawns a managed background job without detaching the REPL).\n"
-        "- Never pass `timeout<=0` to an inner `subprocess` (blocked; CPython would kill the child with `TimeoutExpired`).\n"
-        "\n"
-        "Long-term memory is accessed via the preloaded `memory` helper (core `memory.md` is already in the system prompt):\n"
-        "- `memory.search(query)`: searches across topic pages, active journal notes, and past conversation threads.\n"
-        "- `memory.read_topic(filename, start_line=1, end_line=None)`: reads a topic page from `topics/`.\n"
-        "- `memory.record_note(content, category='fact', importance='normal')`: records an enduring fact, preference, project detail, instruction, or insight (`importance`: `'normal'|'high'|'critical'`) to the episodic journal for future dream consolidation.\n"
-        "- `memory.search_threads(query='', limit=10)`: lists recent threads or searches past conversation threads by keyword (returning thread IDs and matching `[#msg]` indices).\n"
-        "- `memory.read_thread(id, section=None)`: returns a compact, agent-friendly formatted thread (`section`: `None`/`'overview'` for a bounded outline, `'head'`, `'tail'`, `'compaction'`, `'<start>-<end>'`, or `'<idx>'` for a single message).\n"
-        "\n"
-        "Proactive watcher & calendar helpers (`watch`, `calendar`; auto hot-reloaded by `ciel-watch`, optional per-monitor `model` override):\n"
-        "- `watch.list()`, `watch.configure(...)`\n"
-        "- `watch.add_log_monitor(path, pattern='', match_mode='contains', source='log', severity='warn', debounce_sec=30, start_from_end=True, prompt='', model='')` / `watch.remove_log_monitor(id_or_path)` (`match_mode`: `'contains'|'icase'|'regex'`)\n"
-        "- `watch.add_webhook(path, source='webhook', secret='', severity='info', debounce_sec=5, prompt='', model='')` / `watch.remove_webhook(id_or_path)`\n"
-        "- `calendar.list(include_past=False)`, `calendar.add(title, start_at, description='', end_at='', location='', category='schedule', reminder_minutes_before=0, repeat='none', notify=True, prompt='', model='')`, `calendar.update(id, ...)`, `calendar.remove(id)` (`repeat`: `'none'|'daily'|'weekly'|'monthly'`).";
+        "Shell & long-running work:\n"
+        "- Avoid `subprocess` and bash overuse; prefer `file` and native Python.\n"
+        "- For long-running work, use `jobs.spawn(...)` or call-level `timeout=0` on `python_shell` with a plain blocking inner call.\n"
+        "- Never pass `timeout<=0` to an inner `subprocess` (blocked; CPython would kill the child with `TimeoutExpired`).";
 
     std::vector<std::string> supported;
     const bool has_image = modalities.supports(AttachmentModality::Image);
@@ -586,6 +572,18 @@ void Agent::describe_tool_call(
         }
     }
     if (!is_object) return; // Malformed args: fall back to the tool name only.
+    if (name.rfind("toolset__", 0) == 0) {
+        const size_t mid = name.find("__", 9);
+        if (mid != std::string::npos) {
+            *out_desc = "Used tool " + name.substr(mid + 2) + " from toolset " + name.substr(9, mid - 9);
+        } else {
+            *out_desc = "Used tool " + name;
+        }
+        if (!parsed.empty()) {
+            *out_cmd = parsed.dump(2);
+        }
+        return;
+    }
     auto get_str = [&parsed](const char* key) -> std::string {
         auto it = parsed.find(key);
         if (it != parsed.end() && it->is_string()) return it->get<std::string>();
@@ -1858,6 +1856,11 @@ void Agent::apply_runtime_config(const Config& cfg) {
         config_.context_length = cfg.context_length;
         config_.remote_url = clean_remote_url;
         config_.remote_api_key = cfg.remote_api_key;
+        config_.toolsets = cfg.toolsets;
+    }
+    toolsets_.set_configs(cfg.toolsets);
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
         config_.remote_context_length = cfg.remote_context_length;
         config_.sampler_temperature = cfg.sampler_temperature;
         config_.sampler_top_p = cfg.sampler_top_p;
@@ -2083,6 +2086,10 @@ void Agent::inject_system_notice(const std::string& notice_text) {
     persist_thread();
 }
 
+bool Agent::set_toolset_enabled(const std::string& name, bool enabled) {
+    return toolsets_.set_enabled(name, enabled);
+}
+
 void Agent::run_turn_with_message(json initial_message) {
     struct BusyGuard {
         std::atomic<bool>& flag;
@@ -2108,7 +2115,10 @@ void Agent::run_turn_with_message(json initial_message) {
     }
 
     const std::optional<int> pinned_slot_id = maybe_restore_slot_before_inference();
-    const json tools = build_tool_schema(active_model_modalities());
+    json tools = build_tool_schema(active_model_modalities());
+    for (const auto& t : toolsets_.build_tool_schemas()) {
+        tools.push_back(t);
+    }
     int continuation_nudges = 0;
     bool exited_early = false;
 
@@ -2270,6 +2280,14 @@ void Agent::run_turn_with_message(json initial_message) {
                     std::string c = extract_partial_json_string(tool_calls[idx].arguments, "content");
                     p_desc = "Memory: record note";
                     p_cmd = c;
+                } else if (tool_calls[idx].name.rfind("toolset__", 0) == 0) {
+                    const auto& tname = tool_calls[idx].name;
+                    const size_t mid = tname.find("__", 9);
+                    if (mid != std::string::npos && mid + 2 < tname.size()) {
+                        p_desc = "Using tool " + tname.substr(mid + 2) + " from toolset " + tname.substr(9, mid - 9);
+                    } else {
+                        p_desc = "Using tool...";
+                    }
                 } else {
                     p_desc = tool_calls[idx].name;
                 }
@@ -2681,6 +2699,33 @@ void Agent::run_turn_with_message(json initial_message) {
                     args_valid = false;
                     task_desc = "Memory: " + tc.name + " (invalid arguments)";
                 }
+            } else if (toolsets_.has_tool(tc.name)) {
+                std::string ts_label;
+                std::string raw_label = tc.name;
+                if (tc.name.rfind("toolset__", 0) == 0) {
+                    const size_t mid = tc.name.find("__", 9);
+                    if (mid != std::string::npos) {
+                        ts_label = tc.name.substr(9, mid - 9);
+                        raw_label = tc.name.substr(mid + 2);
+                    }
+                }
+                task_desc = ts_label.empty()
+                    ? ("Using tool " + raw_label)
+                    : ("Using tool " + raw_label + " from toolset " + ts_label);
+                try {
+                    if (!tc.arguments.empty()) {
+                        parsed_args = json::parse(tc.arguments);
+                    }
+                    if (!parsed_args.is_object()) {
+                        args_valid = false;
+                        task_desc += " (invalid arguments)";
+                    } else {
+                        command = parsed_args.dump(2);
+                    }
+                } catch (...) {
+                    args_valid = false;
+                    task_desc += " (invalid arguments)";
+                }
             } else {
                 task_desc = "Unknown tool: " + tc.name;
             }
@@ -2831,8 +2876,31 @@ void Agent::run_turn_with_message(json initial_message) {
                 if (callbacks_.on_tool_output && !ui_output.empty()) {
                     callbacks_.on_tool_output(idx, ui_output + (ui_output.back() == '\n' ? "" : "\n"));
                 }
+            } else if (toolsets_.has_tool(tc.name)) {
+                if (!args_valid) {
+                    tool_output = "Error: invalid JSON arguments for " + tc.name;
+                    ok = false;
+                } else {
+                    McpCallResult mcp_res;
+                    ok = toolsets_.call_tool(tc.name, parsed_args, OAuthCallbacks{}, mcp_res);
+                    if (ok) {
+                        tool_output = mcp_res.text.empty() ? "(no output)" : mcp_res.text;
+                    } else {
+                        tool_output = mcp_res.error.empty()
+                            ? (mcp_res.text.empty() ? "Error: MCP tool call failed" : mcp_res.text)
+                            : mcp_res.error;
+                    }
+                }
+                if (callbacks_.on_tool_output && !tool_output.empty()) {
+                    callbacks_.on_tool_output(idx, tool_output + (tool_output.back() == '\n' ? "" : "\n"));
+                }
+                if (callbacks_.on_tool_update && task_desc.rfind("Using tool ", 0) == 0) {
+                    std::string done_desc = "Used tool " + task_desc.substr(11);
+                    callbacks_.on_tool_update(idx, done_desc, command);
+                }
             } else {
-                tool_output = "Error: unsupported tool or empty command";
+                ok = false;
+                tool_output = toolsets_.format_unknown_tool_error(tc.name);
                 if (callbacks_.on_tool_output) {
                     callbacks_.on_tool_output(idx, tool_output + "\n");
                 }

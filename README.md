@@ -80,6 +80,7 @@ threads with context compaction, and markdown rendering.
 
 - CMake >= 3.20 and a C++20 compiler
 - libcurl
+- OpenSSL (`libcrypto`, used for MCP OAuth 2.1 PKCE S256 & CSPRNG)
 - nlohmann/json (fetched automatically via CMake FetchContent)
 - POSIX system with pthreads
 - Optional: libsystemd (journal sources for `ciel-watch`)

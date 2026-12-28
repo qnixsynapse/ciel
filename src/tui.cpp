@@ -22,6 +22,81 @@ namespace ciel {
 
 namespace {
 
+struct SlashPopupItem {
+    std::string label;
+    std::string fill;
+    std::string desc;
+    bool add_space = false;
+};
+
+std::vector<SlashPopupItem> build_slash_popup_items(const std::string& input_buf) {
+    if (input_buf.empty() || input_buf[0] != '/') return {};
+    static const std::vector<SlashPopupItem> kTop = {
+        {"/help",     "/help",     "Show available commands", false},
+        {"/toolsets", "/toolsets", "Open interactive MCP toolsets menu", false},
+        {"/jobs",     "/jobs",     "Open background jobs view", false},
+        {"/models",   "/models",   "List or select a model", true},
+        {"/efforts",  "/efforts",  "Set reasoning effort", true},
+        {"/expand",   "/expand",   "Toggle tool output expansion", false},
+        {"/compact",  "/compact",  "Compact conversation context", false},
+        {"/dream",    "/dream",    "Run memory consolidation dream", false},
+        {"/image",    "/image",    "Attach an image file", true},
+        {"/audio",    "/audio",    "Attach an audio file", true},
+        {"/video",    "/video",    "Attach a video file", true},
+        {"/new",      "/new",      "Start a new chat thread", false},
+        {"/clear",    "/clear",    "Clear the current screen", false},
+        {"/quit",     "/quit",     "Exit Ciel", false},
+        {"/exit",     "/exit",     "Exit Ciel", false},
+    };
+    const size_t sp = input_buf.find(' ');
+    std::vector<SlashPopupItem> out;
+    if (sp == std::string::npos) {
+        for (const auto& it : kTop) {
+            if (it.label.rfind(input_buf, 0) == 0) out.push_back(it);
+        }
+        return out;
+    }
+    const std::string cmd = input_buf.substr(0, sp);
+    const std::string rest = input_buf.substr(sp + 1);
+    if (rest.find(' ') != std::string::npos) return {};
+    std::vector<SlashPopupItem> subs;
+    if (cmd == "/toolsets") {
+        subs = {
+            {"list",    "/toolsets list",    "List configured toolsets", false},
+            {"add",     "/toolsets add",     "Add: /toolsets add <name> <url>", true},
+            {"remove",  "/toolsets remove",  "Remove a toolset", true},
+            {"enable",  "/toolsets enable",  "Enable a toolset", true},
+            {"disable", "/toolsets disable", "Disable a toolset", true},
+            {"auth",    "/toolsets auth",    "Authorize OAuth 2.1", true},
+        };
+    } else if (cmd == "/jobs") {
+        subs = {
+            {"kill", "/jobs kill", "Kill a running job by ID", true},
+        };
+    } else if (cmd == "/efforts") {
+        subs = {
+            {"default", "/efforts default", "Server default", false},
+            {"none",    "/efforts none",    "Disable reasoning", false},
+            {"minimal", "/efforts minimal", "Minimal reasoning", false},
+            {"low",     "/efforts low",     "Low reasoning", false},
+            {"medium",  "/efforts medium",  "Medium reasoning", false},
+            {"high",    "/efforts high",    "High reasoning", false},
+            {"xhigh",   "/efforts xhigh",   "Extra-high reasoning", false},
+            {"max",     "/efforts max",     "Maximum reasoning", false},
+        };
+    }
+    for (const auto& it : subs) {
+        if (it.label.rfind(rest, 0) == 0) out.push_back(it);
+    }
+    return out;
+}
+
+} // namespace
+
+
+
+namespace {
+
 struct termios g_orig_termios;
 bool g_has_orig_termios = false;
 std::atomic<bool> g_winch_received{false};
@@ -1861,7 +1936,124 @@ void Tui::render_visible() {
         frame << "┘\x1b[0m";
 
         frame << "\x1b[?25l\x1b[?2026l";
+    } else if (toolsets_view_open_ && rows_ >= 10 && cols_ >= 36) {
+        std::vector<TuiToolsetItem> ts_items;
+        if (toolsets_cb_.fetch) ts_items = toolsets_cb_.fetch();
+        if (!ts_items.empty()) {
+            toolsets_selected_idx_ = std::clamp(toolsets_selected_idx_, 0, static_cast<int>(ts_items.size()) - 1);
+        } else {
+            toolsets_selected_idx_ = 0;
+        }
+        int box_w = std::min(cols_ - 4, 86);
+        int inner_w = std::max(20, box_w - 2);
+        auto pad_or_clip = [](const std::string& s, int w) {
+            std::string t = truncate_command(s, w);
+            int len = utf8_cols(t);
+            if (len < w) t.append(static_cast<size_t>(w - len), ' ');
+            return t;
+        };
+        int body_h = (toolsets_add_step_ > 0) ? 5 : std::max(4, std::min(rows_ - 7, static_cast<int>(ts_items.size()) + 1));
+        int box_h = body_h + 2;
+        int top_row = std::max(2, (rows_ - box_h) / 2 + 1);
+        int left_col = std::max(1, (cols_ - box_w) / 2 + 1);
+
+        std::string title = (toolsets_add_step_ > 0) ? " Add Remote MCP Toolset " : " Remote MCP Toolsets ";
+        int top_dashes = std::max(0, inner_w - utf8_cols(title) - 1);
+        frame << "\x1b[" << top_row << ";" << left_col << "H\x1b[36m┌─\x1b[1m"
+              << title << "\x1b[0;36m";
+        for (int i = 0; i < top_dashes; ++i) frame << "─";
+        frame << "┐\x1b[0m";
+
+        if (toolsets_add_step_ > 0) {
+            std::string prompt_lbl;
+            if (toolsets_add_step_ == 1) prompt_lbl = " Name (e.g. exa): ";
+            else if (toolsets_add_step_ == 2) prompt_lbl = " MCP URL (https://.../mcp): ";
+            else if (toolsets_add_step_ == 3) prompt_lbl = " Auth [oauth | bearer | none] (default oauth): ";
+            else prompt_lbl = " Bearer token: ";
+            std::vector<std::string> lines = {
+                "",
+                prompt_lbl,
+                " > " + toolsets_add_input_ + "_",
+                "",
+                "",
+            };
+            for (int r = 0; r < body_h; ++r) {
+                int scr_r = top_row + 1 + r;
+                frame << "\x1b[" << scr_r << ";" << left_col << "H\x1b[36m│\x1b[0m";
+                frame << (r == 2 ? "\x1b[96m" : "") << pad_or_clip(lines[static_cast<size_t>(r)], inner_w) << "\x1b[0m\x1b[36m│\x1b[0m";
+            }
+        } else {
+            for (int r = 0; r < body_h; ++r) {
+                int scr_r = top_row + 1 + r;
+                frame << "\x1b[" << scr_r << ";" << left_col << "H\x1b[36m│\x1b[0m";
+                if (ts_items.empty()) {
+                    std::string msg = (r == 0) ? " No toolsets configured. Press 'a' to add one." : "";
+                    frame << "\x1b[90m" << pad_or_clip(msg, inner_w) << "\x1b[0m";
+                } else if (r < static_cast<int>(ts_items.size())) {
+                    const auto& it = ts_items[static_cast<size_t>(r)];
+                    const bool sel = (r == toolsets_selected_idx_);
+                    std::string status = it.connected
+                        ? ("connected · " + std::to_string(it.tool_count) + " tools")
+                        : "disconnected";
+                    std::string line = std::string(it.enabled ? " [x] " : " [ ] ") + it.name +
+                                       "  (" + status + ", " + it.auth_mode + ")  " + it.url;
+                    if (sel) frame << "\x1b[7;36m";
+                    else if (!it.enabled) frame << "\x1b[90m";
+                    frame << pad_or_clip(line, inner_w) << "\x1b[0m";
+                } else {
+                    frame << std::string(static_cast<size_t>(inner_w), ' ');
+                }
+                frame << "\x1b[36m│\x1b[0m";
+            }
+        }
+
+        int bot_row = top_row + 1 + body_h;
+        std::string hint = (toolsets_add_step_ > 0)
+            ? " Enter:continue · Esc:back "
+            : " ↑/↓:move · Space:toggle · a:add · o:oauth · r:refresh · d:remove · Esc:close ";
+        std::string clipped_hint = truncate_command(hint, inner_w);
+        int bot_dashes = std::max(0, inner_w - utf8_cols(clipped_hint));
+        frame << "\x1b[" << bot_row << ";" << left_col << "H\x1b[36m└\x1b[90m"
+              << clipped_hint << "\x1b[36m";
+        for (int i = 0; i < bot_dashes; ++i) frame << "─";
+        frame << "┘\x1b[0m";
+        frame << "\x1b[?25l\x1b[?2026l";
     } else {
+        // Inline slash command popup menu right above the separator line
+        if (!slash_dismissed_ && !input_buf_.empty() && input_buf_[0] == '/' && rows_ >= 6 && cols_ >= 30) {
+            if (input_buf_ != slash_last_buf_) {
+                slash_last_buf_ = input_buf_;
+                slash_sel_ = 0;
+            }
+            auto pop_items = build_slash_popup_items(input_buf_);
+            if (!pop_items.empty()) {
+                slash_sel_ = std::clamp(slash_sel_, 0, static_cast<int>(pop_items.size()) - 1);
+                int max_vis = std::min({static_cast<int>(pop_items.size()), 8, rows_ - 4});
+                int start = 0;
+                if (slash_sel_ >= max_vis) start = slash_sel_ - max_vis + 1;
+                int box_w = std::min(cols_ - 2, 68);
+                int inner_w = std::max(16, box_w - 2);
+                int top_row = std::max(1, rows_ - 2 - max_vis);
+                for (int r = 0; r < max_vis; ++r) {
+                    int idx = start + r;
+                    const auto& it = pop_items[static_cast<size_t>(idx)];
+                    std::string row_txt = " " + it.label;
+                    int pad_mid = std::max(1, 16 - utf8_cols(it.label));
+                    row_txt.append(static_cast<size_t>(pad_mid), ' ');
+                    row_txt += it.desc;
+                    std::string clipped = truncate_command(row_txt, inner_w);
+                    int len = utf8_cols(clipped);
+                    if (len < inner_w) clipped.append(static_cast<size_t>(inner_w - len), ' ');
+                    int scr_r = top_row + r;
+                    frame << "\x1b[" << scr_r << ";1H\x1b[2K";
+                    if (idx == slash_sel_) {
+                        frame << "\x1b[7;36m" << clipped << "\x1b[0m";
+                    } else {
+                        frame << "\x1b[48;5;236m\x1b[37m" << clipped << "\x1b[0m";
+                    }
+                }
+            }
+        }
         int cursor_x = 1 + 2 + (cursor_col_offset - hscroll);
         cursor_x = std::clamp(cursor_x, 3, cols_);
         frame << "\x1b[" << in_row << ";" << cursor_x << "H\x1b[?25h\x1b[?2026l";
@@ -2006,6 +2198,33 @@ void Tui::close_jobs_view() {
         jobs_confirm_kill_id_ = 0;
         jobs_fetch_cb_ = nullptr;
         jobs_kill_cb_ = nullptr;
+    }
+    notify_redraw();
+}
+
+void Tui::open_toolsets_view(TuiToolsetCallbacks callbacks) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        picker_open_ = false;
+        jobs_view_open_ = false;
+        toolsets_cb_ = std::move(callbacks);
+        toolsets_selected_idx_ = 0;
+        toolsets_add_step_ = 0;
+        toolsets_add_name_.clear();
+        toolsets_add_url_.clear();
+        toolsets_add_auth_ = "oauth";
+        toolsets_add_input_.clear();
+        toolsets_view_open_ = true;
+    }
+    notify_redraw();
+}
+
+void Tui::close_toolsets_view() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        toolsets_view_open_ = false;
+        toolsets_add_step_ = 0;
+        toolsets_cb_ = {};
     }
     notify_redraw();
 }
@@ -2552,6 +2771,23 @@ void Tui::commit_pasted_text(const std::string& raw_paste) {
     }
     if (normalized.empty()) return;
 
+    // Route paste into the active Add Toolset prompt; disable input-bar pasting whenever any modal menu is open.
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (toolsets_view_open_ && toolsets_add_step_ > 0) {
+            std::string single_line;
+            single_line.reserve(normalized.size());
+            for (char c : normalized) {
+                if (c != '\n' && c != '\r') single_line.push_back(c);
+            }
+            toolsets_add_input_ += single_line;
+            return;
+        }
+        if (toolsets_view_open_ || jobs_view_open_ || picker_open_ || confirm_open_) {
+            return;
+        }
+    }
+
     // Check if the pasted text is one or more media file paths (e.g. terminal drag-and-drop)
     std::vector<std::pair<std::string, AttachmentModality>> media_paths;
     std::istringstream iss(normalized);
@@ -2668,6 +2904,112 @@ bool Tui::handle_input_byte_seq(
         std::function<bool(int)> kill_cb;
         std::function<std::vector<BgJobSnapshot>()> fetch_cb;
         bool need_jobs_fetch = false;
+        // Toolsets modal key handling
+        {
+            bool handled_ts = false;
+            std::function<void(const std::string&, bool)> cb_toggle;
+            std::function<void(const std::string&, const std::string&, const std::string&, const std::string&)> cb_add;
+            std::function<void(const std::string&)> cb_remove;
+            std::function<void(const std::string&)> cb_auth;
+            std::function<void(const std::string&)> cb_refresh;
+            std::string act_name, act_url, act_auth, act_tok;
+            bool act_enabled = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (toolsets_view_open_) {
+                    handled_ts = true;
+                    if (toolsets_add_step_ > 0) {
+                        if (seq == "\x1b" || (seq.size() == 1 && seq[0] == 3)) {
+                            toolsets_add_step_ = 0;
+                            toolsets_add_input_.clear();
+                        } else if (seq == "\r" || seq == "\n") {
+                            if (toolsets_add_step_ == 1) {
+                                if (!toolsets_add_input_.empty()) {
+                                    toolsets_add_name_ = toolsets_add_input_;
+                                    toolsets_add_input_.clear();
+                                    toolsets_add_step_ = 2;
+                                }
+                            } else if (toolsets_add_step_ == 2) {
+                                if (!toolsets_add_input_.empty()) {
+                                    toolsets_add_url_ = toolsets_add_input_;
+                                    toolsets_add_input_.clear();
+                                    toolsets_add_step_ = 3;
+                                }
+                            } else if (toolsets_add_step_ == 3) {
+                                std::string mode = toolsets_add_input_.empty() ? "oauth" : toolsets_add_input_;
+                                toolsets_add_auth_ = (mode == "bearer" || mode == "none") ? mode : "oauth";
+                                toolsets_add_input_.clear();
+                                if (toolsets_add_auth_ == "bearer") {
+                                    toolsets_add_step_ = 4;
+                                } else {
+                                    cb_add = toolsets_cb_.add;
+                                    act_name = toolsets_add_name_;
+                                    act_url = toolsets_add_url_;
+                                    act_auth = toolsets_add_auth_;
+                                    toolsets_add_step_ = 0;
+                                }
+                            } else if (toolsets_add_step_ == 4) {
+                                cb_add = toolsets_cb_.add;
+                                act_name = toolsets_add_name_;
+                                act_url = toolsets_add_url_;
+                                act_auth = toolsets_add_auth_;
+                                act_tok = toolsets_add_input_;
+                                toolsets_add_input_.clear();
+                                toolsets_add_step_ = 0;
+                            }
+                        } else if (seq.size() == 1 && (seq[0] == 127 || seq[0] == 8)) {
+                            if (!toolsets_add_input_.empty()) {
+                                toolsets_add_input_.erase(utf8_prev(toolsets_add_input_, toolsets_add_input_.size()));
+                            }
+                        } else if (!seq.empty() && static_cast<unsigned char>(seq[0]) >= 32) {
+                            toolsets_add_input_ += seq;
+                        }
+                    } else {
+                        std::vector<TuiToolsetItem> items;
+                        if (toolsets_cb_.fetch) items = toolsets_cb_.fetch();
+                        if (seq == "\x1b" || seq == "q" || seq == "Q" || (seq.size() == 1 && seq[0] == 3)) {
+                            toolsets_view_open_ = false;
+                            toolsets_cb_ = {};
+                        } else if (seq == "\x1b[A" || seq == "k") {
+                            if (!items.empty()) {
+                                toolsets_selected_idx_ = (toolsets_selected_idx_ <= 0)
+                                    ? static_cast<int>(items.size()) - 1 : toolsets_selected_idx_ - 1;
+                            }
+                        } else if (seq == "\x1b[B" || seq == "j") {
+                            if (!items.empty()) {
+                                toolsets_selected_idx_ = (toolsets_selected_idx_ + 1) % static_cast<int>(items.size());
+                            }
+                        } else if (seq == "a" || seq == "A") {
+                            toolsets_add_step_ = 1;
+                            toolsets_add_input_.clear();
+                        } else if ((seq == " " || seq == "e" || seq == "E" || seq == "\r" || seq == "\n") && !items.empty()) {
+                            int idx = std::clamp(toolsets_selected_idx_, 0, static_cast<int>(items.size()) - 1);
+                            act_name = items[static_cast<size_t>(idx)].name;
+                            act_enabled = !items[static_cast<size_t>(idx)].enabled;
+                            cb_toggle = toolsets_cb_.set_enabled;
+                        } else if ((seq == "o" || seq == "O") && !items.empty()) {
+                            int idx = std::clamp(toolsets_selected_idx_, 0, static_cast<int>(items.size()) - 1);
+                            act_name = items[static_cast<size_t>(idx)].name;
+                            cb_auth = toolsets_cb_.auth;
+                        } else if ((seq == "r" || seq == "R") && !items.empty()) {
+                            int idx = std::clamp(toolsets_selected_idx_, 0, static_cast<int>(items.size()) - 1);
+                            act_name = items[static_cast<size_t>(idx)].name;
+                            cb_refresh = toolsets_cb_.refresh;
+                        } else if ((seq == "d" || seq == "D") && !items.empty()) {
+                            int idx = std::clamp(toolsets_selected_idx_, 0, static_cast<int>(items.size()) - 1);
+                            act_name = items[static_cast<size_t>(idx)].name;
+                            cb_remove = toolsets_cb_.remove;
+                        }
+                    }
+                }
+            }
+            if (cb_add) cb_add(act_name, act_url, act_auth, act_tok);
+            if (cb_toggle) cb_toggle(act_name, act_enabled);
+            if (cb_auth) cb_auth(act_name);
+            if (cb_refresh) cb_refresh(act_name);
+            if (cb_remove) cb_remove(act_name);
+            if (handled_ts) return true;
+        }
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (jobs_view_open_) {
@@ -2764,6 +3106,26 @@ bool Tui::handle_input_byte_seq(
         return true;
     }
 
+    // Tab (0x09): auto-complete highlighted item from slash command popup
+    if (seq.size() == 1 && seq[0] == '\t') {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!input_buf_.empty() && input_buf_[0] == '/' && input_cursor_ == input_buf_.size()) {
+                auto pop_items = build_slash_popup_items(input_buf_);
+                if (!pop_items.empty()) {
+                    const int idx = std::clamp(slash_sel_, 0, static_cast<int>(pop_items.size()) - 1);
+                    const auto& chosen = pop_items[static_cast<size_t>(idx)];
+                    input_buf_ = chosen.fill + (chosen.add_space ? " " : "");
+                    input_cursor_ = input_buf_.size();
+                    slash_last_buf_ = input_buf_;
+                    slash_sel_ = 0;
+                    slash_dismissed_ = false;
+                }
+            }
+        }
+        return true;
+    }
+
     // Ctrl+D (0x04) on empty input quits
     if (seq.size() == 1 && seq[0] == 4) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -2776,19 +3138,45 @@ bool Tui::handle_input_byte_seq(
     // Enter (\r or \n)
     if (seq.size() == 1 && (seq[0] == '\r' || seq[0] == '\n')) {
         UserInput submitted;
+        bool filled_only = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            submitted = build_submit_locked();
-            if (!input_buf_.empty()) {
-                history_.push_back(HistoryEntry{input_buf_, paste_spans_});
+            if (!slash_dismissed_ && !input_buf_.empty() && input_buf_[0] == '/') {
+                auto pop_items = build_slash_popup_items(input_buf_);
+                if (!pop_items.empty()) {
+                    const int idx = std::clamp(slash_sel_, 0, static_cast<int>(pop_items.size()) - 1);
+                    const auto& chosen = pop_items[static_cast<size_t>(idx)];
+                    if (input_buf_ != chosen.fill) {
+                        if (chosen.add_space) {
+                            input_buf_ = chosen.fill + " ";
+                            input_cursor_ = input_buf_.size();
+                            slash_last_buf_ = input_buf_;
+                            slash_sel_ = 0;
+                            filled_only = true;
+                        } else {
+                            input_buf_ = chosen.fill;
+                            input_cursor_ = input_buf_.size();
+                        }
+                    }
+                }
             }
-            input_buf_.clear();
-            input_cursor_ = 0;
-            paste_spans_.clear();
-            next_image_id_ = 1;
-            history_idx_ = -1;
-            last_activity_ = std::chrono::steady_clock::now();
+            if (!filled_only) {
+                submitted = build_submit_locked();
+                if (!input_buf_.empty()) {
+                    history_.push_back(HistoryEntry{input_buf_, paste_spans_});
+                }
+                input_buf_.clear();
+                input_cursor_ = 0;
+                paste_spans_.clear();
+                next_image_id_ = 1;
+                slash_last_buf_.clear();
+                slash_sel_ = 0;
+                slash_dismissed_ = false;
+                history_idx_ = -1;
+                last_activity_ = std::chrono::steady_clock::now();
+            }
         }
+        if (filled_only) return true;
         if ((!submitted.text.empty() || !submitted.images.empty()) && on_submit) {
             on_submit(submitted);
         }
@@ -2891,8 +3279,13 @@ bool Tui::handle_input_byte_seq(
                     }
                 }
             }
-        } else if (seq == "\x1b[A") { // Up (history)
-            if (!history_.empty()) {
+        } else if (seq == "\x1b[A") { // Up (slash popup or history)
+            auto pop_items = (!slash_dismissed_ && !input_buf_.empty() && input_buf_[0] == '/')
+                ? build_slash_popup_items(input_buf_)
+                : std::vector<SlashPopupItem>{};
+            if (!pop_items.empty()) {
+                slash_sel_ = (slash_sel_ <= 0) ? (static_cast<int>(pop_items.size()) - 1) : (slash_sel_ - 1);
+            } else if (!history_.empty()) {
                 if (history_idx_ < 0) history_idx_ = static_cast<int>(history_.size()) - 1;
                 else if (history_idx_ > 0) --history_idx_;
                 const auto& h = history_[static_cast<size_t>(history_idx_)];
@@ -2900,8 +3293,13 @@ bool Tui::handle_input_byte_seq(
                 paste_spans_ = h.spans;
                 input_cursor_ = input_buf_.size();
             }
-        } else if (seq == "\x1b[B") { // Down (history)
-            if (history_idx_ >= 0) {
+        } else if (seq == "\x1b[B") { // Down (slash popup or history)
+            auto pop_items = (!slash_dismissed_ && !input_buf_.empty() && input_buf_[0] == '/')
+                ? build_slash_popup_items(input_buf_)
+                : std::vector<SlashPopupItem>{};
+            if (!pop_items.empty()) {
+                slash_sel_ = (slash_sel_ + 1) % static_cast<int>(pop_items.size());
+            } else if (history_idx_ >= 0) {
                 if (history_idx_ + 1 < static_cast<int>(history_.size())) {
                     ++history_idx_;
                     const auto& h = history_[static_cast<size_t>(history_idx_)];

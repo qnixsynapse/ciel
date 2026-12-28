@@ -198,6 +198,27 @@ public:
         std::function<bool(int)> kill_job
     );
     void close_jobs_view();
+
+    struct TuiToolsetItem {
+        std::string name;
+        std::string url;
+        std::string auth_mode;
+        bool enabled = true;
+        bool connected = false;
+        bool authenticated = false;
+        size_t tool_count = 0;
+        std::string last_error;
+    };
+    struct TuiToolsetCallbacks {
+        std::function<std::vector<TuiToolsetItem>()> fetch;
+        std::function<void(const std::string& name, bool enabled)> set_enabled;
+        std::function<void(const std::string& name, const std::string& url, const std::string& auth_mode, const std::string& token)> add;
+        std::function<void(const std::string& name)> remove;
+        std::function<void(const std::string& name)> auth;
+        std::function<void(const std::string& name)> refresh;
+    };
+    void open_toolsets_view(TuiToolsetCallbacks callbacks);
+    void close_toolsets_view();
     void refresh_jobs_view();
     bool is_jobs_view_open() const;
     bool is_jobs_kill_confirm_open() const;
@@ -332,6 +353,19 @@ private:
     int jobs_output_scroll_ = 0; // lines scrolled up from bottom
     std::function<std::vector<BgJobSnapshot>()> jobs_fetch_cb_;
     std::function<bool(int)> jobs_kill_cb_;
+
+    int slash_sel_ = 0;
+    std::string slash_last_buf_;
+    bool slash_dismissed_ = false;
+
+    bool toolsets_view_open_ = false;
+    int toolsets_selected_idx_ = 0;
+    int toolsets_add_step_ = 0; // 0=list, 1=name, 2=url, 3=auth_mode, 4=bearer_token
+    std::string toolsets_add_name_;
+    std::string toolsets_add_url_;
+    std::string toolsets_add_auth_ = "oauth";
+    std::string toolsets_add_input_;
+    TuiToolsetCallbacks toolsets_cb_;
 
     bool confirm_open_ = false;
     std::string confirm_action_;

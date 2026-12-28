@@ -6,6 +6,7 @@
 #include "provider.hpp"
 #include "python_shell.hpp"
 #include "slot_state.hpp"
+#include "toolset_manager.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -175,6 +176,9 @@ public:
         shell_.set_watchdog_limits(stall_min, max_runtime_sec, auto_kill);
     }
     const Provider& provider() const { return *provider_; }
+    ToolsetManager& toolsets() { return toolsets_; }
+    const ToolsetManager& toolsets() const { return toolsets_; }
+    bool set_toolset_enabled(const std::string& name, bool enabled);
     std::string current_thread_id() const;
     std::string current_thread_path() const;
     std::string workspace_dir() const;
@@ -322,6 +326,7 @@ private:
     MemoryManager memory_;
     PythonShell shell_;
     SlotStateStore slot_store_;
+    ToolsetManager toolsets_;
 
     mutable std::mutex state_mutex_;
     std::vector<nlohmann::json> messages_;

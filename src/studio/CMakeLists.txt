@@ -72,6 +72,8 @@ add_executable(ciel-studio
     widgets/telemetry_dashboard.cpp
     widgets/settings_page.hpp
     widgets/settings_page.cpp
+    widgets/toolsets_page.hpp
+    widgets/toolsets_page.cpp
     resources.qrc
 )
 
@@ -131,6 +133,8 @@ add_executable(ciel_studio_tests
     ui/theme_manager.cpp
     widgets/settings_page.hpp
     widgets/settings_page.cpp
+    widgets/toolsets_page.hpp
+    widgets/toolsets_page.cpp
 )
 set_target_properties(ciel_studio_tests PROPERTIES
     AUTOMOC ON

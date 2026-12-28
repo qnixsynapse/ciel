@@ -6,6 +6,7 @@
 #include <QCloseEvent>
 #include <QKeyEvent>
 #include <QApplication>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFileInfo>
 #include <QFontMetrics>
@@ -293,8 +294,10 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
 
     chat_view_ = new ChatView(theme_, stack_);
     settings_page_ = new SettingsPage(theme_, stack_);
+    toolsets_page_ = new ToolsetsPage(theme_, stack_);
     stack_->addWidget(chat_view_);
     stack_->addWidget(settings_page_);
+    stack_->addWidget(toolsets_page_);
 
     right_v->addWidget(stack_, 1);
     root_h->addWidget(right_col, 1);
@@ -646,6 +649,10 @@ void MainWindow::wireSignals() {
         }
     });
     connect(sidebar_, &SidebarWidget::settingsRequested, this, &MainWindow::handleOpenSettings);
+    connect(sidebar_, &SidebarWidget::toolsetsRequested, this, [this]() {
+        bridge_->refreshToolsets();
+        stack_->setCurrentWidget(toolsets_page_);
+    });
     connect(sidebar_, &SidebarWidget::threadSelected, this, [this](const QString& tid) {
         if (in_dream_view_) {
             exitDreamView();
@@ -718,6 +725,25 @@ void MainWindow::wireSignals() {
 
     // Settings actions
     connect(settings_page_, &SettingsPage::backRequested, this, &MainWindow::handleBackFromSettings);
+    connect(toolsets_page_, &ToolsetsPage::backRequested, this, &MainWindow::handleBackFromSettings);
+    connect(toolsets_page_, &ToolsetsPage::refreshRequested, bridge_, &AgentBridge::refreshToolsets);
+    connect(toolsets_page_, &ToolsetsPage::addRequested, bridge_, &AgentBridge::upsertToolset);
+    connect(toolsets_page_, &ToolsetsPage::removeRequested, bridge_, &AgentBridge::removeToolset);
+    connect(toolsets_page_, &ToolsetsPage::toggleEnabledRequested, bridge_, &AgentBridge::setToolsetEnabled);
+    connect(toolsets_page_, &ToolsetsPage::authenticateRequested, bridge_, &AgentBridge::authenticateToolset);
+    connect(toolsets_page_, &ToolsetsPage::connectRequested, bridge_, &AgentBridge::connectToolset);
+    connect(bridge_, &AgentBridge::toolsetsUpdated, toolsets_page_, &ToolsetsPage::setToolsets);
+    connect(bridge_, &AgentBridge::toolsetOAuthStatus, this, [this](const QString& name, const QString& status, bool done, bool ok) {
+        if (done) {
+            showToast(QStringLiteral("%1: %2").arg(name, status), ok ? 3200 : 5000);
+        } else {
+            showToast(QStringLiteral("%1: %2").arg(name, status), 3000);
+        }
+    });
+    connect(bridge_, &AgentBridge::toolsetOAuthUrlRequested, this, [this](const QString& name, const QString& url) {
+        QDesktopServices::openUrl(QUrl(url));
+        showToast(QStringLiteral("%1: Opened browser for authorization").arg(name), 4500);
+    });
     connect(settings_page_, &SettingsPage::configSaved, bridge_, &AgentBridge::applyConfig);
     connect(bridge_, &AgentBridge::configApplied, this, &MainWindow::handleConfigApplied);
     connect(settings_page_, &SettingsPage::noticeRequested, this, [this](const QString& msg) {
