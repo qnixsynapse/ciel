@@ -893,8 +893,19 @@ void ToolCallCard::refreshDetailText() {
         if (!combined.isEmpty()) combined += QLatin1Char('\n');
         combined += output_text_;
     }
+    // setPlainText() replaces the whole document and would snap the view back to the
+    // top on every streamed chunk. Preserve position: follow the bottom when the user
+    // was already there, otherwise keep their scroll offset (content above is stable).
+    QScrollBar* sb = detail_edit_->verticalScrollBar();
+    const int prev_value = sb->value();
+    const bool follow_bottom = sb->value() >= sb->maximum() - 2;
     detail_edit_->setPlainText(combined);
     syncDetailHeight();
+    if (follow_bottom) {
+        sb->setValue(sb->maximum());
+    } else if (prev_value > 0) {
+        sb->setValue(std::min(prev_value, sb->maximum()));
+    }
 }
 
 void ToolCallCard::syncDetailHeight() {
