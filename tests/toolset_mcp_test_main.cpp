@@ -235,11 +235,12 @@ void test_mcp_client_and_manager() {
     assert(srv.saw_init.load());
     assert(srv.saw_initialized_notif.load());
 
-    // Enabled + connected toolset exposes native OpenAI-spec tools
+    // Enabled + connected toolset exposes native OpenAI-spec tools in deterministic sorted order
     json tools = mgr.build_tool_schemas();
     assert(tools.size() == 2);
     assert(tools[0]["type"] == "function");
-    assert(tools[0]["function"]["name"] == "toolset__demo__echo");
+    assert(tools[0]["function"]["name"] == "toolset__demo__add");
+    assert(tools[1]["function"]["name"] == "toolset__demo__echo");
 
     // Disabling removes tools from OpenAI tools array immediately
     assert(mgr.set_enabled("demo", false));

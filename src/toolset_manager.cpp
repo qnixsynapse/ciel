@@ -1,5 +1,6 @@
 #include "toolset_manager.hpp"
 
+#include <algorithm>
 #include <sstream>
 
 namespace ciel {
@@ -194,6 +195,10 @@ bool ToolsetManager::connect_toolset(
         return false;
     }
 
+    std::sort(tools.begin(), tools.end(), [](const McpToolInfo& a, const McpToolInfo& b) {
+        return a.qualified_name < b.qualified_name;
+    });
+
     {
         std::lock_guard<std::mutex> lock(mu_);
         auto it = entries_.find(name);
@@ -238,8 +243,10 @@ void ToolsetManager::disconnect_all() {
 
 json ToolsetManager::build_tool_schemas() const {
     std::lock_guard<std::mutex> lock(mu_);
+    std::vector<std::string> sorted_names = order_;
+    std::sort(sorted_names.begin(), sorted_names.end());
     json arr = json::array();
-    for (const auto& name : order_) {
+    for (const auto& name : sorted_names) {
         auto it = entries_.find(name);
         if (it == entries_.end()) continue;
         if (!it->second.config.enabled || !it->second.connected) continue;
