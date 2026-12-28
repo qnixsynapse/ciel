@@ -676,8 +676,8 @@ void MainWindow::wireSignals() {
         if (ctx_readout_) ctx_readout_->hide();
     };
     connect(sidebar_, &SidebarWidget::toolsetsRequested, this, open_toolsets_section);
-    // .fig composer footer: helpers chip jumps straight to Toolsets & MCP
-    connect(composer, &ComposerBar::helpersClicked, this, open_toolsets_section);
+    // .fig composer footer: toolsets chip jumps straight to Toolsets & MCP
+    connect(composer, &ComposerBar::toolsetsClicked, this, open_toolsets_section);
     connect(sidebar_, &SidebarWidget::threadSelected, this, [this](const QString& tid) {
         if (in_dream_view_) {
             exitDreamView();
@@ -763,7 +763,7 @@ void MainWindow::wireSignals() {
         for (const auto& s : sets) {
             if (s.enabled) ++enabled;
         }
-        chat_view_->composer()->setHelpersCount(enabled);
+        chat_view_->composer()->setToolsetsCount(enabled);
     });
     connect(bridge_, &AgentBridge::toolsetOAuthStatus, this, [this](const QString& name, const QString& status, bool done, bool ok) {
         if (done) {
