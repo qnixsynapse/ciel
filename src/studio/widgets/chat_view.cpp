@@ -2535,7 +2535,10 @@ void ChatView::onSteeringApplied(const QString& user_text,
             orphan->deleteLater();
             active_turn_ = {};
         } else {
-            finalizeActiveTurnVisuals(0.0, false);
+            // Show the action bar on the in-progress block: the drained
+            // steering message lands right below it, and a completed-exchange
+            // look keeps the transcript consistent.
+            finalizeActiveTurnVisuals(live_server_tps_, true);
         }
     }
 
