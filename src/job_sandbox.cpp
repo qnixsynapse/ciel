@@ -225,7 +225,7 @@ uint64_t default_job_memory_limit_bytes() {
     constexpr uint64_t kMinBytes = 512ULL * 1024ULL * 1024ULL;
     const uint64_t avail = read_mem_available_bytes();
     if (avail > 0) {
-        const uint64_t limit = (avail * 20ULL) / 100ULL;
+        const uint64_t limit = (avail * 40ULL) / 100ULL;
         return limit < kMinBytes ? kMinBytes : limit;
     }
     long pages = sysconf(_SC_PHYS_PAGES);
@@ -234,7 +234,7 @@ uint64_t default_job_memory_limit_bytes() {
         return 2ULL * 1024ULL * 1024ULL * 1024ULL;
     }
     const uint64_t total = static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_size);
-    const uint64_t limit = (total * 20ULL) / 100ULL;
+    const uint64_t limit = (total * 40ULL) / 100ULL;
     return limit < kMinBytes ? kMinBytes : limit;
 }
 

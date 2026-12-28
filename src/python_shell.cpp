@@ -1418,7 +1418,8 @@ _SKILLS_API_DOCS = {
             "- Job IDs persist across context compaction; call jobs.list() to re-orient.\n"
             "- jobs.list(): list active and recent background jobs.\n"
             "- jobs.spawn(cmd, task=..., cwd=None, env=None, shell=None): spawn a managed background job without detaching the REPL.\n"
-            "- jobs.status(job_id) / jobs.logs(job_id, ...) / jobs.kill(job_id): inspect or stop a job.\n"
+            "- jobs.get(job_id): job dict (status, ok, lines, ...). jobs.tail(job_id, n=50): recent output lines.\n"
+            "- jobs.kill(job_id, escalate=False): stop a job.\n"
             "- For long-running work, either use jobs.spawn(...) or pass call-level timeout=0 on python_shell with a plain blocking inner call (detaches the worker).\n"
             "- Never pass timeout<=0 to an inner subprocess call (blocked; CPython would kill the child with TimeoutExpired)."
         ),
