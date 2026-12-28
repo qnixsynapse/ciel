@@ -226,6 +226,11 @@ private:
     double token_pulse_ = 0.0;
     double bounce_vy_ = 0.0;
     double bounce_y_ = 0.0;
+    double blush_alpha_ = 0.36;
+    double squash_ = 0.0;
+    double smile_timer_ = 3.8;
+    double smile_hold_ = 0.0;
+    double sparkle_phase_ = 0.0;
 
     uint32_t rng_state_ = 0x9E3779B9u;
 };

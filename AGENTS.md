@@ -98,3 +98,55 @@ Keep the existing `ciel` core and TUI target intact, exposing a shared static li
 Orb mascot: /home/qnixsynapse/Downloads/initial draft/compact_transformer_orb_1_1_chat_4x_loupe_studio.html
 Main interface: /home/qnixsynapse/Downloads/initial draft/transformer_ai_chat_interface_dark_light_live_orb.html
 
+
+### TODO Design Upgrade (very important)
+
+# AGENTS.md — Ciel Studio UX & Qt 6 Invariants
+
+## Core Design Rules
+- [ ] **No hardcoded colors/spacing:** Use centralized theme tokens for both dark and light modes. Every new color must exist in both palettes with readable contrast.
+- [ ] **Unbubbled assistant prose:** Never wrap assistant responses in chat bubbles. Only user messages receive accent bubbles.
+- [ ] **Single-line status chrome:** Keep active phase/tool indicators to 1 line max. No multi-line banners or stacked badges in the transcript.
+- [ ] **Sidebar format:** Keep chat rows strictly `date:time: first message` with right-side elision.
+- [ ] **Composer ergonomics:** Keep the input bar thin at rest, auto-expanding on typing, with inline controls for model, job count, helpers/subagents, and reasoning effort.
+
+## Streaming & Mascot Rules
+- [x] **State-driven motion:** Drive animations exclusively from the C++ `SessionState` enum (`idle`, `prefill`, `reasoning`, `streaming`, `tool_running`, `complete`, `error`).
+- [ ] **Zero layout shift on chunks:** Appending streamed tokens or disappearing the post-generation indicator must not reflow or jump visible prose above the cursor.
+- [ ] **Smart scroll anchoring:** Auto-scroll during `streaming` only when the viewport is already pinned to the bottom; never fight manual scrolling.
+- [ ] **Frame-rate safety:** Keep custom `QPainter` / canvas / mascot animations decoupled from blocking I/O and avoid full-window repaints per token chunk.
+
+## Qt 6 Layout Invariants
+- [ ] **Prefer standard Qt layouts/controls:** Use `QtQuick.Controls` / `QLayout` primitives over bespoke geometry math unless explicitly needed (e.g., mascot painting).
+- [ ] **DPI & resize safety:** Every change must render cleanly at narrow (`~720px`) and wide (`1440px+`) window widths in both light and dark modes with zero clipping or overlap.
+- [ ] **Keyboard focus:** Preserve Tab order and shortcuts (`Ctrl/Cmd+K` or `Ctrl+N` if wired, `Enter` to send, `Shift+Enter` for newline, `Esc` to stop streaming).
+- [ ] **C++20 / CMake hygiene:** Keep UI state structs small, avoid unnecessary `Q_OBJECT` churn or moc rebuilds, and keep diffs scoped to one UI surface per pass (sidebar, composer, transcript, or mascot).
+
+## Agentic & Tool-Call UX Rules
+- [ ] **Single-turn grouping:** Keep reasoning summaries, tool receipts, and final prose grouped under one assistant turn rather than spawning separate message blocks per tool call.
+- [ ] **Collapsed reasoning by default:** Do not expand full reasoning traces automatically unless the user toggles inspection; keep active status to one concise line.
+- [ ] **Receipt-first tool rows:** Render tool calls as compact single-line receipts (name, target, duration, status) with expandable args/output—no raw multi-line JSON walls inline.
+- [ ] **Honest failure & cancel states:** Distinguish `cancelled`, `failed`, and `succeeded` explicitly; preserve partial output on interrupt without losing composer input.
+- [ ] **Actionable approval cards:** Gate risky tool calls with clear target info and deterministic `Approve` / `Deny` keyboard/click paths.
+
+## Permission & Approval Dialog Rules
+- [ ] **Inline, non-blocking cards:** Render tool approval prompts inside the active turn rather than as modal popups that hide transcript context.
+- [ ] **Zero hidden payloads:** Display the exact command, `cwd`, target path, or diff—never summarize or silently truncate destructive arguments.
+- [ ] **Explicit scope choices:** Always distinguish `Allow once`, `Allow for session` (showing the exact rule/pattern being allowed), and `Deny`.
+- [ ] **Steerable denials:** Let the user attach a short note when denying so the agent can adjust instead of blindly retrying the same call.
+- [ ] **Safe queueing:** Queue concurrent subagent approval requests in a single compact switcher instead of stacking overlapping dialogs.
+
+## Button & Control Consistency Rules
+- [ ] **Shared control primitives:** Reuse one button/pill/disclosure component set across composer, headers, and tool receipts; no one-off padding, border radii, or hover rules per view.
+- [ ] **Slot-locked primary actions:** Swap `Send` ↔ `Stop` in place so the composer does not reflow when a turn starts or finishes.
+- [ ] **Predictable keyboard & focus:** Support `Esc` to close popovers/cancel active turns, `Enter` vs `Shift+Enter` consistently, and clear focus rings on every interactive control.
+- [ ] **No toast spam:** Report copy/retry/save outcomes inline or in the single status slot instead of stacking transient notifications.
+
+
+## Verification Before Finishing Any UI Task
+- [ ] Build succeeds cleanly via CMake with no new Qt/QML runtime binding-loop warnings in stderr.
+- [ ] Verify narrow + wide width and dark + light mode mentally or via screenshot/offscreen capture when possible.
+
+
+
+

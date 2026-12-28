@@ -268,11 +268,12 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
     right_v->setContentsMargins(0, 0, 0, 0);
     right_v->setSpacing(0);
 
-    // Minimal Top Bar
+    // Minimal Top Bar (matches .fig header + live ctx readout)
     top_bar_ = new QWidget(right_col);
-    top_bar_->setFixedHeight(42);
+    top_bar_->setObjectName(QStringLiteral("mainTopBar"));
+    top_bar_->setFixedHeight(48);
     auto* top_h = new QHBoxLayout(top_bar_);
-    top_h->setContentsMargins(12, 4, 16, 4);
+    top_h->setContentsMargins(12, 4, 20, 4);
     top_h->setSpacing(10);
 
     sidebar_toggle_btn_ = new QPushButton(QStringLiteral("☰"), top_bar_);
@@ -284,8 +285,25 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
     title_label_ = new QLabel(QStringLiteral("New session"), top_bar_);
     title_label_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
 
+    ctx_readout_ = new QWidget(top_bar_);
+    auto* ctx_h = new QHBoxLayout(ctx_readout_);
+    ctx_h->setContentsMargins(0, 0, 0, 0);
+    ctx_h->setSpacing(8);
+    ctx_prefix_label_ = new QLabel(QStringLiteral("ctx"), ctx_readout_);
+    ctx_bar_ = new QProgressBar(ctx_readout_);
+    ctx_bar_->setRange(0, 100);
+    ctx_bar_->setValue(0);
+    ctx_bar_->setTextVisible(false);
+    ctx_bar_->setFixedSize(56, 6);
+    ctx_pct_label_ = new QLabel(QStringLiteral("0%"), ctx_readout_);
+    ctx_h->addWidget(ctx_prefix_label_);
+    ctx_h->addWidget(ctx_bar_);
+    ctx_h->addWidget(ctx_pct_label_);
+    ctx_readout_->hide();
+
     top_h->addWidget(sidebar_toggle_btn_);
     top_h->addWidget(title_label_, 1);
+    top_h->addWidget(ctx_readout_);
     right_v->addWidget(top_bar_);
 
     // Stacked Pages: ChatView & SettingsPage
@@ -294,10 +312,10 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
 
     chat_view_ = new ChatView(theme_, stack_);
     settings_page_ = new SettingsPage(theme_, stack_);
-    toolsets_page_ = new ToolsetsPage(theme_, stack_);
+    toolsets_page_ = new ToolsetsPage(theme_, settings_page_);
+    settings_page_->embedToolsetsPage(toolsets_page_);
     stack_->addWidget(chat_view_);
     stack_->addWidget(settings_page_);
-    stack_->addWidget(toolsets_page_);
 
     right_v->addWidget(stack_, 1);
     root_h->addWidget(right_col, 1);
@@ -649,10 +667,17 @@ void MainWindow::wireSignals() {
         }
     });
     connect(sidebar_, &SidebarWidget::settingsRequested, this, &MainWindow::handleOpenSettings);
-    connect(sidebar_, &SidebarWidget::toolsetsRequested, this, [this]() {
+    auto open_toolsets_section = [this]() {
+        settings_page_->loadConfig(bridge_->config());
+        settings_page_->setActiveSection(SettingsPage::Section::Toolsets);
         bridge_->refreshToolsets();
-        stack_->setCurrentWidget(toolsets_page_);
-    });
+        stack_->setCurrentWidget(settings_page_);
+        if (top_bar_) top_bar_->hide();
+        if (ctx_readout_) ctx_readout_->hide();
+    };
+    connect(sidebar_, &SidebarWidget::toolsetsRequested, this, open_toolsets_section);
+    // .fig composer footer: helpers chip jumps straight to Toolsets & MCP
+    connect(composer, &ComposerBar::helpersClicked, this, open_toolsets_section);
     connect(sidebar_, &SidebarWidget::threadSelected, this, [this](const QString& tid) {
         if (in_dream_view_) {
             exitDreamView();
@@ -725,6 +750,7 @@ void MainWindow::wireSignals() {
 
     // Settings actions
     connect(settings_page_, &SettingsPage::backRequested, this, &MainWindow::handleBackFromSettings);
+    connect(settings_page_, &SettingsPage::toolsetsTabSelected, bridge_, &AgentBridge::refreshToolsets);
     connect(toolsets_page_, &ToolsetsPage::backRequested, this, &MainWindow::handleBackFromSettings);
     connect(toolsets_page_, &ToolsetsPage::refreshRequested, bridge_, &AgentBridge::refreshToolsets);
     connect(toolsets_page_, &ToolsetsPage::addRequested, bridge_, &AgentBridge::upsertToolset);
@@ -733,6 +759,13 @@ void MainWindow::wireSignals() {
     connect(toolsets_page_, &ToolsetsPage::authenticateRequested, bridge_, &AgentBridge::authenticateToolset);
     connect(toolsets_page_, &ToolsetsPage::connectRequested, bridge_, &AgentBridge::connectToolset);
     connect(bridge_, &AgentBridge::toolsetsUpdated, toolsets_page_, &ToolsetsPage::setToolsets);
+    connect(bridge_, &AgentBridge::toolsetsUpdated, this, [this](const QVector<ToolsetItem>& sets) {
+        int enabled = 0;
+        for (const auto& s : sets) {
+            if (s.enabled) ++enabled;
+        }
+        chat_view_->composer()->setHelpersCount(enabled);
+    });
     connect(bridge_, &AgentBridge::toolsetOAuthStatus, this, [this](const QString& name, const QString& status, bool done, bool ok) {
         if (done) {
             showToast(QStringLiteral("%1: %2").arg(name, status), ok ? 3200 : 5000);
@@ -859,6 +892,7 @@ void MainWindow::wireSignals() {
         chat_view_->composer()->setContextStats(used, max_tok);
         sidebar_->setModel(model);
         sidebar_->setContextStats(used, max_tok);
+        updateTopBarContext(used, max_tok);
         recomputeSelectedModelLoaded();
     });
 
@@ -908,6 +942,13 @@ void MainWindow::wireSignals() {
 
     connect(bridge_, &AgentBridge::jobsUpdated, this, [this](const QVector<JobSummary>& jobs) {
         sidebar_->setJobs(jobs);
+        {
+            int running = 0;
+            for (const auto& j : jobs) {
+                if (j.status == QLatin1String("running")) ++running;
+            }
+            if (chat_view_ && chat_view_->composer()) chat_view_->composer()->setJobsCount(running);
+        }
         if (diff_sidebar_) {
             diff_sidebar_->setJobs(jobs);
             if (diff_sidebar_->diffs().isEmpty() && !diff_sidebar_->hasRunningJobs()) {
@@ -1180,7 +1221,32 @@ void MainWindow::wireSignals() {
             [this](int used, int max_tok, int /*cache*/, double /*tps*/) {
         chat_view_->composer()->setContextStats(used, max_tok);
         sidebar_->setContextStats(used, max_tok);
+        updateTopBarContext(used, max_tok);
     });
+}
+
+void MainWindow::updateTopBarContext(int used_tokens, int max_tokens) {
+    ctx_used_ = used_tokens;
+    ctx_max_ = max_tokens;
+    if (!ctx_readout_ || !ctx_bar_ || !ctx_pct_label_) return;
+    if (max_tokens <= 0 || (stack_ && stack_->currentWidget() != chat_view_)) {
+        ctx_readout_->hide();
+        return;
+    }
+    const int pct = std::clamp(
+        static_cast<int>(std::lround((static_cast<double>(used_tokens) * 100.0) / static_cast<double>(max_tokens))),
+        0, 100);
+    ctx_bar_->setValue(pct);
+    ctx_pct_label_->setText(QStringLiteral("%1%").arg(pct));
+    ctx_readout_->setToolTip(QStringLiteral("Context: %1 / %2 tokens (%3%)")
+                                 .arg(used_tokens).arg(max_tokens).arg(pct));
+    const auto& pal = theme_->palette();
+    const QColor fill_col = (pct >= 80) ? pal.reasoningColor : pal.accent;
+    ctx_bar_->setStyleSheet(QStringLiteral(
+        "QProgressBar { background: %1; border: none; border-radius: 3px; }"
+        "QProgressBar::chunk { background: %2; border-radius: 3px; }")
+        .arg(pal.border.name(), fill_col.name()));
+    ctx_readout_->show();
 }
 
 void MainWindow::updateTrayActivity(OrbState state, const QString& label, const QString& detail) {
@@ -1287,10 +1353,14 @@ void MainWindow::raiseAndActivate() {
 void MainWindow::handleOpenSettings() {
     settings_page_->loadConfig(bridge_->config());
     stack_->setCurrentWidget(settings_page_);
+    if (top_bar_) top_bar_->hide();
+    if (ctx_readout_) ctx_readout_->hide();
 }
 
 void MainWindow::handleBackFromSettings() {
     stack_->setCurrentWidget(chat_view_);
+    if (top_bar_) top_bar_->show();
+    updateTopBarContext(ctx_used_, ctx_max_);
     chat_view_->composer()->focusInput();
 }
 
@@ -1982,8 +2052,20 @@ void MainWindow::applyTheme() {
     const auto& pal = theme_->palette();
     theme_->applyToApplication(qApp);
 
-    top_bar_->setStyleSheet(QStringLiteral("background-color: %1;").arg(pal.windowBg.name()));
-    title_label_->setStyleSheet(QStringLiteral("font-size: 13px; font-weight: 500; color: %1;").arg(pal.textSecondary.name()));
+    top_bar_->setStyleSheet(QStringLiteral(
+        "QWidget#mainTopBar { background-color: %1; border-bottom: 1px solid %2; }")
+        .arg(pal.windowBg.name(), pal.border.name()));
+    title_label_->setStyleSheet(QStringLiteral(
+        "font-size: 13px; font-weight: 600; color: %1;").arg(pal.textPrimary.name()));
+    if (ctx_prefix_label_) {
+        ctx_prefix_label_->setStyleSheet(QStringLiteral(
+            "font-size: 12px; color: %1; background: transparent;").arg(pal.textMuted.name()));
+    }
+    if (ctx_pct_label_) {
+        ctx_pct_label_->setStyleSheet(QStringLiteral(
+            "font-size: 12px; color: %1; background: transparent;").arg(pal.textSecondary.name()));
+    }
+    updateTopBarContext(ctx_used_, ctx_max_);
 
     sidebar_toggle_btn_->setStyleSheet(QStringLiteral(R"(
         QPushButton {

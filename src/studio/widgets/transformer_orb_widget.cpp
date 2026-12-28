@@ -110,12 +110,19 @@ void TransformerOrbWidget::setCustomRadius(std::optional<double> radius) {
 }
 
 void TransformerOrbWidget::setState(OrbState state) {
+    const OrbState prev_state = state_;
     state_ = state;
     switch (state_) {
     case OrbState::Resting:
         target_opacity_ = 1.0;
         target_radius_ = custom_radius_.value_or(23.0); // ~46px diameter
         throughput_.reset();
+        if (prev_state != OrbState::Resting) {
+            // Friendly little greeting hop when entering Resting
+            bounce_vy_ = -52.0;
+            squash_ = 0.14;
+            smile_hold_ = 1.4;
+        }
         timer_.setInterval(16); // ~60 Hz gentle hover
         if (!headless_) {
             show();
@@ -199,6 +206,7 @@ void TransformerOrbWidget::onTokenChunk() {
     if (state_ == OrbState::Streaming) {
         token_pulse_ = 1.0;
         bounce_vy_ = -36.0;
+        squash_ = std::max(squash_, 0.10);
     }
     for (int k = 0; k < 2; ++k) {
         const size_t idx = static_cast<size_t>(rand01() * static_cast<double>(ffn_nodes_.size())) % ffn_nodes_.size();
@@ -376,9 +384,47 @@ void TransformerOrbWidget::advanceAnimation(double dt) {
     bounce_vy_ += (-bk * bounce_y_ - bc * bounce_vy_) * dt;
     bounce_y_ += bounce_vy_ * dt;
 
+    // Gentle squash-and-stretch decay & sparkle drift
+    squash_ *= std::exp(-10.0 * dt);
+    sparkle_phase_ += dt * (state_ == OrbState::Resting ? 1.35 : 2.1);
+
+    // Occasional warm smile-squint while Resting so the mascot feels friendly and alive
+    if (state_ == OrbState::Resting) {
+        if (smile_hold_ > 0.0) {
+            smile_hold_ = std::max(0.0, smile_hold_ - dt);
+        } else {
+            smile_timer_ -= dt;
+            if (smile_timer_ <= 0.0) {
+                smile_hold_ = 1.3 + rand01() * 1.1;
+                smile_timer_ = 4.2 + rand01() * 3.8;
+            }
+        }
+    } else {
+        smile_hold_ = 0.0;
+    }
+
+    // Soft rosy cheek blush target per state
+    double t_blush = 0.36;
+    if (state_ == OrbState::Prefill) {
+        t_blush = 0.24;
+    } else if (state_ == OrbState::Reasoning) {
+        t_blush = 0.16;
+    } else if (state_ == OrbState::ToolCalling || state_ == OrbState::Compacting) {
+        t_blush = 0.08;
+    } else if (state_ == OrbState::Dreaming) {
+        t_blush = 0.28;
+    } else if (state_ == OrbState::Streaming) {
+        t_blush = 0.50;
+    } else if (state_ == OrbState::Resting) {
+        t_blush = (smile_hold_ > 0.0) ? 0.52 : 0.34;
+    }
+    blush_alpha_ = approach(blush_alpha_, t_blush, 8.0, dt);
+
     // Expressive Disney/EVE LED eyes
     double t_open_l = 1.0, t_open_r = 1.0, t_brow_l = 0.04, t_brow_r = 0.04, t_squint = 0.14;
-    if (state_ == OrbState::Prefill) {
+    if (state_ == OrbState::Resting && smile_hold_ > 0.0) {
+        t_open_l = 0.88; t_open_r = 0.88; t_brow_l = 0.18; t_brow_r = 0.18; t_squint = 0.58;
+    } else if (state_ == OrbState::Prefill) {
         t_open_l = 1.28; t_open_r = 1.22; t_brow_l = 0.42; t_brow_r = 0.48; t_squint = 0.02;
     } else if (state_ == OrbState::Reasoning) {
         t_open_l = 0.48; t_open_r = 1.22; t_brow_l = -0.58; t_brow_r = 0.56; t_squint = 0.26;
@@ -469,17 +515,22 @@ void TransformerOrbWidget::paintOrb(QPainter& p, const QPointF& center) const {
     const QColor bright = accent.lighter(145);
 
     const double w_wait = std::min(1.0, w_prefill_ + w_reasoning_ + w_tool_);
-    const double breathe_pulse = headless_ ? 1.0 : (1.0 + w_wait * (0.04 + 0.14 * std::sin(phase_ * 2.2)));
+    const double resting_breathe = (!headless_ && state_ == OrbState::Resting)
+        ? (1.0 + 0.032 * std::sin(phase_ * 2.1))
+        : 1.0;
+    const double breathe_pulse = headless_ ? 1.0 : (resting_breathe + w_wait * (0.04 + 0.14 * std::sin(phase_ * 2.2)));
     const double resting_hover = (!headless_ && state_ == OrbState::Resting) ? std::sin(phase_ * 1.8) * 3.0 : 0.0;
     const double dream_bob = headless_ ? 0.0 : (w_dreaming_ * std::sin(phase_ * 1.1) * std::max(1.4, radius_ * 0.08));
     const double bounce_offset = headless_ ? 0.0 : bounce_y_;
     const double R = radius_ * breathe_pulse + (headless_ ? 0.0 : 2.2 * token_pulse_);
 
     // Compacting: rhythmic effortful squeeze + micro-tremor at peak compression
+    // Friendly hop: subtle squash-and-stretch volume preservation
     const double strain = std::max(0.0, std::sin(phase_ * 2.4));
     const double tremor_x = headless_ ? 0.0 : (w_compacting_ * strain * std::sin(phase_ * 28.0) * 0.65);
-    const double squeeze_sx = 1.0 - w_compacting_ * (headless_ ? 0.14 : 0.24) * strain;
-    const double squeeze_sy = 1.0 + w_compacting_ * (headless_ ? 0.08 : 0.14) * strain;
+    const double hop_squash = headless_ ? 0.0 : squash_;
+    const double squeeze_sx = (1.0 - w_compacting_ * (headless_ ? 0.14 : 0.24) * strain) * (1.0 - hop_squash * 0.55);
+    const double squeeze_sy = (1.0 + w_compacting_ * (headless_ ? 0.08 : 0.14) * strain) * (1.0 + hop_squash * 0.72);
 
     p.save();
     p.setOpacity(opacity_);
@@ -487,9 +538,12 @@ void TransformerOrbWidget::paintOrb(QPainter& p, const QPointF& center) const {
     p.scale(squeeze_sx, squeeze_sy);
 
     const double vel_tilt_rad = std::clamp(vx_ * 0.0003, -0.2, 0.2);
+    const double resting_tilt_rad = (!headless_ && state_ == OrbState::Resting)
+        ? (std::sin(phase_ * 0.95) * 0.075) // cute gentle ±4.3° head bob
+        : 0.0;
     const double reasoning_tilt_rad = w_reasoning_ * std::sin(phase_ * 1.1) * 0.14; // ~±8°
     const double dream_tilt_rad = w_dreaming_ * (-0.95 + 0.05 * std::sin(phase_ * 0.9)); // sleep sideways
-    p.rotate(qRadiansToDegrees(vel_tilt_rad + reasoning_tilt_rad + dream_tilt_rad));
+    p.rotate(qRadiansToDegrees(vel_tilt_rad + resting_tilt_rad + reasoning_tilt_rad + dream_tilt_rad));
 
     // Prefill: Inward-sweeping context ingestion particles
     if (w_prefill_ > 0.04) {
@@ -672,6 +726,24 @@ void TransformerOrbWidget::paintOrb(QPainter& p, const QPointF& center) const {
         p.restore();
     }
 
+    // Soft cute rosy cheek blush beneath outer lower eye corners
+    const double eff_blush = std::min(0.65, blush_alpha_ + token_pulse_ * 0.18);
+    if (eff_blush > 0.05) {
+        const QColor blush_col = QColor(255, 138, 174); // warm soft rose
+        const double br_x = R * 0.145;
+        const double br_y = R * 0.075;
+        const double cheek_y = gy + R * 0.19;
+        p.setPen(Qt::NoPen);
+        for (const int side : {-1, 1}) {
+            const QPointF cp(gx + side * R * 0.46, cheek_y);
+            QRadialGradient bg(cp, br_x * 1.45);
+            bg.setColorAt(0.0, ThemeManager::withAlpha(blush_col, eff_blush));
+            bg.setColorAt(1.0, ThemeManager::withAlpha(blush_col, 0.0));
+            p.setBrush(bg);
+            p.drawEllipse(cp, br_x * 1.45, br_y * 1.6);
+        }
+    }
+
     p.restore(); // unclip interior
 
     // Tool Calling: Crisp [ ] visor telemetry brackets
@@ -716,6 +788,30 @@ void TransformerOrbWidget::paintOrb(QPainter& p, const QPointF& center) const {
     p.drawEllipse(QPointF(0.0, 0.0), R, R);
 
     p.restore();
+
+    // Cute twinkling 4-point sparkles in Resting (warm welcoming mascot vibe)
+    if (!headless_ && state_ == OrbState::Resting && R >= 14.0) {
+        auto drawSparkle = [&](const QPointF& pos, double sr, double alpha) {
+            if (alpha <= 0.02 || sr < 1.0) return;
+            QPainterPath sp;
+            sp.moveTo(pos.x(), pos.y() - sr);
+            sp.quadTo(pos.x(), pos.y(), pos.x() + sr, pos.y());
+            sp.quadTo(pos.x(), pos.y(), pos.x(), pos.y() + sr);
+            sp.quadTo(pos.x(), pos.y(), pos.x() - sr, pos.y());
+            sp.quadTo(pos.x(), pos.y(), pos.x(), pos.y() - sr);
+            sp.closeSubpath();
+            p.setPen(Qt::NoPen);
+            p.setBrush(ThemeManager::withAlpha(bright, alpha));
+            p.drawPath(sp);
+        };
+        p.save();
+        p.translate(center.x(), center.y() + bounce_offset + resting_hover);
+        const double t1 = 0.5 + 0.5 * std::sin(sparkle_phase_ * 1.7);
+        const double t2 = 0.5 + 0.5 * std::sin(sparkle_phase_ * 2.1 + 2.3);
+        drawSparkle(QPointF(R * 1.08, -R * 0.72), R * (0.11 + 0.09 * t1), opacity_ * (0.20 + 0.65 * t1));
+        drawSparkle(QPointF(-R * 1.05, R * 0.42), R * (0.08 + 0.06 * t2), opacity_ * (0.15 + 0.50 * t2));
+        p.restore();
+    }
 
     // Dreaming: Floating upright "Zzz" drifting from the sleeping orb
     if (w_dreaming_ > 0.05) {

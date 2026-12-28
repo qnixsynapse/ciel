@@ -50,8 +50,9 @@ struct ThemePalette {
     QColor userBubbleText;
 
     QColor prefillColor{168, 85, 247};
-    QColor reasoningColor{245, 158, 11};
-    QColor toolColor{16, 185, 129};
+    QColor reasoningColor{217, 161, 92};
+    QColor toolColor{110, 192, 139};
+    QColor dangerColor{224, 108, 95};
     QColor compactingColor{236, 72, 153};
     QColor dreamColor{129, 140, 248};
 };
@@ -85,10 +86,17 @@ public:
 signals:
     void themeChanged();
 
+protected:
+    // Watches qApp for native palette changes so the System accent preset
+    // tracks the desktop accent live (not just at startup).
+    bool eventFilter(QObject* watched, QEvent* event) override;
+
 private:
     void rebuildPalette();
     [[nodiscard]] ThemeMode resolveMode() const;
     [[nodiscard]] QColor detectSystemHighlight() const;
+
+    mutable bool applying_own_palette_ = false;
 
     ThemePreference preference_ = ThemePreference::Auto;
     ThemeMode mode_ = ThemeMode::Dark;

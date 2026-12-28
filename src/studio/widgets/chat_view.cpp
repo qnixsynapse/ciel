@@ -1127,19 +1127,20 @@ void ToolCallCard::applyTheme() {
 
     header_btn_->setStyleSheet(QStringLiteral(R"(
         QPushButton {
-            background: transparent;
+            background-color: %1;
             border: none;
-            border-radius: 6px;
+            border-radius: 8px;
             text-align: left;
+            padding: 2px 6px;
         }
         QPushButton:hover {
-            background-color: %1;
+            background-color: %2;
         }
-    )").arg(pal.hoverBg.name()));
+    )").arg(pal.hoverBg.name(), pal.borderSubtle.name()));
 
     const QColor dot_col = !finished_
-        ? pal.toolColor
-        : (ok_ ? QColor(34, 197, 94) : QColor(239, 68, 68));
+        ? pal.reasoningColor
+        : (ok_ ? pal.toolColor : pal.dangerColor);
     if (dot_widget_) {
         static_cast<DotWidget*>(dot_widget_)->setColor(dot_col);
     }
@@ -1162,11 +1163,11 @@ void ToolCallCard::applyTheme() {
             color: %2;
             border: 1px solid %3;
             border-radius: 8px;
-            padding: 6px 8px;
+            padding: 8px 10px;
             font-family: "JetBrains Mono", "Fira Code", monospace;
             font-size: 11.5px;
         }
-    )").arg(pal.windowBg.name(), pal.textSecondary.name(), pal.borderSubtle.name()));
+    )").arg(pal.windowBg.name(), pal.textSecondary.name(), pal.border.name()));
 }
 
 // ============================================================================
@@ -1468,7 +1469,10 @@ ChatView::ChatView(ThemeManager* theme, QWidget* parent)
         if (!active_turn_.reasoning_dirty || !active_turn_.active_reasoning_label) return;
         if (!active_turn_.react_drawer || !active_turn_.react_drawer->isVisible()) return;
         active_turn_.reasoning_dirty = false;
-        active_turn_.active_reasoning_label->setText(active_turn_.active_reasoning_text.trimmed());
+        const QString trimmed = active_turn_.active_reasoning_text.trimmed();
+        const qsizetype sep = trimmed.lastIndexOf(QStringLiteral("\n\n"));
+        const QString current_para = (sep >= 0) ? trimmed.mid(sep + 2).trimmed() : trimmed;
+        active_turn_.active_reasoning_label->setText(current_para.isEmpty() ? trimmed : current_para);
     });
 
     orb_sync_timer_.setSingleShot(true);
@@ -2282,8 +2286,8 @@ void ChatView::appendAssistantSegment(AssistantTurnWidgets& turn, const QString&
 
     auto* react_drawer = new TimelineDrawer(theme_, seg);
     react_drawer->setStyleSheet(QStringLiteral(
-        "#reactTimeline { background-color: %1; border: 1px solid %2; border-radius: 10px; }"
-    ).arg(pal.surfaceBg.name(), pal.borderSubtle.name()));
+        "#reactTimeline { background-color: %1; border: 1px solid %2; border-radius: 12px; }"
+    ).arg(pal.surfaceBg.name(), pal.border.name()));
     auto* timeline_layout = new QVBoxLayout(react_drawer);
     timeline_layout->setContentsMargins(14, 12, 14, 12);
     timeline_layout->setSpacing(8);
@@ -2595,20 +2599,27 @@ void ChatView::onReasoningDelta(const QString& delta) {
     }
 
     active_turn_.active_reasoning_text += delta;
+    auto currentStreamingParagraph = [](const QString& full_text) -> QString {
+        const QString trimmed = full_text.trimmed();
+        const qsizetype sep = trimmed.lastIndexOf(QStringLiteral("\n\n"));
+        if (sep < 0) return trimmed;
+        const QString tail = trimmed.mid(sep + 2).trimmed();
+        return tail.isEmpty() ? trimmed : tail;
+    };
     if (active_turn_.react_drawer && active_turn_.react_drawer->isVisible()) {
         active_turn_.reasoning_dirty = true;
         if (!reasoning_render_throttle_.isActive()) {
             active_turn_.reasoning_dirty = false;
-            active_turn_.active_reasoning_label->setText(active_turn_.active_reasoning_text.trimmed());
+            active_turn_.active_reasoning_label->setText(
+                currentStreamingParagraph(active_turn_.active_reasoning_text));
             reasoning_render_throttle_.start();
         }
     } else {
         active_turn_.reasoning_dirty = true;
     }
 
-    // One-line streaming reasoning tail on the top header (only scan tail to stay O(1))
-    const qsizetype tail_len = std::min<qsizetype>(240, active_turn_.active_reasoning_text.size());
-    QString one_line = active_turn_.active_reasoning_text.right(tail_len);
+    // One-line preview of the CURRENT streaming paragraph only (prevents clutter from long traces)
+    QString one_line = currentStreamingParagraph(active_turn_.active_reasoning_text);
     one_line.replace(QLatin1Char('\n'), QLatin1Char(' '));
     one_line.replace(QLatin1Char('\r'), QLatin1Char(' '));
     one_line = one_line.simplified();

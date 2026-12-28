@@ -1,6 +1,7 @@
 #include "ui/theme_manager.hpp"
 
 #include <QApplication>
+#include <QEvent>
 #include <QPalette>
 #include <QSettings>
 #include <QStyleHints>
@@ -12,6 +13,9 @@ namespace ciel::studio {
 ThemeManager::ThemeManager(QObject* parent)
     : QObject(parent) {
     system_highlight_ = detectSystemHighlight();
+    if (qApp) {
+        qApp->installEventFilter(this);
+    }
 
     QSettings settings;
     const int saved_pref = settings.value(QStringLiteral("appearance/theme"), static_cast<int>(ThemePreference::Auto)).toInt();
@@ -93,6 +97,21 @@ void ThemeManager::refreshSystemAccent() {
         rebuildPalette();
         emit themeChanged();
     }
+}
+
+bool ThemeManager::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == qApp && event) {
+        // A native palette change means the DE palette/accent changed. At this
+        // point qApp->palette() still holds the *native* palette (our themed
+        // palette is only re-applied afterwards via themeChanged -> applyTheme),
+        // so this is the one moment we can read the true system accent.
+        if (!applying_own_palette_ &&
+            (event->type() == QEvent::ApplicationPaletteChange ||
+             event->type() == QEvent::PaletteChange)) {
+            refreshSystemAccent();
+        }
+    }
+    return QObject::eventFilter(watched, event);
 }
 
 QColor ThemeManager::detectSystemHighlight() const {
@@ -188,20 +207,21 @@ void ThemeManager::rebuildPalette() {
     }
 
     if (mode_ == ThemeMode::Dark) {
-        palette_.windowBg     = QColor(18, 19, 22);     // #121316
-        palette_.sidebarBg    = QColor(23, 24, 28);     // #17181c
-        palette_.surfaceBg    = QColor(27, 29, 35);     // #1b1d23
-        palette_.elevatedBg   = QColor(32, 34, 41);     // #202229
-        palette_.hoverBg      = QColor(42, 45, 54);     // #2a2d36
-        palette_.border       = QColor(48, 52, 62);     // #30343e
-        palette_.borderSubtle = QColor(36, 39, 46);     // #24272e
+        palette_.windowBg     = QColor(15, 17, 21);     // #0f1115 (matches .fig)
+        palette_.sidebarBg    = QColor(21, 24, 30);     // #15181e
+        palette_.surfaceBg    = QColor(21, 24, 30);     // #15181e
+        palette_.elevatedBg   = QColor(27, 31, 39);     // #1b1f27
+        palette_.hoverBg      = QColor(27, 31, 39);     // #1b1f27
+        palette_.border       = QColor(38, 43, 54);     // #262b36
+        palette_.borderSubtle = QColor(30, 34, 43);     // #1e222b
 
-        palette_.textPrimary   = QColor(241, 245, 249); // #f1f5f9
-        palette_.textSecondary = QColor(180, 188, 200); // #b4bcc8
-        palette_.textMuted     = QColor(122, 132, 148); // #7a8494
+        palette_.textPrimary   = QColor(237, 239, 243); // #edeff3
+        palette_.textSecondary = QColor(167, 174, 188); // #a7aebc
+        palette_.textMuted     = QColor(139, 147, 163); // #8b93a3
 
         palette_.userBubbleBg   = palette_.accent;
         palette_.userBubbleText = palette_.accentText;
+        palette_.dangerColor    = QColor(224, 108, 95);  // #e06c5f (matches .fig)
     } else {
         palette_.windowBg     = QColor(248, 250, 252); // #f8fafc
         palette_.sidebarBg    = QColor(244, 244, 242); // #f4f4f2
@@ -217,6 +237,7 @@ void ThemeManager::rebuildPalette() {
 
         palette_.userBubbleBg   = palette_.accent;
         palette_.userBubbleText = palette_.accentText;
+        palette_.dangerColor    = QColor(192, 57, 43);   // #c0392b
     }
 }
 
@@ -236,7 +257,9 @@ void ThemeManager::applyToApplication(QApplication* app) const {
     pal.setColor(QPalette::Highlight, palette_.accent);
     pal.setColor(QPalette::HighlightedText, palette_.accentText);
     pal.setColor(QPalette::PlaceholderText, palette_.textMuted);
+    applying_own_palette_ = true;
     app->setPalette(pal);
+    applying_own_palette_ = false;
 
     const QString scrollThumb = mode_ == ThemeMode::Dark
         ? QStringLiteral("rgba(110, 122, 140, 0.38)")

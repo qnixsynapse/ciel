@@ -23,6 +23,7 @@
 #include <QPushButton>
 #include <QStackedWidget>
 #include <QTimer>
+#include <QProgressBar>
 #include <QVBoxLayout>
 #include <QVector>
 #include <chrono>
@@ -87,6 +88,7 @@ private:
                                  const QString& urgency,
                                  const QVector<QPair<QString, QString>>& actions,
                                  std::function<void(const QString& action_id)> on_action);
+    void updateTopBarContext(int used_tokens, int max_tokens);
     void repositionToast();
     void dismissToast(QFrame* card);
     void syncWindowLayoutForSize(int width);
@@ -116,6 +118,12 @@ private:
     QPushButton* sidebar_toggle_btn_ = nullptr;
     QLabel* title_label_ = nullptr;
     QWidget* top_bar_ = nullptr;
+    QWidget* ctx_readout_ = nullptr;
+    QLabel* ctx_prefix_label_ = nullptr;
+    QProgressBar* ctx_bar_ = nullptr;
+    QLabel* ctx_pct_label_ = nullptr;
+    int ctx_used_ = 0;
+    int ctx_max_ = 0;
 
     QStackedWidget* window_stack_ = nullptr;
     QWidget* main_shell_ = nullptr;

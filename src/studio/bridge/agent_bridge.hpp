@@ -166,6 +166,7 @@ public:
     void killJob(int job_id);
     void refreshJobs();
     void refreshToolsets();
+    void requestToolsetsRefresh();
     void upsertToolset(const ciel::ToolsetConfig& cfg);
     void removeToolset(const QString& name);
     void setToolsetEnabled(const QString& name, bool enabled);

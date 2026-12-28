@@ -920,7 +920,11 @@ void test_studio_settings_page_watch_daemon_navigation_persistence(const fs::pat
     QPushButton* back_btn = nullptr;
     QPushButton* save_btn = nullptr;
     for (auto* btn : page.findChildren<QPushButton*>()) {
-        if (btn->text().contains(QStringLiteral("Back to chat"))) {
+        // Redesigned header uses an icon-only back button ("←") whose
+        // tooltip carries the label; fall back to the old text match.
+        if (btn->objectName() == QLatin1String("settingsIconBtn") ||
+            btn->toolTip().contains(QStringLiteral("Back to chat")) ||
+            btn->text().contains(QStringLiteral("Back to chat"))) {
             back_btn = btn;
         } else if (btn->text() == QLatin1String("Save Changes")) {
             save_btn = btn;
@@ -1025,19 +1029,20 @@ void test_studio_responsive_layout_no_extra_padding() {
     page.show();
     QCoreApplication::processEvents();
 
-    auto* back_btn = page.findChild<QPushButton*>();
+    auto* back_btn = page.findChild<QPushButton*>(QStringLiteral("settingsIconBtn"));
     assert(back_btn != nullptr);
-    QWidget* hdr_col = back_btn->parentWidget();
-    assert(hdr_col != nullptr);
-    // Narrow viewport (480px): 24px left/right margins -> 432px content, zero extra stretch padding.
-    assert(hdr_col->width() == 432);
-    assert(hdr_col->x() == 24);
+    QWidget* hdr_bar = back_btn->parentWidget();
+    assert(hdr_bar != nullptr);
+    // Redesigned settings: full-width sticky header bar, content pinned to the
+    // 24px layout margin - no centered column, no extra stretch padding.
+    assert(hdr_bar->width() == 480);
+    assert(back_btn->x() == 24);
 
-    // Wide viewport (1000px): capped at 640px and centered.
+    // Wide viewport: the bar still spans the full width (no 640px cap).
     page.resize(1000, 600);
     QCoreApplication::processEvents();
-    assert(hdr_col->width() == 640);
-    assert(hdr_col->x() == 180);
+    assert(hdr_bar->width() == 1000);
+    assert(back_btn->x() == 24);
 }
 
 } // namespace

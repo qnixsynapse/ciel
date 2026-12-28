@@ -474,9 +474,7 @@ void AgentBridge::start() {
         std::thread([this]() {
             if (!agent_) return;
             agent_->toolsets().connect_enabled();
-            QMetaObject::invokeMethod(this, [this]() {
-                refreshToolsets();
-            }, Qt::QueuedConnection);
+            requestToolsetsRefresh();
         }).detach();
         const QString model = QString::fromStdString(agent_->active_model());
         const auto mods = agent_->active_model_modalities();
@@ -3350,6 +3348,12 @@ void AgentBridge::refreshToolsets() {
         items = snapshotToolsetItems(agent_.get());
     }
     emit toolsetsUpdated(items);
+}
+
+void AgentBridge::requestToolsetsRefresh() {
+    // Deferred so the emit never lands while MainWindow is still mid-
+    // construction (toolsets_btn_ etc. not yet created).
+    QMetaObject::invokeMethod(this, &AgentBridge::refreshToolsets, Qt::QueuedConnection);
 }
 
 void AgentBridge::upsertToolset(const ciel::ToolsetConfig& ts) {

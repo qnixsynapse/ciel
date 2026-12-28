@@ -120,7 +120,7 @@ QIcon makeStatusDotIcon(const QColor& fill, const QColor& stroke = QColor()) {
 ComposerTextEdit::ComposerTextEdit(QWidget* parent)
     : QPlainTextEdit(parent) {
     input_modalities_.unavailable_reason = "No model loaded.";
-    setPlaceholderText(QStringLiteral("Write a message..."));
+    setPlaceholderText(QStringLiteral("Message agent"));
     setFrameShape(QFrame::NoFrame);
     setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
@@ -231,20 +231,12 @@ ComposerBar::ComposerBar(ThemeManager* theme, QWidget* parent)
     shell_ = new QFrame(this);
     shell_->setObjectName(QStringLiteral("composerShell"));
     auto* shell_v = new QVBoxLayout(shell_);
-    shell_v->setContentsMargins(8, 6, 8, 6);
-    shell_v->setSpacing(4);
-
-    chips_bar_ = new QWidget(shell_);
-    chips_layout_ = new QHBoxLayout(chips_bar_);
-    chips_layout_->setContentsMargins(4, 2, 4, 2);
-    chips_layout_->setSpacing(6);
-    chips_layout_->addStretch(1);
-    chips_bar_->hide();
-    shell_v->addWidget(chips_bar_);
+    shell_v->setContentsMargins(10, 8, 10, 8);
+    shell_v->setSpacing(6);
 
     auto* row = new QHBoxLayout();
     row->setContentsMargins(0, 0, 0, 0);
-    row->setSpacing(6);
+    row->setSpacing(8);
     row->setAlignment(Qt::AlignVCenter);
 
     attach_btn_ = new QPushButton(QStringLiteral("+"), shell_);
@@ -266,11 +258,6 @@ ComposerBar::ComposerBar(ThemeManager* theme, QWidget* parent)
     });
     connect(input_, &ComposerTextEdit::attachmentRejected, this, &ComposerBar::attachmentRejected);
 
-    model_btn_ = new QPushButton(QStringLiteral("Model  Auto ▾"), shell_);
-    model_btn_->setCursor(Qt::PointingHandCursor);
-    model_btn_->setFixedHeight(28);
-    connect(model_btn_, &QPushButton::clicked, this, &ComposerBar::toggleModelPopover);
-
     mic_btn_ = new QPushButton(shell_);
     mic_btn_->setCursor(Qt::PointingHandCursor);
     mic_btn_->setFixedSize(28, 28);
@@ -280,16 +267,54 @@ ComposerBar::ComposerBar(ThemeManager* theme, QWidget* parent)
 
     send_btn_ = new QPushButton(QStringLiteral("↑"), shell_);
     send_btn_->setCursor(Qt::PointingHandCursor);
-    send_btn_->setFixedSize(28, 28);
+    send_btn_->setFixedSize(32, 32);
     send_btn_->setToolTip(QStringLiteral("Send message (Enter)"));
     connect(send_btn_, &QPushButton::clicked, this, &ComposerBar::handleSendOrCancel);
 
-    row->addWidget(attach_btn_, 0, Qt::AlignBottom);
+    row->addWidget(attach_btn_, 0, Qt::AlignVCenter);
     row->addWidget(input_, 1, Qt::AlignVCenter);
-    row->addWidget(model_btn_, 0, Qt::AlignBottom);
-    row->addWidget(mic_btn_, 0, Qt::AlignBottom);
-    row->addWidget(send_btn_, 0, Qt::AlignBottom);
+    row->addWidget(mic_btn_, 0, Qt::AlignVCenter);
+    row->addWidget(send_btn_, 0, Qt::AlignVCenter);
     shell_v->addLayout(row);
+
+    // .fig Composer footer chips (inside the card, bottom-left):
+    // [model] [reasoning] [jobs] [helpers]
+    chips_bar_ = new QWidget(shell_);
+    chips_layout_ = new QHBoxLayout(chips_bar_);
+    chips_layout_->setContentsMargins(2, 0, 2, 0);
+    chips_layout_->setSpacing(8);
+
+    auto makeChip = [this](const QString& text) {
+        auto* btn = new QPushButton(text, shell_);
+        btn->setCursor(Qt::PointingHandCursor);
+        btn->setFixedHeight(24);
+        btn->setFlat(true);
+        return btn;
+    };
+
+    model_btn_ = makeChip(QStringLiteral("Auto"));
+    model_btn_->setToolTip(QStringLiteral("Select model"));
+    connect(model_btn_, &QPushButton::clicked, this, &ComposerBar::toggleModelPopover);
+    chips_layout_->addWidget(model_btn_);
+
+    reasoning_btn_ = makeChip(QStringLiteral("reasoning: Auto"));
+    reasoning_btn_->setToolTip(QStringLiteral("Reasoning effort"));
+    connect(reasoning_btn_, &QPushButton::clicked, this, &ComposerBar::toggleEffortMenu);
+    chips_layout_->addWidget(reasoning_btn_);
+
+    jobs_btn_ = makeChip(QStringLiteral("jobs: 0"));
+    jobs_btn_->setToolTip(QStringLiteral("Running background jobs"));
+    jobs_btn_->hide();
+    chips_layout_->addWidget(jobs_btn_);
+
+    helpers_btn_ = makeChip(QStringLiteral("helpers: 0"));
+    helpers_btn_->setToolTip(QStringLiteral("Enabled toolsets — click to manage in Settings"));
+    helpers_btn_->hide();
+    connect(helpers_btn_, &QPushButton::clicked, this, &ComposerBar::helpersClicked);
+    chips_layout_->addWidget(helpers_btn_);
+
+    chips_layout_->addStretch(1);
+    shell_v->addWidget(chips_bar_);
 
     outer->addWidget(shell_);
 
@@ -514,9 +539,17 @@ void ComposerBar::setWorkingDirectory(const QString& dir) {
 }
 
 void ComposerBar::rebuildAttachmentChips() {
-    while (chips_layout_->count() > 1) {
-        QLayoutItem* item = chips_layout_->takeAt(0);
-        if (item->widget()) item->widget()->deleteLater();
+    // chips_layout_ also hosts the fixed footer chips (model/reasoning/
+    // jobs/helpers) plus a trailing stretch - only sweep the attachment
+    // chips, never the footer widgets. Reverse index keeps positions sane.
+    for (qsizetype i = chips_layout_->count() - 1; i >= 0; --i) {
+        QLayoutItem* item = chips_layout_->itemAt(i);
+        QWidget* w = item ? item->widget() : nullptr;
+        if (!w || w == model_btn_ || w == reasoning_btn_ || w == jobs_btn_ || w == helpers_btn_) {
+            continue;
+        }
+        chips_layout_->takeAt(i);
+        w->deleteLater();
         delete item;
     }
     while (dir_chip_layout_->count() > 0) {
@@ -767,11 +800,11 @@ void ComposerBar::setActiveModel(const QString& model) {
         const QString prog = active_progress >= 0.0
             ? QStringLiteral("Loading %1%").arg(qRound(active_progress * 100.0))
             : QStringLiteral("Loading…");
-        model_btn_->setText(QStringLiteral("%1 · %2 ▾").arg(short_name, prog));
+        model_btn_->setText(QStringLiteral("%1  ▾").arg(short_name));
         model_btn_->setIcon(makeStatusDotIcon(theme_->palette().reasoningColor));
         model_btn_->setIconSize(QSize(8, 8));
     } else {
-        model_btn_->setText(QStringLiteral("%1  %2 ▾").arg(short_name, formattedEffortLabel(effort_)));
+        model_btn_->setText(QStringLiteral("%1  ▾").arg(short_name));
         if (active_loaded_with_status) {
             model_btn_->setIcon(makeStatusDotIcon(theme_->palette().toolColor));
             model_btn_->setIconSize(QSize(8, 8));
@@ -853,7 +886,64 @@ void ComposerBar::onModelActionFinished(const QString& model, bool is_load, bool
 
 void ComposerBar::setReasoningEffort(const QString& effort) {
     effort_ = effort.trimmed().isEmpty() ? QStringLiteral("Auto") : effort;
+    if (reasoning_btn_) {
+        reasoning_btn_->setText(QStringLiteral("reasoning: %1").arg(formattedEffortLabel(effort_)));
+    }
     setActiveModel(active_model_);
+}
+
+void ComposerBar::setJobsCount(int running_jobs) {
+    jobs_count_ = qMax(0, running_jobs);
+    updateFooterChips();
+}
+
+void ComposerBar::setHelpersCount(int enabled_helpers) {
+    helpers_count_ = qMax(0, enabled_helpers);
+    updateFooterChips();
+}
+
+void ComposerBar::updateFooterChips() {
+    if (jobs_btn_) {
+        jobs_btn_->setText(QStringLiteral("jobs: %1").arg(jobs_count_));
+        jobs_btn_->setVisible(jobs_count_ > 0);
+    }
+    if (helpers_btn_) {
+        helpers_btn_->setText(QStringLiteral("helpers: %1").arg(helpers_count_));
+        helpers_btn_->setVisible(helpers_count_ > 0);
+    }
+}
+
+void ComposerBar::toggleEffortMenu() {
+    const auto& pal = theme_->palette();
+    QMenu menu(this);
+    menu.setStyleSheet(QStringLiteral(
+        "QMenu { background-color: %1; color: %2; border: 1px solid %3; border-radius: 10px; padding: 4px; }"
+        "QMenu::item { padding: 6px 14px; border-radius: 6px; font-size: 12.5px; }"
+        "QMenu::item:selected { background-color: %4; }"
+    ).arg(pal.elevatedBg.name(), pal.textPrimary.name(), pal.border.name(), pal.hoverBg.name()));
+
+    struct EffortOpt { const char* label; const char* value; };
+    const QVector<EffortOpt> opts = {{
+        {"Auto", ""}, {"Off", "none"}, {"Minimal", "minimal"}, {"Low", "low"},
+        {"Medium", "medium"}, {"High", "high"}, {"Extra High", "xhigh"}, {"Max", "max"},
+    }};
+    const QString current = effort_.trimmed().toLower();
+    for (const auto& opt : opts) {
+        QAction* act = menu.addAction(QString::fromUtf8(opt.label));
+        act->setCheckable(true);
+        act->setChecked(QString::fromUtf8(opt.value) == current ||
+                        (QString::fromUtf8(opt.value).isEmpty() &&
+                         (current.isEmpty() || current == QLatin1String("auto") || current == QLatin1String("default"))));
+        connect(act, &QAction::triggered, this, [this, v = QString::fromUtf8(opt.value)]() {
+            effort_ = v.isEmpty() ? QStringLiteral("Auto") : v;
+            if (reasoning_btn_) {
+                reasoning_btn_->setText(QStringLiteral("reasoning: %1").arg(formattedEffortLabel(effort_)));
+            }
+            emit effortSelected(v);
+        });
+    }
+    const QPoint pos = reasoning_btn_->mapToGlobal(QPoint(0, -menu.sizeHint().height() - 6));
+    menu.exec(pos);
 }
 
 void ComposerBar::setSessionDiffs(const QVector<ToolDiffItem>& diffs) {
@@ -1068,7 +1158,7 @@ void ComposerBar::setGenerating(bool generating) {
     if (read_only_reason_.isEmpty()) {
         input_->setPlaceholderText(generating_
             ? QStringLiteral("Type to steer...")
-            : QStringLiteral("Write a message..."));
+            : QStringLiteral("Message agent"));
     }
     updateSendButtonState();
     updateMicButtonVisual();
@@ -1089,7 +1179,7 @@ void ComposerBar::setReadOnlyReason(const QString& reason) {
     } else {
         input_->setPlaceholderText(generating_
             ? QStringLiteral("Type to steer...")
-            : QStringLiteral("Write a message..."));
+            : QStringLiteral("Message agent"));
     }
     updateSendButtonState();
     updateMicButtonVisual();
@@ -1402,45 +1492,54 @@ void ComposerBar::applyTheme() {
         }
     )").arg(pal.textPrimary.name(), pal.accent.name()));
 
+    // .fig Attach button: 28x28, radius 8, windowBg fill + subtle border
     attach_btn_->setStyleSheet(QStringLiteral(R"(
         QPushButton {
-            background-color: transparent;
-            color: %1;
-            border: none;
-            border-radius: 14px;
+            background-color: %1;
+            color: %2;
+            border: 1px solid %3;
+            border-radius: 8px;
             padding-bottom: 2px;
-            font-size: 18px;
+            font-size: 17px;
             font-weight: 500;
         }
         QPushButton:hover {
-            background-color: %2;
-            color: %3;
+            background-color: %4;
+            color: %5;
         }
-    )").arg(pal.textSecondary.name(), pal.hoverBg.name(), pal.textPrimary.name()));
+    )").arg(pal.windowBg.name(), pal.textSecondary.name(), pal.border.name(),
+            pal.hoverBg.name(), pal.textPrimary.name()));
 
-    model_btn_->setStyleSheet(QStringLiteral(R"(
+    // .fig footer chips: 24px, radius 6, surfaceBg fill + border, 12px secondary label
+    const QString chip_css = QStringLiteral(R"(
         QPushButton {
-            background-color: transparent;
-            color: %1;
-            border: none;
-            border-radius: 9px;
-            padding: 0 8px;
+            background-color: %1;
+            color: %2;
+            border: 1px solid %3;
+            border-radius: 6px;
+            padding: 0 9px;
             font-size: 12px;
-            font-weight: 500;
+            font-weight: 400;
         }
         QPushButton:hover {
-            background-color: %2;
-            color: %3;
+            background-color: %4;
+            color: %5;
         }
-    )").arg(pal.textSecondary.name(), pal.hoverBg.name(), pal.textPrimary.name()));
+    )").arg(pal.surfaceBg.name(), pal.textSecondary.name(), pal.border.name(),
+            pal.hoverBg.name(), pal.textPrimary.name());
+    model_btn_->setStyleSheet(chip_css);
+    if (reasoning_btn_) reasoning_btn_->setStyleSheet(chip_css);
+    if (jobs_btn_) jobs_btn_->setStyleSheet(chip_css);
+    if (helpers_btn_) helpers_btn_->setStyleSheet(chip_css);
 
+    // .fig Send button: 32x32 circle, accent fill
     send_btn_->setStyleSheet(QStringLiteral(R"(
         QPushButton {
             background-color: %1;
             color: %2;
             border: none;
-            border-radius: 14px;
-            font-size: 14px;
+            border-radius: 16px;
+            font-size: 15px;
             font-weight: 700;
         }
         QPushButton:hover {

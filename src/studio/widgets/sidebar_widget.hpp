@@ -5,6 +5,7 @@
 
 #include <QHash>
 #include <QLabel>
+#include <QLineEdit>
 #include <QListWidget>
 #include <QPair>
 #include <QProgressBar>
@@ -31,6 +32,10 @@ public:
     void setTelemetryChecked(bool checked);
     void setTelemetryVisible(bool visible);
 
+protected:
+    // .fig: chat-row actions (⋮) appear only on row hover
+    bool eventFilter(QObject* watched, QEvent* event) override;
+
 signals:
     void newChatRequested();
     void telemetryToggled(bool checked);
@@ -53,6 +58,9 @@ private:
     void addFinishedToggleRow(int total, int killed, int failed, int done);
 
     ThemeManager* theme_ = nullptr;
+    QWidget* brand_dot_ = nullptr;
+    QLabel* brand_title_ = nullptr;
+    QLineEdit* search_edit_ = nullptr;
     QPushButton* new_chat_btn_ = nullptr;
     QLabel* new_chat_badge_ = nullptr;
     QLabel* new_chat_shortcut_ = nullptr;
@@ -77,6 +85,8 @@ private:
     QVBoxLayout* jobs_layout_ = nullptr;
 
     QListWidget* chats_list_ = nullptr;
+    QProgressBar* threads_loading_bar_ = nullptr;
+    bool threads_loaded_ = false;
     QPushButton* toolsets_btn_ = nullptr;
     QLabel* toolsets_icon_ = nullptr;
     QPushButton* settings_btn_ = nullptr;
@@ -86,6 +96,7 @@ private:
 
     QString active_thread_id_;
     QVector<ThreadSummary> last_threads_;
+    QHash<QWidget*, QPushButton*> row_menu_buttons_;
     QStringList cli_owned_thread_ids_;
     QVector<JobSummary> jobs_;
     QHash<int, QPair<QString, QString>> dismissed_terminal_jobs_;

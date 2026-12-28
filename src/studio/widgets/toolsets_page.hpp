@@ -20,6 +20,7 @@ class ToolsetsPage final : public QWidget {
 public:
     explicit ToolsetsPage(ThemeManager* theme, QWidget* parent = nullptr);
 
+    void setEmbedded(bool embedded);
     void setToolsets(const QVector<ToolsetItem>& items);
     void setOAuthStatus(const QString& name, const QString& status, bool done, bool ok);
 
@@ -41,9 +42,19 @@ private:
 
     ThemeManager* theme_ = nullptr;
     QVector<ToolsetItem> items_;
+    bool embedded_ = false;
 
+    QWidget* hdr_bar_ = nullptr;
     QPushButton* back_btn_ = nullptr;
     QPushButton* refresh_btn_ = nullptr;
+    QPushButton* toggle_add_btn_ = nullptr;
+
+    QFrame* attention_banner_ = nullptr;
+    QLabel* attention_dot_ = nullptr;
+    QLabel* attention_text_ = nullptr;
+    QPushButton* attention_action_btn_ = nullptr;
+    QString attention_toolset_name_;
+
     QLabel* status_banner_ = nullptr;
 
     QFrame* add_card_ = nullptr;

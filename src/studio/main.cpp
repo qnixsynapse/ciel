@@ -127,7 +127,23 @@ int main(int argc, char* argv[]) {
 
     const QString shot_path = QString::fromLocal8Bit(qgetenv("CIEL_SHOT"));
     if (!shot_path.isEmpty()) {
-        QTimer::singleShot(1500, [&]() {
+        const QString shot_view = QString::fromLocal8Bit(qgetenv("CIEL_SHOT_VIEW"));
+        qInfo() << "shot hook armed, view:" << shot_view;
+        if (!shot_view.isEmpty()) {
+            QTimer::singleShot(400, [&window, shot_view]() {
+                qInfo() << "shot hook 400ms fired, view:" << shot_view;
+                if (shot_view == QLatin1String("settings")) {
+                    const bool ok = QMetaObject::invokeMethod(&window, "handleOpenSettings", Qt::DirectConnection);
+                    qInfo() << "shot hook settings invoke ok:" << ok;
+                } else if (shot_view == QLatin1String("toolsets")) {
+                    QMetaObject::invokeMethod(&window, "handleOpenSettings");
+                    if (auto* sp = window.findChild<ciel::studio::SettingsPage*>()) {
+                        sp->setActiveSection(ciel::studio::SettingsPage::Section::Toolsets);
+                    }
+                }
+            });
+        }
+        QTimer::singleShot(1500, [&window, &app, shot_path]() {
             window.grab().save(shot_path);
             app.quit();
         });

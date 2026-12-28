@@ -1,5 +1,7 @@
 #include "widgets/sidebar_widget.hpp"
 
+#include <QApplication>
+#include <QClipboard>
 #include <QEvent>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -114,154 +116,102 @@ struct JobVisualStyle {
 SidebarWidget::SidebarWidget(ThemeManager* theme, QWidget* parent)
     : QWidget(parent)
     , theme_(theme) {
-    setFixedWidth(264);
+    setAttribute(Qt::WA_StyledBackground, true);
+    setFixedWidth(260);
     setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
 
     auto* root = new QVBoxLayout(this);
-    root->setContentsMargins(10, 10, 10, 10);
-    root->setSpacing(8);
+    root->setContentsMargins(14, 14, 14, 12);
+    root->setSpacing(10);
 
-    // New chat button
-    new_chat_btn_ = new QPushButton(this);
+    // .fig Brand Header: ● Ciel   [+ New chat]
+    auto* brand_row = new QHBoxLayout();
+    brand_row->setContentsMargins(4, 2, 0, 2);
+    brand_row->setSpacing(8);
+
+    brand_dot_ = new QWidget(this);
+    brand_dot_->setFixedSize(8, 8);
+    brand_title_ = new QLabel(QStringLiteral("Ciel"), this);
+    brand_title_->setStyleSheet(QStringLiteral("background: transparent; font-size: 16px; font-weight: 600;"));
+
+    new_chat_btn_ = new QPushButton(QStringLiteral("+  New chat"), this);
+    new_chat_btn_->setObjectName(QStringLiteral("sidebarNewChatBtn"));
     new_chat_btn_->setCursor(Qt::PointingHandCursor);
-    new_chat_btn_->setFixedHeight(34);
-    auto* new_layout = new QHBoxLayout(new_chat_btn_);
-    new_layout->setContentsMargins(8, 4, 8, 4);
-    new_layout->setSpacing(9);
-
-    new_chat_badge_ = new QLabel(QStringLiteral("+"), new_chat_btn_);
-    new_chat_badge_->setFixedSize(22, 22);
-    new_chat_badge_->setAlignment(Qt::AlignCenter);
-
-    auto* new_text = new QLabel(QStringLiteral("New chat"), new_chat_btn_);
-    new_text->setStyleSheet(QStringLiteral("background: transparent; font-size: 13px; font-weight: 500;"));
-
-    new_chat_shortcut_ = new QLabel(QStringLiteral("Ctrl+N"), new_chat_btn_);
-    new_chat_shortcut_->setAlignment(Qt::AlignCenter);
-
-    new_layout->addWidget(new_chat_badge_);
-    new_layout->addWidget(new_text, 1);
-    new_layout->addWidget(new_chat_shortcut_);
+    new_chat_btn_->setFixedHeight(30);
+    new_chat_btn_->setToolTip(QStringLiteral("New chat (Ctrl+N)"));
+    new_chat_badge_ = new QLabel(this);
+    new_chat_badge_->hide();
+    new_chat_shortcut_ = new QLabel(this);
+    new_chat_shortcut_->hide();
 
     connect(new_chat_btn_, &QPushButton::clicked, this, &SidebarWidget::newChatRequested);
-    root->addWidget(new_chat_btn_);
+    brand_row->addWidget(brand_dot_, 0, Qt::AlignVCenter);
+    brand_row->addWidget(brand_title_, 1, Qt::AlignVCenter);
+    brand_row->addWidget(new_chat_btn_, 0, Qt::AlignVCenter);
+    root->addLayout(brand_row);
 
-    // Telemetry toggle button (same format as New chat / Settings)
+    // .fig Search field: Search chats   Ctrl+K
+    search_edit_ = new QLineEdit(this);
+    search_edit_->setObjectName(QStringLiteral("sidebarSearchEdit"));
+    search_edit_->setPlaceholderText(QStringLiteral("Search chats  (Ctrl+K)"));
+    search_edit_->setClearButtonEnabled(true);
+    search_edit_->setFixedHeight(32);
+    connect(search_edit_, &QLineEdit::textChanged, this, [this](const QString&) {
+        setThreads(last_threads_, active_thread_id_);
+    });
+    root->addWidget(search_edit_);
+
+    // Hidden legacy controls preserved so MainWindow signals/shortcuts remain valid
     telemetry_btn_ = new QPushButton(this);
-    telemetry_btn_->setCursor(Qt::PointingHandCursor);
-    telemetry_btn_->setCheckable(true);
-    telemetry_btn_->setFixedHeight(34);
-    telemetry_btn_->setToolTip(QStringLiteral("Toggle Live Telemetry & Sampling Inspector (Ctrl+Shift+T)"));
-    auto* tel_layout = new QHBoxLayout(telemetry_btn_);
-    tel_layout->setContentsMargins(8, 4, 8, 4);
-    tel_layout->setSpacing(9);
-
-    telemetry_badge_ = new QLabel(QStringLiteral("\u25C9"), telemetry_btn_); // ◉
-    telemetry_badge_->setFixedSize(22, 22);
-    telemetry_badge_->setAlignment(Qt::AlignCenter);
-
-    auto* tel_text = new QLabel(QStringLiteral("Telemetry"), telemetry_btn_);
-    tel_text->setStyleSheet(QStringLiteral("background: transparent; font-size: 13px; font-weight: 500;"));
-
-    telemetry_shortcut_ = new QLabel(QStringLiteral("Ctrl+Shift+T"), telemetry_btn_);
-    telemetry_shortcut_->setAlignment(Qt::AlignCenter);
-
-    tel_layout->addWidget(telemetry_badge_);
-    tel_layout->addWidget(tel_text, 1);
-    tel_layout->addWidget(telemetry_shortcut_);
-
+    telemetry_btn_->hide();
+    telemetry_badge_ = new QLabel(this);
+    telemetry_badge_->hide();
+    telemetry_shortcut_ = new QLabel(this);
+    telemetry_shortcut_->hide();
     connect(telemetry_btn_, &QPushButton::toggled, this, &SidebarWidget::telemetryToggled);
-    root->addWidget(telemetry_btn_);
 
-    // Session card: model + context usage
     auto* session_card = new QFrame(this);
     session_card->setObjectName(QStringLiteral("sessionCard"));
-    auto* session_v = new QVBoxLayout(session_card);
-    session_v->setContentsMargins(10, 8, 10, 9);
-    session_v->setSpacing(6);
-
-    auto* model_row = new QHBoxLayout();
-    model_row->setSpacing(6);
-    model_icon_ = new QLabel(QStringLiteral("\u25C6"), session_card); // ◆
-    model_icon_->setFixedWidth(14);
-    model_icon_->setAlignment(Qt::AlignCenter);
-    model_label_ = new QLabel(QStringLiteral("No model"), session_card);
-    model_label_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    model_row->addWidget(model_icon_);
-    model_row->addWidget(model_label_, 1);
-    session_v->addLayout(model_row);
-
-    auto* ctx_row = new QHBoxLayout();
-    ctx_row->setSpacing(6);
-    ctx_label_ = new QLabel(QStringLiteral("CONTEXT"), session_card);
-    ctx_value_ = new QLabel(QString(), session_card);
-    ctx_value_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
-    ctx_row->addWidget(ctx_label_);
-    ctx_row->addStretch(1);
-    ctx_row->addWidget(ctx_value_);
-    session_v->addLayout(ctx_row);
-
+    session_card->hide();
+    model_icon_ = new QLabel(session_card);
+    model_label_ = new QLabel(session_card);
+    ctx_label_ = new QLabel(session_card);
+    ctx_value_ = new QLabel(session_card);
     ctx_bar_ = new QProgressBar(session_card);
-    ctx_bar_->setTextVisible(false);
-    ctx_bar_->setRange(0, 100);
-    ctx_bar_->setValue(0);
-    ctx_bar_->setFixedHeight(5);
-    session_v->addWidget(ctx_bar_);
-
     model_load_label_ = new QLabel(session_card);
-    model_load_label_->hide();
-    session_v->addWidget(model_load_label_);
-
     model_load_bar_ = new QProgressBar(session_card);
-    model_load_bar_->setTextVisible(false);
-    model_load_bar_->setRange(0, 100);
-    model_load_bar_->setValue(0);
-    model_load_bar_->setFixedHeight(4);
-    model_load_bar_->hide();
-    session_v->addWidget(model_load_bar_);
 
-    root->addWidget(session_card);
-
-    // Activity: background jobs
-    auto* jobs_hdr_row = new QHBoxLayout();
-    jobs_hdr_row->setContentsMargins(6, 2, 6, 0);
-    jobs_hdr_row->setSpacing(6);
-    jobs_hdr_btn_ = new QPushButton(QStringLiteral("ACTIVITY"), this);
-    jobs_hdr_btn_->setFlat(true);
-    jobs_hdr_btn_->setCursor(Qt::PointingHandCursor);
-    jobs_hdr_btn_->setToolTip(QStringLiteral("Toggle activity & diffs panel"));
-    connect(jobs_hdr_btn_, &QPushButton::clicked, this, &SidebarWidget::jobsPanelRequested);
-    jobs_clear_btn_ = new QPushButton(QStringLiteral("Clear"), this);
-    jobs_clear_btn_->setFlat(true);
-    jobs_clear_btn_->setCursor(Qt::PointingHandCursor);
-    jobs_clear_btn_->setToolTip(QStringLiteral("Clear finished jobs from Activity"));
+    jobs_hdr_btn_ = new QPushButton(this);
+    jobs_hdr_btn_->hide();
+    jobs_clear_btn_ = new QPushButton(this);
     jobs_clear_btn_->hide();
-    connect(jobs_clear_btn_, &QPushButton::clicked, this, &SidebarWidget::clearFinishedJobs);
-    jobs_count_badge_ = new QLabel(QString(), this);
-    jobs_count_badge_->setAlignment(Qt::AlignCenter);
+    jobs_count_badge_ = new QLabel(this);
     jobs_count_badge_->hide();
-    jobs_hdr_row->addWidget(jobs_hdr_btn_);
-    jobs_hdr_row->addStretch(1);
-    jobs_hdr_row->addWidget(jobs_clear_btn_);
-    jobs_hdr_row->addWidget(jobs_count_badge_);
-    root->addLayout(jobs_hdr_row);
-
-    jobs_empty_ = new QLabel(QStringLiteral("No background jobs"), this);
-    jobs_empty_->setContentsMargins(8, 2, 8, 2);
-    root->addWidget(jobs_empty_);
-
+    jobs_empty_ = new QLabel(this);
+    jobs_empty_->hide();
     jobs_container_ = new QWidget(this);
     jobs_layout_ = new QVBoxLayout(jobs_container_);
     jobs_layout_->setContentsMargins(0, 0, 0, 0);
     jobs_layout_->setSpacing(2);
     jobs_container_->hide();
-    root->addWidget(jobs_container_);
 
-    // Recent chats: fills remaining space
-    auto* recent_hdr = new QLabel(QStringLiteral("RECENT CHATS"), this);
-    recent_hdr->setContentsMargins(6, 4, 6, 0);
-    recent_hdr->setStyleSheet(QStringLiteral("font-size: 10px; font-weight: 600; letter-spacing: 0.6px;"));
-    root->addWidget(recent_hdr);
+    // Recent chats header with subtle loading progress bar (matches .fig)
+    auto* recent_row = new QHBoxLayout();
+    recent_row->setContentsMargins(6, 4, 6, 0);
+    recent_row->setSpacing(8);
+    auto* recent_hdr = new QLabel(QStringLiteral("RECENT"), this);
+    recent_hdr->setStyleSheet(QStringLiteral("font-size: 11px; font-weight: 600; letter-spacing: 0.6px;"));
+    recent_row->addWidget(recent_hdr);
+    recent_row->addStretch(1);
+
+    threads_loading_bar_ = new QProgressBar(this);
+    threads_loading_bar_->setObjectName(QStringLiteral("threadsLoadingBar"));
+    threads_loading_bar_->setFixedSize(64, 2);
+    threads_loading_bar_->setTextVisible(false);
+    threads_loading_bar_->setRange(0, 0); // indeterminate progress while loading
+    threads_loading_bar_->show();
+    recent_row->addWidget(threads_loading_bar_);
+    root->addLayout(recent_row);
 
     chats_list_ = new QListWidget(this);
     chats_list_->setFrameShape(QFrame::NoFrame);
@@ -304,43 +254,44 @@ SidebarWidget::SidebarWidget(ThemeManager* theme, QWidget* parent)
 
     theme_btn_ = new QPushButton(this);
     theme_btn_->setCursor(Qt::PointingHandCursor);
-    theme_btn_->setFixedSize(32, 32);
+    theme_btn_->setFixedHeight(32);
     theme_btn_->setToolTip(QStringLiteral("Toggle light/dark theme"));
     connect(theme_btn_, &QPushButton::clicked, this, &SidebarWidget::themeToggleRequested);
 
     quit_btn_ = new QPushButton(QStringLiteral("Quit"), this);
-    quit_btn_->setCursor(Qt::PointingHandCursor);
-    quit_btn_->setFixedHeight(32);
-    quit_btn_->setToolTip(QStringLiteral("Quit Ciel Studio and stop background services (Ctrl+Q)"));
+    quit_btn_->hide();
     connect(quit_btn_, &QPushButton::clicked, this, &SidebarWidget::quitRequested);
 
     toolsets_btn_ = new QPushButton(this);
-    toolsets_btn_->setCursor(Qt::PointingHandCursor);
-    toolsets_btn_->setFixedHeight(32);
-    toolsets_btn_->setToolTip(QStringLiteral("Manage remote MCP toolsets & OAuth 2.1"));
-    auto* ts_layout = new QHBoxLayout(toolsets_btn_);
-    ts_layout->setContentsMargins(8, 4, 8, 4);
-    ts_layout->setSpacing(9);
-
-    toolsets_icon_ = new QLabel(QStringLiteral("\u25C8"), toolsets_btn_); // ◈
-    toolsets_icon_->setFixedSize(22, 22);
-    toolsets_icon_->setAlignment(Qt::AlignCenter);
-
-    auto* ts_label = new QLabel(QStringLiteral("Toolsets"), toolsets_btn_);
-    ts_label->setStyleSheet(QStringLiteral("background: transparent; font-size: 13px; font-weight: 500;"));
-
-    ts_layout->addWidget(toolsets_icon_);
-    ts_layout->addWidget(ts_label, 1);
+    toolsets_btn_->hide();
+    toolsets_icon_ = new QLabel(this);
+    toolsets_icon_->hide();
     connect(toolsets_btn_, &QPushButton::clicked, this, &SidebarWidget::toolsetsRequested);
-    root->addWidget(toolsets_btn_);
 
     footer_row->addWidget(settings_btn_, 1);
     footer_row->addWidget(theme_btn_);
-    footer_row->addWidget(quit_btn_);
     root->addLayout(footer_row);
 
     connect(theme_, &ThemeManager::themeChanged, this, &SidebarWidget::applyTheme);
     applyTheme();
+
+    // Show .fig "View - threads loading" skeleton rows until first setThreads() arrives
+    const auto& init_pal = theme_->palette();
+    for (int i = 0; i < 2; ++i) {
+        auto* sk_item = new QListWidgetItem(chats_list_);
+        sk_item->setFlags(Qt::NoItemFlags);
+        sk_item->setSizeHint(QSize(0, 34));
+        auto* sk_row = new QWidget(chats_list_);
+        auto* sk_h = new QHBoxLayout(sk_row);
+        sk_h->setContentsMargins(12, 13, 12, 13);
+        auto* bar = new QWidget(sk_row);
+        bar->setFixedSize(i == 0 ? 150 : 112, 8);
+        bar->setStyleSheet(QStringLiteral("background-color: %1; border-radius: 4px;")
+            .arg(ThemeManager::withAlpha(init_pal.hoverBg, i == 0 ? 1.0 : 0.65).name(QColor::HexArgb)));
+        sk_h->addWidget(bar);
+        sk_h->addStretch(1);
+        chats_list_->setItemWidget(sk_item, sk_row);
+    }
 }
 
 void SidebarWidget::setModel(const QString& model) {
@@ -617,14 +568,42 @@ void SidebarWidget::setCliOwnedThreads(const QStringList& thread_ids) {
     }
 }
 
+bool SidebarWidget::eventFilter(QObject* watched, QEvent* event) {
+    auto* row = qobject_cast<QWidget*>(watched);
+    if (event && row && row_menu_buttons_.contains(row)) {
+        QPushButton* btn = row_menu_buttons_.value(row);
+        if (event->type() == QEvent::Enter) {
+            btn->show();
+        } else if (event->type() == QEvent::Leave) {
+            // Qt sends Leave to the parent when the cursor moves onto a child,
+            // so defer and re-check: hide only if the cursor left row and button.
+            QTimer::singleShot(120, this, [this, row, btn]() {
+                if (btn && row && !row->underMouse() && !btn->underMouse()) {
+                    btn->hide();
+                }
+            });
+        }
+    }
+    return QWidget::eventFilter(watched, event);
+}
+
 void SidebarWidget::setThreads(const QVector<ThreadSummary>& threads, const QString& active_id) {
+    threads_loaded_ = true;
+    if (threads_loading_bar_) {
+        threads_loading_bar_->hide();
+    }
     last_threads_ = threads;
     if (!active_id.isEmpty()) {
         active_thread_id_ = active_id;
     }
     const auto& pal = theme_->palette();
+    const QString query = search_edit_ ? search_edit_->text().trimmed() : QString();
+    row_menu_buttons_.clear();
     chats_list_->clear();
     for (const auto& th : threads) {
+        if (!query.isEmpty() && !th.displayLabel.contains(query, Qt::CaseInsensitive)) {
+            continue;
+        }
         const bool is_cli_owned = cli_owned_thread_ids_.contains(th.id);
         auto* item = new QListWidgetItem(chats_list_);
         item->setData(Qt::UserRole, th.id);
@@ -635,17 +614,28 @@ void SidebarWidget::setThreads(const QVector<ThreadSummary>& threads, const QStr
 
         auto* row_w = new QWidget(chats_list_);
         auto* row_h = new QHBoxLayout(row_w);
-        row_h->setContentsMargins(8, 2, 4, 2);
-        row_h->setSpacing(4);
+        row_h->setContentsMargins(6, 2, 4, 2);
+        row_h->setSpacing(6);
+
+        const bool is_active = (th.id == active_thread_id_);
+        auto* accent_bar = new QWidget(row_w);
+        accent_bar->setFixedSize(3, 16);
+        accent_bar->setStyleSheet(QStringLiteral("background-color: %1; border-radius: 1px;")
+            .arg(is_active ? pal.accent.name() : QStringLiteral("transparent")));
+        row_h->addWidget(accent_bar);
 
         auto* lbl = new QLabel(row_w);
-        lbl->setText(lbl->fontMetrics().elidedText(th.displayLabel, Qt::ElideRight, is_cli_owned ? 150 : 190));
-        lbl->setStyleSheet(QStringLiteral("background: transparent; font-size: 12px; color: %1;").arg(pal.textSecondary.name()));
+        lbl->setText(lbl->fontMetrics().elidedText(th.displayLabel, Qt::ElideRight, is_cli_owned ? 142 : 182));
+        lbl->setStyleSheet(QStringLiteral("background: transparent; font-size: 12px; color: %1;")
+            .arg(is_active ? pal.textPrimary.name() : pal.textSecondary.name()));
 
         auto* menu_btn = new QPushButton(QStringLiteral("\u22EE"), row_w); // ⋮
         menu_btn->setCursor(Qt::PointingHandCursor);
         menu_btn->setFixedSize(20, 22);
         menu_btn->setToolTip(QStringLiteral("Chat options"));
+        menu_btn->hide(); // revealed on row hover (see eventFilter)
+        row_w->installEventFilter(this);
+        row_menu_buttons_.insert(row_w, menu_btn);
         menu_btn->setStyleSheet(QStringLiteral(R"(
             QPushButton {
                 background: transparent;
@@ -665,13 +655,31 @@ void SidebarWidget::setThreads(const QVector<ThreadSummary>& threads, const QStr
             const auto& p = theme_->palette();
             QMenu menu(this);
             menu.setStyleSheet(QStringLiteral(
-                "QMenu { background-color: %1; color: %2; border: 1px solid %3; border-radius: 8px; padding: 4px; }"
-                "QMenu::item { padding: 5px 14px; border-radius: 5px; font-size: 12px; }"
+                "QMenu { background-color: %1; color: %2; border: 1px solid %3; border-radius: 10px; padding: 5px; }"
+                "QMenu::item { padding: 6px 14px; border-radius: 6px; font-size: 12px; }"
                 "QMenu::item:selected { background-color: %4; }"
+                "QMenu::separator { height: 1px; background: %3; margin: 4px 6px; }"
             ).arg(p.elevatedBg.name(), p.textPrimary.name(), p.border.name(), p.hoverBg.name()));
-            QAction* del_act = menu.addAction(QStringLiteral("Delete"));
+
+            QAction* open_act = menu.addAction(QStringLiteral("Open\t↵"));
+            QAction* copy_act = menu.addAction(QStringLiteral("Copy thread ID"));
+            menu.addSeparator();
+            QAction* del_act = menu.addAction(QStringLiteral("Delete thread\tDel"));
+            // Theme-matched danger styling via font/data hint
+            QFont del_font = del_act->font();
+            del_font.setWeight(QFont::Medium);
+            del_act->setFont(del_font);
+
             const QPoint pos = menu_btn->mapToGlobal(QPoint(0, menu_btn->height() + 2));
-            if (menu.exec(pos) == del_act) {
+            QAction* chosen = menu.exec(pos);
+            if (chosen == open_act) {
+                active_thread_id_ = tid;
+                emit threadSelected(tid);
+            } else if (chosen == copy_act) {
+                if (auto* cb = QApplication::clipboard()) {
+                    cb->setText(tid);
+                }
+            } else if (chosen == del_act) {
                 emit threadDeleteRequested(tid);
             }
         });
@@ -719,7 +727,7 @@ void SidebarWidget::applyTheme() {
             outline: none;
         }
         QListWidget::item {
-            padding: 6px 8px;
+            padding: 4px 4px;
             border-radius: 8px;
             color: %3;
             font-size: 12px;
@@ -731,32 +739,70 @@ void SidebarWidget::applyTheme() {
         QListWidget::item:selected {
             background-color: %4;
             color: %5;
-            font-weight: 600;
+            font-weight: 500;
         }
         QFrame#sessionCard {
             background-color: %4;
             border: 1px solid %2;
             border-radius: 10px;
         }
+        QProgressBar#threadsLoadingBar {
+            background-color: %2;
+            border: none;
+            border-radius: 1px;
+        }
+        QProgressBar#threadsLoadingBar::chunk {
+            background-color: %6;
+            border-radius: 1px;
+        }
     )").arg(
         pal.sidebarBg.name(),
-        pal.borderSubtle.name(),
+        pal.border.name(),
         pal.textSecondary.name(),
         pal.hoverBg.name(),
-        pal.textPrimary.name()
+        pal.textPrimary.name(),
+        pal.accent.name()
     ));
 
+    if (brand_dot_) {
+        brand_dot_->setStyleSheet(QStringLiteral(
+            "background-color: %1; border-radius: 4px; border: none;").arg(pal.accent.name()));
+    }
+    if (brand_title_) {
+        brand_title_->setStyleSheet(QStringLiteral(
+            "background: transparent; font-size: 16px; font-weight: 600; color: %1;").arg(pal.textPrimary.name()));
+    }
+    if (search_edit_) {
+        search_edit_->setStyleSheet(QStringLiteral(R"(
+            QLineEdit#sidebarSearchEdit {
+                background-color: %1;
+                color: %2;
+                border: 1px solid %3;
+                border-radius: 8px;
+                padding: 4px 10px;
+                font-size: 12px;
+            }
+            QLineEdit#sidebarSearchEdit:focus {
+                border-color: %4;
+            }
+        )").arg(pal.windowBg.name(), pal.textPrimary.name(), pal.border.name(), pal.accent.name()));
+    }
+
     new_chat_btn_->setStyleSheet(QStringLiteral(R"(
-        QPushButton {
-            background-color: transparent;
-            border: none;
-            border-radius: 10px;
-            text-align: left;
-        }
-        QPushButton:hover {
+        QPushButton#sidebarNewChatBtn {
             background-color: %1;
+            color: %2;
+            border: 1px solid %3;
+            border-radius: 8px;
+            padding: 0 10px;
+            font-size: 12px;
+            font-weight: 500;
         }
-    )").arg(pal.hoverBg.name()));
+        QPushButton#sidebarNewChatBtn:hover {
+            background-color: %4;
+            color: %5;
+        }
+    )").arg(pal.windowBg.name(), pal.textSecondary.name(), pal.border.name(), pal.hoverBg.name(), pal.textPrimary.name()));
 
     const QString icon_css = QStringLiteral(
         "background: transparent; color: %1; font-size: 15px; font-weight: 500;"
@@ -827,7 +873,7 @@ void SidebarWidget::applyTheme() {
             color: %3;
         }
     )").arg(pal.textPrimary.name(), pal.hoverBg.name(), pal.textPrimary.name()));
-    theme_btn_->setText(theme_->isDark() ? QStringLiteral("\u263E") : QStringLiteral("\u2600")); // ☾ / ☀
+    theme_btn_->setText(theme_->isDark() ? QStringLiteral("\u2600  Dark") : QStringLiteral("\u263E  Light"));
 
     quit_btn_->setStyleSheet(QStringLiteral(R"(
         QPushButton {

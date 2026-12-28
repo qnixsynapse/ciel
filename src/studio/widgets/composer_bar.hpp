@@ -58,6 +58,8 @@ public:
     void setReasoningEffort(const QString& effort);
     void setSessionDiffs(const QVector<ToolDiffItem>& diffs);
     void setContextStats(int used_tokens, int max_tokens);
+    void setJobsCount(int running_jobs);
+    void setHelpersCount(int enabled_helpers);
     void setWorkingDirectory(const QString& dir);
     void setGenerating(bool generating);
     void setReadOnlyReason(const QString& reason);
@@ -80,6 +82,7 @@ signals:
     void dreamRequested();
     void compactRequested();
     void sessionDiffsClicked();
+    void helpersClicked();
     void attachmentRejected(const QString& reason);
     void sttRequested(quint64 request_id, const QByteArray& wav_data);
     void cancelSttRequested(quint64 request_id);
@@ -91,6 +94,7 @@ private slots:
     void adjustInputHeight();
     void showAttachMenu();
     void toggleModelPopover();
+    void toggleEffortMenu();
     void applyTheme();
 
 private:
@@ -105,6 +109,7 @@ private:
     void attachDirectory();
     void rebuildAttachmentChips();
     void rebuildModelPopover();
+    void updateFooterChips();
     void updateChangedFilesBadge();
     void positionPopover(QFrame* popup, QWidget* anchor, bool align_right);
     [[nodiscard]] QString formattedEffortLabel(const QString& raw) const;
@@ -116,6 +121,9 @@ private:
     QPushButton* attach_btn_ = nullptr;
     ComposerTextEdit* input_ = nullptr;
     QPushButton* model_btn_ = nullptr;
+    QPushButton* reasoning_btn_ = nullptr;
+    QPushButton* jobs_btn_ = nullptr;
+    QPushButton* helpers_btn_ = nullptr;
     QPushButton* mic_btn_ = nullptr;
     QPushButton* send_btn_ = nullptr;
     QWidget* dir_chip_slot_ = nullptr;
@@ -155,6 +163,8 @@ private:
     QVector<ToolDiffItem> session_diffs_;
     QString active_model_;
     QString effort_ = QStringLiteral("Auto");
+    int jobs_count_ = 0;
+    int helpers_count_ = 0;
     bool generating_ = false;
     QString read_only_reason_;
     int context_used_ = 0;
