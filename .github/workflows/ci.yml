@@ -18,6 +18,9 @@ jobs:
       matrix:
         compiler: [gcc, clang]
         build_type: [RelWithDebInfo]
+    env:
+        CC: ${{ matrix.compiler == 'gcc' && 'gcc' || 'clang' }}
+        CXX: ${{ matrix.compiler == 'gcc' && 'g++' || 'clang++' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -33,8 +36,6 @@ jobs:
           cmake -S . -B build \
             -G Ninja \
             -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
-            -DCMAKE_C_COMPILER=${{ matrix.compiler }} \
-            -DCMAKE_CXX_COMPILER=${{ matrix.compiler }} \
             -DBUILD_STUDIO=OFF
 
       - name: Build
