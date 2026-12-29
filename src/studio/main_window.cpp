@@ -8,6 +8,7 @@
 #include <QApplication>
 #include <QDesktopServices>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QFontMetrics>
 #include <QHBoxLayout>
@@ -1572,10 +1573,29 @@ void MainWindow::wireWebServer() {
             }
             QJsonArray imgs;
             for (const QString& img : m.images) {
-                // Only inline data URIs are serializable for remote clients.
                 if (img.startsWith(QLatin1String("data:image/"))) {
                     imgs.append(img);
+                    continue;
                 }
+                // Resumed threads reference stored attachments by local path;
+                // re-encode them inline so remote clients can render them.
+                QFile img_file(img);
+                if (!img_file.open(QIODevice::ReadOnly)) continue;
+                const QByteArray raw = img_file.readAll();
+                QByteArray mime;
+                if (raw.startsWith("\x89PNG\r\n\x1a\n")) {
+                    mime = "image/png";
+                } else if (raw.size() > 3 && static_cast<unsigned char>(raw[0]) == 0xFF
+                           && static_cast<unsigned char>(raw[1]) == 0xD8) {
+                    mime = "image/jpeg";
+                } else if (raw.startsWith("GIF8")) {
+                    mime = "image/gif";
+                } else if (raw.size() > 12 && raw.mid(8, 4) == "WEBP") {
+                    mime = "image/webp";
+                }
+                if (mime.isEmpty()) continue; // unknown format: skip rather than guess
+                imgs.append(QStringLiteral("data:%1;base64,%2")
+                                .arg(QString::fromLatin1(mime), QString::fromLatin1(raw.toBase64())));
             }
             arr.append(QJsonObject{
                 {QStringLiteral("role"), m.role},
