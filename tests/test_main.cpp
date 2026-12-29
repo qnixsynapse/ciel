@@ -6765,6 +6765,9 @@ int main() {
             fs::remove_all(tmp_venv);
 
             ciel::PythonShell shell(tmp_venv.string());
+            // Keep the job registry out of the live ~/.local/share/ciel/jobs dir so
+            // the harness watcher doesn't pick up this test's killed bg job.
+            shell.set_jobs_registry_dir((tmp_venv / "jobs").string());
             ciel::JobResourceLimits lim;
             lim.memory_max_bytes = 32ULL * 1024ULL * 1024ULL;
             lim.memory_swap_max_bytes = 0;
