@@ -218,7 +218,7 @@ header {
 .welcome p { margin: 0; font-size: 13px; color: var(--muted); }
 
 .msg-user {
-  align-self: flex-end; max-width: 82%;
+  align-self: flex-end; /* no max-width here: percentage against the shrink-to-fit .msg-user-col is circular and collapses short bubbles; the 82% cap lives on .msg-user-col */
   background: var(--accent); color: var(--accent-text);
   padding: 10px 14px; border-radius: 16px 16px 4px 16px;
   white-space: pre-wrap; word-wrap: break-word; font-size: 14.5px;
