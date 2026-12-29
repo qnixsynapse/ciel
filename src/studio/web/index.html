@@ -2272,7 +2272,6 @@ header {
     addAttachmentFiles(e.target.files || []);
     e.target.value = '';
   };
-
   const ta = $('prompt');
   ta.addEventListener('input', () => {
     ta.style.height = 'auto';
@@ -2284,6 +2283,33 @@ header {
       e.preventDefault();
       submitPrompt();
     }
+  });
+  // Paste images from clipboard into the composer.
+  ta.addEventListener('paste', e => {
+    const items = e.clipboardData && e.clipboardData.items;
+    if (!items) return;
+    const files = [];
+    for (const it of items) {
+      if (it.kind === 'file' && it.type.startsWith('image/')) {
+        const f = it.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length) {
+      e.preventDefault(); // images only; plain text paste keeps default behavior
+      addAttachmentFiles(files);
+    }
+  });
+
+  // Drag and drop images onto the composer.
+  ta.addEventListener('dragover', e => {
+    if (e.dataTransfer && [...e.dataTransfer.types].includes('Files')) e.preventDefault();
+  });
+  ta.addEventListener('drop', e => {
+    const files = e.dataTransfer && e.dataTransfer.files;
+    if (!files || !files.length) return;
+    e.preventDefault();
+    addAttachmentFiles(files);
   });
 
   // Start orb animation loop and check existing session
