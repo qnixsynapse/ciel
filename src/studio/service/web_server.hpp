@@ -94,7 +94,7 @@ public:
     void setReasoningEffort(const QString& effort);
     void setJobs(const QJsonArray& jobs);
     void noteConfirmRequested(quint64 requestId, const QString& action, const QString& path, const QString& workspace);
-    void noteConfirmResolved(quint64 requestId);
+    void noteConfirmResolved(quint64 requestId, bool approved = false, const QString& scope = QStringLiteral("once"));
     void sendPushNotification(const QString& title,
                               const QString& body,
                               const QString& kind = QStringLiteral("turn"),

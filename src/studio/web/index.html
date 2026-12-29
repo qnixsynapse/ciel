@@ -9,34 +9,41 @@
 <script defer src="/katex/dist/katex.min.js"></script>
 <style>
 :root {
-  --bg: #141416;
-  --surface: #1c1c20;
-  --surface-2: #24242a;
-  --border: #2e2e36;
-  --text: #ececf1;
-  --muted: #9898a6;
+  --bg: #0f1115;
+  --surface: #15181e;
+  --surface-2: #1b1f27;
+  --border: #262b36;
+  --border-subtle: #1e222b;
+  --text: #edeff3;
+  --text-2: #a7aebc;
+  --muted: #8b93a3;
   --accent: #3daee9;
   --accent-hover: #52bcf2;
   --accent-text: #0b1620;
-  --danger: #e05252;
-  --ok: #3dbb78;
-  --warn: #e0a53e;
+  --danger: #e06c5f;
+  --ok: #6ec08b;
+  --warn: #d9a15c;
+  --prefill: #a855f7;
+  --compacting: #ec4899;
   --dream: #818cf8;
-  --code-bg: #101013;
+  --code-bg: #10131a;
   --radius: 14px;
   --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 :root.light {
-  --bg: #f6f7f9;
+  --bg: #f8fafc;
   --surface: #ffffff;
-  --surface-2: #eef0f4;
-  --border: #dcdfe6;
-  --text: #181a1f;
-  --muted: #666c7a;
+  --surface-2: #e8ecf1;
+  --border: #dce1e8;
+  --border-subtle: #ebeef3;
+  --text: #0f172a;
+  --text-2: #475569;
+  --muted: #7d899a;
   --accent: #2292d1;
   --accent-hover: #1b7fb8;
   --accent-text: #ffffff;
+  --danger: #c0392b;
   --code-bg: #f0f2f5;
 }
 * { box-sizing: border-box; }
@@ -143,7 +150,21 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .sb-bottom {
   padding: 10px 12px; border-top: 1px solid var(--border);
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  position: relative;
 }
+.theme-menu {
+  position: absolute; bottom: calc(100% + 6px); left: 12px; z-index: 40;
+  min-width: 160px; padding: 4px;
+  background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: 10px; box-shadow: 0 12px 30px rgba(0,0,0,0.35);
+  display: flex; flex-direction: column; gap: 2px;
+}
+.theme-menu button {
+  text-align: left; background: none; border: none; cursor: pointer;
+  padding: 7px 10px; border-radius: 7px; font-size: 13px; color: var(--text);
+  white-space: nowrap;
+}
+.theme-menu button:hover { background: var(--bg); }
 .icon-btn {
   background: transparent; border: 1px solid transparent; color: var(--muted);
   width: 34px; height: 34px; border-radius: 9px; cursor: pointer;
@@ -215,7 +236,7 @@ header {
   min-width: 0; overflow: hidden;
 }
 .event-strip {
-  font-size: 12.5px; color: var(--muted);
+  font-size: 13px; color: var(--text-2);
   display: inline-flex; align-items: center; gap: 6px;
   cursor: pointer; user-select: none;
   padding: 2px 4px; border-radius: 6px;
@@ -256,7 +277,7 @@ header {
   background: var(--dream); flex-shrink: 0; margin: 0 9px;
 }
 .dream-strip {
-  font-size: 13px; font-weight: 400; color: var(--muted);
+  font-size: 13px; font-weight: 400; color: var(--text-2);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   min-width: 0;
 }
@@ -333,20 +354,72 @@ header {
 .katex-display { overflow-x: auto; overflow-y: hidden; padding: 6px 0; margin: 8px 0 !important; }
 .math-fallback { font-family: var(--mono); font-size: 0.92em; }
 
-/* Confirm banner */
-.confirm-banner {
-  width: 100%; max-width: 780px; margin: 0 auto 8px;
-  padding: 12px 14px; border-radius: 12px;
-  background: var(--surface); border: 1px solid var(--warn);
-  font-size: 13px; display: flex; flex-direction: column; gap: 8px;
+/* Permission cards (OpenPencil): pending = neutral slate border + amber live dot;
+   the decision paints the border green (allowed) or amber (denied). Resolved
+   decisions collapse into the CoT timeline as step rows. */
+#confirm-host { width: 100%; max-width: 812px; margin: 0 auto; padding: 0 16px; }
+#confirm-host:not(:empty) { margin-bottom: 8px; }
+.confirm-card {
+  border-radius: 12px; background: var(--surface); overflow: hidden;
+  border: 1px solid var(--border);
+  border-color: color-mix(in srgb, var(--muted) 45%, transparent);
 }
-.confirm-actions { display: flex; gap: 8px; flex-wrap: wrap; }
-.confirm-actions button {
-  padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border);
-  background: var(--surface-2); cursor: pointer; font-size: 12.5px;
+.confirm-card.allowed, .confirm-card.thread { border-color: var(--ok); }
+.confirm-card.denied { border-color: var(--warn); }
+.cf-head {
+  width: 100%; display: flex; align-items: center; gap: 8px;
+  background: none; border: none; cursor: pointer; text-align: left;
+  padding: 9px 12px; color: var(--text); font: inherit;
 }
-.confirm-actions .approve { background: var(--accent); color: var(--accent-text); border-color: transparent; font-weight: 600; }
-.confirm-actions .deny { color: var(--danger); border-color: var(--danger); }
+.cf-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--warn); flex-shrink: 0; }
+.confirm-card.allowed .cf-dot, .confirm-card.thread .cf-dot { background: var(--ok); }
+.confirm-card.pending .cf-dot { animation: pulse 1.2s ease-in-out infinite; }
+.cf-title {
+  flex: 1; min-width: 0; font-size: 13px; font-weight: 400;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.confirm-card.pending .cf-title { font-weight: 600; }
+.confirm-card.denied .cf-title { color: var(--muted); }
+.cf-badge {
+  font-family: var(--mono); font-size: 10px; font-weight: 700;
+  letter-spacing: 0.04em; color: var(--warn); flex-shrink: 0;
+}
+.confirm-card.allowed .cf-badge { color: var(--ok); }
+.confirm-card.thread .cf-badge { color: var(--accent); }
+.cf-chev { font-size: 12px; line-height: 1; color: var(--muted); transition: transform 0.15s ease; flex-shrink: 0; }
+.confirm-card.open .cf-chev { transform: rotate(90deg); }
+.cf-body { padding: 0 12px 10px; display: flex; flex-direction: column; gap: 8px; }
+.confirm-card:not(.open) .cf-body { display: none; }
+.cf-fields {
+  background: var(--surface-2); border-radius: 8px; padding: 8px 10px;
+  display: flex; flex-direction: column; gap: 4px; min-width: 0;
+}
+.cf-row { display: grid; grid-template-columns: 76px 1fr; gap: 8px; align-items: baseline; min-width: 0; }
+.cf-key { font-size: 10px; font-weight: 600; letter-spacing: 0.05em; color: var(--muted); }
+.cf-val { font-family: var(--mono); font-size: 11.5px; font-weight: 600; word-break: break-all; min-width: 0; }
+.cf-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.cf-link {
+  background: none; border: none; color: var(--muted); font-size: 12.5px; cursor: pointer;
+  padding: 6px 4px; text-decoration: underline; text-underline-offset: 3px;
+}
+.cf-link:hover { color: var(--text); }
+.cf-deny {
+  margin-left: auto; background: none; border: 1px solid var(--danger); color: var(--danger);
+  border-radius: 8px; padding: 6px 12px; font-size: 12.5px; cursor: pointer;
+}
+.cf-allow {
+  background: var(--accent); color: var(--accent-text); border: none;
+  border-radius: 8px; padding: 6px 14px; font-size: 12.5px; font-weight: 600; cursor: pointer;
+}
+.cf-allow:hover { background: var(--accent-hover); }
+
+/* Decision step rows inside the CoT timeline */
+.ev-item.decision.ok { border-left-color: var(--ok); }
+.ev-item.decision.denied { border-left-color: var(--warn); }
+.ev-badge { font-family: var(--mono); font-size: 10px; font-weight: 700; letter-spacing: 0.04em; flex-shrink: 0; }
+.ev-badge.allowed { color: var(--ok); }
+.ev-badge.thread { color: var(--accent); }
+.ev-badge.denied { color: var(--warn); }
 
 /* Composer */
 .composer-wrap {
@@ -468,7 +541,8 @@ header {
     </div>
     <div class="sb-bottom">
       <div style="display:flex;align-items:center;gap:4px">
-        <button id="theme-btn" class="icon-btn" type="button" title="Toggle theme">◐</button>
+        <button id="theme-btn" class="icon-btn" type="button" title="Theme" aria-haspopup="menu">◐</button>
+        <div id="theme-menu" class="theme-menu hidden" role="menu"></div>
         <button id="notify-btn" class="icon-btn" type="button" title="Notifications">🔕</button>
       </div>
       <button id="logout-btn" class="sb-btn" style="flex:0 0 auto" type="button">Lock</button>
@@ -1004,6 +1078,8 @@ header {
     models: [],
     jobs: [],
     pendingConfirms: [],
+    closedConfirms: new Set(),
+    lastConfirms: {},
     expandedEvents: new Set()
   };
 
@@ -1014,14 +1090,52 @@ header {
   let toastTimer = null;
   let authToken = '';
 
-  const savedTheme = localStorage.getItem('ciel_theme');
-  if (savedTheme === 'light' || (!savedTheme && window.matchMedia('(prefers-color-scheme: light)').matches)) {
-    document.documentElement.classList.add('light');
+  // Theme preference: auto (follow system) / dark / light, matching the desktop footer menu.
+  const THEME_PREFS = [['auto', 'Auto (System)'], ['dark', 'Dark'], ['light', 'Light']];
+  function currentThemePref() {
+    const p = localStorage.getItem('ciel_theme');
+    return (p === 'dark' || p === 'light') ? p : 'auto';
   }
-  $('theme-btn').onclick = () => {
-    const isLight = document.documentElement.classList.toggle('light');
-    localStorage.setItem('ciel_theme', isLight ? 'light' : 'dark');
+  function applyThemePref() {
+    const pref = currentThemePref();
+    const light = pref === 'light' || (pref === 'auto' && window.matchMedia('(prefers-color-scheme: light)').matches);
+    document.documentElement.classList.toggle('light', light);
+  }
+  function renderThemeMenu() {
+    const menu = $('theme-menu');
+    menu.innerHTML = '';
+    const cur = currentThemePref();
+    for (const [val, label] of THEME_PREFS) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.setAttribute('role', 'menuitemradio');
+      b.setAttribute('aria-checked', String(val === cur));
+      b.textContent = (val === cur ? '\u2713 ' : '\u00a0\u00a0') + label;
+      b.onclick = () => {
+        localStorage.setItem('ciel_theme', val);
+        applyThemePref();
+        menu.classList.add('hidden');
+      };
+      menu.appendChild(b);
+    }
+  }
+  applyThemePref();
+  window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => {
+    if (currentThemePref() === 'auto') applyThemePref();
+  });
+  $('theme-btn').onclick = (e) => {
+    e.stopPropagation();
+    const menu = $('theme-menu');
+    if (menu.classList.contains('hidden')) renderThemeMenu();
+    menu.classList.toggle('hidden');
   };
+  document.addEventListener('click', (e) => {
+    const menu = $('theme-menu');
+    if (menu && !menu.classList.contains('hidden') &&
+        !menu.contains(e.target) && e.target !== $('theme-btn')) {
+      menu.classList.add('hidden');
+    }
+  });
 
   function showToast(text) {
     if (!text) return;
@@ -1216,10 +1330,12 @@ header {
       if (!last.summaryEvent) {
         const evs = last.events || [];
         const tools = evs.filter(e => e.isTool).length;
-        const hasThought = evs.some(e => !e.isTool);
+        const approvals = evs.filter(e => e.isDecision).length;
+        const hasThought = evs.some(e => !e.isTool && !e.isDecision);
         const parts = [];
         if (hasThought) parts.push('Thought');
         if (tools > 0) parts.push(`${tools} tool ${tools === 1 ? 'call' : 'calls'}`);
+        if (approvals > 0) parts.push(`${approvals} approval${approvals === 1 ? '' : 's'}`);
         if (parts.length) last.summaryEvent = parts.join(' · ');
       }
       const next = { role: 'assistant', text: '', summaryEvent: '', events: [], tps: 0, _live: true, _liveLabel: '', _streamingProse: false };
@@ -1601,8 +1717,13 @@ header {
       renderConfirms();
     });
     es.addEventListener('confirm_resolved', e => {
-      const id = JSON.parse(e.data).request_id;
+      const d = JSON.parse(e.data);
+      const id = d.request_id;
       state.pendingConfirms = state.pendingConfirms.filter(c => c.request_id !== id);
+      state.closedConfirms.delete(id);
+      const c = state.lastConfirms[id];
+      if (c && d.approved !== undefined) collapseDecisionIntoCoT(c, !!d.approved, d.scope || 'call');
+      renderMessages(false);
       renderConfirms();
     });
     es.addEventListener('push_notification', e => {
@@ -1736,25 +1857,85 @@ header {
     const host = $('confirm-host');
     host.innerHTML = '';
     for (const c of state.pendingConfirms) {
-      const box = document.createElement('div');
-      box.className = 'confirm-banner';
-      box.innerHTML = `<div><strong>Outside workspace access requested:</strong> ${escHtml(c.action)} <code>${escHtml(c.path)}</code></div>`;
+      state.lastConfirms[c.request_id] = c;
+      const open = !state.closedConfirms.has(c.request_id);
+      const card = document.createElement('div');
+      card.className = 'confirm-card pending' + (open ? ' open' : '');
+      const head = document.createElement('button');
+      head.type = 'button';
+      head.className = 'cf-head';
+      head.innerHTML = `<span class="cf-dot"></span>` +
+        `<span class="cf-title">Confirm outside-workspace ${escHtml(c.action)}</span>` +
+        `<span class="cf-badge">PENDING</span><span class="cf-chev">&#8250;</span>`;
+      head.onclick = () => {
+        if (card.classList.toggle('open')) state.closedConfirms.delete(c.request_id);
+        else state.closedConfirms.add(c.request_id);
+      };
+      card.appendChild(head);
+      const body = document.createElement('div');
+      body.className = 'cf-body';
+      const fields = document.createElement('div');
+      fields.className = 'cf-fields';
+      for (const [k, v] of [['ACTION', c.action], ['TARGET', c.path || '(unknown)'], ['WORKSPACE', c.workspace || '(none)']]) {
+        const row = document.createElement('div');
+        row.className = 'cf-row';
+        const key = document.createElement('span');
+        key.className = 'cf-key';
+        key.textContent = k;
+        const val = document.createElement('span');
+        val.className = 'cf-val';
+        val.textContent = v;
+        row.appendChild(key);
+        row.appendChild(val);
+        fields.appendChild(row);
+      }
+      body.appendChild(fields);
       const acts = document.createElement('div');
-      acts.className = 'confirm-actions';
-      for (const [label, approved, scope, cls] of [
-        ['Allow once', true, 'call', 'approve'],
-        ['Allow thread', true, 'thread', ''],
-        ['Deny', false, 'call', 'deny']
-      ]) {
+      acts.className = 'cf-actions';
+      const mkBtn = (label, cls, approved, scope) => {
         const b = document.createElement('button');
+        b.type = 'button';
         b.className = cls;
         b.textContent = label;
-        b.onclick = () => api('POST', '/api/confirm', { request_id: c.request_id, approved, scope }).catch(err => showToast(err.message));
-        acts.appendChild(b);
-      }
-      box.appendChild(acts);
-      host.appendChild(box);
+        b.onclick = () => resolveConfirmRequest(c, approved, scope);
+        return b;
+      };
+      acts.appendChild(mkBtn('Allow in thread', 'cf-link', true, 'thread'));
+      acts.appendChild(mkBtn('Deny', 'cf-deny', false, 'call'));
+      acts.appendChild(mkBtn('Allow once', 'cf-allow', true, 'call'));
+      body.appendChild(acts);
+      card.appendChild(body);
+      host.appendChild(card);
     }
+  }
+
+  function resolveConfirmRequest(c, approved, scope) {
+    api('POST', '/api/confirm', { request_id: c.request_id, approved, scope })
+      .catch(err => showToast(err.message));
+  }
+
+  // Collapse a resolved decision into the CoT timeline as a step row (desktop parity).
+  function collapseDecisionIntoCoT(c, approved, scope) {
+    const last = state.messages[state.messages.length - 1];
+    const intoLive = last && last.role === 'assistant' && last._live;
+    if (!intoLive && !state.busy) {
+      showToast(approved ? 'Allowed' : 'Denied');
+      return;
+    }
+    const msg = ensureActiveAssistant();
+    if (!msg.events) msg.events = [];
+    const shortTarget = (c.path || '').split('/').filter(Boolean).pop() || '';
+    const denied = !approved;
+    const thread = approved && scope === 'thread';
+    const label = denied ? 'Denied' : (thread ? 'Allowed in thread' : 'Allowed (this call)');
+    msg.events.push({
+      isDecision: true,
+      ok: approved,
+      timestamp: formatClockTime(),
+      title: `${label} · ${shortTarget}`.replace(/ · $/, ''),
+      badge: denied ? 'DENIED' : (thread ? 'THREAD' : 'ALLOWED'),
+      badgeClass: denied ? 'denied' : (thread ? 'thread' : 'allowed')
+    });
   }
 
   function createDreamRow(m, inWelcome = false) {
@@ -1870,12 +2051,14 @@ header {
         const events = m.events || m.reactEvents || [];
         const isLiveActive = state.busy && idx === lastIdx && m._live !== false && !m._streamingProse;
         const toolCount = events.filter(ev => ev.isTool).length;
-        const hasThought = events.some(ev => !ev.isTool);
+        const decisionCount = events.filter(ev => ev.isDecision).length;
+        const hasThought = events.some(ev => !ev.isTool && !ev.isDecision);
         let briefLabel = m.summaryEvent || '';
         if (!briefLabel && events.length) {
           const parts = [];
           if (hasThought) parts.push('Thought');
           if (toolCount > 0) parts.push(`${toolCount} tool ${toolCount === 1 ? 'call' : 'calls'}`);
+          if (decisionCount > 0) parts.push(`${decisionCount} approval${decisionCount === 1 ? '' : 's'}`);
           briefLabel = parts.join(' · ');
         }
 
@@ -1921,11 +2104,19 @@ header {
             det.className = 'events-detail';
             for (const ev of events) {
               const item = document.createElement('div');
-              item.className = 'ev-item ' + (ev.running ? 'run' : (ev.ok === false ? 'err' : 'ok'));
-              let html = `<div class="ev-hdr"><span class="ev-title">${escHtml(ev.title || (ev.isTool ? 'Tool' : 'Thought'))}</span>` +
-                (ev.timestamp ? `<span class="ev-ts">${escHtml(ev.timestamp)}</span>` : '') + `</div>`;
-              if (ev.command) html += `<div class="ev-cmd">${escHtml(ev.command)}</div>`;
-              if (ev.output) html += `<div class="ev-out">${escHtml(ev.output)}</div>`;
+              let html;
+              if (ev.isDecision) {
+                item.className = `ev-item decision ${ev.ok ? 'ok' : 'denied'}`;
+                html = `<div class="ev-hdr"><span class="ev-title">${escHtml(ev.title || 'Decision')}</span>` +
+                  `<span class="ev-badge ${ev.badgeClass || (ev.ok ? 'allowed' : 'denied')}">${escHtml(ev.badge || '')}</span>` +
+                  (ev.timestamp ? `<span class="ev-ts">${escHtml(ev.timestamp)}</span>` : '') + `</div>`;
+              } else {
+                item.className = 'ev-item ' + (ev.running ? 'run' : (ev.ok === false ? 'err' : 'ok'));
+                html = `<div class="ev-hdr"><span class="ev-title">${escHtml(ev.title || (ev.isTool ? 'Tool' : 'Thought'))}</span>` +
+                  (ev.timestamp ? `<span class="ev-ts">${escHtml(ev.timestamp)}</span>` : '') + `</div>`;
+                if (ev.command) html += `<div class="ev-cmd">${escHtml(ev.command)}</div>`;
+                if (ev.output) html += `<div class="ev-out">${escHtml(ev.output)}</div>`;
+              }
               item.innerHTML = html;
               det.appendChild(item);
             }

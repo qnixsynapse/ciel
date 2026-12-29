@@ -440,7 +440,9 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
     connect(quick_ask_popup_, &QuickAskPopup::outsideWorkspaceConfirmResolved,
             this, [this](quint64 confirm_id, bool approved, ciel::OutsideWorkspaceScope scope) {
         if (web_server_) {
-            web_server_->noteConfirmResolved(confirm_id);
+            web_server_->noteConfirmResolved(
+                confirm_id, approved,
+                scope == ciel::OutsideWorkspaceScope::Thread ? QStringLiteral("thread") : QStringLiteral("call"));
         }
         bridge_->resolveOutsideWorkspaceConfirm(confirm_id, approved, scope);
         if (quick_ask_active_) {
@@ -1007,7 +1009,9 @@ void MainWindow::wireSignals() {
     connect(chat_view_, &ChatView::outsideWorkspaceConfirmResolved, this,
             [this](quint64 request_id, bool approved, bool allow_in_thread) {
         if (web_server_) {
-            web_server_->noteConfirmResolved(request_id);
+            web_server_->noteConfirmResolved(
+                request_id, approved,
+                allow_in_thread ? QStringLiteral("thread") : QStringLiteral("call"));
         }
         bridge_->resolveOutsideWorkspaceConfirm(
             request_id,
