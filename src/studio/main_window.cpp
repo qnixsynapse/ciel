@@ -1452,6 +1452,17 @@ void MainWindow::wireWebServer() {
             bridge_->sendUserTurn(text, images);
         }
     };
+    handlers.editUserTurn = [this](int turnIdx, const QString& text, const QStringList& images) {
+        if (!bridge_ || bridge_->isBusy()) return;
+        if (turnIdx == 0 && !text.isEmpty() && title_label_) {
+            title_label_->setText(text.simplified().left(56));
+        }
+        // Drop the edited turn and everything after it from the remote mirror,
+        // then rewind the agent and re-run the turn (Qt GUI edit/retry parity).
+        if (web_server_) web_server_->truncateFromUserTurn(turnIdx);
+        bridge_->rewindAndSendUserTurn(static_cast<size_t>(turnIdx), text, images);
+        if (web_server_) web_server_->noteUserMessage(text, images);
+    };
     handlers.cancelTurn = [this]() {
         if (bridge_) bridge_->cancelTurn();
     };

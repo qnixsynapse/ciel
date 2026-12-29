@@ -641,6 +641,57 @@ void WebServer::handleRequest(QTcpSocket* socket,
         return;
     }
 
+    if (method == QLatin1String("POST") && path == QLatin1String("/api/edit_user_turn")) {
+        // Edit-and-resend / retry parity with the Qt GUI: rewind to a user turn
+        // and re-run it with the given text/images.
+        QJsonParseError err{};
+        const QJsonDocument doc = QJsonDocument::fromJson(body, &err);
+        if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+            sendJson(socket, 400, "Bad Request", QJsonObject{{QStringLiteral("error"), QStringLiteral("Invalid JSON body.")}});
+            socket->disconnectFromHost();
+            return;
+        }
+        const QJsonObject obj = doc.object();
+        const int turn_idx = obj.value(QStringLiteral("turn_idx")).toInt(-1);
+        const QString text = obj.value(QStringLiteral("text")).toString().trimmed();
+        QStringList images;
+        const QJsonArray img_val = obj.value(QStringLiteral("images")).toArray();
+        bool bad_image = false;
+        for (const QJsonValue& v : img_val) {
+            const QString uri = v.toString().trimmed();
+            // Only inline image data URIs are accepted; never local paths.
+            if (!uri.startsWith(QLatin1String("data:image/"))) {
+                bad_image = true;
+                break;
+            }
+            images.append(uri);
+        }
+        if (turn_idx < 0 || bad_image || img_val.size() > 8) {
+            sendJson(socket, 400, "Bad Request", QJsonObject{{QStringLiteral("error"), QStringLiteral("Invalid turn or image attachments.")}});
+            socket->disconnectFromHost();
+            return;
+        }
+        if (text.isEmpty() && images.isEmpty()) {
+            sendJson(socket, 400, "Bad Request", QJsonObject{{QStringLiteral("error"), QStringLiteral("Message text is empty.")}});
+            socket->disconnectFromHost();
+            return;
+        }
+        if (busy_) {
+            sendJson(socket, 409, "Conflict", QJsonObject{{QStringLiteral("error"), QStringLiteral("Cannot edit while a turn is running.")}});
+            socket->disconnectFromHost();
+            return;
+        }
+        if (!handlers_.editUserTurn) {
+            sendJson(socket, 501, "Not Implemented", QJsonObject{{QStringLiteral("error"), QStringLiteral("Edit not available.")}});
+            socket->disconnectFromHost();
+            return;
+        }
+        handlers_.editUserTurn(turn_idx, text, images);
+        sendJson(socket, 200, "OK", QJsonObject{{QStringLiteral("ok"), true}});
+        socket->disconnectFromHost();
+        return;
+    }
+
     if (method == QLatin1String("POST") && path == QLatin1String("/api/cancel")) {
         if (handlers_.cancelTurn) handlers_.cancelTurn();
         sendJson(socket, 200, "OK", QJsonObject{{QStringLiteral("ok"), true}});
@@ -1117,8 +1168,10 @@ void WebServer::noteUserMessage(const QString& text, const QStringList& images) 
     QJsonObject msg{
         {QStringLiteral("role"), QStringLiteral("user")},
         {QStringLiteral("text"), text},
-        {QStringLiteral("images"), img_arr}
+        {QStringLiteral("images"), img_arr},
+        {QStringLiteral("turnIdx"), next_user_turn_idx_}
     };
+    ++next_user_turn_idx_;
     messages_.append(msg);
     active_assistant_index_ = -1;
     segment_has_prose_ = false;
@@ -1127,6 +1180,30 @@ void WebServer::noteUserMessage(const QString& text, const QStringList& images) 
     closeActiveReasoning();
     active_tool_event_index_.clear();
     broadcastSse("user_message", msg);
+}
+
+void WebServer::truncateFromUserTurn(int turnIdx) {
+    int seen_user = 0;
+    qsizetype cut = -1;
+    for (qsizetype i = 0; i < messages_.size(); ++i) {
+        const QJsonObject msg = messages_[static_cast<size_t>(i)].toObject();
+        if (msg.value(QStringLiteral("role")).toString() != QLatin1String("user")) continue;
+        if (seen_user == turnIdx) {
+            cut = i;
+            break;
+        }
+        ++seen_user;
+    }
+    if (cut < 0) return;
+    for (qsizetype i = cut; i < messages_.size(); ++i) {
+        const QJsonObject msg = messages_[static_cast<size_t>(i)].toObject();
+        if (msg.value(QStringLiteral("role")).toString() == QLatin1String("user")) --next_user_turn_idx_;
+    }
+    while (messages_.size() > static_cast<qsizetype>(cut)) {
+        messages_.removeLast();
+    }
+    active_assistant_index_ = -1;
+    broadcastSse("state", stateSnapshot());
 }
 
 void WebServer::noteSteeringApplied(const QString& text, const QStringList& images) {
@@ -1393,7 +1470,21 @@ void WebServer::setThreads(const QJsonArray& threads) {
 void WebServer::setThreadLoaded(const QString& threadId, const QString& title, const QJsonArray& messages) {
     current_thread_id_ = threadId;
     current_thread_title_ = title;
-    messages_ = messages;
+    // Tag each user message with its turn index so remote clients can address
+    // it for edit/retry (matches Agent::rewind_to_user_turn counting: role ==
+    // "user" entries only; system events arrive with their own role).
+    QJsonArray tagged;
+    int turn_idx = 0;
+    for (const QJsonValue& v : messages) {
+        QJsonObject msg = v.toObject();
+        if (msg.value(QStringLiteral("role")).toString() == QLatin1String("user")) {
+            msg.insert(QStringLiteral("turnIdx"), turn_idx);
+            ++turn_idx;
+        }
+        tagged.append(msg);
+    }
+    next_user_turn_idx_ = turn_idx;
+    messages_ = tagged;
     active_assistant_index_ = -1;
     active_reasoning_.clear();
     active_tool_event_index_.clear();
@@ -1409,6 +1500,7 @@ void WebServer::noteThreadDeletedActive() {
     current_thread_id_.clear();
     current_thread_title_.clear();
     messages_ = QJsonArray{};
+    next_user_turn_idx_ = 0;
     active_assistant_index_ = -1;
     active_dream_index_ = -1;
     broadcastSse("thread_deleted_active", QJsonObject{});

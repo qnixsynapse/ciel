@@ -230,6 +230,44 @@ header {
 .msg-assistant + .msg-assistant {
   margin-top: -8px;
 }
+/* Hover action rows under user/assistant messages (Qt GUI parity); the row
+   keeps a fixed height so revealing it never shifts layout. */
+.msg-actions {
+  display: flex; align-items: center; gap: 4px;
+  height: 20px; margin-top: 2px;
+  opacity: 0; transition: opacity 0.12s ease;
+}
+.msg-user-col:hover > .msg-actions,
+.msg-assistant:hover > .msg-actions { opacity: 1; }
+@media (hover: none) { .msg-actions { opacity: 1; } }
+.msg-act-btn {
+  background: transparent; border: none; border-radius: 6px;
+  width: 24px; height: 22px; padding: 0; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+  color: var(--muted);
+}
+.msg-act-btn:hover { background: var(--surface-2); }
+.msg-act-btn.copied { color: var(--accent); }
+.msg-user-col .msg-actions { justify-content: flex-end; }
+.msg-edit-box {
+  align-self: flex-end; width: 100%; max-width: 480px;
+  display: flex; flex-direction: column; gap: 6px;
+}
+.msg-edit-box textarea {
+  background: var(--surface-2); color: var(--text-1, inherit);
+  border: 1px solid var(--border); border-radius: 8px;
+  padding: 8px 10px; font: inherit; font-size: 14.5px; line-height: 1.45;
+  resize: vertical; min-height: 58px; max-height: 220px; outline: none;
+}
+.msg-edit-box textarea:focus { border-color: var(--accent); }
+.msg-edit-btns { display: flex; gap: 6px; justify-content: flex-end; }
+.msg-edit-btns button {
+  border: none; border-radius: 6px; padding: 4px 10px;
+  font-size: 11.5px; font-weight: 500; cursor: pointer;
+}
+.msg-edit-cancel { background: var(--surface-2); color: var(--text-2, inherit); }
+.msg-edit-save { background: var(--accent); color: var(--accent-text); font-weight: 600; }
+.msg-edit-save:hover { background: var(--accent-hover); }
 .event-row {
   display: flex; align-items: center; gap: 6px;
   align-self: flex-start; width: 100%; max-width: 100%;
@@ -1691,6 +1729,7 @@ header {
       renderAll();
     });
     es.addEventListener('thread_deleted_active', () => {
+      stopActiveTts();
       state.currentThreadId = '';
       state.currentThreadTitle = '';
       state.messages = [];
@@ -1966,6 +2005,155 @@ header {
     return row;
   }
 
+  // Message action icons (16x16 stroke paths mirroring the Qt GUI's makeActionIcon)
+  const ICON_ATTRS = 'viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"';
+  const ICON_COPY = `<svg ${ICON_ATTRS}><rect x="5.5" y="5.5" width="7.5" height="8" rx="1.5"/><path d="M3 10.5V4a1.5 1.5 0 0 1 1.5-1.5H10"/></svg>`;
+  const ICON_CHECK = `<svg ${ICON_ATTRS}><path d="M3.2 8.3 6.5 11.5 12.8 4.5"/></svg>`;
+  const ICON_EDIT = `<svg ${ICON_ATTRS}><path d="M11.3 2.7 13.3 4.7 5.8 12.2 2.8 13.2 3.8 10.2Z"/><path d="M9.6 4.4 11.6 6.4"/></svg>`;
+  const ICON_RETRY = `<svg ${ICON_ATTRS}><path d="M12.1 5.1A5 5 0 1 0 11.8 11.2"/><path d="M12.2 3.2 12.5 6.2 9.6 5.9"/></svg>`;
+  const ICON_PLAY = `<svg ${ICON_ATTRS}><path d="M4.6 3.2 12.6 8 4.6 12.8Z"/></svg>`;
+  const ICON_STOP = `<svg ${ICON_ATTRS}><rect x="4.2" y="4.2" width="7.6" height="7.6" rx="1.4"/></svg>`;
+
+  // Browser TTS via the Web Speech API. Supported in Chrome/Safari/Edge;
+  // Firefox desktop lacks it behind a flag, so the button hides itself when
+  // synthesis is unavailable (mirrors Qt hiding it when TTS is unsupported).
+  const ttsSupported = typeof window !== 'undefined' && 'speechSynthesis' in window;
+  let activeTtsBtn = null;
+  let ttsKeepAlive = null;
+
+  function stopActiveTts() {
+    if (ttsKeepAlive) { clearInterval(ttsKeepAlive); ttsKeepAlive = null; }
+    if (!ttsSupported) return;
+    window.speechSynthesis.cancel();
+    if (activeTtsBtn) {
+      activeTtsBtn.innerHTML = ICON_PLAY;
+      activeTtsBtn.title = 'Read aloud';
+      activeTtsBtn = null;
+    }
+  }
+
+  function startTts(text, btn) {
+    stopActiveTts();
+    const utter = new SpeechSynthesisUtterance(text);
+    const reset = () => {
+      if (activeTtsBtn === btn) {
+        btn.innerHTML = ICON_PLAY;
+        btn.title = 'Read aloud';
+        activeTtsBtn = null;
+      }
+      if (ttsKeepAlive) { clearInterval(ttsKeepAlive); ttsKeepAlive = null; }
+    };
+    utter.onend = reset;
+    utter.onerror = reset;
+    activeTtsBtn = btn;
+    btn.innerHTML = ICON_STOP;
+    btn.title = 'Stop';
+    window.speechSynthesis.speak(utter);
+    // Chrome silently stalls long utterances after ~15s unless synthesis is
+    // nudged; the periodic resume/pause ping is the standard workaround.
+    if (/Chrome/.test(navigator.userAgent) && !/Edge/.test(navigator.userAgent)) {
+      ttsKeepAlive = setInterval(() => {
+        if (!window.speechSynthesis.speaking) return;
+        window.speechSynthesis.pause();
+        window.speechSynthesis.resume();
+      }, 10000);
+    }
+  }
+
+  function makeActBtn(svg, title) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'msg-act-btn';
+    b.title = title;
+    b.setAttribute('aria-label', title);
+    b.innerHTML = svg;
+    return b;
+  }
+
+  // navigator.clipboard is unavailable on plain-http LAN origins, so fall back
+  // to a hidden textarea + execCommand.
+  async function copyTextToClipboard(text) {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {}
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.cssText = 'position:fixed;top:-999px;left:0;opacity:0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
+  function copyWithFeedback(text, btn) {
+    copyTextToClipboard(text).then(ok => {
+      if (!ok) { showToast('Copy failed.'); return; }
+      const prev = btn.innerHTML;
+      btn.innerHTML = ICON_CHECK;
+      btn.classList.add('copied');
+      btn.title = 'Copied';
+      setTimeout(() => { btn.innerHTML = prev; btn.classList.remove('copied'); btn.title = 'Copy'; }, 1500);
+    });
+  }
+
+  function editableImages(m) {
+    return (Array.isArray(m.images) ? m.images : [])
+      .filter(u => typeof u === 'string' && u.startsWith('data:image/'));
+  }
+
+  async function resendUserTurn(turnIdx, text, images) {
+    if (state.busy) { showToast('Wait for the current turn to finish.'); return; }
+    try {
+      await api('POST', '/api/edit_user_turn', { turn_idx: turnIdx, text, images });
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  function openUserEditor(col, m) {
+    if (state.busy) { showToast('Wait for the current turn to finish.'); return; }
+    col.innerHTML = '';
+    const box = document.createElement('div');
+    box.className = 'msg-edit-box';
+    const ta = document.createElement('textarea');
+    ta.value = m.text || '';
+    const autoSize = () => {
+      ta.style.height = 'auto';
+      ta.style.height = Math.min(220, Math.max(58, ta.scrollHeight)) + 'px';
+    };
+    ta.addEventListener('input', autoSize);
+    const btns = document.createElement('div');
+    btns.className = 'msg-edit-btns';
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'msg-edit-cancel';
+    cancel.textContent = 'Cancel';
+    cancel.onclick = () => renderMessages(false);
+    const save = document.createElement('button');
+    save.type = 'button';
+    save.className = 'msg-edit-save';
+    save.textContent = 'Save & Send';
+    save.onclick = () => {
+      const text = ta.value.trim();
+      const images = editableImages(m);
+      if (!text && !images.length) return;
+      resendUserTurn(m.turnIdx, text, images);
+    };
+    btns.append(cancel, save);
+    box.append(ta, btns);
+    col.appendChild(box);
+    autoSize();
+    ta.focus();
+  }
+
   function renderMessages(scrollToBottom) {
     const container = $('chat-inner');
     const scroller = $('chat-scroll');
@@ -2008,8 +2196,11 @@ header {
 
     let hasActiveDream = false;
     const lastIdx = state.messages.length - 1;
+    // Tracks the owning user turn for assistant retry actions.
+    let curUserMsg = null;
     state.messages.forEach((m, idx) => {
       if (m.role === 'user') {
+        curUserMsg = m;
         const col = document.createElement('div');
         col.className = 'msg-user-col';
         const b = document.createElement('div');
@@ -2034,6 +2225,16 @@ header {
             imgs.appendChild(im);
           }
           if (imgs.childNodes.length) col.appendChild(imgs);
+        }
+        if (!m.steered && typeof m.turnIdx === 'number') {
+          const acts = document.createElement('div');
+          acts.className = 'msg-actions';
+          const copyBtn = makeActBtn(ICON_COPY, 'Copy');
+          copyBtn.onclick = () => copyWithFeedback(m.text || '', copyBtn);
+          const editBtn = makeActBtn(ICON_EDIT, 'Edit');
+          editBtn.onclick = () => openUserEditor(col, m);
+          acts.append(copyBtn, editBtn);
+          col.appendChild(acts);
         }
         container.appendChild(col);
       } else if (m.role === 'dream') {
@@ -2129,6 +2330,35 @@ header {
           prose.className = 'prose';
           prose.innerHTML = renderMarkdown(m.text);
           wrap.appendChild(prose);
+        }
+        if (!isLiveActive) {
+          const acts = document.createElement('div');
+          acts.className = 'msg-actions';
+          if (m.text && m.text.length > 0) {
+            const copyBtn = makeActBtn(ICON_COPY, 'Copy');
+            copyBtn.onclick = () => copyWithFeedback(m.text, copyBtn);
+            acts.appendChild(copyBtn);
+          }
+          if (curUserMsg && typeof curUserMsg.turnIdx === 'number') {
+            const retryBtn = makeActBtn(ICON_RETRY, 'Retry');
+            const owner = curUserMsg;
+            retryBtn.onclick = () => {
+              const text = owner.text || '';
+              const images = editableImages(owner);
+              if (!text && !images.length) { showToast('Nothing to retry.'); return; }
+              resendUserTurn(owner.turnIdx, text, images);
+            };
+            acts.appendChild(retryBtn);
+          }
+          if (ttsSupported && m.text && m.text.trim().length > 0) {
+            const ttsBtn = makeActBtn(ICON_PLAY, 'Read aloud');
+            ttsBtn.onclick = () => {
+              if (activeTtsBtn === ttsBtn) { stopActiveTts(); return; }
+              startTts(m.text, ttsBtn);
+            };
+            acts.appendChild(ttsBtn);
+          }
+          if (acts.childNodes.length) wrap.appendChild(acts);
         }
         container.appendChild(wrap);
       }

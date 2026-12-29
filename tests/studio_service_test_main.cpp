@@ -738,6 +738,14 @@ void test_web_server_pin_auth_and_remote_control() {
         sent_images = images;
     };
     h.cancelTurn = [&]() { cancelled = true; };
+    int edited_turn = -1;
+    QString edited_text;
+    QStringList edited_images;
+    h.editUserTurn = [&](int turnIdx, const QString& text, const QStringList& images) {
+        edited_turn = turnIdx;
+        edited_text = text;
+        edited_images = images;
+    };
     server.setHandlers(std::move(h));
     server.setIndexHtml(QByteArrayLiteral("<!doctype html><html><body>Ciel Remote Test</body></html>"));
     server.setInitialized(QStringLiteral("test-model"), QStringLiteral("high"), 100, 4096, 42.5);
@@ -796,6 +804,58 @@ void test_web_server_pin_auth_and_remote_control() {
     assert(sent_steer);
     assert(sent_images.size() == 1);
     assert(sent_images[0] == QStringLiteral("data:image/png;base64,iVBORw0KGgo="));
+
+    // Message actions parity: /api/edit_user_turn rewinds + resends a user turn.
+    const auto edit_ok = httpRequest(
+        port, "POST", "/api/edit_user_turn",
+        R"({"turn_idx":1,"text":"revised prompt","images":["data:image/png;base64,iVBORw0KGgo="]})",
+        auth_hdr);
+    assert(edit_ok.statusCode == 200);
+    assert(edited_turn == 1);
+    assert(edited_text == QStringLiteral("revised prompt"));
+    assert(edited_images.size() == 1);
+
+    // Local file paths are rejected; malformed body is rejected.
+    assert(httpRequest(port, "POST", "/api/edit_user_turn",
+                       R"({"turn_idx":0,"text":"hi","images":["/etc/passwd"]})", auth_hdr).statusCode == 400);
+    assert(httpRequest(port, "POST", "/api/edit_user_turn",
+                       "{\"text\": }", auth_hdr).statusCode == 400);
+
+    // Editing while busy is refused.
+    server.setBusy(true);
+    assert(httpRequest(port, "POST", "/api/edit_user_turn",
+                       R"({"turn_idx":0,"text":"hi"})", auth_hdr).statusCode == 409);
+    server.setBusy(false);
+
+    // User turns are tagged with turn indices in the mirror; truncation drops
+    // everything from the given turn onward.
+    server.setThreadLoaded(QStringLiteral("t_edit"), QStringLiteral("Edit test"), QJsonArray{
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
+                    {QStringLiteral("text"), QStringLiteral("first")}},
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
+                    {QStringLiteral("text"), QStringLiteral("answer")}},
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
+                    {QStringLiteral("text"), QStringLiteral("second")}},
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
+                    {QStringLiteral("text"), QStringLiteral("answer 2")}}
+    });
+    {
+        const auto tag_res = httpRequest(port, "GET", "/api/state", {}, auth_hdr);
+        const QJsonArray tag_msgs = QJsonDocument::fromJson(tag_res.body).object().value(QStringLiteral("messages")).toArray();
+        assert(tag_msgs.size() == 4);
+        assert(tag_msgs[0].toObject().value(QStringLiteral("turnIdx")).toInt(-1) == 0);
+        assert(tag_msgs[2].toObject().value(QStringLiteral("turnIdx")).toInt(-1) == 1);
+        assert(!tag_msgs[1].toObject().contains(QStringLiteral("turnIdx")));
+    }
+    server.truncateFromUserTurn(1);
+    {
+        const auto trunc_res = httpRequest(port, "GET", "/api/state", {}, auth_hdr);
+        const QJsonArray trunc_msgs = QJsonDocument::fromJson(trunc_res.body).object().value(QStringLiteral("messages")).toArray();
+        assert(trunc_msgs.size() == 2);
+        assert(trunc_msgs[1].toObject().value(QStringLiteral("text")).toString() == QStringLiteral("answer"));
+    }
+    // Restore a clean mirror for the segment tests that follow.
+    server.setThreadLoaded(QString(), QString(), QJsonArray{});
 
     // Interleaved prose -> tool -> prose produces separate segments with briefs.
     server.noteTurnStarted();
