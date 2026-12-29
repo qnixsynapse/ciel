@@ -93,7 +93,7 @@ public:
                         this, [this](QSystemTrayIcon::ActivationReason reason) {
                     if (reason == QSystemTrayIcon::Trigger ||
                         reason == QSystemTrayIcon::DoubleClick) {
-                        emit popupRequested();
+                        emit raiseRequested();
                     }
                 });
                 updateTooltipAndMenu();
