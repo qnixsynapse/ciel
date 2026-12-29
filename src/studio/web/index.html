@@ -249,6 +249,10 @@ header {
 .msg-act-btn:hover { background: var(--surface-2); }
 .msg-act-btn.copied { color: var(--accent); }
 .msg-user-col .msg-actions { justify-content: flex-end; }
+.msg-speed {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px; color: var(--muted); padding-left: 4px;
+}
 .msg-edit-box {
   align-self: flex-end; width: 100%; max-width: 480px;
   display: flex; flex-direction: column; gap: 6px;
@@ -2358,6 +2362,11 @@ header {
             };
             acts.appendChild(ttsBtn);
           }
+          const tpsVal = Number(m.tps) || 0;
+          const speed = document.createElement('span');
+          speed.className = 'msg-speed';
+          speed.textContent = tpsVal > 0.1 ? `${tpsVal.toFixed(1)} t/s` : '-- t/s';
+          acts.appendChild(speed);
           if (acts.childNodes.length) wrap.appendChild(acts);
         }
         container.appendChild(wrap);
