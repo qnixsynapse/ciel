@@ -718,7 +718,7 @@ void WebServer::handleRequest(QTcpSocket* socket,
             return;
         }
 
-        noteConfirmResolved(req_id);
+        noteConfirmResolved(req_id, approved, scope);
         if (handlers_.resolveConfirm) {
             handlers_.resolveConfirm(req_id, approved, scope);
         }
@@ -1454,7 +1454,7 @@ void WebServer::noteConfirmRequested(quint64 requestId, const QString& action, c
     broadcastSse("confirm_requested", item);
 }
 
-void WebServer::noteConfirmResolved(quint64 requestId) {
+void WebServer::noteConfirmResolved(quint64 requestId, bool approved, const QString& scope) {
     QJsonArray remaining;
     bool removed = false;
     for (const auto& item : pending_confirms_) {
@@ -1466,7 +1466,10 @@ void WebServer::noteConfirmResolved(quint64 requestId) {
     }
     pending_confirms_ = remaining;
     if (removed) {
-        broadcastSse("confirm_resolved", QJsonObject{{QStringLiteral("request_id"), static_cast<qint64>(requestId)}});
+        broadcastSse("confirm_resolved", QJsonObject{
+            {QStringLiteral("request_id"), static_cast<qint64>(requestId)},
+            {QStringLiteral("approved"), approved},
+            {QStringLiteral("scope"), scope}});
     }
 }
 

@@ -8,6 +8,7 @@
 #include <QApplication>
 #include <QDesktopServices>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QFontMetrics>
 #include <QHBoxLayout>
@@ -440,7 +441,9 @@ MainWindow::MainWindow(ThemeManager* theme, QWidget* parent)
     connect(quick_ask_popup_, &QuickAskPopup::outsideWorkspaceConfirmResolved,
             this, [this](quint64 confirm_id, bool approved, ciel::OutsideWorkspaceScope scope) {
         if (web_server_) {
-            web_server_->noteConfirmResolved(confirm_id);
+            web_server_->noteConfirmResolved(
+                confirm_id, approved,
+                scope == ciel::OutsideWorkspaceScope::Thread ? QStringLiteral("thread") : QStringLiteral("call"));
         }
         bridge_->resolveOutsideWorkspaceConfirm(confirm_id, approved, scope);
         if (quick_ask_active_) {
@@ -1007,7 +1010,9 @@ void MainWindow::wireSignals() {
     connect(chat_view_, &ChatView::outsideWorkspaceConfirmResolved, this,
             [this](quint64 request_id, bool approved, bool allow_in_thread) {
         if (web_server_) {
-            web_server_->noteConfirmResolved(request_id);
+            web_server_->noteConfirmResolved(
+                request_id, approved,
+                allow_in_thread ? QStringLiteral("thread") : QStringLiteral("call"));
         }
         bridge_->resolveOutsideWorkspaceConfirm(
             request_id,
@@ -1568,10 +1573,29 @@ void MainWindow::wireWebServer() {
             }
             QJsonArray imgs;
             for (const QString& img : m.images) {
-                // Only inline data URIs are serializable for remote clients.
                 if (img.startsWith(QLatin1String("data:image/"))) {
                     imgs.append(img);
+                    continue;
                 }
+                // Resumed threads reference stored attachments by local path;
+                // re-encode them inline so remote clients can render them.
+                QFile img_file(img);
+                if (!img_file.open(QIODevice::ReadOnly)) continue;
+                const QByteArray raw = img_file.readAll();
+                QByteArray mime;
+                if (raw.startsWith("\x89PNG\r\n\x1a\n")) {
+                    mime = "image/png";
+                } else if (raw.size() > 3 && static_cast<unsigned char>(raw[0]) == 0xFF
+                           && static_cast<unsigned char>(raw[1]) == 0xD8) {
+                    mime = "image/jpeg";
+                } else if (raw.startsWith("GIF8")) {
+                    mime = "image/gif";
+                } else if (raw.size() > 12 && raw.mid(8, 4) == "WEBP") {
+                    mime = "image/webp";
+                }
+                if (mime.isEmpty()) continue; // unknown format: skip rather than guess
+                imgs.append(QStringLiteral("data:%1;base64,%2")
+                                .arg(QString::fromLatin1(mime), QString::fromLatin1(raw.toBase64())));
             }
             arr.append(QJsonObject{
                 {QStringLiteral("role"), m.role},
