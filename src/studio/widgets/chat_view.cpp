@@ -1523,16 +1523,8 @@ ChatView::ChatView(ThemeManager* theme, QWidget* parent)
     relayout_timer_.setInterval(50);
     connect(&relayout_timer_, &QTimer::timeout, this, [this]() {
         if (!isVisible()) return;
+        updateVisibleProseState();
         if (thread_container_) {
-            const auto browsers = thread_container_->findChildren<AutoHeightProseBrowser*>();
-            for (AutoHeightProseBrowser* browser : browsers) {
-                if (browser && browser->isVisible()) {
-                    browser->setSuspended(false);
-                    if (browser->needsHeightSync()) {
-                        browser->syncHeight();
-                    }
-                }
-            }
             const auto code_blocks = thread_container_->findChildren<CodeBlockWidget*>();
             for (CodeBlockWidget* cb : code_blocks) {
                 if (cb && cb->isVisible()) {
@@ -1682,6 +1674,7 @@ ChatView::ChatView(ThemeManager* theme, QWidget* parent)
             scroll_pos_ = static_cast<double>(val);
         }
         syncOrbPosition();
+        relayoutAfterWindowChange();
     });
     connect(vsb, &QScrollBar::rangeChanged, this, [this, vsb](int /*min*/, int max) {
         if (auto_scroll_enabled_ && max > vsb->value()) {
@@ -1801,25 +1794,10 @@ void ChatView::loadMessages(const QVector<ChatMessageItem>& messages) {
             open_turn.event_orb_anchor->hide();
             if (!m.reactEvents.isEmpty()) {
                 open_turn.event_chevron->show();
-                for (const auto& ev : m.reactEvents) {
-                    if (ev.isTool) {
-                        auto* card = new ToolCallCard(theme_, ev.title, ev.command, ev.timestamp, open_turn.react_drawer);
-                        if (!ev.output.isEmpty()) {
-                            card->appendOutput(ev.output);
-                        }
-                        if (!ev.diffs.isEmpty()) {
-                            card->setDiffs(ev.diffs);
-                        }
-                        card->setFinished(ev.ok);
-                        open_turn.timeline_layout->addWidget(card);
-                    } else {
-                        {
-                            auto* th_body = appendThoughtTimelineNode(
-                                open_turn.react_drawer, open_turn.timeline_layout, ev.title, ev.output);
-                            applyReasoningTracePolicy(th_body, false);
-                        }
-                    }
-                }
+                // Lazy: build tool cards / reasoning nodes on first drawer
+                // expand instead of eagerly for every historical turn.
+                open_turn.react_drawer->setProperty("pendingReactEvents",
+                                                    QVariant::fromValue(m.reactEvents));
             }
             if (m.text.contains(QStringLiteral("```"))) {
                 AutoHeightProseBrowser* existing = open_turn.prose.data();
@@ -2403,6 +2381,12 @@ void ChatView::appendAssistantSegment(AssistantTurnWidgets& turn, const QString&
     lay->addLayout(content_layout);
 
     connect(strip, &QPushButton::clicked, seg, [this, react_drawer, chevron, timeline_layout]() {
+        const QVariant pending = react_drawer->property("pendingReactEvents");
+        if (pending.canConvert<QVector<ReActEventItem>>() && timeline_layout->count() == 0) {
+            buildReactDrawerContents(react_drawer, timeline_layout,
+                                     pending.value<QVector<ReActEventItem>>());
+            react_drawer->setProperty("pendingReactEvents", QVariant());
+        }
         if (timeline_layout->count() == 0) return;
         const bool next = !react_drawer->isVisible();
         if (next && active_turn_.react_drawer == react_drawer &&
@@ -3535,16 +3519,59 @@ void ChatView::relayoutAfterWindowChange() {
     relayout_timer_.start();
 }
 
-void ChatView::showEvent(QShowEvent* event) {
-    QWidget::showEvent(event);
-    if (thread_container_) {
-        const auto browsers = thread_container_->findChildren<AutoHeightProseBrowser*>();
-        for (AutoHeightProseBrowser* browser : browsers) {
-            if (browser) {
-                browser->setSuspended(false);
+void ChatView::updateVisibleProseState() {
+    if (!scroll_area_ || !thread_container_) return;
+    const QRect vp = scroll_area_->viewport()->rect();
+    // Active window: the viewport plus one viewport of margin above and below,
+    // so pages are unfrozen before they scroll into view.
+    const QRect window(vp.left(), vp.top() - vp.height(), vp.width(), vp.height() * 3);
+
+    const auto browsers = thread_container_->findChildren<AutoHeightProseBrowser*>();
+    for (AutoHeightProseBrowser* browser : browsers) {
+        if (!browser || !browser->isVisible()) continue;
+        // The actively streaming turn always stays active.
+        bool near = (active_turn_.prose.data() == browser);
+        if (!near) {
+            const QPoint tl = browser->mapTo(scroll_area_->viewport(), QPoint(0, 0));
+            const QRect r(tl, browser->size());
+            // Height not established yet (fresh/unsynced): treat as near so it
+            // can render and report a real height instead of deadlocking frozen.
+            near = (r.height() <= 0) || r.intersects(window);
+        }
+        if (near) {
+            browser->setSuspended(false);
+            if (browser->needsHeightSync()) {
+                browser->syncHeight();
             }
+        } else {
+            browser->setSuspended(true);
         }
     }
+}
+
+void ChatView::buildReactDrawerContents(QWidget* drawer, QVBoxLayout* timeline_layout,
+                                        const QVector<ReActEventItem>& events) {
+    for (const auto& ev : events) {
+        if (ev.isTool) {
+            auto* card = new ToolCallCard(theme_, ev.title, ev.command, ev.timestamp, drawer);
+            if (!ev.output.isEmpty()) {
+                card->appendOutput(ev.output);
+            }
+            if (!ev.diffs.isEmpty()) {
+                card->setDiffs(ev.diffs);
+            }
+            card->setFinished(ev.ok);
+            timeline_layout->addWidget(card);
+        } else {
+            auto* th_body = appendThoughtTimelineNode(drawer, timeline_layout, ev.title, ev.output);
+            applyReasoningTracePolicy(th_body, false);
+        }
+    }
+}
+
+void ChatView::showEvent(QShowEvent* event) {
+    QWidget::showEvent(event);
+    updateVisibleProseState();
     relayout_timer_.start();
     scheduleOrbSync(true);
 }

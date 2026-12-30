@@ -301,6 +301,11 @@ private:
     // visible; long ones collapse to a truncated first-paragraph preview with
     // a [..] toggle that expands/collapses the full text.
     void applyReasoningTracePolicy(QLabel* body, bool drawer_open);
+    // Viewport-driven WebEngine lifecycle: browsers near the scroll viewport
+    // (1-viewport margin) run active; everything else is Frozen.
+    void updateVisibleProseState();
+    void buildReactDrawerContents(QWidget* drawer, QVBoxLayout* timeline_layout,
+                                  const QVector<ReActEventItem>& events);
     void renderReasoningBody(QLabel* body, const QString& full, bool expanded);
     void populateMarkdownSegments(QVBoxLayout* target_layout, QWidget* parent, const QString& markdown, AutoHeightProseBrowser* existing_prose = nullptr);
     void scheduleOrbSync(bool snap = false);
