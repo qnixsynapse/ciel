@@ -692,6 +692,12 @@ void MainWindow::wireSignals() {
         }
         bridge_->resumeThread(tid);
     });
+    connect(sidebar_, &SidebarWidget::threadRenameRequested, bridge_, &AgentBridge::renameThread);
+    connect(bridge_, &AgentBridge::threadRenamed, this, [this](const QString& tid, const QString& new_title) {
+        if (bridge_ && bridge_->currentThreadId() == tid && title_label_) {
+            title_label_->setText(new_title);
+        }
+    });
     connect(sidebar_, &SidebarWidget::threadDeleteRequested, bridge_, &AgentBridge::deleteThread);
     connect(bridge_, &AgentBridge::threadDeletedActive, this, &MainWindow::handleNewChat);
     connect(sidebar_, &SidebarWidget::quitRequested, this, &MainWindow::handleQuitRequested);

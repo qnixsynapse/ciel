@@ -180,6 +180,8 @@ public:
     const ToolsetManager& toolsets() const { return toolsets_; }
     bool set_toolset_enabled(const std::string& name, bool enabled);
     std::string current_thread_id() const;
+    std::string current_thread_title() const;
+    void set_thread_title(const std::string& title);
     std::string current_thread_path() const;
     std::string workspace_dir() const;
     void set_workspace_dir(const std::string& dir);
@@ -353,6 +355,7 @@ private:
     std::string conversation_start_time_;
     std::string thread_id_;
     std::string thread_created_at_;
+    std::string thread_title_;
     std::string current_thread_path_;
     std::string workspace_dir_;
     std::vector<nlohmann::json> thread_messages_;

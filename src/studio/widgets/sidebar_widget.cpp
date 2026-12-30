@@ -5,6 +5,7 @@
 #include <QEvent>
 #include <QFrame>
 #include <QHBoxLayout>
+#include <QInputDialog>
 #include <QMenu>
 #include <QPointer>
 #include <QProgressBar>
@@ -223,6 +224,15 @@ SidebarWidget::SidebarWidget(ThemeManager* theme, QWidget* parent)
     chats_list_->setSpacing(2);
     chats_list_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     chats_list_->setCursor(Qt::PointingHandCursor);
+    chats_list_->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(chats_list_, &QListWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
+        QListWidgetItem* item = chats_list_->itemAt(pos);
+        if (!item) return;
+        const QString tid = item->data(Qt::UserRole).toString();
+        if (!tid.isEmpty()) {
+            showThreadContextMenu(tid, chats_list_->viewport()->mapToGlobal(pos));
+        }
+    });
     connect(chats_list_, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) {
         if (!item) return;
         const QString tid = item->data(Qt::UserRole).toString();
@@ -728,37 +738,8 @@ void SidebarWidget::buildRow(const ThreadSummary& th, int index) {
     const QString tid = th.id;
     QPushButton* menu_btn = row.menu_btn;
     connect(menu_btn, &QPushButton::clicked, this, [this, tid, menu_btn]() {
-        const auto& p = theme_->palette();
-        QMenu menu(this);
-        menu.setStyleSheet(QStringLiteral(
-            "QMenu { background-color: %1; color: %2; border: 1px solid %3; border-radius: 10px; padding: 5px; }"
-            "QMenu::item { padding: 6px 24px 6px 16px; border-radius: 6px; font-size: 12px; }"
-            "QMenu::item:selected { background-color: %4; }"
-            "QMenu::separator { height: 1px; background: %3; margin: 4px 6px; }"
-        ).arg(p.elevatedBg.name(), p.textPrimary.name(), p.border.name(), p.hoverBg.name()));
-
-        QAction* open_act = menu.addAction(QStringLiteral("Open\t\u21B5"));
-        QAction* copy_act = menu.addAction(QStringLiteral("Copy thread ID"));
-        menu.addSeparator();
-        QAction* del_act = menu.addAction(QStringLiteral("Delete thread\tDel"));
-
-        // Theme-matched danger styling via font/data hint
-        QFont del_font = del_act->font();
-        del_font.setWeight(QFont::Medium);
-        del_act->setFont(del_font);
-
         const QPoint pos = menu_btn->mapToGlobal(QPoint(0, menu_btn->height() + 2));
-        QAction* chosen = menu.exec(pos);
-        if (chosen == open_act) {
-            setActiveThreadId(tid);
-            emit threadSelected(tid);
-        } else if (chosen == copy_act) {
-            if (auto* cb = QApplication::clipboard()) {
-                cb->setText(tid);
-            }
-        } else if (chosen == del_act) {
-            emit threadDeleteRequested(tid);
-        }
+        showThreadContextMenu(tid, pos);
     });
 
     row_h->addWidget(row.accent);
@@ -774,6 +755,78 @@ void SidebarWidget::buildRow(const ThreadSummary& th, int index) {
     row_menu_buttons_.insert(row_w, row.menu_btn);
     thread_rows_.insert(th.id, row);
     applyRowStyles(thread_rows_[th.id]);
+}
+
+void SidebarWidget::showThreadContextMenu(const QString& tid, const QPoint& global_pos) {
+    const auto& p = theme_->palette();
+    const bool is_cli = cli_owned_thread_ids_.contains(tid);
+    QMenu menu(this);
+    menu.setStyleSheet(QStringLiteral(
+        "QMenu { background-color: %1; color: %2; border: 1px solid %3; border-radius: 10px; padding: 5px; }"
+        "QMenu::item { padding: 6px 24px 6px 16px; border-radius: 6px; font-size: 12px; }"
+        "QMenu::item:selected { background-color: %4; }"
+        "QMenu::item:disabled { color: %5; }"
+        "QMenu::separator { height: 1px; background: %3; margin: 4px 6px; }"
+    ).arg(p.elevatedBg.name(), p.textPrimary.name(), p.border.name(), p.hoverBg.name(), p.textMuted.name()));
+
+    QAction* open_act = menu.addAction(QStringLiteral("Open\t\u21B5"));
+    QAction* rename_act = menu.addAction(QStringLiteral("Rename\u2026"));
+    rename_act->setEnabled(!is_cli);
+    QAction* copy_act = menu.addAction(QStringLiteral("Copy thread ID"));
+    menu.addSeparator();
+    QAction* del_act = menu.addAction(QStringLiteral("Delete thread\tDel"));
+
+    // Theme-matched danger styling via font/data hint
+    QFont del_font = del_act->font();
+    del_font.setWeight(QFont::Medium);
+    del_act->setFont(del_font);
+
+    QAction* chosen = menu.exec(global_pos);
+    if (chosen == open_act) {
+        setActiveThreadId(tid);
+        emit threadSelected(tid);
+    } else if (chosen == rename_act) {
+        promptRenameThread(tid);
+    } else if (chosen == copy_act) {
+        if (auto* cb = QApplication::clipboard()) {
+            cb->setText(tid);
+        }
+    } else if (chosen == del_act) {
+        emit threadDeleteRequested(tid);
+    }
+}
+
+void SidebarWidget::promptRenameThread(const QString& tid) {
+    QString current_title;
+    for (const auto& th : last_threads_) {
+        if (th.id == tid) {
+            current_title = th.firstMessage;
+            break;
+        }
+    }
+
+    const auto& p = theme_->palette();
+    QInputDialog dlg(this);
+    dlg.setWindowTitle(QStringLiteral("Rename thread"));
+    dlg.setLabelText(QStringLiteral("Thread name:"));
+    dlg.setTextValue(current_title);
+    dlg.setOkButtonText(QStringLiteral("Rename"));
+    dlg.setCancelButtonText(QStringLiteral("Cancel"));
+    dlg.resize(360, dlg.sizeHint().height());
+    dlg.setStyleSheet(QStringLiteral(
+        "QInputDialog { background-color: %1; color: %2; }"
+        "QLabel { color: %2; font-size: 13px; }"
+        "QLineEdit { background-color: %3; color: %2; border: 1px solid %4; border-radius: 8px; padding: 6px 10px; font-size: 13px; }"
+        "QLineEdit:focus { border-color: %5; }"
+        "QPushButton { background-color: %3; color: %2; border: 1px solid %4; border-radius: 7px; padding: 5px 14px; font-size: 12px; }"
+        "QPushButton:hover { background-color: %6; }"
+    ).arg(p.elevatedBg.name(), p.textPrimary.name(), p.surfaceBg.name(),
+          p.border.name(), p.accent.name(), p.hoverBg.name()));
+
+    if (dlg.exec() != QDialog::Accepted) return;
+    const QString next_title = dlg.textValue().simplified();
+    if (next_title.isEmpty() || next_title == current_title) return;
+    emit threadRenameRequested(tid, next_title);
 }
 
 void SidebarWidget::applyRowStyles(ThreadRow& row) {

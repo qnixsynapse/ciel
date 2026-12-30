@@ -1002,6 +1002,34 @@ void AgentBridge::runUserTurnImpl(std::optional<size_t> rewind_user_turn_idx,
         }
 
         noteTurnWorkingBegin();
+        // Publish the new thread row (or updated first-turn rewind) immediately
+        // instead of waiting until generation finishes or is stopped.
+        if (user_idx == 0 && !tid.empty()) {
+            ThreadSummary preview;
+            preview.id = QString::fromStdString(tid);
+            preview.timestampLabel = formatTimestampMmDdHhMm({});
+            QString first_msg = QString::fromStdString(prompt).simplified();
+            if (first_msg.isEmpty() && !image_data_uris.isEmpty()) {
+                first_msg = QStringLiteral("[image]");
+            }
+            if (first_msg.isEmpty()) {
+                first_msg = preview.id;
+            }
+            preview.firstMessage = first_msg;
+            preview.displayLabel = QStringLiteral("%1: %2").arg(preview.timestampLabel, first_msg);
+            QMetaObject::invokeMethod(this, [this, preview = std::move(preview)]() {
+                QVector<ThreadSummary> updated = last_emitted_threads_;
+                updated.erase(std::remove_if(updated.begin(), updated.end(),
+                                             [&preview](const ThreadSummary& t) {
+                                                 return t.id == preview.id;
+                                             }),
+                              updated.end());
+                updated.prepend(preview);
+                if (noteThreadsIfChanged(updated)) {
+                    emit threadsRefreshed(updated);
+                }
+            }, Qt::QueuedConnection);
+        }
         agent_->register_session("studio", true, outbox_polling_enabled_);
         agent_->run_user_turn(prompt, images);
         drainTurnQueues();
@@ -1410,7 +1438,10 @@ void AgentBridge::resumeThread(const QString& thread_id) {
             }
         }
         const QString qtid = QString::fromStdString(resumed_tid);
-        const QString title = first_user.isEmpty() ? qtid : first_user.left(64);
+        const QString custom_title = QString::fromStdString(agent_->current_thread_title()).simplified();
+        const QString title = !custom_title.isEmpty()
+            ? custom_title
+            : (first_user.isEmpty() ? qtid : first_user.left(64));
         const auto st = agent_->context_stats();
         QMetaObject::invokeMethod(this, [this, qtid, title, items = std::move(items), st, active_pinned_ws]() {
             session_diffs_.clear();
@@ -1429,8 +1460,67 @@ void AgentBridge::resumeThread(const QString& thread_id) {
     });
 }
 
+void AgentBridge::renameThread(const QString& thread_id, const QString& new_title) {
+    const QString clean_title = new_title.simplified();
+    if (thread_id.isEmpty() || clean_title.isEmpty()) return;
+
+    const std::string tid = thread_id.toStdString();
+    const std::string std_title = clean_title.toStdString();
+
+    // Update the sidebar optimistically so renaming feels instant even while
+    // a turn is running on the worker thread.
+    QMetaObject::invokeMethod(this, [this, thread_id, clean_title]() {
+        QVector<ThreadSummary> updated = last_emitted_threads_;
+        for (auto& t : updated) {
+            if (t.id == thread_id) {
+                t.firstMessage = clean_title;
+                t.displayLabel = QStringLiteral("%1: %2").arg(t.timestampLabel, clean_title);
+                break;
+            }
+        }
+        if (noteThreadsIfChanged(updated)) {
+            emit threadsRefreshed(updated);
+        }
+        emit threadRenamed(thread_id, clean_title);
+    }, Qt::QueuedConnection);
+
+    enqueueTask([this, tid, std_title]() {
+        std::string mem_dir;
+        {
+            std::lock_guard<std::mutex> lock(config_mutex_);
+            mem_dir = config_.memory_dir.empty() ? ciel::default_memory_dir() : config_.memory_dir;
+        }
+        ciel::MemoryStore store(mem_dir);
+        store.rename_thread(tid, std_title);
+        if (agent_ && agent_->current_thread_id() == tid) {
+            agent_->set_thread_title(std_title);
+        }
+        auto threads = loadThreadSummaries();
+        QMetaObject::invokeMethod(this, [this, threads = std::move(threads)]() {
+            if (noteThreadsIfChanged(threads)) {
+                emit threadsRefreshed(threads);
+            }
+        }, Qt::QueuedConnection);
+    });
+}
+
 void AgentBridge::deleteThread(const QString& thread_id) {
     const std::string tid = thread_id.toStdString();
+    // Optimistically remove inactive threads from the sidebar immediately so
+    // deletion doesn't wait behind an active turn on the worker thread.
+    if (!thread_id.isEmpty() && thread_id != currentThreadId()) {
+        QMetaObject::invokeMethod(this, [this, thread_id]() {
+            QVector<ThreadSummary> updated = last_emitted_threads_;
+            updated.erase(std::remove_if(updated.begin(), updated.end(),
+                                         [&thread_id](const ThreadSummary& t) {
+                                             return t.id == thread_id;
+                                         }),
+                          updated.end());
+            if (noteThreadsIfChanged(updated)) {
+                emit threadsRefreshed(updated);
+            }
+        }, Qt::QueuedConnection);
+    }
     enqueueTask([this, tid]() {
         std::string mem_dir;
         std::string slot_path;
@@ -3072,7 +3162,10 @@ QVector<ThreadSummary> AgentBridge::loadThreadSummaries() {
                     }
                     created_at = doc.value("created_at", "");
                     updated_at = doc.value("updated_at", "");
-                    if (doc.contains("messages") && doc["messages"].is_array()) {
+                    if (doc.contains("title") && doc["title"].is_string()) {
+                        first_msg = QString::fromStdString(doc["title"].get<std::string>()).simplified();
+                    }
+                    if (first_msg.isEmpty() && doc.contains("messages") && doc["messages"].is_array()) {
                         for (const auto& m : doc["messages"]) {
                             if (m.value("role", "") == "user") {
                                 const QString txt = extractMessageText(m).simplified();

@@ -152,6 +152,7 @@ public:
     void resolveOutsideWorkspaceConfirm(quint64 request_id, bool approved, ciel::OutsideWorkspaceScope scope);
     void resetConversation();
     void resumeThread(const QString& thread_id);
+    void renameThread(const QString& thread_id, const QString& new_title);
     void deleteThread(const QString& thread_id);
     void refreshThreads();
     void refreshModels();
@@ -235,6 +236,7 @@ signals:
     void threadsRefreshed(const QVector<ciel::studio::ThreadSummary>& threads);
     void cliSessionsChanged(const ciel::studio::CliSessionSnapshot& snapshot);
     void threadLoaded(const QString& thread_id, const QString& title, const QVector<ciel::studio::ChatMessageItem>& messages);
+    void threadRenamed(const QString& thread_id, const QString& new_title);
     void threadDeletedActive();
     void modelsRefreshed(const QVector<ciel::studio::ModelItem>& models, const QString& error);
     void modelActionFinished(const QString& model, bool is_load, bool ok, const QString& error);

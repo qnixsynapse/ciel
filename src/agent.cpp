@@ -1233,6 +1233,16 @@ std::string Agent::current_thread_id() const {
     return thread_id_;
 }
 
+std::string Agent::current_thread_title() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return thread_title_;
+}
+
+void Agent::set_thread_title(const std::string& title) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    thread_title_ = title;
+}
+
 std::string Agent::current_thread_path() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
     return current_thread_path_;
@@ -1383,6 +1393,7 @@ bool Agent::resume_thread(const std::string& thread_id_or_filename, std::string*
         }
         thread_id_ = tid;
         thread_created_at_ = created_at;
+        thread_title_ = doc.value("title", "");
         current_thread_path_ = resolved_path;
         workspace_dir_ = doc.value("workspace_dir", "");
         used_tokens_ = estimate_tokens(messages_);
@@ -1497,6 +1508,7 @@ bool Agent::continue_latest_thread(std::string* out_error) {
 void Agent::reset_thread_state_locked() {
     thread_id_ = MemoryStore::generate_thread_id();
     thread_created_at_ = MemoryStore::utc_iso_now();
+    thread_title_.clear();
     current_thread_path_.clear();
     workspace_dir_.clear();
     thread_messages_.clear();
@@ -1530,6 +1542,7 @@ void Agent::persist_thread() {
     }
     std::string tid;
     std::string created_at;
+    std::string title;
     std::string model;
     std::string ws_dir;
     std::string start_time;
@@ -1541,6 +1554,7 @@ void Agent::persist_thread() {
         if (thread_messages_.empty()) return;
         tid = thread_id_;
         created_at = thread_created_at_;
+        title = thread_title_;
         model = active_model_;
         ws_dir = workspace_dir_;
         start_time = conversation_start_time_;
@@ -1549,7 +1563,7 @@ void Agent::persist_thread() {
         marks = thread_compaction_marks_;
     }
     std::string saved_path = memory_.store().save_thread(
-        tid, created_at, msgs, model, ws_dir, compaction, start_time, marks);
+        tid, created_at, msgs, model, ws_dir, compaction, start_time, marks, title);
     if (!saved_path.empty()) {
         std::lock_guard<std::mutex> lock(state_mutex_);
         if (thread_id_ == tid) {

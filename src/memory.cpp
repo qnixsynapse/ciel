@@ -1651,7 +1651,8 @@ std::string MemoryStore::save_thread(
     const std::string& workspace_dir,
     const nlohmann::json& compaction,
     const std::string& session_start_time,
-    const std::vector<nlohmann::json>& compaction_marks
+    const std::vector<nlohmann::json>& compaction_marks,
+    const std::string& title
 ) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (messages.empty()) return "";
@@ -1677,6 +1678,10 @@ std::string MemoryStore::save_thread(
         {"message_count", messages.size()},
         {"messages", messages}
     };
+    const std::string clean_title = trim_copy(title);
+    if (!clean_title.empty()) {
+        doc["title"] = clean_title;
+    }
     if (!workspace_dir.empty()) {
         doc["workspace_dir"] = workspace_dir;
     }
@@ -1725,6 +1730,31 @@ std::string MemoryStore::save_thread(
     }
 
     return path.string();
+}
+
+bool MemoryStore::rename_thread(const std::string& thread_id_or_filename, const std::string& title) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::string resolved = resolve_thread_filename(thread_id_or_filename);
+    if (resolved.empty()) return false;
+    const fs::path path = fs::path(threads_dir_) / resolved;
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec)) return false;
+    json doc;
+    try {
+        std::ifstream in(path);
+        if (!in.is_open()) return false;
+        in >> doc;
+    } catch (...) {
+        return false;
+    }
+    if (!doc.is_object()) return false;
+    const std::string clean = trim_copy(title);
+    if (clean.empty()) {
+        doc.erase("title");
+    } else {
+        doc["title"] = clean;
+    }
+    return write_file_atomic(path.string(), doc.dump(2, ' ', false, json::error_handler_t::replace) + "\n");
 }
 
 bool MemoryStore::load_thread(const std::string& thread_id_or_filename, nlohmann::json& out_thread) {
