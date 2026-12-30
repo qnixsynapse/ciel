@@ -1813,7 +1813,11 @@ void ChatView::loadMessages(const QVector<ChatMessageItem>& messages) {
                         card->setFinished(ev.ok);
                         open_turn.timeline_layout->addWidget(card);
                     } else {
-                        appendThoughtTimelineNode(open_turn.react_drawer, open_turn.timeline_layout, ev.title, ev.output);
+                        {
+                            auto* th_body = appendThoughtTimelineNode(
+                                open_turn.react_drawer, open_turn.timeline_layout, ev.title, ev.output);
+                            applyReasoningTracePolicy(th_body, false);
+                        }
                     }
                 }
             }
@@ -2164,13 +2168,63 @@ QLabel* ChatView::appendThoughtTimelineNode(QWidget* drawer, QVBoxLayout* timeli
 
     auto* body = new QLabel(text, content);
     body->setWordWrap(true);
-    body->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    body->setTextInteractionFlags(Qt::TextBrowserInteraction);
     body->setStyleSheet(QStringLiteral("font-size: 12.5px; color: %1; line-height: 1.45;").arg(pal.textSecondary.name()));
+    QObject::connect(body, &QLabel::linkActivated, body, [this, body](const QString& href) {
+        if (href != QLatin1String("#cot_toggle")) return;
+        const QString full = body->property("cotFullText").toString();
+        if (full.isEmpty()) return;
+        renderReasoningBody(body, full, !body->property("cotExpanded").toBool());
+    });
     content_lay->addWidget(body);
 
     row_lay->addWidget(content, 1);
     timeline_layout->addWidget(node);
     return body;
+}
+
+void ChatView::renderReasoningBody(QLabel* body, const QString& full, bool expanded) {
+    const auto& pal = theme_->palette();
+    body->setProperty("cotFullText", full);
+    body->setProperty("cotExpanded", expanded);
+    body->setTextFormat(Qt::RichText);
+
+    const QString link = QStringLiteral(
+        " <a href=\"#cot_toggle\" style=\"color:%1; text-decoration:none; font-weight:600;\">[..]</a>")
+        .arg(pal.textMuted.name());
+
+    if (expanded) {
+        QString html = QString(full.toHtmlEscaped());
+        html.replace(QLatin1Char('\n'), QStringLiteral("<br/>"));
+        body->setText(html + link);
+        return;
+    }
+
+    // Collapsed: show a portion of the FIRST paragraph only.
+    QString para = full;
+    const qsizetype psep = para.indexOf(QStringLiteral("\n\n"));
+    if (psep >= 0) para = para.left(psep);
+    para = para.simplified();
+    if (para.size() > 180) {
+        para.truncate(180);
+        const int sp = para.lastIndexOf(QLatin1Char(' '));
+        if (sp > 80) para = para.left(sp);
+        para += QStringLiteral("\u2026");
+    }
+    body->setText(para.toHtmlEscaped() + link);
+}
+
+void ChatView::applyReasoningTracePolicy(QLabel* body, bool drawer_open) {
+    if (!body || body->property("cotPolicyApplied").toBool()) return;
+    body->setProperty("cotPolicyApplied", true);
+    const QString full = body->text();
+    qsizetype paras = 1;
+    for (qsizetype i = 0; (i = full.indexOf(QStringLiteral("\n\n"), i)) >= 0; ++i) ++paras;
+    const bool long_trace = full.size() > 480 || paras > 3;
+    if (!long_trace) return;
+    // If the drawer is open the user is actively reading: keep the full trace
+    // visible (with a [..] collapse affordance). Otherwise start collapsed.
+    renderReasoningBody(body, full, drawer_open);
 }
 
 ChatView::AssistantTurnWidgets ChatView::appendAssistantBlock(const QString& summary_event,
@@ -2352,7 +2406,9 @@ void ChatView::appendAssistantSegment(AssistantTurnWidgets& turn, const QString&
         if (timeline_layout->count() == 0) return;
         const bool next = !react_drawer->isVisible();
         if (next && active_turn_.react_drawer == react_drawer &&
-            active_turn_.reasoning_dirty && active_turn_.active_reasoning_label) {
+            active_turn_.active_reasoning_label) {
+            // Expanding mid-segment: show the full trace so far, not just the
+            // tail paragraph the live renderer may have left on the label.
             active_turn_.reasoning_dirty = false;
             active_turn_.active_reasoning_label->setText(active_turn_.active_reasoning_text.trimmed());
         }
@@ -2687,9 +2743,15 @@ void ChatView::onToolStart(qulonglong call_idx, const QString& description, cons
         reasoning_ms_ += reasoning_timer_.elapsed();
         in_reasoning_ = false;
     }
-    if (active_turn_.active_reasoning_label && active_turn_.reasoning_dirty) {
+    if (active_turn_.active_reasoning_label) {
+        // Always flush the FULL segment text at segment end. Live renders only
+        // show the tail paragraph (clutter prevention) and the render throttle
+        // consumes reasoning_dirty, so gating the flush on dirty would leave
+        // the node stuck showing just the last paragraph.
         active_turn_.reasoning_dirty = false;
         active_turn_.active_reasoning_label->setText(active_turn_.active_reasoning_text.trimmed());
+        applyReasoningTracePolicy(active_turn_.active_reasoning_label,
+                                  active_turn_.react_drawer && active_turn_.react_drawer->isVisible());
     }
     reasoning_render_throttle_.stop();
     // Close current reasoning node so subsequent reasoning after this tool creates a new timeline entry
@@ -2838,9 +2900,15 @@ void ChatView::onProseStart() {
     if (active_turn_.event_strip) {
         static_cast<ShimmerStripButton*>(active_turn_.event_strip.data())->setShimmerActive(false);
         active_turn_.event_orb_anchor->hide();
-        if (active_turn_.active_reasoning_label && active_turn_.reasoning_dirty) {
+        if (active_turn_.active_reasoning_label) {
+            // Always flush the FULL segment text at segment end. Live renders only
+            // show the tail paragraph (clutter prevention) and the render throttle
+            // consumes reasoning_dirty, so gating the flush on dirty would leave
+            // the node stuck showing just the last paragraph.
             active_turn_.reasoning_dirty = false;
             active_turn_.active_reasoning_label->setText(active_turn_.active_reasoning_text.trimmed());
+            applyReasoningTracePolicy(active_turn_.active_reasoning_label,
+                                      active_turn_.react_drawer && active_turn_.react_drawer->isVisible());
         }
         reasoning_render_throttle_.stop();
         active_turn_.active_reasoning_label = nullptr;
@@ -2926,9 +2994,15 @@ void ChatView::finalizeActiveTurnVisuals(double tps, bool show_action_bar) {
     if (active_turn_.event_strip) {
         static_cast<ShimmerStripButton*>(active_turn_.event_strip.data())->setShimmerActive(false);
         active_turn_.event_orb_anchor->hide();
-        if (active_turn_.active_reasoning_label && active_turn_.reasoning_dirty) {
+        if (active_turn_.active_reasoning_label) {
+            // Always flush the FULL segment text at segment end. Live renders only
+            // show the tail paragraph (clutter prevention) and the render throttle
+            // consumes reasoning_dirty, so gating the flush on dirty would leave
+            // the node stuck showing just the last paragraph.
             active_turn_.reasoning_dirty = false;
             active_turn_.active_reasoning_label->setText(active_turn_.active_reasoning_text.trimmed());
+            applyReasoningTracePolicy(active_turn_.active_reasoning_label,
+                                      active_turn_.react_drawer && active_turn_.react_drawer->isVisible());
         }
         reasoning_render_throttle_.stop();
         active_turn_.active_reasoning_label = nullptr;
