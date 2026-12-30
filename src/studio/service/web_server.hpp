@@ -20,6 +20,7 @@ namespace ciel::studio {
 
 struct WebServerHandlers {
     std::function<void(const QString& text, bool steer, const QStringList& images)> sendMessage;
+    std::function<void(int turnIdx, const QString& text, const QStringList& images)> editUserTurn;
     std::function<void()> cancelTurn;
     std::function<void()> newChat;
     std::function<void(const QString& threadId)> selectThread;
@@ -73,6 +74,8 @@ public:
     void setBusy(bool busy);
     void noteUserMessage(const QString& text, const QStringList& images = {});
     void noteSteeringApplied(const QString& text, const QStringList& images = {});
+    /// Drops mirrored messages from the given user turn onward (edit/retry parity).
+    void truncateFromUserTurn(int turnIdx);
     void noteTurnStarted();
     void noteTurnFinished(double tps);
     void noteProseStarted();
@@ -201,6 +204,7 @@ private:
     double tps_ = 0.0;
     QString status_text_;
     QJsonArray messages_;
+    int next_user_turn_idx_ = 0; // mirrors Agent::rewind_to_user_turn counting
     QJsonArray threads_;
     QJsonArray models_;
     QString models_error_;
