@@ -6,6 +6,7 @@
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QMenu>
+#include <QPointer>
 #include <QProgressBar>
 #include <QResizeEvent>
 #include <QSet>
@@ -592,9 +593,13 @@ bool SidebarWidget::eventFilter(QObject* watched, QEvent* event) {
         } else if (event->type() == QEvent::Leave) {
             // Qt sends Leave to the parent when the cursor moves onto a child,
             // so defer and re-check: hide only if the cursor left row and button.
-            QTimer::singleShot(120, this, [this, row, btn]() {
-                if (btn && row && !row->underMouse() && !btn->underMouse()) {
-                    btn->hide();
+            // QPointer guards: the row can be deleted by a setThreads() refresh
+            // inside the 120ms window (dangling raw pointers caused a SIGSEGV).
+            QPointer<QWidget> row_g(row);
+            QPointer<QPushButton> btn_g(btn);
+            QTimer::singleShot(120, this, [this, row_g, btn_g]() {
+                if (row_g && btn_g && !row_g->underMouse() && !btn_g->underMouse()) {
+                    btn_g->hide();
                 }
             });
         }
