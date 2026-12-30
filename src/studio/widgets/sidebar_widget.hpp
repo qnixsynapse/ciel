@@ -46,6 +46,7 @@ signals:
     void newChatRequested();
     void telemetryToggled(bool checked);
     void threadSelected(const QString& thread_id);
+    void threadRenameRequested(const QString& thread_id, const QString& new_title);
     void threadDeleteRequested(const QString& thread_id);
     void toolsetsRequested();
     void settingsRequested();
@@ -77,6 +78,8 @@ private:
     };
 
     void buildRow(const ThreadSummary& th, int index);
+    void showThreadContextMenu(const QString& tid, const QPoint& global_pos);
+    void promptRenameThread(const QString& tid);
     void applyRowStyles(ThreadRow& row);
     void syncRowContent(ThreadRow& row, const ThreadSummary& th);
     void restyleRowById(const QString& id);
