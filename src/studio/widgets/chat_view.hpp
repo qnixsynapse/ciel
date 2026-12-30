@@ -297,6 +297,11 @@ private:
     void startNewSegmentIfNeeded();
     void beginAssistantTurnOnly(size_t user_turn_idx, const QString& user_text, const QStringList& user_images);
     QLabel* appendThoughtTimelineNode(QWidget* drawer, QVBoxLayout* timeline_layout, const QString& title, const QString& text);
+    // Long-trace display policy for reasoning nodes: short traces stay fully
+    // visible; long ones collapse to a truncated first-paragraph preview with
+    // a [..] toggle that expands/collapses the full text.
+    void applyReasoningTracePolicy(QLabel* body, bool drawer_open);
+    void renderReasoningBody(QLabel* body, const QString& full, bool expanded);
     void populateMarkdownSegments(QVBoxLayout* target_layout, QWidget* parent, const QString& markdown, AutoHeightProseBrowser* existing_prose = nullptr);
     void scheduleOrbSync(bool snap = false);
     void setLayoutEmptyMode(bool empty);
