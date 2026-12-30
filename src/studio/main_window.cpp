@@ -902,6 +902,11 @@ void MainWindow::wireSignals() {
         sidebar_->setThreads(threads, bridge_->currentThreadId());
     });
 
+    connect(bridge_, &AgentBridge::threadWorkingChanged, this,
+            [this](const QString& thread_id, bool working) {
+        if (sidebar_) sidebar_->setWorkingThreadId(working ? thread_id : QString());
+    });
+
     connect(bridge_, &AgentBridge::cliSessionsChanged, this, [this](const CliSessionSnapshot& snap) {
         sidebar_->setCliOwnedThreads(snap.ownedThreadIds);
         updateCliOwnershipReadOnly();

@@ -194,6 +194,9 @@ signals:
     void initialized(const QString& active_model, const QString& effort, int used_tokens, int max_tokens, double tps);
     void turnStarted();
     void turnFinished(double tps);
+    // Live working-thread indicator: emitted on the UI thread at turn
+    // begin/end with the thread id the agent turn is running against.
+    void threadWorkingChanged(const QString& thread_id, bool working);
     void turnNotificationRequested(const QString& body);
 
     void proseStarted();
@@ -284,6 +287,10 @@ private:
     void pollCliSessionsAndThreads(bool reload_active_cli_thread = false);
     void pollModelTransition(const QString& model, bool expect_loaded, int attempts_left);
     [[nodiscard]] QVector<ThreadSummary> loadThreadSummaries();
+    // Worker-thread call sites: capture the current thread id and emit
+    // threadWorkingChanged on the UI thread (queued).
+    void noteTurnWorkingBegin();
+    void noteTurnWorkingEnd();
     // UI-thread only: returns true (and records) when the list differs from the last emitted one.
     bool noteThreadsIfChanged(const QVector<ThreadSummary>& threads);
     [[nodiscard]] QVector<JobSummary> snapshotJobs() const;
