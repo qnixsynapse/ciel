@@ -8,6 +8,8 @@
 #include <QMenu>
 #include <QProgressBar>
 #include <QResizeEvent>
+#include <QSet>
+#include <QTimer>
 #include <QShowEvent>
 #include <QVBoxLayout>
 
@@ -224,7 +226,7 @@ SidebarWidget::SidebarWidget(ThemeManager* theme, QWidget* parent)
         if (!item) return;
         const QString tid = item->data(Qt::UserRole).toString();
         if (!tid.isEmpty()) {
-            active_thread_id_ = tid;
+            setActiveThreadId(tid);
             emit threadSelected(tid);
         }
     });
@@ -600,130 +602,287 @@ bool SidebarWidget::eventFilter(QObject* watched, QEvent* event) {
     return QWidget::eventFilter(watched, event);
 }
 
+namespace {
+constexpr int kWorkPulseIntervalMs = 600;
+} // namespace
+
 void SidebarWidget::setThreads(const QVector<ThreadSummary>& threads, const QString& active_id) {
     threads_loaded_ = true;
     if (threads_loading_bar_) {
         threads_loading_bar_->hide();
     }
+    const QString prev_active = active_thread_id_;
     last_threads_ = threads;
     if (!active_id.isEmpty()) {
         active_thread_id_ = active_id;
     }
-    const auto& pal = theme_->palette();
+
+    // Desired rows after search filtering.
+    QVector<ThreadSummary> desired;
+    desired.reserve(threads.size());
     const QString query = search_edit_ ? search_edit_->text().trimmed() : QString();
-    row_menu_buttons_.clear();
-    chats_list_->clear();
+    QSet<QString> wanted;
     for (const auto& th : threads) {
         if (!query.isEmpty() && !th.displayLabel.contains(query, Qt::CaseInsensitive)) {
             continue;
         }
-        const bool is_cli_owned = cli_owned_thread_ids_.contains(th.id);
-        auto* item = new QListWidgetItem(chats_list_);
-        item->setData(Qt::UserRole, th.id);
-        item->setToolTip(is_cli_owned
-            ? (th.displayLabel + QStringLiteral("\nOwned by CLI (read-only)"))
-            : th.displayLabel);
-        item->setSizeHint(QSize(0, 32));
+        desired.push_back(th);
+        wanted.insert(th.id);
+    }
 
-        auto* row_w = new QWidget(chats_list_);
-        auto* row_h = new QHBoxLayout(row_w);
-        row_h->setContentsMargins(6, 2, 4, 2);
-        row_h->setSpacing(6);
-
-        const bool is_active = (th.id == active_thread_id_);
-        auto* accent_bar = new QWidget(row_w);
-        accent_bar->setFixedSize(3, 16);
-        accent_bar->setStyleSheet(QStringLiteral("background-color: %1; border-radius: 1px;")
-            .arg(is_active ? pal.accent.name() : QStringLiteral("transparent")));
-        row_h->addWidget(accent_bar);
-
-        auto* lbl = new QLabel(row_w);
-        lbl->setText(lbl->fontMetrics().elidedText(th.displayLabel, Qt::ElideRight, is_cli_owned ? 142 : 182));
-        lbl->setStyleSheet(QStringLiteral("background: transparent; font-size: 12px; color: %1;")
-            .arg(is_active ? pal.textPrimary.name() : pal.textSecondary.name()));
-
-        auto* menu_btn = new QPushButton(QStringLiteral("\u22EE"), row_w); // ⋮
-        menu_btn->setCursor(Qt::PointingHandCursor);
-        menu_btn->setFixedSize(20, 22);
-        menu_btn->setToolTip(QStringLiteral("Chat options"));
-        menu_btn->hide(); // revealed on row hover (see eventFilter)
-        row_w->installEventFilter(this);
-        row_menu_buttons_.insert(row_w, menu_btn);
-        menu_btn->setStyleSheet(QStringLiteral(R"(
-            QPushButton {
-                background: transparent;
-                border: none;
-                border-radius: 5px;
-                color: %1;
-                font-size: 13px;
-                font-weight: 600;
-            }
-            QPushButton:hover {
-                background-color: %2;
-                color: %3;
-            }
-        )").arg(pal.textMuted.name(), pal.border.name(), pal.textPrimary.name()));
-
-        connect(menu_btn, &QPushButton::clicked, this, [this, menu_btn, tid = th.id]() {
-            const auto& p = theme_->palette();
-            QMenu menu(this);
-            menu.setStyleSheet(QStringLiteral(
-                "QMenu { background-color: %1; color: %2; border: 1px solid %3; border-radius: 10px; padding: 5px; }"
-                "QMenu::item { padding: 6px 14px; border-radius: 6px; font-size: 12px; }"
-                "QMenu::item:selected { background-color: %4; }"
-                "QMenu::separator { height: 1px; background: %3; margin: 4px 6px; }"
-            ).arg(p.elevatedBg.name(), p.textPrimary.name(), p.border.name(), p.hoverBg.name()));
-
-            QAction* open_act = menu.addAction(QStringLiteral("Open\t↵"));
-            QAction* copy_act = menu.addAction(QStringLiteral("Copy thread ID"));
-            menu.addSeparator();
-            QAction* del_act = menu.addAction(QStringLiteral("Delete thread\tDel"));
-            // Theme-matched danger styling via font/data hint
-            QFont del_font = del_act->font();
-            del_font.setWeight(QFont::Medium);
-            del_act->setFont(del_font);
-
-            const QPoint pos = menu_btn->mapToGlobal(QPoint(0, menu_btn->height() + 2));
-            QAction* chosen = menu.exec(pos);
-            if (chosen == open_act) {
-                active_thread_id_ = tid;
-                emit threadSelected(tid);
-            } else if (chosen == copy_act) {
-                if (auto* cb = QApplication::clipboard()) {
-                    cb->setText(tid);
-                }
-            } else if (chosen == del_act) {
-                emit threadDeleteRequested(tid);
-            }
-        });
-
-        row_h->addWidget(lbl, 1);
-        if (is_cli_owned) {
-            auto* cli_badge = new QLabel(QStringLiteral("CLI"), row_w);
-            cli_badge->setToolTip(QStringLiteral("Owned by CLI (read-only)"));
-            cli_badge->setStyleSheet(QStringLiteral(
-                "background: %1; color: %2; border: 1px solid %3; "
-                "border-radius: 4px; padding: 1px 4px; font-size: 9px; font-weight: 700;"
-            ).arg(pal.hoverBg.name(), pal.accent.name(), pal.border.name()));
-            row_h->addWidget(cli_badge);
+    // Drop list items that are no longer desired (also sweeps the startup
+    // skeleton rows, whose UserRole id is empty).
+    for (int i = chats_list_->count() - 1; i >= 0; --i) {
+        auto* item = chats_list_->item(i);
+        if (!item || wanted.contains(item->data(Qt::UserRole).toString())) continue;
+        QWidget* row_w = chats_list_->itemWidget(item);
+        delete chats_list_->takeItem(i);
+        if (row_w) row_w->deleteLater();
+    }
+    for (auto it = thread_rows_.begin(); it != thread_rows_.end();) {
+        if (!wanted.contains(it.key())) {
+            row_menu_buttons_.remove(it->root);
+            it = thread_rows_.erase(it);
+        } else {
+            ++it;
         }
-        row_h->addWidget(menu_btn);
-        chats_list_->setItemWidget(item, row_w);
+    }
 
-        if (th.id == active_thread_id_) {
-            chats_list_->setCurrentItem(item);
+    // Sync rows in place: move existing rows into position, build only new ones.
+    for (int i = 0; i < desired.size(); ++i) {
+        const auto& th = desired[i];
+        QListWidgetItem* cur = chats_list_->item(i);
+        if (cur && cur->data(Qt::UserRole).toString() == th.id) {
+            syncRowContent(thread_rows_[th.id], th);
+            continue;
         }
+        auto it = thread_rows_.find(th.id);
+        if (it != thread_rows_.end()) {
+            const int from = chats_list_->row(it->item);
+            if (from >= 0) {
+                QListWidgetItem* moved = chats_list_->takeItem(from);
+                chats_list_->insertItem(i, moved);
+            }
+            syncRowContent(*it, th);
+        } else {
+            buildRow(th, i);
+        }
+    }
+
+    if (prev_active != active_thread_id_) {
+        restyleRowById(prev_active);
+        restyleRowById(active_thread_id_);
+    }
+    const auto active_it = thread_rows_.find(active_thread_id_);
+    if (active_it != thread_rows_.end()) {
+        chats_list_->setCurrentItem(active_it->item);
     }
 }
 
-void SidebarWidget::setActiveThreadId(const QString& id) {
-    active_thread_id_ = id;
-    for (int i = 0; i < chats_list_->count(); ++i) {
-        auto* item = chats_list_->item(i);
-        if (item->data(Qt::UserRole).toString() == id) {
-            chats_list_->setCurrentItem(item);
-            break;
+void SidebarWidget::buildRow(const ThreadSummary& th, int index) {
+    ThreadRow row;
+    row.id = th.id;
+    auto* item = new QListWidgetItem(chats_list_);
+    item->setData(Qt::UserRole, th.id);
+    item->setSizeHint(QSize(0, 32));
+    chats_list_->insertItem(index, item);
+
+    auto* row_w = new QWidget(chats_list_);
+    auto* row_h = new QHBoxLayout(row_w);
+    row_h->setContentsMargins(6, 2, 4, 2);
+    row_h->setSpacing(6);
+
+    row.accent = new QWidget(row_w);
+    row.accent->setFixedSize(3, 16);
+
+    row.label = new QLabel(row_w);
+
+    // Working indicator: hidden unless this thread is the one being worked on.
+    row.work_dot = new QLabel(row_w);
+    row.work_dot->setFixedSize(7, 7);
+    row.work_dot->hide();
+
+    row.cli_badge = new QLabel(QStringLiteral("CLI"), row_w);
+    row.cli_badge->setToolTip(QStringLiteral("Owned by CLI (read-only)"));
+    row.cli_badge->hide();
+
+    row.menu_btn = new QPushButton(QStringLiteral("\u22EE"), row_w); // \u22EE
+    row.menu_btn->setCursor(Qt::PointingHandCursor);
+    row.menu_btn->setFixedSize(20, 22);
+    row.menu_btn->setToolTip(QStringLiteral("Chat options"));
+    row.menu_btn->hide(); // revealed on row hover (see eventFilter)
+    row_w->installEventFilter(this);
+
+    const QString tid = th.id;
+    QPushButton* menu_btn = row.menu_btn;
+    connect(menu_btn, &QPushButton::clicked, this, [this, tid, menu_btn]() {
+        const auto& p = theme_->palette();
+        QMenu menu(this);
+        menu.setStyleSheet(QStringLiteral(
+            "QMenu { background-color: %1; color: %2; border: 1px solid %3; border-radius: 10px; padding: 5px; }"
+            "QMenu::item { padding: 6px 24px 6px 16px; border-radius: 6px; font-size: 12px; }"
+            "QMenu::item:selected { background-color: %4; }"
+            "QMenu::separator { height: 1px; background: %3; margin: 4px 6px; }"
+        ).arg(p.elevatedBg.name(), p.textPrimary.name(), p.border.name(), p.hoverBg.name()));
+
+        QAction* open_act = menu.addAction(QStringLiteral("Open\t\u21B5"));
+        QAction* copy_act = menu.addAction(QStringLiteral("Copy thread ID"));
+        menu.addSeparator();
+        QAction* del_act = menu.addAction(QStringLiteral("Delete thread\tDel"));
+
+        // Theme-matched danger styling via font/data hint
+        QFont del_font = del_act->font();
+        del_font.setWeight(QFont::Medium);
+        del_act->setFont(del_font);
+
+        const QPoint pos = menu_btn->mapToGlobal(QPoint(0, menu_btn->height() + 2));
+        QAction* chosen = menu.exec(pos);
+        if (chosen == open_act) {
+            setActiveThreadId(tid);
+            emit threadSelected(tid);
+        } else if (chosen == copy_act) {
+            if (auto* cb = QApplication::clipboard()) {
+                cb->setText(tid);
+            }
+        } else if (chosen == del_act) {
+            emit threadDeleteRequested(tid);
         }
+    });
+
+    row_h->addWidget(row.accent);
+    row_h->addWidget(row.label, 1);
+    row_h->addWidget(row.work_dot);
+    row_h->addWidget(row.cli_badge);
+    row_h->addWidget(row.menu_btn);
+    chats_list_->setItemWidget(item, row_w);
+
+    row.item = item;
+    row.root = row_w;
+    row.styled.label = th.displayLabel;
+    row_menu_buttons_.insert(row_w, row.menu_btn);
+    thread_rows_.insert(th.id, row);
+    applyRowStyles(thread_rows_[th.id]);
+}
+
+void SidebarWidget::applyRowStyles(ThreadRow& row) {
+    const auto& pal = theme_->palette();
+    const bool is_active = (row.id == active_thread_id_);
+    const bool is_working = (!working_thread_id_.isEmpty() && row.id == working_thread_id_);
+    const bool is_cli = cli_owned_thread_ids_.contains(row.id);
+
+    int elide_w = is_cli ? 142 : 182;
+    if (is_working) elide_w -= 13; // room for the pulse dot
+    row.label->setText(row.label->fontMetrics().elidedText(
+        row.styled.label, Qt::ElideRight, elide_w));
+
+    QString tooltip = row.styled.label;
+    if (is_cli) tooltip += QStringLiteral("\nOwned by CLI (read-only)");
+    if (is_working) tooltip += QStringLiteral("\nWorking\u2026");
+    if (row.item) row.item->setToolTip(tooltip);
+
+    row.label->setStyleSheet(QStringLiteral("background: transparent; font-size: 12px; color: %1;")
+        .arg(is_active ? pal.textPrimary.name() : pal.textSecondary.name()));
+    row.accent->setStyleSheet(QStringLiteral("background-color: %1; border-radius: 1px;")
+        .arg(is_active ? pal.accent.name() : QStringLiteral("transparent")));
+    row.cli_badge->setVisible(is_cli);
+    if (is_cli) {
+        row.cli_badge->setStyleSheet(QStringLiteral(
+            "background: %1; color: %2; border: 1px solid %3; "
+            "border-radius: 4px; padding: 1px 4px; font-size: 9px; font-weight: 700;"
+        ).arg(pal.hoverBg.name(), pal.accent.name(), pal.border.name()));
+    }
+    row.menu_btn->setStyleSheet(QStringLiteral(R"(
+        QPushButton {
+            background: transparent;
+            border: none;
+            border-radius: 5px;
+            color: %1;
+            font-size: 13px;
+            font-weight: 600;
+        }
+        QPushButton:hover {
+            background-color: %2;
+            color: %3;
+        }
+    )").arg(pal.textMuted.name(), pal.border.name(), pal.textPrimary.name()));
+    row.work_dot->setVisible(is_working);
+    if (is_working) {
+        row.work_dot->setStyleSheet(workDotCss());
+    }
+
+    row.styled = ThreadRowStyleState{row.styled.label, is_active, is_working, is_cli};
+}
+
+void SidebarWidget::syncRowContent(ThreadRow& row, const ThreadSummary& th) {
+    const bool label_changed = (row.styled.label != th.displayLabel);
+    if (label_changed) {
+        row.styled.label = th.displayLabel;
+    }
+    if (label_changed || row.styled.active != (th.id == active_thread_id_)
+        || row.styled.working != (!working_thread_id_.isEmpty() && th.id == working_thread_id_)
+        || row.styled.cli != cli_owned_thread_ids_.contains(th.id)) {
+        applyRowStyles(row);
+    }
+}
+
+void SidebarWidget::restyleRowById(const QString& id) {
+    if (id.isEmpty()) return;
+    const auto it = thread_rows_.find(id);
+    if (it != thread_rows_.end()) {
+        applyRowStyles(*it);
+    }
+}
+
+void SidebarWidget::setWorkingThreadId(const QString& thread_id) {
+    if (working_thread_id_ == thread_id) return;
+    const QString prev = working_thread_id_;
+    working_thread_id_ = thread_id;
+    if (thread_id.isEmpty()) {
+        stopWorkPulse();
+    } else {
+        startWorkPulse();
+    }
+    restyleRowById(prev);
+    restyleRowById(thread_id);
+}
+
+QString SidebarWidget::workDotCss() const {
+    const auto& pal = theme_->palette();
+    const QColor c = work_pulse_on_ ? pal.accent : ThemeManager::withAlpha(pal.accent, 0.30);
+    return QStringLiteral("background-color: %1; border-radius: 3px; border: none;")
+        .arg(c.name(QColor::HexRgb));
+}
+
+void SidebarWidget::startWorkPulse() {
+    if (!work_pulse_timer_) {
+        work_pulse_timer_ = new QTimer(this);
+        work_pulse_timer_->setInterval(kWorkPulseIntervalMs);
+        connect(work_pulse_timer_, &QTimer::timeout, this, [this]() {
+            work_pulse_on_ = !work_pulse_on_;
+            const auto it = thread_rows_.find(working_thread_id_);
+            if (it != thread_rows_.end() && it->work_dot && it->work_dot->isVisible()) {
+                it->work_dot->setStyleSheet(workDotCss());
+            }
+        });
+    }
+    work_pulse_on_ = true;
+    work_pulse_timer_->start();
+}
+
+void SidebarWidget::stopWorkPulse() {
+    if (work_pulse_timer_) work_pulse_timer_->stop();
+}
+
+void SidebarWidget::setActiveThreadId(const QString& id) {
+    const QString prev = active_thread_id_;
+    active_thread_id_ = id;
+    const auto it = thread_rows_.find(id);
+    if (it != thread_rows_.end()) {
+        chats_list_->setCurrentItem(it->item);
+    }
+    if (prev != id) {
+        restyleRowById(prev);
+        restyleRowById(id);
     }
 }
 
@@ -989,6 +1148,11 @@ void SidebarWidget::applyTheme() {
     )").arg(pal.accent.name(), pal.accentText.name()));
 
     applyJobsTheme();
+
+    // Re-style existing thread rows (accent, label, CLI badge, work dot).
+    for (auto it = thread_rows_.begin(); it != thread_rows_.end(); ++it) {
+        applyRowStyles(*it);
+    }
 }
 
 void SidebarWidget::applyJobsTheme() {

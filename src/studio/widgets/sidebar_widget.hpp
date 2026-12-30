@@ -8,7 +8,9 @@
 #include <QLineEdit>
 #include <QMenu>
 #include <QListWidget>
+#include <QListWidgetItem>
 #include <QPair>
+#include <QTimer>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QVector>
@@ -24,6 +26,9 @@ public:
     explicit SidebarWidget(ThemeManager* theme, QWidget* parent = nullptr);
 
     void setThreads(const QVector<ThreadSummary>& threads, const QString& active_id = {});
+    // Live working-thread indicator: shows a pulsing dot on the given
+    // thread's row (empty id clears it).
+    void setWorkingThreadId(const QString& thread_id);
     void setCliOwnedThreads(const QStringList& thread_ids);
     void setActiveThreadId(const QString& id);
     void setModel(const QString& model);
@@ -52,6 +57,33 @@ private slots:
     void clearFinishedJobs();
 
 private:
+    // Stable per-thread row handles so setThreads() can update rows in place.
+    struct ThreadRowStyleState {
+        QString label;
+        bool active = false;
+        bool working = false;
+        bool cli = false;
+    };
+    struct ThreadRow {
+        QString id;
+        QListWidgetItem* item = nullptr;
+        QWidget* root = nullptr;
+        QLabel* label = nullptr;
+        QWidget* accent = nullptr;
+        QLabel* work_dot = nullptr;
+        QLabel* cli_badge = nullptr;
+        QPushButton* menu_btn = nullptr;
+        ThreadRowStyleState styled;
+    };
+
+    void buildRow(const ThreadSummary& th, int index);
+    void applyRowStyles(ThreadRow& row);
+    void syncRowContent(ThreadRow& row, const ThreadSummary& th);
+    void restyleRowById(const QString& id);
+    [[nodiscard]] QString workDotCss() const;
+    void startWorkPulse();
+    void stopWorkPulse();
+
     void rebuildJobs();
     void applyJobsTheme();
     void addJobRow(const JobSummary& job);
@@ -88,6 +120,10 @@ private:
     QListWidget* chats_list_ = nullptr;
     QProgressBar* threads_loading_bar_ = nullptr;
     bool threads_loaded_ = false;
+    QHash<QString, ThreadRow> thread_rows_;
+    QString working_thread_id_;
+    QTimer* work_pulse_timer_ = nullptr;
+    bool work_pulse_on_ = true;
     QPushButton* toolsets_btn_ = nullptr;
     QLabel* toolsets_icon_ = nullptr;
     QPushButton* settings_btn_ = nullptr;

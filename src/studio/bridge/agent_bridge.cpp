@@ -856,6 +856,20 @@ void AgentBridge::drainTurnQueues() {
     }
 }
 
+void AgentBridge::noteTurnWorkingBegin() {
+    const QString tid = currentThreadId();
+    if (tid.isEmpty()) return;
+    QMetaObject::invokeMethod(this, [this, tid]() { emit threadWorkingChanged(tid, true); },
+                              Qt::QueuedConnection);
+}
+
+void AgentBridge::noteTurnWorkingEnd() {
+    const QString tid = currentThreadId();
+    if (tid.isEmpty()) return;
+    QMetaObject::invokeMethod(this, [this, tid]() { emit threadWorkingChanged(tid, false); },
+                              Qt::QueuedConnection);
+}
+
 void AgentBridge::drainAndRunPendingSystemEvents() {
     if (!agent_ || busy_.load() || !systemEventDrainAllowed()) {
         system_event_pump_scheduled_.store(false);
@@ -871,6 +885,7 @@ void AgentBridge::drainAndRunPendingSystemEvents() {
         return;
     }
     explicit_wake_pending_.store(0);
+    noteTurnWorkingBegin();
 
     current_prose_block_.clear();
     last_turn_prose_.clear();
@@ -905,6 +920,7 @@ void AgentBridge::drainAndRunPendingSystemEvents() {
     const double tps = agent_->context_stats().predicted_tps;
 
     busy_.store(false);
+    noteTurnWorkingEnd();
     agent_->register_session("studio", false, outbox_polling_enabled_);
     // Refresh the thread list only after the turn is reported finished, so
     // list I/O never delays busy_=false / turnFinished.
@@ -985,6 +1001,7 @@ void AgentBridge::runUserTurnImpl(std::optional<size_t> rewind_user_turn_idx,
             copyAttachmentsToThreadWorkspace(tid, attached_files);
         }
 
+        noteTurnWorkingBegin();
         agent_->register_session("studio", true, outbox_polling_enabled_);
         agent_->run_user_turn(prompt, images);
         drainTurnQueues();
@@ -993,6 +1010,7 @@ void AgentBridge::runUserTurnImpl(std::optional<size_t> rewind_user_turn_idx,
         const double tps = agent_->context_stats().predicted_tps;
 
         busy_.store(false);
+        noteTurnWorkingEnd();
         agent_->register_session("studio", false, outbox_polling_enabled_);
         // Refresh the thread list only after the turn is reported finished, so
         // list I/O never delays busy_=false / turnFinished.
