@@ -663,15 +663,22 @@ void SidebarWidget::setThreads(const QVector<ThreadSummary>& threads, const QStr
         }
         auto it = thread_rows_.find(th.id);
         if (it != thread_rows_.end()) {
+            // QListWidget::takeItem() destroys the attached itemWidget in Qt 6,
+            // so rebuild moved rows instead of re-inserting the bare item.
             const int from = chats_list_->row(it->item);
+            QPointer<QWidget> old_root(it->root);
+            row_menu_buttons_.remove(it->root);
             if (from >= 0) {
-                QListWidgetItem* moved = chats_list_->takeItem(from);
-                chats_list_->insertItem(i, moved);
+                delete chats_list_->takeItem(from);
+            } else {
+                delete it->item;
             }
-            syncRowContent(*it, th);
-        } else {
-            buildRow(th, i);
+            if (old_root) {
+                old_root->deleteLater();
+            }
+            thread_rows_.erase(it);
         }
+        buildRow(th, i);
     }
 
     if (prev_active != active_thread_id_) {
@@ -687,7 +694,7 @@ void SidebarWidget::setThreads(const QVector<ThreadSummary>& threads, const QStr
 void SidebarWidget::buildRow(const ThreadSummary& th, int index) {
     ThreadRow row;
     row.id = th.id;
-    auto* item = new QListWidgetItem(chats_list_);
+    auto* item = new QListWidgetItem();
     item->setData(Qt::UserRole, th.id);
     item->setSizeHint(QSize(0, 32));
     chats_list_->insertItem(index, item);
