@@ -698,6 +698,80 @@ class _Jobs:
 
 jobs = _Jobs()
 
+class _Helper:
+    """Background ACP helper control: helper.spawn(prompt, ...), helper.steer(id, message, mode=...), helper.stop(id)."""
+
+    @staticmethod
+    def _rpc(payload: dict) -> dict:
+        os.write(ctrl_fd, (json.dumps(payload) + "\n").encode("utf-8"))
+        resp_line = sys.stdin.readline()
+        if not resp_line:
+            raise RuntimeError("helper RPC failed: control channel closed (worker may be backgrounded)")
+        resp = json.loads(resp_line)
+        if not resp.get("ok"):
+            raise RuntimeError(resp.get("error") or "helper RPC failed")
+        return resp
+
+    @classmethod
+    def spawn(cls, prompt: str, agent=None, task: str = "", cwd=None, model=None, env=None) -> dict:
+        """Spawn a background ACP agent helper and return its snapshot dict (id, status, log_path, ...).
+
+        `agent` selects a configured ACP agent profile by name/id; omit (or "ciel") for the local ciel agent.
+        """
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("'prompt' must be a non-empty string")
+        req = {"type": "helper_spawn", "prompt": prompt, "task": "" if task is None else str(task)}
+        if agent is not None:
+            req["agent"] = str(agent)
+        if cwd is not None:
+            cwd_val = os.fspath(cwd)
+            req["cwd"] = os.fsdecode(cwd_val) if isinstance(cwd_val, bytes) else cwd_val
+        if model:
+            req["model"] = str(model)
+        if env:
+            env_dict = {}
+            for k, v in env.items():
+                ks = os.fsdecode(k) if isinstance(k, bytes) else str(k)
+                vs = os.fsdecode(v) if isinstance(v, bytes) else str(v)
+                env_dict[ks] = vs
+            req["env"] = env_dict
+        return cls._rpc(req).get("helper")
+
+    @classmethod
+    def steer(cls, helper_id: int, message: str, mode: str = "cancel_and_reprompt") -> dict:
+        """Steer a running helper on the same ACP session.
+
+        mode "cancel_and_reprompt" (default): cancel the in-flight turn, then prompt with `message`.
+        mode "queue": run `message` right after the current turn finishes.
+        """
+        if mode not in ("cancel_and_reprompt", "queue"):
+            raise ValueError("mode must be 'cancel_and_reprompt' or 'queue'")
+        if not isinstance(message, str) or not message.strip():
+            raise ValueError("'message' must be a non-empty string")
+        resp = cls._rpc({"type": "helper_steer", "id": int(helper_id), "message": message, "mode": mode})
+        return resp.get("helper")
+
+    @classmethod
+    def stop(cls, helper_id: int) -> dict:
+        """Cancel and terminate a background helper; returns its final snapshot."""
+        resp = cls._rpc({"type": "helper_stop", "id": int(helper_id)})
+        return resp.get("helper")
+
+class _Helpers:
+    """Background ACP helper monitoring: helpers.monitor(helper_id=None, tail=20, include_finished=True)."""
+
+    @classmethod
+    def monitor(cls, helper_id=None, tail: int = 20, include_finished: bool = True) -> list:
+        """Return live snapshot dicts for helpers (one if `helper_id` given), each with an output `tail`."""
+        req = {"type": "helpers_monitor", "tail": int(tail), "include_finished": bool(include_finished)}
+        if helper_id is not None:
+            req["id"] = int(helper_id)
+        return cls._rpc(req).get("helpers")
+
+helper = _Helper()
+helpers = _Helpers()
+helper.monitor = helpers.monitor  # convenience alias
+
 class _Memory:
     """Memory helper: memory.search(query), memory.read_topic(filename, start_line=1, end_line=None), memory.record_note(content, category="fact", importance="normal"), memory.search_threads(query="", limit=10), memory.read_thread(id, section=None)."""
 
@@ -1407,6 +1481,23 @@ _SKILLS_API_DOCS = {
             "- memory.read_thread(id, section=None): returns a compact, agent-friendly formatted thread (section: None/'overview', 'head', 'tail', 'compaction', '<start>-<end>', or '<idx>')."
         ),
     },
+    "helper": {
+        "summary": "Spawn, steer, and stop background ACP helper agents.",
+        "description": (
+            "helper (preloaded global; no import needed; background ACP subagents)\n"
+            "- helper.spawn(prompt, agent=None, task='', cwd=None, model=None, env=None): spawns a background ACP agent helper (agent = configured profile name/id; omit for local ciel) and returns its snapshot dict (id, status, log_path, ...).\n"
+            "- helper.steer(helper_id, message, mode='cancel_and_reprompt'): redirects an in-flight helper turn on the same ACP session (mode 'queue' runs the message after the current turn).\n"
+            "- helper.stop(helper_id): cancels and terminates a helper.\n"
+            "- helper.monitor(helper_id=None, tail=20, include_finished=True): alias of helpers.monitor."
+        ),
+    },
+    "helpers": {
+        "summary": "Monitor background ACP helpers (status snapshots + output tails).",
+        "description": (
+            "helpers (preloaded global; no import needed)\n"
+            "- helpers.monitor(helper_id=None, tail=20, include_finished=True): returns snapshot dicts for helpers (all, or one by id), each with status, elapsed_seconds, last_thought, last_tool, last_message, total_events, log_path, and a recent output `tail`."
+        ),
+    },
     "watch": {
         "summary": "Configure log monitors and webhook routes for ciel-watch.",
         "description": (
@@ -1506,13 +1597,15 @@ _PRELOADED_GLOBAL_TARGETS = {
     "display_image": display_image,
     "calendar": calendar,
     "file": file,
+    "helper": helper,
+    "helpers": helpers,
     "jobs": jobs,
     "memory": memory,
     "skills": skills,
     "watch": watch,
 }
 
-_IMPORT_PROXY_NAMES = ("file", "jobs", "memory", "watch", "skills")
+_IMPORT_PROXY_NAMES = ("file", "helper", "helpers", "jobs", "memory", "watch", "skills")
 _IMPORT_NOTE_EMITTED = set()
 _real_import = builtins.__import__
 
@@ -1552,6 +1645,8 @@ env_globals = {
     "display_image": display_image,
     "calendar": calendar,
     "file": file,
+    "helper": helper,
+    "helpers": helpers,
     "jobs": jobs,
     "memory": memory,
     "skills": skills,

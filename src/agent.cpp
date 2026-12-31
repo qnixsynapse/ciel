@@ -253,6 +253,26 @@ Agent::Agent(Config config, AgentCallbacks callbacks)
             return resp;
         }
     );
+    helpers_.set_agents(config_.acp_agents);
+    if (!config_.jobs_registry_dir.empty()) {
+        helpers_.set_helpers_dir(
+            (std::filesystem::path(config_.jobs_registry_dir).parent_path() / "helpers").string());
+    }
+    helpers_.set_callbacks(
+        [this](const HelperSnapshot& snap) {
+            enqueue_system_event(format_helper_completion_event(snap));
+        },
+        nullptr,
+        [this](const HelperSnapshot& snap, const std::string& message) {
+            const std::string label = snap.task.empty() ? snap.agent_name : snap.task;
+            enqueue_system_event("Helper notice (#" + std::to_string(snap.id) + " " + label + "): " + message);
+        }
+    );
+    shell_.set_helper_callback(
+        [this](const nlohmann::json& req) -> nlohmann::json {
+            return helpers_.handle_rpc(req);
+        }
+    );
 }
 
 Agent::~Agent() {
@@ -358,14 +378,15 @@ static std::string build_python_shell_description(const ModelInputModalities& mo
     std::string desc =
         "Stateful Python REPL (CodeAct) in an isolated virtual environment; variables, functions, and imports persist across calls unless backgrounded. "
         "\n"
-        "Preloaded globals (already available, no import needed): `file`, `jobs`, `memory`, `watch`, `calendar`, `skills`.\n"
+        "Preloaded globals (already available, no import needed): `file`, `jobs`, `helper`, `helpers`, `memory`, `watch`, `calendar`, `skills`.\n"
         "To inspect helper APIs on demand, call `skills.api.list()` or `skills.api.description(<helper_or_name>)` "
         "(e.g. `skills.api.description(file)` or `skills.api.description('memory')`).\n"
         "\n"
         "Shell & long-running work:\n"
         "- Avoid `subprocess` and bash overuse.\n"
         "- For long-running work, use `jobs.spawn(...)` or call-level `timeout=0` on `python_shell` with a plain blocking inner call.\n"
-        "- Never pass `timeout<=0` to an inner `subprocess` (blocked; CPython would kill the child with `TimeoutExpired`).";
+        "- Never pass `timeout<=0` to an inner `subprocess` (blocked; CPython would kill the child with `TimeoutExpired`).\n"
+        "- For background ACP subagents (helpers), use `helper`/`helpers` (call `skills.api.description(helper)` for details). Helpers notify you via system events when they finish or fail.";
 
     bool has_image = false;
     const std::string list = format_modality_list(modalities, has_image);
@@ -2633,8 +2654,10 @@ void Agent::apply_runtime_config(const Config& cfg) {
         config_.remote_url = clean_remote_url;
         config_.remote_api_key = cfg.remote_api_key;
         config_.toolsets = cfg.toolsets;
+        config_.acp_agents = cfg.acp_agents;
     }
     toolsets_.set_configs(cfg.toolsets);
+    helpers_.set_agents(cfg.acp_agents);
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         config_.remote_context_length = cfg.remote_context_length;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.hpp"
+#include "helper_manager.hpp"
 #include "http_client.hpp"
 #include "memory.hpp"
 #include "provider.hpp"
@@ -348,6 +349,7 @@ private:
     std::unique_ptr<Provider> provider_;
     MemoryManager memory_;
     PythonShell shell_;
+    HelperManager helpers_;
     SlotStateStore slot_store_;
     ToolsetManager toolsets_;
 

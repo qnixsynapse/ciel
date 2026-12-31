@@ -45,6 +45,7 @@ add_library(ciel_core STATIC
     src/acp_server.cpp
     src/config.cpp
     src/engine/hw_probe_linux.cpp
+    src/helper_manager.cpp
     src/http_client.cpp
     src/job_sandbox.cpp
     src/markdown.cpp
@@ -161,3 +162,10 @@ add_executable(ciel_acp_tests
 target_link_libraries(ciel_acp_tests PRIVATE ciel_core)
 target_compile_options(ciel_acp_tests PRIVATE -Wall -Wextra -Wpedantic -UNDEBUG -g)
 add_test(NAME ciel_acp_tests COMMAND ciel_acp_tests)
+
+add_executable(ciel_helper_tests
+    tests/helper_test_main.cpp
+)
+target_link_libraries(ciel_helper_tests PRIVATE ciel_core)
+target_compile_options(ciel_helper_tests PRIVATE -Wall -Wextra -Wpedantic -UNDEBUG -g)
+add_test(NAME ciel_helper_tests COMMAND ciel_helper_tests)

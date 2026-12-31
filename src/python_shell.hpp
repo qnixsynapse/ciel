@@ -104,6 +104,9 @@ public:
         const std::string& workspace
     )>;
     using MemoryRequestCallback = std::function<nlohmann::json(const nlohmann::json& request)>;
+    // Background ACP helper RPCs (helper_spawn / helper_steer / helpers_monitor /
+    // helper_stop); returns the response JSON written back to the worker.
+    using HelperRpcCallback = std::function<nlohmann::json(const nlohmann::json& request)>;
 
     void set_bg_callbacks(
         std::function<void(const BgJobSnapshot& job)> on_job_done,
@@ -125,6 +128,7 @@ public:
     void set_jobs_registry_dir(std::string dir);
     void set_confirm_outside_workspace_callback(ConfirmOutsideWorkspaceCallback cb);
     void set_memory_callback(MemoryRequestCallback cb);
+    void set_helper_callback(HelperRpcCallback cb);
     std::vector<BgJobSnapshot> list_jobs() const;
     bool kill_job(int job_id);
     int running_job_count() const;
@@ -188,6 +192,7 @@ private:
     mutable std::mutex confirm_mutex_;
     ConfirmOutsideWorkspaceCallback confirm_outside_workspace_cb_;
     MemoryRequestCallback memory_cb_;
+    HelperRpcCallback helper_cb_;
     int pid_ = -1;
     int stdin_fd_ = -1;
     int out_fd_ = -1;

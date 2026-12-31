@@ -741,6 +741,11 @@ void PythonShell::set_memory_callback(MemoryRequestCallback cb) {
     memory_cb_ = std::move(cb);
 }
 
+void PythonShell::set_helper_callback(HelperRpcCallback cb) {
+    std::lock_guard<std::mutex> lock(confirm_mutex_);
+    helper_cb_ = std::move(cb);
+}
+
 bool PythonShell::send_worker_control(const std::string& req_line) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (pid_ <= 0 || stdin_fd_ < 0 || ctrl_fd_ < 0) {
@@ -1783,6 +1788,23 @@ ShellResult PythonShell::execute(
                             std::string resp_line = resp.dump(-1, ' ', false, json::error_handler_t::replace) + "\n";
                             write_all_fd(stdin_fd_, resp_line.data(), resp_line.size());
                             continue;
+                        }
+                        {
+                            const std::string ctrl_type = j.value("type", "");
+                            if (ctrl_type == "helper_spawn" || ctrl_type == "helper_steer" ||
+                                ctrl_type == "helpers_monitor" || ctrl_type == "helper_stop") {
+                                HelperRpcCallback cb;
+                                {
+                                    std::lock_guard<std::mutex> lock(confirm_mutex_);
+                                    cb = helper_cb_;
+                                }
+                                json resp = cb
+                                    ? cb(j)
+                                    : json{{"ok", false}, {"error", "helper manager is not configured"}};
+                                std::string resp_line = resp.dump(-1, ' ', false, json::error_handler_t::replace) + "\n";
+                                write_all_fd(stdin_fd_, resp_line.data(), resp_line.size());
+                                continue;
+                            }
                         }
                         result.ok = j.value("ok", false);
                         if (j.contains("images") && j["images"].is_array()) {
