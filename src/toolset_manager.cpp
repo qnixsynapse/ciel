@@ -230,6 +230,24 @@ void ToolsetManager::connect_enabled(const OAuthCallbacks& callbacks) {
     }
 }
 
+size_t ToolsetManager::connect_enabled_if_needed(const OAuthCallbacks& callbacks) {
+    std::vector<std::string> names;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        for (const auto& name : order_) {
+            auto it = entries_.find(name);
+            if (it != entries_.end() && it->second.config.enabled && !it->second.connected) {
+                names.push_back(name);
+            }
+        }
+    }
+    size_t count = 0;
+    for (const auto& name : names) {
+        if (connect_toolset(name, callbacks, nullptr)) ++count;
+    }
+    return count;
+}
+
 void ToolsetManager::disconnect_all() {
     std::lock_guard<std::mutex> lock(mu_);
     for (auto& [name, entry] : entries_) {

@@ -230,8 +230,9 @@ void test_mcp_client_and_manager() {
     cfg.bearer_token = "secret-tok";
 
     mgr.set_configs({cfg});
-    std::string err;
-    assert(mgr.connect_toolset("demo", {}, &err));
+    // connect_enabled_if_needed() connects enabled-but-disconnected toolsets once
+    assert(mgr.connect_enabled_if_needed() == 1);
+    assert(mgr.connect_enabled_if_needed() == 0);
     assert(srv.saw_init.load());
     assert(srv.saw_initialized_notif.load());
 
@@ -269,6 +270,14 @@ void test_mcp_client_and_manager() {
     // Disconnect sends DELETE with Mcp-Session-Id
     mgr.disconnect_all();
     assert(srv.saw_delete.load());
+
+    // After disconnect, disabled toolset is skipped; re-enabling reconnects it
+    assert(mgr.set_enabled("demo", false));
+    assert(mgr.connect_enabled_if_needed() == 0);
+    assert(mgr.set_enabled("demo", true));
+    assert(mgr.connect_enabled_if_needed() == 1);
+    assert(mgr.build_tool_schemas().size() == 2);
+    mgr.disconnect_all();
     fs::remove_all(tmp, ec);
 }
 

@@ -504,6 +504,7 @@ void AgentBridge::start() {
         std::thread([this]() {
             if (!agent_) return;
             agent_->toolsets().connect_enabled();
+            agent_->invalidate_cached_tools();
             requestToolsetsRefresh();
         }).detach();
         const QString model = QString::fromStdString(agent_->active_model());
@@ -1063,7 +1064,7 @@ void AgentBridge::runUserTurnImpl(std::optional<size_t> rewind_user_turn_idx,
             }, Qt::QueuedConnection);
         }
         agent_->register_session("studio", true, outbox_polling_enabled_);
-        agent_->run_user_turn(prompt, images);
+        agent_->execute_turn(ciel::TurnRequest{ciel::TurnRequest::Kind::User, prompt, images, {}});
         drainTurnQueues();
         const bool cancelled = agent_->is_cancelled();
         const QString notification_body = formatNotificationBody(last_turn_prose_);
@@ -2197,30 +2198,24 @@ void AgentBridge::requestQuickAsk(quint64 request_id,
             return;
         }
 
-        if (!files_clean.isEmpty()) {
-            QStringList notices;
-            notices.reserve(files_clean.size());
-            for (const QString& path : files_clean) {
-                const QFileInfo fi(path);
-                notices.push_back(QStringLiteral(
-                    "Attached file '%1' is available at '%2'. You can read or operate on it directly.")
-                    .arg(fi.fileName(), path));
-            }
-            qa_agent->inject_system_notice(notices.join(QLatin1Char('\n')).toStdString());
+        std::vector<std::string> attached_files;
+        attached_files.reserve(static_cast<size_t>(files_clean.size()));
+        for (const QString& path : files_clean) {
+            attached_files.push_back(path.toStdString());
         }
 
         std::string effective_prompt = prompt_str;
         if (effective_prompt.empty()) {
-            if (!images.empty() && !files_clean.isEmpty()) {
+            if (!images.empty() && !attached_files.empty()) {
                 effective_prompt = "Analyze the attached image(s) and file(s).";
-            } else if (!files_clean.isEmpty()) {
+            } else if (!attached_files.empty()) {
                 effective_prompt = "Analyze the attached file(s).";
             } else {
                 effective_prompt = "Describe what is on this screen.";
             }
         }
 
-        qa_agent->run_user_turn(effective_prompt, images);
+        qa_agent->execute_turn(ciel::TurnRequest{ciel::TurnRequest::Kind::User, effective_prompt, images, std::move(attached_files)});
 
         if (!needs_init && guard) {
             QMetaObject::invokeMethod(guard, [guard]() {
@@ -3639,6 +3634,9 @@ void AgentBridge::connectToolset(const QString& name) {
     std::thread([this, name, target]() {
         std::string err;
         const bool ok = agent_->toolsets().connect_toolset(target, ciel::OAuthCallbacks{}, &err);
+        if (ok) {
+            agent_->invalidate_cached_tools();
+        }
         const QString msg = ok ? QStringLiteral("Connected") : QString::fromStdString(err);
         QMetaObject::invokeMethod(this, [this, name, msg, ok]() {
             emit toolsetOAuthStatus(name, msg, true, ok);

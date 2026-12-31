@@ -52,6 +52,10 @@ public:
     // Connects all enabled toolsets (best-effort; errors are recorded in status).
     void connect_enabled(const OAuthCallbacks& callbacks = {});
 
+    // Connects only enabled-but-not-yet-connected toolsets. Returns how many
+    // toolsets were connected by this call.
+    size_t connect_enabled_if_needed(const OAuthCallbacks& callbacks = {});
+
     void disconnect_all();
 
     // OpenAI-spec tools array for all enabled & connected toolsets.

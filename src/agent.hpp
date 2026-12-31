@@ -67,6 +67,17 @@ struct ContextStats {
     }
 };
 
+struct TurnRequest {
+    enum class Kind {
+        User,
+        SystemEvent,
+    };
+    Kind kind = Kind::User;
+    std::string text;
+    std::vector<std::string> images;
+    std::vector<std::string> attached_files;
+};
+
 class Agent {
 public:
     Agent(Config config, AgentCallbacks callbacks);
@@ -80,6 +91,10 @@ public:
 
     // Runs a proactive harness/system event turn (blocking; intended to be called from worker thread).
     void run_system_event(const std::string& event_text);
+
+    // Unified turn entry point: connects enabled toolsets if needed, injects
+    // attached-file notices, then runs the turn via the shared message path.
+    void execute_turn(const TurnRequest& req);
 
     // Injects a system notification into conversation & thread history without running a turn.
     void inject_system_notice(const std::string& notice_text);
@@ -200,6 +215,8 @@ public:
     ToolsetManager& toolsets() { return toolsets_; }
     const ToolsetManager& toolsets() const { return toolsets_; }
     bool set_toolset_enabled(const std::string& name, bool enabled);
+    void ensure_toolsets_connected();
+    void invalidate_cached_tools();
     std::string current_thread_id() const;
     std::string current_thread_title() const;
     void set_thread_title(const std::string& title);

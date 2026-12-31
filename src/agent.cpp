@@ -2890,13 +2890,32 @@ std::string Agent::trigger_dream(bool force, DreamResult* out_result) {
 }
 
 void Agent::run_user_turn(const std::string& user_input, const std::vector<std::string>& images) {
-    run_turn_with_message(build_user_message(user_input, images));
+    execute_turn(TurnRequest{TurnRequest::Kind::User, user_input, images, {}});
 }
 
 void Agent::run_system_event(const std::string& event_text) {
-    if (event_text.empty()) return;
-    const std::string ts = (event_text.rfind("[Event @ ", 0) == 0) ? std::string() : format_current_time();
-    run_turn_with_message(build_system_event_message(event_text, system_events_supported_.load(), ts));
+    execute_turn(TurnRequest{TurnRequest::Kind::SystemEvent, event_text, {}, {}});
+}
+
+void Agent::execute_turn(const TurnRequest& req) {
+    ensure_toolsets_connected();
+    if (!req.attached_files.empty()) {
+        std::string notices;
+        for (const auto& path : req.attached_files) {
+            if (path.empty()) continue;
+            notices += "Attached file '" + std::filesystem::path(path).filename().string()
+                     + "' is available at '" + path
+                     + "'. You can read or operate on it directly.\n";
+        }
+        if (!notices.empty()) inject_system_notice(notices);
+    }
+    if (req.kind == TurnRequest::Kind::SystemEvent) {
+        if (req.text.empty()) return;
+        const std::string ts = (req.text.rfind("[Event @ ", 0) == 0) ? std::string() : format_current_time();
+        run_turn_with_message(build_system_event_message(req.text, system_events_supported_.load(), ts));
+    } else {
+        run_turn_with_message(build_user_message(req.text, req.images));
+    }
 }
 
 void Agent::inject_system_notice(const std::string& notice_text) {
@@ -2912,7 +2931,22 @@ void Agent::inject_system_notice(const std::string& notice_text) {
 }
 
 bool Agent::set_toolset_enabled(const std::string& name, bool enabled) {
-    return toolsets_.set_enabled(name, enabled);
+    const bool changed = toolsets_.set_enabled(name, enabled);
+    if (changed) {
+        invalidate_cached_tools();
+    }
+    return changed;
+}
+
+void Agent::invalidate_cached_tools() {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    cached_tools_.reset();
+}
+
+void Agent::ensure_toolsets_connected() {
+    if (toolsets_.connect_enabled_if_needed() > 0) {
+        invalidate_cached_tools();
+    }
 }
 
 void Agent::run_turn_with_message(json initial_message) {

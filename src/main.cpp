@@ -143,10 +143,10 @@ int run_non_interactive(
     }
     if (is_system_event) {
         agent.register_session("cli", true, false, "streaming", "Running system event");
-        agent.run_system_event(prompt);
+        agent.execute_turn(ciel::TurnRequest{ciel::TurnRequest::Kind::SystemEvent, prompt, {}, {}});
     } else {
         agent.register_session("cli", true, false, "streaming", "Running CLI prompt");
-        agent.run_user_turn(prompt);
+        agent.execute_turn(ciel::TurnRequest{ciel::TurnRequest::Kind::User, prompt, {}, {}});
     }
     if (!had_error.load() && !agent.is_cancelled()) {
         agent.schedule_idle_slot_save();
@@ -1199,14 +1199,14 @@ int main(int argc, char** argv) {
                 } else {
                 running_user_turn.store(true);
                 if (t.type == Task::UserPrompt) {
-                    agent.run_user_turn(t.payload, t.images);
+                    agent.execute_turn(ciel::TurnRequest{ciel::TurnRequest::Kind::User, t.payload, t.images, {}});
                 } else {
                     explicit_wake_pending.store(0);
                     std::string summary = format_system_event_summary(t.payload);
                     if (!summary.empty()) {
                         tui.add_system_event_notice(summary);
                     }
-                    agent.run_system_event(t.payload);
+                    agent.execute_turn(ciel::TurnRequest{ciel::TurnRequest::Kind::SystemEvent, t.payload, {}, {}});
                 }
                 while (!agent.is_cancelled() && (agent.has_pending_steering() || agent.has_pending_system_events())) {
                     if (agent.has_pending_steering()) {
@@ -1224,7 +1224,7 @@ int main(int argc, char** argv) {
                             } else {
                                 tui.add_user_message(leftover);
                             }
-                            agent.run_user_turn(leftover, leftover_images);
+                            agent.execute_turn(ciel::TurnRequest{ciel::TurnRequest::Kind::User, leftover, leftover_images, {}});
                             continue;
                         }
                     }
@@ -1237,7 +1237,7 @@ int main(int argc, char** argv) {
                             if (!summary.empty()) {
                                 tui.add_system_event_notice(summary);
                             }
-                            agent.run_system_event(sys_ev);
+                            agent.execute_turn(ciel::TurnRequest{ciel::TurnRequest::Kind::SystemEvent, sys_ev, {}, {}});
                         }
                     }
                 }
@@ -1353,7 +1353,9 @@ int main(int argc, char** argv) {
                             if (en) {
                                 // Try connecting immediately so auth is only demanded if the server 401s.
                                 std::thread([&, name]() {
-                                    agent.toolsets().connect_toolset(name, ciel::OAuthCallbacks{}, nullptr);
+                                    if (agent.toolsets().connect_toolset(name, ciel::OAuthCallbacks{}, nullptr)) {
+                                        agent.invalidate_cached_tools();
+                                    }
                                 }).detach();
                             }
                         };
@@ -1378,7 +1380,9 @@ int main(int argc, char** argv) {
                             ciel::save_settings(cfg);
                             agent.toolsets().set_configs(cfg.toolsets);
                             std::thread([&, name]() {
-                                agent.toolsets().connect_toolset(name, ciel::OAuthCallbacks{}, nullptr);
+                                if (agent.toolsets().connect_toolset(name, ciel::OAuthCallbacks{}, nullptr)) {
+                                    agent.invalidate_cached_tools();
+                                }
                                 tui.notify_redraw();
                             }).detach();
                         };
@@ -1395,6 +1399,7 @@ int main(int argc, char** argv) {
                             std::thread([&, name]() {
                                 std::string err;
                                 if (agent.toolsets().connect_toolset(name, ciel::OAuthCallbacks{}, &err)) {
+                                    agent.invalidate_cached_tools();
                                     tui.add_notice("Toolset '" + name + "' connected");
                                 } else {
                                     tui.add_notice("Toolset '" + name + "' failed: " + err);
@@ -1416,6 +1421,7 @@ int main(int argc, char** argv) {
                                 std::string err;
                                 if (agent.toolsets().authenticate(name, cb, &err)) {
                                     agent.toolsets().connect_toolset(name, cb, nullptr);
+                                    agent.invalidate_cached_tools();
                                     tui.add_notice("[oauth:" + name + "] Authenticated");
                                 } else {
                                     tui.add_notice("[oauth:" + name + "] Failed: " + err);
@@ -1486,6 +1492,7 @@ int main(int argc, char** argv) {
                                 std::string err;
                                 const bool ok = agent.toolsets().connect_toolset(name, ciel::OAuthCallbacks{}, &err);
                                 if (ok) {
+                                    agent.invalidate_cached_tools();
                                     tui.add_notice("Connected to '" + name + "'");
                                 } else {
                                     tui.add_notice("Connect '" + name + "' failed: " + err);
