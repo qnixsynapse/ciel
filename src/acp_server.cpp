@@ -1,8 +1,10 @@
 #include "acp_server.hpp"
 
+#include <cctype>
 #include <chrono>
 #include <random>
 #include <sstream>
+#include <unordered_map>
 
 namespace ciel {
 
@@ -12,8 +14,25 @@ namespace {
 // client. stdin EOF/cancel wakes it earlier; the timeout is a safety net.
 constexpr int kPermissionWaitTimeoutMs = 10 * 60 * 1000;
 
-std::string tool_call_id_for(size_t call_idx) {
-    return "tool-" + std::to_string(call_idx);
+std::string to_lower_ascii(std::string s) {
+    for (char& ch : s) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return s;
+}
+
+std::string infer_acp_tool_kind(const std::string& desc, const std::string& cmd) {
+    const std::string d = to_lower_ascii(desc);
+    const std::string c = to_lower_ascii(cmd);
+    if (d.rfind("read", 0) == 0 || c.rfind("file.read", 0) == 0) return "read";
+    if (d.rfind("edit", 0) == 0 || d.rfind("writ", 0) == 0 || d.rfind("creat", 0) == 0 ||
+        d.rfind("patch", 0) == 0 || c.rfind("file.edit", 0) == 0 || c.rfind("file.write", 0) == 0) {
+        return "edit";
+    }
+    if (d.rfind("delet", 0) == 0 || d.rfind("remov", 0) == 0) return "delete";
+    if (d.rfind("search", 0) == 0 || d.rfind("grep", 0) == 0 || d.rfind("find", 0) == 0) return "search";
+    if (d.rfind("using tool", 0) == 0 || d.rfind("used tool", 0) == 0 || d.rfind("memory", 0) == 0) return "other";
+    return "execute";
 }
 
 // Extracts plain display text from a stored thread message (string or
@@ -57,18 +76,20 @@ public:
         };
         cbs.on_tool_start = [on_update, this](size_t call_idx, const std::string& desc, const std::string& cmd) {
             if (!on_update) return;
+            const std::string tool_id = allocate_tool_call_id(call_idx);
             nlohmann::json raw_input = nlohmann::json::object();
             if (!cmd.empty()) raw_input["command"] = cmd;
-            on_update(session_id_, acp_tool_call(tool_call_id_for(call_idx), desc, "execute", "in_progress", raw_input));
+            on_update(session_id_, acp_tool_call(tool_id, desc, infer_acp_tool_kind(desc, cmd), "in_progress", raw_input));
         };
-        cbs.on_tool_update = [on_update, this](size_t call_idx, const std::string& desc, const std::string&) {
+        cbs.on_tool_update = [on_update, this](size_t call_idx, const std::string& desc, const std::string& cmd) {
             if (!on_update) return;
-            nlohmann::json content = nlohmann::json::array();
-            content.push_back(nlohmann::json{
-                {"type", "content"},
-                {"content", nlohmann::json{{"type", "text"}, {"text", desc}}},
-            });
-            on_update(session_id_, acp_tool_call_update(tool_call_id_for(call_idx), "in_progress", content, nullptr));
+            const std::string tool_id = current_tool_call_id(call_idx);
+            nlohmann::json raw_input = nullptr;
+            if (!cmd.empty()) {
+                raw_input = nlohmann::json{{"command", cmd}};
+            }
+            on_update(session_id_, acp_tool_call_update(tool_id, "in_progress", nullptr, nullptr, desc,
+                                                        infer_acp_tool_kind(desc, cmd), raw_input));
         };
         cbs.on_tool_output = [on_update, this](size_t call_idx, const std::string& chunk) {
             if (!on_update || chunk.empty()) return;
@@ -77,11 +98,12 @@ public:
                 {"type", "content"},
                 {"content", nlohmann::json{{"type", "text"}, {"text", chunk}}},
             });
-            on_update(session_id_, acp_tool_call_update(tool_call_id_for(call_idx), "", content, nullptr));
+            on_update(session_id_, acp_tool_call_update(current_tool_call_id(call_idx), "", content, nullptr));
         };
         cbs.on_tool_end = [on_update, this](size_t call_idx, bool ok) {
             if (!on_update) return;
-            on_update(session_id_, acp_tool_call_update(tool_call_id_for(call_idx), ok ? "completed" : "failed", nullptr, nullptr));
+            const std::string tool_id = finish_tool_call_id(call_idx);
+            on_update(session_id_, acp_tool_call_update(tool_id, ok ? "completed" : "failed", nullptr, nullptr));
         };
         cbs.on_confirm_outside_workspace = [on_confirm](const std::string& action,
                                                         const std::string& path,
@@ -116,9 +138,39 @@ public:
     void set_temporary_mode(bool on) override { agent_->set_temporary_mode(on); }
 
 private:
+    std::string allocate_tool_call_id(size_t call_idx) {
+        std::lock_guard<std::mutex> lock(tool_ids_mutex_);
+        std::string id = "tool-" + std::to_string(next_tool_seq_++);
+        active_tool_ids_[call_idx] = id;
+        return id;
+    }
+
+    std::string current_tool_call_id(size_t call_idx) {
+        std::lock_guard<std::mutex> lock(tool_ids_mutex_);
+        auto it = active_tool_ids_.find(call_idx);
+        if (it != active_tool_ids_.end()) return it->second;
+        std::string id = "tool-" + std::to_string(next_tool_seq_++);
+        active_tool_ids_[call_idx] = id;
+        return id;
+    }
+
+    std::string finish_tool_call_id(size_t call_idx) {
+        std::lock_guard<std::mutex> lock(tool_ids_mutex_);
+        auto it = active_tool_ids_.find(call_idx);
+        if (it != active_tool_ids_.end()) {
+            std::string id = std::move(it->second);
+            active_tool_ids_.erase(it);
+            return id;
+        }
+        return "tool-" + std::to_string(next_tool_seq_++);
+    }
+
     Config config_;
     bool temporary_;
     std::string session_id_;
+    std::mutex tool_ids_mutex_;
+    uint64_t next_tool_seq_ = 1;
+    std::unordered_map<size_t, std::string> active_tool_ids_;
     std::unique_ptr<Agent> agent_;
 };
 

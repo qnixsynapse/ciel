@@ -63,7 +63,10 @@ struct AcpParsedMessage {
 [[nodiscard]] nlohmann::json acp_tool_call_update(const std::string& tool_call_id,
                                                   const std::string& status,
                                                   const nlohmann::json& content = nullptr,
-                                                  const nlohmann::json& raw_output = nullptr);
+                                                  const nlohmann::json& raw_output = nullptr,
+                                                  const std::string& title = "",
+                                                  const std::string& kind = "",
+                                                  const nlohmann::json& raw_input = nullptr);
 [[nodiscard]] nlohmann::json acp_plan(const std::vector<nlohmann::json>& entries);
 
 // External agent profile (Studio settings persistence + launch configuration).

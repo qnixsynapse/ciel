@@ -133,13 +133,25 @@ nlohmann::json acp_tool_call(const std::string& tool_call_id,
 nlohmann::json acp_tool_call_update(const std::string& tool_call_id,
                                     const std::string& status,
                                     const nlohmann::json& content,
-                                    const nlohmann::json& raw_output) {
+                                    const nlohmann::json& raw_output,
+                                    const std::string& title,
+                                    const std::string& kind,
+                                    const nlohmann::json& raw_input) {
     nlohmann::json j = nlohmann::json{
         {"sessionUpdate", "tool_call_update"},
         {"toolCallId", tool_call_id},
     };
     if (!status.empty()) {
         j["status"] = status;
+    }
+    if (!title.empty()) {
+        j["title"] = title;
+    }
+    if (!kind.empty()) {
+        j["kind"] = kind;
+    }
+    if (!raw_input.is_null()) {
+        j["rawInput"] = raw_input;
     }
     if (!content.is_null()) {
         j["content"] = content;
