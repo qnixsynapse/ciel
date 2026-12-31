@@ -313,6 +313,12 @@ ComposerBar::ComposerBar(ThemeManager* theme, QWidget* parent)
     connect(toolsets_btn_, &QPushButton::clicked, this, &ComposerBar::toolsetsClicked);
     chips_layout_->addWidget(toolsets_btn_);
 
+    acp_btn_ = makeChip(QStringLiteral("acp"));
+    acp_btn_->setToolTip(QStringLiteral("External ACP agents"));
+    acp_btn_->hide();
+    connect(acp_btn_, &QPushButton::clicked, this, &ComposerBar::acpClicked);
+    chips_layout_->addWidget(acp_btn_);
+
     chips_layout_->addStretch(1);
     shell_v->addWidget(chips_bar_);
 
@@ -545,7 +551,8 @@ void ComposerBar::rebuildAttachmentChips() {
     for (qsizetype i = chips_layout_->count() - 1; i >= 0; --i) {
         QLayoutItem* item = chips_layout_->itemAt(i);
         QWidget* w = item ? item->widget() : nullptr;
-        if (!w || w == model_btn_ || w == reasoning_btn_ || w == jobs_btn_ || w == toolsets_btn_) {
+        if (!w || w == model_btn_ || w == reasoning_btn_ || w == jobs_btn_ ||
+            w == toolsets_btn_ || w == acp_btn_) {
             continue;
         }
         chips_layout_->takeAt(i);
@@ -900,6 +907,13 @@ void ComposerBar::setJobsCount(int running_jobs) {
 void ComposerBar::setToolsetsCount(int enabled_toolsets) {
     toolsets_count_ = qMax(0, enabled_toolsets);
     updateFooterChips();
+}
+
+void ComposerBar::setAcpState(bool visible, const QString& label, const QString& tooltip) {
+    if (!acp_btn_) return;
+    acp_btn_->setText(label);
+    acp_btn_->setToolTip(tooltip);
+    acp_btn_->setVisible(visible);
 }
 
 void ComposerBar::updateFooterChips() {
@@ -1531,6 +1545,7 @@ void ComposerBar::applyTheme() {
     if (reasoning_btn_) reasoning_btn_->setStyleSheet(chip_css);
     if (jobs_btn_) jobs_btn_->setStyleSheet(chip_css);
     if (toolsets_btn_) toolsets_btn_->setStyleSheet(chip_css);
+    if (acp_btn_) acp_btn_->setStyleSheet(chip_css);
 
     // .fig Send button: 32x32 circle, accent fill
     send_btn_->setStyleSheet(QStringLiteral(R"(

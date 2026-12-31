@@ -14,8 +14,11 @@
 #include <QSpinBox>
 #include <QStackedWidget>
 #include <QStringList>
+#include <QVector>
 #include <QWidget>
+#include <QVBoxLayout>
 #include <array>
+#include <vector>
 
 namespace ciel::studio {
 
@@ -33,7 +36,8 @@ public:
         Background = 4,
         QuickAsk = 5,
         WebUI = 6,
-        Toolsets = 7,
+        AcpAgents = 7,
+        Toolsets = 8,
     };
 
     explicit SettingsPage(ThemeManager* theme, QWidget* parent = nullptr);
@@ -58,6 +62,9 @@ private:
     void updateNavStyles();
     void updateAccentChipStyles();
     void syncControlsFromConfig(const ciel::Config& cfg);
+    void rebuildAcpRows();
+    void addAcpRow(const ciel::AcpAgentProfile& profile);
+    std::vector<ciel::AcpAgentProfile> collectAcpProfiles() const;
 
     ThemeManager* theme_ = nullptr;
     ciel::Config current_cfg_;
@@ -74,7 +81,7 @@ private:
         QPushButton* btn = nullptr;
         QWidget* indicator = nullptr;
     };
-    std::array<NavEntry, 8> nav_entries_{};
+    std::array<NavEntry, 9> nav_entries_{};
 
     QStackedWidget* section_stack_ = nullptr;
     QWidget* toolsets_slot_ = nullptr;
@@ -139,6 +146,18 @@ private:
     QPushButton* web_server_pin_toggle_btn_ = nullptr;
     QPushButton* web_server_pin_gen_btn_ = nullptr;
     QLabel* web_server_url_label_ = nullptr;
+
+    // ACP Agents (external CLI agents driven over Agent Client Protocol)
+    struct AcpRow {
+        QWidget* widget = nullptr;
+        QCheckBox* enabled = nullptr;
+        QLineEdit* name = nullptr;
+        QLineEdit* command = nullptr;
+        QLineEdit* args = nullptr;
+        QCheckBox* auto_approve = nullptr;
+    };
+    QVector<AcpRow> acp_rows_;
+    QVBoxLayout* acp_rows_layout_ = nullptr;
 };
 
 } // namespace ciel::studio

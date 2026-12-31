@@ -37,6 +37,8 @@ add_executable(ciel-studio
     ui/theme_manager.cpp
     bridge/agent_bridge.hpp
     bridge/agent_bridge.cpp
+    bridge/acp_client.hpp
+    bridge/acp_client.cpp
     service/autostart_manager.hpp
     service/autostart_manager.cpp
     service/global_shortcut_controller.hpp
@@ -125,6 +127,8 @@ add_executable(ciel_studio_tests
     ${CMAKE_SOURCE_DIR}/tests/studio_test_main.cpp
     bridge/agent_bridge.hpp
     bridge/agent_bridge.cpp
+    bridge/acp_client.hpp
+    bridge/acp_client.cpp
     service/autostart_manager.hpp
     service/autostart_manager.cpp
     service/watch_daemon_manager.hpp

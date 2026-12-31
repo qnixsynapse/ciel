@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "acp_protocol.hpp"
 #include "toolset_config.hpp"
 
 namespace ciel {
@@ -60,6 +61,7 @@ struct Config {
     int threads_archive_after_days = 90;   // threads inactive longer than this get archived (0 = disabled)
     int threads_delete_below_messages = 4; // expired threads with fewer messages are deleted instead of archived (0 = never delete)
     std::vector<ToolsetConfig> toolsets;   // remote MCP toolsets (default mode: on_demand)
+    std::vector<AcpAgentProfile> acp_agents; // external ACP agents launchable from Studio
 };
 
 struct UserProfile {

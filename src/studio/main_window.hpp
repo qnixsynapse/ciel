@@ -1,5 +1,6 @@
 #pragma once
 
+#include "bridge/acp_client.hpp"
 #include "bridge/agent_bridge.hpp"
 #include "service/global_shortcut_controller.hpp"
 #include "service/screen_capture_service.hpp"
@@ -18,6 +19,7 @@
 
 #include <QEvent>
 #include <QFrame>
+#include <QHash>
 #include <QLabel>
 #include <QMainWindow>
 #include <QPushButton>
@@ -28,6 +30,7 @@
 #include <QVector>
 #include <chrono>
 #include <functional>
+#include <vector>
 
 namespace ciel::studio {
 
@@ -68,6 +71,7 @@ private slots:
                               const QStringList& attached_files,
                               const QString& response_text);
     void handleQuitRequested();
+    void handleAcpButton();
     void applyTheme();
     void enterDreamView(bool trigger_if_due = false);
     void exitDreamView();
@@ -92,9 +96,18 @@ private:
     void repositionToast();
     void dismissToast(QFrame* card);
     void syncWindowLayoutForSize(int width);
+    void startAcpAgent(const ciel::AcpAgentProfile& profile);
+    void stopAcpAgent();
+    void updateAcpChip();
+    void wireAcpClient(AcpClient* client);
+    [[nodiscard]] bool acpActive() const;
 
     ThemeManager* theme_ = nullptr;
     AgentBridge* bridge_ = nullptr;
+    AcpClient* acp_client_ = nullptr;
+    std::vector<ciel::AcpAgentProfile> acp_profiles_;
+    QHash<QString, qulonglong> acp_tool_index_;
+    qulonglong acp_tool_counter_ = 0;
     WatchService* watch_service_ = nullptr;
     WebServer* web_server_ = nullptr;
     std::unique_ptr<IGlobalShortcutBackend> global_shortcut_;

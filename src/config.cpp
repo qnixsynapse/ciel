@@ -292,6 +292,16 @@ bool load_settings(Config& cfg, const std::string& path) {
             }
             cfg.toolsets = std::move(loaded_toolsets);
         }
+        if (j.contains("acp_agents") && j["acp_agents"].is_array()) {
+            std::vector<AcpAgentProfile> loaded_agents;
+            for (const auto& item : j["acp_agents"]) {
+                AcpAgentProfile profile;
+                if (acp_agent_profile_from_json(item, profile)) {
+                    loaded_agents.push_back(std::move(profile));
+                }
+            }
+            cfg.acp_agents = std::move(loaded_agents);
+        }
         return true;
     } catch (...) {
         return false;
@@ -342,6 +352,15 @@ bool save_settings(const Config& cfg, const std::string& path) {
                 ts_arr.push_back(toolset_config_to_json(ts));
             }
             j["toolsets"] = std::move(ts_arr);
+        }
+        // Always written (even when empty) so profile removals persist; load
+        // stays guarded by j.contains("acp_agents").
+        {
+            nlohmann::json acp_arr = nlohmann::json::array();
+            for (const auto& agent : cfg.acp_agents) {
+                acp_arr.push_back(acp_agent_profile_to_json(agent));
+            }
+            j["acp_agents"] = std::move(acp_arr);
         }
         j["hide_sidebar_by_default"] = cfg.hide_sidebar_by_default;
         j["run_watch_daemon"] = cfg.run_watch_daemon;

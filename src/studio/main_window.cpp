@@ -14,6 +14,7 @@
 #include <QHBoxLayout>
 #include <QKeySequence>
 #include <QMenu>
+#include <QMessageBox>
 #include <QProcess>
 #include <QResizeEvent>
 #include <QShortcut>
@@ -681,6 +682,9 @@ void MainWindow::wireSignals() {
     connect(sidebar_, &SidebarWidget::toolsetsRequested, this, open_toolsets_section);
     // .fig composer footer: toolsets chip jumps straight to Toolsets & MCP
     connect(composer, &ComposerBar::toolsetsClicked, this, open_toolsets_section);
+    connect(composer, &ComposerBar::acpClicked, this, &MainWindow::handleAcpButton);
+    acp_profiles_ = bridge_->config().acp_agents;
+    updateAcpChip();
     connect(sidebar_, &SidebarWidget::threadSelected, this, [this](const QString& tid) {
         if (in_dream_view_) {
             exitDreamView();
@@ -832,13 +836,24 @@ void MainWindow::wireSignals() {
         }
         chat_view_->beginUserAndAssistantTurn(text, image_uris, file_paths);
         chat_view_->composer()->setGenerating(true);
-        bridge_->sendUserTurn(text, image_uris, file_paths);
+        if (acpActive()) {
+            acp_client_->sendPrompt(text, image_uris);
+        } else {
+            bridge_->sendUserTurn(text, image_uris, file_paths);
+        }
         if (web_server_) {
             web_server_->noteUserMessage(text, image_uris);
         }
     });
     connect(composer, &ComposerBar::steerMessage, this,
             [this](const QString& text, const QStringList& image_uris, const QStringList& file_paths) {
+        if (acpActive()) {
+            if (acp_client_->isPromptActive()) return; // one turn at a time over ACP
+            chat_view_->beginUserAndAssistantTurn(text, image_uris, file_paths);
+            chat_view_->composer()->setGenerating(true);
+            acp_client_->sendPrompt(text, image_uris);
+            return;
+        }
         if (bridge_->steerUserTurn(text, image_uris, file_paths)) {
             chat_view_->queueSteeringMessage(text, image_uris, file_paths);
         } else {
@@ -847,7 +862,13 @@ void MainWindow::wireSignals() {
         }
     });
     connect(composer, &ComposerBar::workingDirectoryChanged, bridge_, &AgentBridge::setWorkingDirectory);
-    connect(composer, &ComposerBar::cancelRequested, bridge_, &AgentBridge::cancelTurn);
+    connect(composer, &ComposerBar::cancelRequested, this, [this]() {
+        if (acpActive()) {
+            acp_client_->cancelPrompt();
+        } else {
+            bridge_->cancelTurn();
+        }
+    });
     connect(chat_view_, &ChatView::cancelQueuedSteeringRequested, bridge_, &AgentBridge::cancelQueuedSteering);
     connect(composer, &ComposerBar::modelSelected, bridge_, &AgentBridge::setModel);
     connect(composer, &ComposerBar::refreshModelsRequested, bridge_, &AgentBridge::refreshModels);
@@ -1372,6 +1393,204 @@ void MainWindow::handleOpenSettings() {
     if (ctx_readout_) ctx_readout_->hide();
 }
 
+bool MainWindow::acpActive() const {
+    return acp_client_ && acp_client_->isRunning() && acp_client_->isHandshakeDone();
+}
+
+void MainWindow::updateAcpChip() {
+    if (!chat_view_ || !chat_view_->composer()) return;
+    ComposerBar* composer = chat_view_->composer();
+
+    int enabled_count = 0;
+    for (const auto& profile : acp_profiles_) {
+        if (profile.enabled && !profile.command.empty()) {
+            ++enabled_count;
+        }
+    }
+
+    if (acp_client_ && acp_client_->isRunning()) {
+        if (acp_client_->isHandshakeDone()) {
+            const QString name = acp_client_->agentName().isEmpty()
+                ? QStringLiteral("agent")
+                : acp_client_->agentName();
+            composer->setAcpState(
+                true,
+                QStringLiteral("acp: %1 \u25cf").arg(name),
+                QStringLiteral("Connected to %1 — click to stop").arg(name));
+        } else {
+            composer->setAcpState(
+                true,
+                QStringLiteral("acp: connecting…"),
+                QStringLiteral("Connecting to ACP agent — click to cancel"));
+        }
+        return;
+    }
+
+    if (enabled_count > 0) {
+        composer->setAcpState(
+            true,
+            QStringLiteral("acp: %1").arg(enabled_count),
+            QStringLiteral("Launch an external ACP agent"));
+    } else {
+        composer->setAcpState(false, QStringLiteral("acp"), QStringLiteral("External ACP agents"));
+    }
+}
+
+void MainWindow::handleAcpButton() {
+    if (acp_client_ && acp_client_->isRunning()) {
+        stopAcpAgent();
+        return;
+    }
+    QMenu menu(this);
+    bool any_enabled = false;
+    for (const auto& profile : acp_profiles_) {
+        if (!profile.enabled || profile.command.empty()) continue;
+        any_enabled = true;
+        const QString label = QString::fromStdString(profile.name);
+        QAction* action = menu.addAction(label);
+        connect(action, &QAction::triggered, this, [this, profile]() {
+            startAcpAgent(profile);
+        });
+    }
+    if (!any_enabled) {
+        updateAcpChip();
+        return;
+    }
+    menu.addSeparator();
+    QAction* manage = menu.addAction(QStringLiteral("Manage agents..."));
+    connect(manage, &QAction::triggered, this, [this]() {
+        handleOpenSettings();
+        settings_page_->setActiveSection(SettingsPage::Section::AcpAgents);
+    });
+    if (chat_view_ && chat_view_->composer() && chat_view_->composer()->acpButton()) {
+        QPushButton* anchor = chat_view_->composer()->acpButton();
+        const QSize hint = menu.sizeHint();
+        const QPoint top_left = anchor->mapToGlobal(QPoint(0, -hint.height() - 4));
+        menu.exec(top_left);
+    } else {
+        menu.exec(QCursor::pos());
+    }
+}
+
+void MainWindow::startAcpAgent(const ciel::AcpAgentProfile& profile) {
+    if (acp_client_) {
+        acp_client_->stop();
+        acp_client_->deleteLater();
+        acp_client_ = nullptr;
+    }
+    acp_tool_index_.clear();
+    acp_tool_counter_ = 0;
+    acp_client_ = new AcpClient(this);
+    wireAcpClient(acp_client_);
+    acp_client_->start(profile);
+    updateAcpChip();
+}
+
+void MainWindow::stopAcpAgent() {
+    if (acp_client_) {
+        acp_client_->stop();
+    }
+    updateAcpChip();
+}
+
+void MainWindow::wireAcpClient(AcpClient* client) {
+    connect(client, &AcpClient::connected, this,
+            [this](const QString& agent_name, const QString& agent_version, const QJsonObject&) {
+        Q_UNUSED(agent_version);
+        updateAcpChip();
+        showToast(QStringLiteral("Connected to %1").arg(agent_name));
+    });
+    connect(client, &AcpClient::disconnected, this, [this](int, const QString& reason) {
+        updateAcpChip();
+        if (chat_view_ && chat_view_->composer()) {
+            chat_view_->composer()->setGenerating(false);
+        }
+        showToast(QStringLiteral("ACP agent disconnected: %1").arg(reason));
+    });
+    connect(client, &AcpClient::proseDelta, chat_view_, &ChatView::onProseDelta);
+    connect(client, &AcpClient::reasoningDelta, chat_view_, &ChatView::onReasoningDelta);
+    connect(client, &AcpClient::toolCallStarted, this,
+            [this](const QString& tool_call_id, const QString& title, const QString& kind, const QJsonObject&) {
+        if (!acp_tool_index_.contains(tool_call_id)) {
+            acp_tool_index_.insert(tool_call_id, acp_tool_counter_++);
+        }
+        chat_view_->onToolStart(acp_tool_index_.value(tool_call_id), title, kind);
+    });
+    connect(client, &AcpClient::toolCallUpdated, this,
+            [this](const QString& tool_call_id, const QString& status, const QJsonArray& content, const QJsonObject&) {
+        if (!acp_tool_index_.contains(tool_call_id)) return;
+        const qulonglong idx = acp_tool_index_.value(tool_call_id);
+        QString output;
+        for (const auto& item : content) {
+            if (item.isObject() && item.toObject().contains("text")) {
+                if (!output.isEmpty()) output += QLatin1Char('\n');
+                output += item.toObject().value("text").toString();
+            }
+        }
+        if (!output.isEmpty()) {
+            chat_view_->onToolOutput(idx, output);
+        }
+        if (status == QLatin1String("completed") || status == QLatin1String("failed")) {
+            chat_view_->onToolEnd(idx, status == QLatin1String("completed"));
+        }
+    });
+    connect(client, &AcpClient::permissionRequested, this,
+            [this, client](const QString& request_id, const QString& title, const QJsonArray& options) {
+        QMessageBox box(this);
+        box.setIcon(QMessageBox::Question);
+        box.setWindowTitle(QStringLiteral("Permission request"));
+        box.setText(QStringLiteral("Agent %1 wants to run:").arg(client->agentName()));
+        box.setInformativeText(title.isEmpty() ? request_id : title);
+        QHash<QString, QString> name_to_option;
+        for (const auto& option : options) {
+            if (!option.isObject()) continue;
+            const QJsonObject obj = option.toObject();
+            const QString name = obj.value("name").toString();
+            const QString option_id = obj.value("optionId").toString();
+            if (name.isEmpty() || option_id.isEmpty()) continue;
+            name_to_option.insert(name, option_id);
+            box.addButton(name, option_id == QLatin1String("reject_once")
+                                     ? QMessageBox::RejectRole
+                                     : QMessageBox::AcceptRole);
+        }
+        box.setEscapeButton(box.buttons().isEmpty() ? nullptr : box.buttons().first());
+        box.exec();
+        QAbstractButton* clicked = box.clickedButton();
+        QString chosen;
+        if (clicked) {
+            chosen = name_to_option.value(clicked->text());
+        }
+        if (chosen.isEmpty()) {
+            // Dialog dismissed: deny if possible, otherwise pick the first reject option.
+            for (auto it = name_to_option.cbegin(); it != name_to_option.cend(); ++it) {
+                if (it.value() == QLatin1String("reject_once")) {
+                    chosen = it.value();
+                    break;
+                }
+            }
+        }
+        if (!chosen.isEmpty()) {
+            client->respondToPermission(request_id, chosen);
+        }
+    });
+    connect(client, &AcpClient::promptFinished, this,
+            [this](const QString& stop_reason) {
+        if (chat_view_ && chat_view_->composer()) {
+            chat_view_->composer()->setGenerating(false);
+        }
+        chat_view_->onTurnFinished(0.0);
+        if (stop_reason == QLatin1String("cancelled")) {
+            showToast(QStringLiteral("Turn cancelled"));
+        }
+    });
+    connect(client, &AcpClient::errorOccurred, this, [this](const QString& message) {
+        if (chat_view_) {
+            chat_view_->onErrorNotice(message);
+        }
+        showToast(message);
+    });
+}
+
 void MainWindow::handleBackFromSettings() {
     stack_->setCurrentWidget(chat_view_);
     if (top_bar_) top_bar_->show();
@@ -1393,6 +1612,8 @@ void MainWindow::handleConfigApplied(const ciel::Config& cfg) {
     user_collapsed_sidebar_ = hide;
     auto_collapsed_ = false;
     sidebar_->setVisible(!hide);
+    acp_profiles_ = cfg.acp_agents; // std::vector copy
+    updateAcpChip();
     applyWatchDaemonSetting(cfg.run_watch_daemon);
     applyQuickAskSettings(cfg);
     applyWebServerSettings(cfg);
@@ -1807,6 +2028,9 @@ MainWindow::~MainWindow() {
 void MainWindow::shutdownBeforeQuit() {
     if (quick_ask_popup_) {
         quick_ask_popup_->hide();
+    }
+    if (acp_client_) {
+        acp_client_->stop();
     }
     if (global_shortcut_) {
         global_shortcut_->setEnabled(false);

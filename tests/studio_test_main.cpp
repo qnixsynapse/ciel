@@ -1,3 +1,5 @@
+#include "acp_protocol.hpp"
+#include "bridge/acp_client.hpp"
 #include "bridge/agent_bridge.hpp"
 #include "ui/theme_manager.hpp"
 #include "widgets/settings_page.hpp"
@@ -19,6 +21,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <netinet/in.h>
 #include <string>
 #include <sys/socket.h>
@@ -26,6 +29,8 @@
 #include <unistd.h>
 
 namespace fs = std::filesystem;
+
+using namespace ciel;
 
 namespace {
 
@@ -1045,9 +1050,290 @@ void test_studio_responsive_layout_no_extra_padding() {
     assert(back_btn->x() == 24);
 }
 
+
+// ---------------------------------------------------------------------------
+// ACP client tests: a mock agent runs this same binary with --acp-mock.
+// ---------------------------------------------------------------------------
+
+void mock_write(const nlohmann::json& msg) {
+    std::cout << msg.dump() << "\n" << std::flush;
+}
+
+// Minimal ACP agent for client tests. Modes:
+//   stream     - initialize, session/new, prompt with streamed updates
+//   cancel     - prompt blocks until session/cancel, then replies "cancelled"
+//   permission - prompt emits session/request_permission, waits for response
+int run_acp_mock_agent(int argc, char** argv) {
+    const std::string mode = (argc > 2) ? argv[2] : "stream";
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        if (line.empty()) continue;
+        const auto parsed = parse_message(line);
+        if (!parsed.ok) continue;
+        const nlohmann::json& msg = parsed.message;
+        if (!msg.contains("method")) continue;
+        const std::string method = msg["method"].get<std::string>();
+
+        if (method == "initialize") {
+            mock_write(make_response(msg["id"], {
+                {"protocolVersion", kAcpProtocolVersion},
+                {"agentInfo", {{"name", "mock"}, {"title", "Mock Agent"}, {"version", "0.0.1"}}},
+                {"agentCapabilities", {{"loadSession", false},
+                                       {"promptCapabilities", {{"image", true}}}}},
+                {"authMethods", nlohmann::json::array()},
+            }));
+        } else if (method == "session/new") {
+            mock_write(make_response(msg["id"], {{"sessionId", "mock-session"}}));
+        } else if (method == "session/prompt") {
+            mock_write(make_notification("session/update", {
+                {"sessionId", "mock-session"},
+                {"update", acp_agent_thought_chunk("thinking")},
+            }));
+            mock_write(make_notification("session/update", {
+                {"sessionId", "mock-session"},
+                {"update", acp_tool_call("tc1", "run command", "execute", "in_progress")},
+            }));
+            mock_write(make_notification("session/update", {
+                {"sessionId", "mock-session"},
+                {"update", acp_agent_message_chunk("hello ")},
+            }));
+            mock_write(make_notification("session/update", {
+                {"sessionId", "mock-session"},
+                {"update", acp_agent_message_chunk("world")},
+            }));
+            mock_write(make_notification("session/update", {
+                {"sessionId", "mock-session"},
+                {"update", acp_tool_call_update("tc1", "completed", nlohmann::json::array(),
+                                                {{"output", "done"}})},
+            }));
+
+            std::string stop_reason = "end_turn";
+            if (mode == "permission") {
+                mock_write(make_request("perm-1", "session/request_permission", {
+                    {"sessionId", "mock-session"},
+                    {"toolCall", acp_tool_call("perm-1", "write file", "edit", "pending",
+                                               {{"path", "/etc/thing"}})},
+                    {"options", nlohmann::json::array({
+                        {{"optionId", "allow_once"}, {"name", "Allow once"}, {"kind", "allow_once"}},
+                        {{"optionId", "allow_always"}, {"name", "Always allow"}, {"kind", "allow_always"}},
+                        {{"optionId", "reject_once"}, {"name", "Reject"}, {"kind", "reject_once"}},
+                    })},
+                }));
+                // Wait for the client's response to perm-1.
+                std::string resp_line;
+                while (std::getline(std::cin, resp_line)) {
+                    const auto resp = parse_message(resp_line);
+                    if (resp.ok && !resp.message.contains("method") &&
+                        resp.message.contains("id") && resp.message["id"] == "perm-1") {
+                        break;
+                    }
+                }
+            } else if (mode == "cancel") {
+                // Block until the cancel notification arrives.
+                std::string wait_line;
+                while (std::getline(std::cin, wait_line)) {
+                    const auto note = parse_message(wait_line);
+                    if (note.ok && note.message.contains("method") &&
+                        note.message["method"] == "session/cancel") {
+                        stop_reason = "cancelled";
+                        break;
+                    }
+                }
+            }
+            mock_write(make_response(msg["id"], {{"stopReason", stop_reason}}));
+        }
+        // session/cancel and anything else: ignored outside prompt modes.
+    }
+    return 0;
+}
+
+ciel::AcpAgentProfile make_mock_profile(const std::string& mode) {
+    ciel::AcpAgentProfile profile;
+    profile.id = "mock-" + mode;
+    profile.name = "Mock";
+    profile.command = QCoreApplication::applicationFilePath().toStdString();
+    profile.args = {"--acp-mock", mode};
+    return profile;
+}
+
+void test_acp_client_handshake_and_stream() {
+    ciel::studio::AcpClient client;
+    bool connected = false;
+    QString agent_name;
+    QString session_id;
+    QStringList prose;
+    QStringList thoughts;
+    QStringList tool_started;
+    QStringList tool_status;
+    QString stop_reason;
+    QObject::connect(&client, &ciel::studio::AcpClient::connected,
+                     [&](const QString& name, const QString&, const QJsonObject&) {
+        connected = true;
+        agent_name = name;
+    });
+    QObject::connect(&client, &ciel::studio::AcpClient::sessionCreated,
+                     [&](const QString& sid) { session_id = sid; });
+    QObject::connect(&client, &ciel::studio::AcpClient::proseDelta,
+                     [&](const QString& d) { prose << d; });
+    QObject::connect(&client, &ciel::studio::AcpClient::reasoningDelta,
+                     [&](const QString& d) { thoughts << d; });
+    QObject::connect(&client, &ciel::studio::AcpClient::toolCallStarted,
+                     [&](const QString& id, const QString&, const QString&, const QJsonObject&) {
+        tool_started << id;
+    });
+    QObject::connect(&client, &ciel::studio::AcpClient::toolCallUpdated,
+                     [&](const QString& id, const QString& status, const QJsonArray&, const QJsonObject&) {
+        tool_status << id + ":" + status;
+    });
+    QObject::connect(&client, &ciel::studio::AcpClient::promptFinished,
+                     [&](const QString& r) { stop_reason = r; });
+
+    client.start(make_mock_profile("stream"));
+    assert(pumpUntil([&]() { return !session_id.isEmpty(); }, 15000));
+    client.sendPrompt(QStringLiteral("say hi"));
+    assert(pumpUntil([&]() { return !stop_reason.isEmpty(); }, 15000));
+    assert(connected);
+    assert(agent_name == QLatin1String("mock"));
+    assert(session_id == QLatin1String("mock-session"));
+    assert(prose == QStringList({QStringLiteral("hello "), QStringLiteral("world")}));
+    assert(thoughts.size() == 1 && thoughts.first() == QLatin1String("thinking"));
+    assert(tool_started.size() == 1 && tool_started.first() == QLatin1String("tc1"));
+    assert(tool_status.size() == 1 && tool_status.first() == QLatin1String("tc1:completed"));
+    assert(stop_reason == QLatin1String("end_turn"));
+    client.stop();
+}
+
+void test_acp_client_cancel() {
+    ciel::studio::AcpClient client;
+    QString session_id;
+    QString stop_reason;
+    QObject::connect(&client, &ciel::studio::AcpClient::sessionCreated,
+                     [&](const QString& sid) { session_id = sid; });
+    QObject::connect(&client, &ciel::studio::AcpClient::promptFinished,
+                     [&](const QString& r) { stop_reason = r; });
+
+    client.start(make_mock_profile("cancel"));
+    assert(pumpUntil([&]() { return !session_id.isEmpty(); }, 15000));
+    client.sendPrompt(QStringLiteral("long task"));
+    assert(pumpUntil([&]() { return client.isPromptActive(); }, 5000));
+    client.cancelPrompt();
+    assert(pumpUntil([&]() { return !stop_reason.isEmpty(); }, 15000));
+    assert(stop_reason == QLatin1String("cancelled"));
+    client.stop();
+}
+
+void test_acp_client_permission() {
+    ciel::studio::AcpClient client;
+    QString perm_request_id;
+    QString perm_title;
+    int option_count = 0;
+    QString session_id;
+    QString stop_reason;
+    QObject::connect(&client, &ciel::studio::AcpClient::sessionCreated,
+                     [&](const QString& sid) { session_id = sid; });
+    QObject::connect(&client, &ciel::studio::AcpClient::permissionRequested,
+                     [&](const QString& id, const QString& title, const QJsonArray& options) {
+        perm_request_id = id;
+        perm_title = title;
+        option_count = options.size();
+        client.respondToPermission(id, QStringLiteral("allow_always"));
+    });
+    QObject::connect(&client, &ciel::studio::AcpClient::promptFinished,
+                     [&](const QString& r) { stop_reason = r; });
+
+    client.start(make_mock_profile("permission"));
+    assert(pumpUntil([&]() { return !session_id.isEmpty(); }, 15000));
+    client.sendPrompt(QStringLiteral("touch /etc/thing"));
+    assert(pumpUntil([&]() { return !stop_reason.isEmpty(); }, 15000));
+    assert(perm_request_id == QLatin1String("perm-1"));
+    assert(perm_title == QLatin1String("write file"));
+    assert(option_count == 3);
+    assert(stop_reason == QLatin1String("end_turn"));
+    client.stop();
+}
+
+void test_acp_config_persistence(const fs::path& base_tmp) {
+    const fs::path settings_file = base_tmp / "settings_acp.json";
+    {
+        // Config without the acp_agents key: migration guard must not seed or fail.
+        std::ofstream ofs(settings_file, std::ios::trunc);
+        ofs << R"({"provider":"openai"})" << "\n";
+    }
+    ciel::Config cfg;
+    cfg.settings_path = settings_file.string();
+    assert(ciel::load_settings(cfg));
+    assert(cfg.acp_agents.empty());
+
+    ciel::AcpAgentProfile profile;
+    profile.id = "p1";
+    profile.name = "Local Ciel";
+    profile.command = "ciel";
+    profile.args = {"--acp"};
+    profile.enabled = true;
+    profile.auto_approve_outside_workspace = false;
+    cfg.acp_agents = {profile};
+    assert(ciel::save_settings(cfg));
+
+    ciel::Config loaded;
+    loaded.settings_path = settings_file.string();
+    assert(ciel::load_settings(loaded));
+    assert(loaded.acp_agents.size() == 1);
+    assert(loaded.acp_agents[0] == profile);
+}
+
+void test_settings_acp_rows(const fs::path&) {
+    ciel::studio::ThemeManager theme;
+    ciel::studio::SettingsPage page(&theme);
+    page.show();
+    QCoreApplication::processEvents();
+
+    ciel::AcpAgentProfile p1;
+    p1.id = "a1";
+    p1.name = "Agent One";
+    p1.command = "ciel";
+    p1.args = {"--acp"};
+    p1.enabled = true;
+    ciel::AcpAgentProfile p2;
+    p2.id = "a2";
+    p2.name = "Agent Two";
+    p2.command = "some-agent";
+    p2.args = {"--flag", "x"};
+    p2.enabled = false;
+    p2.auto_approve_outside_workspace = true;
+
+    ciel::Config cfg;
+    cfg.acp_agents = {p1, p2};
+    page.loadConfig(cfg);
+    QCoreApplication::processEvents();
+
+    int name_edits = 0;
+    for (auto* le : page.findChildren<QLineEdit*>()) {
+        if (le->placeholderText() == QLatin1String("Display name")) ++name_edits;
+    }
+    assert(name_edits == 2);
+
+    // Remove the first row via its x button and verify the list updates.
+    for (auto* btn : page.findChildren<QPushButton*>()) {
+        if (btn->text() == QChar(0xd7)) { // multiplication sign
+            btn->click();
+            break;
+        }
+    }
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    QCoreApplication::processEvents();
+    name_edits = 0;
+    for (auto* le : page.findChildren<QLineEdit*>()) {
+        if (le->placeholderText() == QLatin1String("Display name")) ++name_edits;
+    }
+    assert(name_edits == 1);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--acp-mock") {
+        return run_acp_mock_agent(argc, argv);
+    }
     if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) {
         qputenv("QT_QPA_PLATFORM", QByteArray("offscreen"));
     }
@@ -1074,6 +1360,11 @@ int main(int argc, char** argv) {
     test_studio_settings_persistence_and_sync(base_tmp);
     test_studio_settings_page_watch_daemon_navigation_persistence(base_tmp);
     test_studio_responsive_layout_no_extra_padding();
+    test_acp_client_handshake_and_stream();
+    test_acp_client_cancel();
+    test_acp_client_permission();
+    test_acp_config_persistence(base_tmp);
+    test_settings_acp_rows(base_tmp);
 
     fs::current_path(prev_cwd);
     fs::remove_all(base_tmp);

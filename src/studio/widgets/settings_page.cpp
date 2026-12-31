@@ -8,6 +8,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QRandomGenerator>
+#include <QUuid>
 #include <QScrollArea>
 #include <QSignalBlocker>
 #include <QVBoxLayout>
@@ -89,7 +90,7 @@ SettingsPage::SettingsPage(ThemeManager* theme, QWidget* parent)
         Section section;
         const char* label;
     };
-    constexpr std::array<NavSpec, 8> specs = {{
+    constexpr std::array<NavSpec, 9> specs = {{
         {Section::Appearance, "Appearance"},
         {Section::Provider,   "Provider & Model"},
         {Section::Sampling,   "Sampling"},
@@ -97,6 +98,7 @@ SettingsPage::SettingsPage(ThemeManager* theme, QWidget* parent)
         {Section::Background, "Background"},
         {Section::QuickAsk,   "Quick Ask"},
         {Section::WebUI,      "Web UI"},
+        {Section::AcpAgents,  "ACP Agents"},
         {Section::Toolsets,   "Toolsets & MCP"},
     }};
 
@@ -580,6 +582,62 @@ SettingsPage::SettingsPage(ThemeManager* theme, QWidget* parent)
         lay->addStretch(1);
     }
 
+    // --- 8. ACP Agents (external CLI agents over Agent Client Protocol) ---
+    {
+        auto [page, lay] = makePage(
+            QStringLiteral("ACP Agents"),
+            QStringLiteral("External command-line agents that speak the Agent Client Protocol "
+                           "(JSON-RPC over stdio). Each profile is spawned as a subprocess and "
+                           "driven from the chat composer. The local Ciel backend can be exposed "
+                           "with the built-in preset below.")
+        );
+        auto* form = makeCard(page, lay, QStringLiteral("Agent Profiles"));
+
+        acp_rows_layout_ = new QVBoxLayout();
+        acp_rows_layout_->setContentsMargins(0, 4, 0, 4);
+        acp_rows_layout_->setSpacing(8);
+        form->addRow(QString(), acp_rows_layout_);
+
+        auto* btn_row = new QWidget(page);
+        auto* btn_lay = new QHBoxLayout(btn_row);
+        btn_lay->setContentsMargins(0, 0, 0, 0);
+        btn_lay->setSpacing(8);
+
+        auto* add_btn = new QPushButton(QStringLiteral("+ Add agent"), btn_row);
+        add_btn->setObjectName(QStringLiteral("settingsSecondaryBtn"));
+        add_btn->setCursor(Qt::PointingHandCursor);
+        connect(add_btn, &QPushButton::clicked, this, [this]() {
+            addAcpRow(ciel::AcpAgentProfile{});
+        });
+
+        auto* ciel_preset_btn = new QPushButton(QStringLiteral("+ Local Ciel (--acp)"), btn_row);
+        ciel_preset_btn->setObjectName(QStringLiteral("settingsSecondaryBtn"));
+        ciel_preset_btn->setCursor(Qt::PointingHandCursor);
+        connect(ciel_preset_btn, &QPushButton::clicked, this, [this]() {
+            ciel::AcpAgentProfile profile;
+            profile.id = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+            profile.name = "Ciel (local)";
+            profile.command = "ciel";
+            profile.args = {"--acp"};
+            addAcpRow(profile);
+        });
+
+        btn_lay->addWidget(add_btn);
+        btn_lay->addWidget(ciel_preset_btn);
+        btn_lay->addStretch(1);
+        form->addRow(QString(), btn_row);
+
+        auto* hint = new QLabel(
+            QStringLiteral("Arguments are space-separated. Environment variables can be managed in "
+                           "settings.json under \"acp_agents\". Auto-approve skips the "
+                           "outside-workspace confirmation for that agent."),
+            page);
+        hint->setWordWrap(true);
+        hint->setObjectName(QStringLiteral("settingsHint"));
+        lay->addWidget(hint);
+        lay->addStretch(1);
+    }
+
     // --- 7. Toolsets & MCP (slot for embedded ToolsetsPage) ---
     toolsets_slot_ = new QWidget(section_stack_);
     auto* ts_lay = new QVBoxLayout(toolsets_slot_);
@@ -688,7 +746,103 @@ void SettingsPage::syncControlsFromConfig(const ciel::Config& cfg) {
     web_server_port_spin_->setValue(cfg.web_server_port > 0 ? cfg.web_server_port : 8920);
     web_server_pin_edit_->setText(QString::fromStdString(cfg.web_server_pin));
 
+    rebuildAcpRows();
+
     updateAccentChipStyles();
+}
+
+void SettingsPage::rebuildAcpRows() {
+    for (const auto& row : acp_rows_) {
+        acp_rows_layout_->removeWidget(row.widget);
+        row.widget->deleteLater();
+    }
+    acp_rows_.clear();
+    for (const auto& profile : current_cfg_.acp_agents) {
+        addAcpRow(profile);
+    }
+}
+
+void SettingsPage::addAcpRow(const ciel::AcpAgentProfile& profile) {
+    auto* row_widget = new QWidget(this);
+    auto* row_lay = new QHBoxLayout(row_widget);
+    row_lay->setContentsMargins(0, 0, 0, 0);
+    row_lay->setSpacing(8);
+
+    auto* enabled = new QCheckBox(row_widget);
+    enabled->setChecked(profile.enabled);
+    enabled->setToolTip(QStringLiteral("Enable this agent"));
+
+    auto* name = new QLineEdit(row_widget);
+    name->setText(QString::fromStdString(profile.name));
+    name->setPlaceholderText(QStringLiteral("Display name"));
+    name->setMaximumWidth(150);
+
+    auto* command = new QLineEdit(row_widget);
+    command->setText(QString::fromStdString(profile.command));
+    command->setPlaceholderText(QStringLiteral("Command (e.g. ciel)"));
+    command->setMaximumWidth(200);
+
+    QString args_text;
+    for (const auto& arg : profile.args) {
+        if (!args_text.isEmpty()) args_text += QLatin1Char(' ');
+        args_text += QString::fromStdString(arg);
+    }
+    auto* args = new QLineEdit(row_widget);
+    args->setText(args_text);
+    args->setPlaceholderText(QStringLiteral("Arguments (space-separated)"));
+
+    auto* auto_approve = new QCheckBox(row_widget);
+    auto_approve->setChecked(profile.auto_approve_outside_workspace);
+    auto_approve->setToolTip(QStringLiteral("Auto-approve outside-workspace actions"));
+
+    auto* remove_btn = new QPushButton(QStringLiteral("\u00d7"), row_widget);
+    remove_btn->setObjectName(QStringLiteral("settingsIconBtn"));
+    remove_btn->setCursor(Qt::PointingHandCursor);
+    remove_btn->setFixedSize(28, 28);
+    remove_btn->setToolTip(QStringLiteral("Remove agent"));
+
+    row_lay->addWidget(enabled);
+    row_lay->addWidget(name, 1);
+    row_lay->addWidget(command, 2);
+    row_lay->addWidget(args, 2);
+    row_lay->addWidget(auto_approve);
+    row_lay->addWidget(remove_btn);
+
+    AcpRow row{row_widget, enabled, name, command, args, auto_approve};
+    connect(remove_btn, &QPushButton::clicked, this, [this, row_widget]() {
+        for (int i = 0; i < acp_rows_.size(); ++i) {
+            if (acp_rows_[i].widget == row_widget) {
+                acp_rows_layout_->removeWidget(row_widget);
+                row_widget->deleteLater();
+                acp_rows_.removeAt(i);
+                break;
+            }
+        }
+    });
+
+    acp_rows_.append(row);
+    acp_rows_layout_->addWidget(row_widget);
+}
+
+std::vector<ciel::AcpAgentProfile> SettingsPage::collectAcpProfiles() const {
+    std::vector<ciel::AcpAgentProfile> profiles;
+    for (const auto& row : acp_rows_) {
+        const QString command = row.command->text().trimmed();
+        const QString name = row.name->text().trimmed();
+        if (command.isEmpty() && name.isEmpty()) continue; // blank row
+        ciel::AcpAgentProfile profile;
+        profile.id = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+        profile.name = name.isEmpty() ? command.toStdString() : name.toStdString();
+        profile.command = command.toStdString();
+        const auto arg_parts = row.args->text().trimmed().split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        for (const auto& part : arg_parts) {
+            profile.args.push_back(part.toStdString());
+        }
+        profile.enabled = row.enabled->isChecked();
+        profile.auto_approve_outside_workspace = row.auto_approve->isChecked();
+        profiles.push_back(std::move(profile));
+    }
+    return profiles;
 }
 
 void SettingsPage::handleReset() {
@@ -745,6 +899,7 @@ void SettingsPage::handleSave() {
         web_server_pin_edit_->setText(web_pin);
     }
     cfg.web_server_pin = web_pin.toStdString();
+    cfg.acp_agents = collectAcpProfiles();
 
     QString autostart_err;
     if (!AutostartManager::setEnabled(start_at_login_check_->isChecked(), {}, &autostart_err) &&

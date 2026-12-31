@@ -1,3 +1,4 @@
+#include "acp_server.hpp"
 #include "agent.hpp"
 #include "config.hpp"
 #include "tui.hpp"
@@ -45,7 +46,14 @@ void print_usage(const char* prog) {
               << "  --slot-save-path <dir>     Optional local path matching llama-server --slot-save-path\n"
               << "  --slot-save-min-tokens <n> Minimum tokens before saving slot on idle (default: 2048)\n"
               << "  toolset <cmd> [...]        Manage remote MCP toolsets (list, add, remove, enable, disable, auth)\n"
+              << "  --acp, acp                Run as an Agent Client Protocol server (JSON-RPC 2.0 over stdio)\n"
               << "  -h, --help                 Show this help\n";
+}
+
+int run_acp_server(ciel::Config cfg, bool temporary) {
+    // stdout is reserved for newline-delimited JSON-RPC; diagnostics to stderr.
+    ciel::AcpServer server(std::move(cfg), temporary);
+    return server.run(std::cin, std::cout);
 }
 
 int run_non_interactive(
@@ -460,12 +468,15 @@ int main(int argc, char** argv) {
     std::string resume_id;
     bool continue_latest = false;
     bool temporary = false;
+    bool acp_mode = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "-h" || arg == "--help") {
             print_usage(argv[0]);
             return 0;
+        } else if (arg == "acp" || arg == "--acp") {
+            acp_mode = true;
         } else if ((arg == "-p" || arg == "--prompt") && i + 1 < argc) {
             cli_prompt = argv[++i];
             cli_is_system_event = false;
@@ -556,6 +567,10 @@ int main(int argc, char** argv) {
 
     if (cli_dream) {
         return run_dream_cli(cfg);
+    }
+
+    if (acp_mode) {
+        return run_acp_server(std::move(cfg), temporary);
     }
 
     if (!non_interactive && !isatty(STDIN_FILENO)) {

@@ -41,6 +41,8 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/python_worker_script.hpp"
 )
 
 add_library(ciel_core STATIC
+    src/acp_protocol.cpp
+    src/acp_server.cpp
     src/config.cpp
     src/engine/hw_probe_linux.cpp
     src/http_client.cpp
@@ -152,3 +154,10 @@ add_executable(ciel_toolset_mcp_tests
 target_link_libraries(ciel_toolset_mcp_tests PRIVATE ciel_core)
 target_compile_options(ciel_toolset_mcp_tests PRIVATE -Wall -Wextra -Wpedantic -UNDEBUG -g)
 add_test(NAME ciel_toolset_mcp_tests COMMAND ciel_toolset_mcp_tests)
+
+add_executable(ciel_acp_tests
+    tests/acp_test_main.cpp
+)
+target_link_libraries(ciel_acp_tests PRIVATE ciel_core)
+target_compile_options(ciel_acp_tests PRIVATE -Wall -Wextra -Wpedantic -UNDEBUG -g)
+add_test(NAME ciel_acp_tests COMMAND ciel_acp_tests)

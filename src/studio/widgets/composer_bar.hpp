@@ -60,6 +60,8 @@ public:
     void setContextStats(int used_tokens, int max_tokens);
     void setJobsCount(int running_jobs);
     void setToolsetsCount(int enabled_toolsets);
+    void setAcpState(bool visible, const QString& label, const QString& tooltip);
+    [[nodiscard]] QPushButton* acpButton() const { return acp_btn_; }
     void setWorkingDirectory(const QString& dir);
     void setGenerating(bool generating);
     void setReadOnlyReason(const QString& reason);
@@ -83,6 +85,7 @@ signals:
     void compactRequested();
     void sessionDiffsClicked();
     void toolsetsClicked();
+    void acpClicked();
     void attachmentRejected(const QString& reason);
     void sttRequested(quint64 request_id, const QByteArray& wav_data);
     void cancelSttRequested(quint64 request_id);
@@ -124,6 +127,7 @@ private:
     QPushButton* reasoning_btn_ = nullptr;
     QPushButton* jobs_btn_ = nullptr;
     QPushButton* toolsets_btn_ = nullptr;
+    QPushButton* acp_btn_ = nullptr;
     QPushButton* mic_btn_ = nullptr;
     QPushButton* send_btn_ = nullptr;
     QWidget* dir_chip_slot_ = nullptr;
