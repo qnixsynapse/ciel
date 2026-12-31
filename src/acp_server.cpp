@@ -76,20 +76,25 @@ public:
         };
         cbs.on_tool_start = [on_update, this](size_t call_idx, const std::string& desc, const std::string& cmd) {
             if (!on_update) return;
-            const std::string tool_id = allocate_tool_call_id(call_idx);
+            const std::string kind = infer_acp_tool_kind(desc, cmd);
+            const std::string tool_id = allocate_tool_call_id(call_idx, desc, kind, cmd);
             nlohmann::json raw_input = nlohmann::json::object();
             if (!cmd.empty()) raw_input["command"] = cmd;
-            on_update(session_id_, acp_tool_call(tool_id, desc, infer_acp_tool_kind(desc, cmd), "in_progress", raw_input));
+            on_update(session_id_, acp_tool_call(tool_id, desc, kind, "in_progress", raw_input));
         };
         cbs.on_tool_update = [on_update, this](size_t call_idx, const std::string& desc, const std::string& cmd) {
             if (!on_update) return;
-            const std::string tool_id = current_tool_call_id(call_idx);
+            const std::string kind = infer_acp_tool_kind(desc, cmd);
+            std::string tool_id;
+            if (!should_emit_tool_update(call_idx, desc, kind, cmd, &tool_id)) {
+                return;
+            }
             nlohmann::json raw_input = nullptr;
             if (!cmd.empty()) {
                 raw_input = nlohmann::json{{"command", cmd}};
             }
             on_update(session_id_, acp_tool_call_update(tool_id, "in_progress", nullptr, nullptr, desc,
-                                                        infer_acp_tool_kind(desc, cmd), raw_input));
+                                                        kind, raw_input));
         };
         cbs.on_tool_output = [on_update, this](size_t call_idx, const std::string& chunk) {
             if (!on_update || chunk.empty()) return;
@@ -102,8 +107,16 @@ public:
         };
         cbs.on_tool_end = [on_update, this](size_t call_idx, bool ok) {
             if (!on_update) return;
-            const std::string tool_id = finish_tool_call_id(call_idx);
-            on_update(session_id_, acp_tool_call_update(tool_id, ok ? "completed" : "failed", nullptr, nullptr));
+            std::string pending_title;
+            std::string pending_kind;
+            std::string pending_cmd;
+            const std::string tool_id = finish_tool_call_id(call_idx, &pending_title, &pending_kind, &pending_cmd);
+            nlohmann::json raw_input = nullptr;
+            if (!pending_cmd.empty()) {
+                raw_input = nlohmann::json{{"command", pending_cmd}};
+            }
+            on_update(session_id_, acp_tool_call_update(tool_id, ok ? "completed" : "failed", nullptr, nullptr,
+                                                        pending_title, pending_kind, raw_input));
         };
         cbs.on_confirm_outside_workspace = [on_confirm](const std::string& action,
                                                         const std::string& path,
@@ -138,28 +151,112 @@ public:
     void set_temporary_mode(bool on) override { agent_->set_temporary_mode(on); }
 
 private:
-    std::string allocate_tool_call_id(size_t call_idx) {
+    static constexpr auto kToolUpdateThrottle = std::chrono::milliseconds(500);
+
+    struct ActiveToolState {
+        std::string id;
+        std::string last_title;
+        std::string last_kind;
+        std::string last_cmd;
+        std::string pending_title;
+        std::string pending_kind;
+        std::string pending_cmd;
+        std::chrono::steady_clock::time_point last_emit{};
+    };
+
+    static bool is_streaming_placeholder_title(const std::string& desc) {
+        const std::string d = to_lower_ascii(desc);
+        return d == "reading" || d.rfind("reading ", 0) == 0 ||
+               d == "writing" || d.rfind("writing ", 0) == 0 ||
+               d == "editing" || d.rfind("editing ", 0) == 0 ||
+               d == "running" || d.rfind("running ", 0) == 0 ||
+               d == "generating" || d.rfind("generating ", 0) == 0;
+    }
+
+    std::string allocate_tool_call_id(size_t call_idx,
+                                      const std::string& desc,
+                                      const std::string& kind,
+                                      const std::string& cmd) {
         std::lock_guard<std::mutex> lock(tool_ids_mutex_);
-        std::string id = "tool-" + std::to_string(next_tool_seq_++);
-        active_tool_ids_[call_idx] = id;
+        ActiveToolState st;
+        st.id = "tool-" + std::to_string(next_tool_seq_++);
+        st.last_title = desc;
+        st.last_kind = kind;
+        st.last_cmd = cmd;
+        st.last_emit = std::chrono::steady_clock::now();
+        std::string id = st.id;
+        active_tools_[call_idx] = std::move(st);
         return id;
+    }
+
+    bool should_emit_tool_update(size_t call_idx,
+                                 const std::string& desc,
+                                 const std::string& kind,
+                                 const std::string& cmd,
+                                 std::string* out_id) {
+        std::lock_guard<std::mutex> lock(tool_ids_mutex_);
+        const auto now = std::chrono::steady_clock::now();
+        auto it = active_tools_.find(call_idx);
+        if (it == active_tools_.end()) {
+            ActiveToolState st;
+            st.id = "tool-" + std::to_string(next_tool_seq_++);
+            st.last_title = desc;
+            st.last_kind = kind;
+            st.last_cmd = cmd;
+            st.last_emit = now;
+            *out_id = st.id;
+            active_tools_[call_idx] = std::move(st);
+            return true;
+        }
+        ActiveToolState& st = it->second;
+        *out_id = st.id;
+        if (desc == st.last_title && kind == st.last_kind && cmd == st.last_cmd) {
+            return false;
+        }
+        const bool throttle_ok = (now - st.last_emit) >= kToolUpdateThrottle;
+        if (is_streaming_placeholder_title(desc) && !throttle_ok) {
+            st.pending_title = desc;
+            st.pending_kind = kind;
+            st.pending_cmd = cmd;
+            return false;
+        }
+        st.last_title = desc;
+        st.last_kind = kind;
+        st.last_cmd = cmd;
+        st.pending_title.clear();
+        st.pending_kind.clear();
+        st.pending_cmd.clear();
+        st.last_emit = now;
+        return true;
     }
 
     std::string current_tool_call_id(size_t call_idx) {
         std::lock_guard<std::mutex> lock(tool_ids_mutex_);
-        auto it = active_tool_ids_.find(call_idx);
-        if (it != active_tool_ids_.end()) return it->second;
-        std::string id = "tool-" + std::to_string(next_tool_seq_++);
-        active_tool_ids_[call_idx] = id;
+        auto it = active_tools_.find(call_idx);
+        if (it != active_tools_.end()) return it->second.id;
+        ActiveToolState st;
+        st.id = "tool-" + std::to_string(next_tool_seq_++);
+        st.last_emit = std::chrono::steady_clock::now();
+        std::string id = st.id;
+        active_tools_[call_idx] = std::move(st);
         return id;
     }
 
-    std::string finish_tool_call_id(size_t call_idx) {
+    std::string finish_tool_call_id(size_t call_idx,
+                                    std::string* out_pending_title,
+                                    std::string* out_pending_kind,
+                                    std::string* out_pending_cmd) {
         std::lock_guard<std::mutex> lock(tool_ids_mutex_);
-        auto it = active_tool_ids_.find(call_idx);
-        if (it != active_tool_ids_.end()) {
-            std::string id = std::move(it->second);
-            active_tool_ids_.erase(it);
+        auto it = active_tools_.find(call_idx);
+        if (it != active_tools_.end()) {
+            if (out_pending_title && !it->second.pending_title.empty() &&
+                it->second.pending_title != it->second.last_title) {
+                *out_pending_title = it->second.pending_title;
+                if (out_pending_kind) *out_pending_kind = it->second.pending_kind;
+                if (out_pending_cmd) *out_pending_cmd = it->second.pending_cmd;
+            }
+            std::string id = std::move(it->second.id);
+            active_tools_.erase(it);
             return id;
         }
         return "tool-" + std::to_string(next_tool_seq_++);
@@ -170,7 +267,7 @@ private:
     std::string session_id_;
     std::mutex tool_ids_mutex_;
     uint64_t next_tool_seq_ = 1;
-    std::unordered_map<size_t, std::string> active_tool_ids_;
+    std::unordered_map<size_t, ActiveToolState> active_tools_;
     std::unique_ptr<Agent> agent_;
 };
 
