@@ -166,7 +166,8 @@ orb's internal firing frequencies by it.
 - [x] State-driven motion from the session-state enum.
 - [ ] Zero layout shift on chunks; no reflow of visible prose.
 - [ ] Smart scroll anchoring: auto-scroll only when pinned to the bottom.
-- [ ] Frame-rate safety: animations decoupled from blocking I/O.
+- [x] Frame-rate safety: animations decoupled from blocking I/O (viewport-driven
+      WebEngine lifecycle + lazy CoT drawers, #29).
 
 ### Qt 6 layout
 - [ ] Standard layouts/controls over bespoke geometry math (mascot painting excepted).
@@ -176,7 +177,7 @@ orb's internal firing frequencies by it.
 
 ### Agentic & tool-call UX
 - [ ] Single-turn grouping: reasoning, tool receipts, and prose under one turn.
-- [ ] Collapsed reasoning by default; long traces collapse to a preview.
+- [x] Collapsed reasoning by default; long traces collapse to a preview (#28).
 - [ ] Receipt-first tool rows (name, target, duration, status); no raw JSON walls.
 - [ ] Explicit `cancelled` / `failed` / `succeeded`; preserve partial output on interrupt.
 - [ ] Actionable approval cards with deterministic Approve/Deny paths.
@@ -190,7 +191,7 @@ orb's internal firing frequencies by it.
 
 ### Buttons & controls
 - [ ] Shared control primitives across composer, headers, tool receipts.
-- [ ] Slot-locked Send/Stop swap; no composer reflow.
+- [x] Slot-locked Send/Stop swap; no composer reflow.
 - [ ] Consistent `Esc`, `Enter`/`Shift+Enter`, visible focus rings.
 - [ ] No toast spam; report outcomes inline.
 
