@@ -165,7 +165,8 @@ orb's internal firing frequencies by it.
 ### Streaming & mascot
 - [x] State-driven motion from the session-state enum.
 - [ ] Zero layout shift on chunks; no reflow of visible prose.
-- [ ] Smart scroll anchoring: auto-scroll only when pinned to the bottom.
+- [x] Smart scroll anchoring: auto-scroll only when pinned to the bottom
+      (36px threshold; `programmatic_scroll_` guard vs manual scrolling).
 - [x] Frame-rate safety: animations decoupled from blocking I/O (viewport-driven
       WebEngine lifecycle + lazy CoT drawers, #29).
 
