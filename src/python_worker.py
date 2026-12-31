@@ -760,6 +760,10 @@ class _Helper:
 class _Helpers:
     """Background ACP helper monitoring: helpers.monitor(helper_id=None, tail=20, include_finished=True)."""
 
+    @staticmethod
+    def _rpc(payload: dict) -> dict:
+        return _Helper._rpc(payload)
+
     @classmethod
     def monitor(cls, helper_id=None, tail: int = 20, include_finished: bool = True) -> list:
         """Return live snapshot dicts for helpers (one if `helper_id` given), each with an output `tail`."""

@@ -308,9 +308,9 @@ ComposerBar::ComposerBar(ThemeManager* theme, QWidget* parent)
     chips_layout_->addWidget(jobs_btn_);
 
     helpers_btn_ = makeChip(QStringLiteral("helpers: 0"));
-    helpers_btn_->setToolTip(QStringLiteral("Running background helpers"));
+    helpers_btn_->setToolTip(QStringLiteral("Background helpers & agent sessions"));
     helpers_btn_->hide();
-    connect(helpers_btn_, &QPushButton::clicked, this, &ComposerBar::helpersClicked);
+    connect(helpers_btn_, &QPushButton::clicked, this, &ComposerBar::toggleHelpersPopover);
     chips_layout_->addWidget(helpers_btn_);
 
     toolsets_btn_ = makeChip(QStringLiteral("toolsets: 0"));
@@ -318,12 +318,6 @@ ComposerBar::ComposerBar(ThemeManager* theme, QWidget* parent)
     toolsets_btn_->hide();
     connect(toolsets_btn_, &QPushButton::clicked, this, &ComposerBar::toolsetsClicked);
     chips_layout_->addWidget(toolsets_btn_);
-
-    acp_btn_ = makeChip(QStringLiteral("acp"));
-    acp_btn_->setToolTip(QStringLiteral("External ACP agents"));
-    acp_btn_->hide();
-    connect(acp_btn_, &QPushButton::clicked, this, &ComposerBar::acpClicked);
-    chips_layout_->addWidget(acp_btn_);
 
     chips_layout_->addStretch(1);
     shell_v->addWidget(chips_bar_);
@@ -354,6 +348,10 @@ ComposerBar::ComposerBar(ThemeManager* theme, QWidget* parent)
     model_popover_ = new QFrame(this, Qt::Popup | Qt::FramelessWindowHint);
     model_popover_->setObjectName(QStringLiteral("studioPopover"));
     model_popover_->setMinimumWidth(270);
+
+    helpers_popover_ = new QFrame(this, Qt::Popup | Qt::FramelessWindowHint);
+    helpers_popover_->setObjectName(QStringLiteral("studioPopover"));
+    helpers_popover_->setMinimumWidth(290);
 
     connect(theme_, &ThemeManager::themeChanged, this, &ComposerBar::applyTheme);
     updateAttachButtonState();
@@ -558,7 +556,7 @@ void ComposerBar::rebuildAttachmentChips() {
         QLayoutItem* item = chips_layout_->itemAt(i);
         QWidget* w = item ? item->widget() : nullptr;
         if (!w || w == model_btn_ || w == reasoning_btn_ || w == jobs_btn_ ||
-            w == helpers_btn_ || w == toolsets_btn_ || w == acp_btn_) {
+            w == helpers_btn_ || w == toolsets_btn_) {
             continue;
         }
         chips_layout_->takeAt(i);
@@ -915,16 +913,43 @@ void ComposerBar::setHelpersCount(int running_helpers) {
     updateFooterChips();
 }
 
+void ComposerBar::setHelpers(const QVector<HelperSummary>& helpers) {
+    helpers_ = helpers;
+    int running = 0;
+    for (const auto& h : helpers_) {
+        if (h.status == QLatin1String("starting") || h.status == QLatin1String("running") ||
+            h.status == QLatin1String("steering")) {
+            ++running;
+        }
+    }
+    helpers_count_ = running;
+    updateFooterChips();
+    if (helpers_popover_ && helpers_popover_->isVisible()) {
+        rebuildHelpersPopover();
+    }
+}
+
+void ComposerBar::setHelperProfiles(const std::vector<ciel::AcpAgentProfile>& profiles) {
+    helper_profiles_ = profiles;
+    updateFooterChips();
+    if (helpers_popover_ && helpers_popover_->isVisible()) {
+        rebuildHelpersPopover();
+    }
+}
+
+void ComposerBar::setInteractiveHelperState(bool running, bool connected, const QString& agent_name) {
+    interactive_helper_running_ = running;
+    interactive_helper_connected_ = connected;
+    interactive_helper_name_ = agent_name;
+    updateFooterChips();
+    if (helpers_popover_ && helpers_popover_->isVisible()) {
+        rebuildHelpersPopover();
+    }
+}
+
 void ComposerBar::setToolsetsCount(int enabled_toolsets) {
     toolsets_count_ = qMax(0, enabled_toolsets);
     updateFooterChips();
-}
-
-void ComposerBar::setAcpState(bool visible, const QString& label, const QString& tooltip) {
-    if (!acp_btn_) return;
-    acp_btn_->setText(label);
-    acp_btn_->setToolTip(tooltip);
-    acp_btn_->setVisible(visible);
 }
 
 void ComposerBar::updateFooterChips() {
@@ -933,8 +958,37 @@ void ComposerBar::updateFooterChips() {
         jobs_btn_->setVisible(jobs_count_ > 0);
     }
     if (helpers_btn_) {
-        helpers_btn_->setText(QStringLiteral("helpers: %1").arg(helpers_count_));
-        helpers_btn_->setVisible(helpers_count_ > 0);
+        int enabled_profiles = 0;
+        for (const auto& p : helper_profiles_) {
+            if (p.enabled && !p.command.empty()) ++enabled_profiles;
+        }
+        if (interactive_helper_running_) {
+            if (interactive_helper_connected_) {
+                const QString name = interactive_helper_name_.isEmpty()
+                    ? QStringLiteral("helper")
+                    : interactive_helper_name_;
+                helpers_btn_->setText(QStringLiteral("helpers: %1 \u25cf").arg(name));
+                helpers_btn_->setToolTip(QStringLiteral("Connected to %1 — click to manage helpers").arg(name));
+            } else {
+                helpers_btn_->setText(QStringLiteral("helpers: connecting\u2026"));
+                helpers_btn_->setToolTip(QStringLiteral("Connecting to helper agent — click to cancel"));
+            }
+            helpers_btn_->setVisible(true);
+        } else if (helpers_count_ > 0) {
+            helpers_btn_->setText(QStringLiteral("helpers: %1").arg(helpers_count_));
+            helpers_btn_->setToolTip(QStringLiteral("%1 running background %2 — click to inspect or manage")
+                .arg(helpers_count_)
+                .arg(helpers_count_ == 1 ? QStringLiteral("helper") : QStringLiteral("helpers")));
+            helpers_btn_->setVisible(true);
+        } else if (!helpers_.isEmpty() || enabled_profiles > 0) {
+            helpers_btn_->setText(QStringLiteral("helpers"));
+            helpers_btn_->setToolTip(QStringLiteral("Background helpers & agent profiles"));
+            helpers_btn_->setVisible(true);
+        } else {
+            helpers_btn_->setText(QStringLiteral("helpers: 0"));
+            helpers_btn_->setToolTip(QStringLiteral("Running background helpers"));
+            helpers_btn_->setVisible(false);
+        }
     }
     if (toolsets_btn_) {
         toolsets_btn_->setText(QStringLiteral("toolsets: %1").arg(toolsets_count_));
@@ -1500,6 +1554,260 @@ void ComposerBar::rebuildModelPopover() {
     }
 }
 
+void ComposerBar::toggleHelpersPopover() {
+    if (!helpers_popover_) return;
+    if (helpers_popover_->isVisible()) {
+        helpers_popover_->hide();
+        return;
+    }
+    emit helpersRefreshRequested();
+    rebuildHelpersPopover();
+    positionPopover(helpers_popover_, helpers_btn_, false);
+}
+
+void ComposerBar::rebuildHelpersPopover() {
+    if (!helpers_popover_) return;
+    if (helpers_popover_->layout()) {
+        QLayoutItem* child = nullptr;
+        while ((child = helpers_popover_->layout()->takeAt(0)) != nullptr) {
+            if (auto* w = child->widget()) {
+                w->hide();
+                w->setParent(nullptr);
+                w->deleteLater();
+            }
+            delete child;
+        }
+        delete helpers_popover_->layout();
+    }
+
+    const auto& pal = theme_->palette();
+    auto* layout = new QVBoxLayout(helpers_popover_);
+    layout->setContentsMargins(10, 10, 10, 10);
+    layout->setSpacing(6);
+
+    auto is_running = [](const QString& status) {
+        return status == QLatin1String("starting") ||
+               status == QLatin1String("running") ||
+               status == QLatin1String("steering");
+    };
+
+    // Header row: HELPERS + refresh button
+    auto* hdr_row = new QWidget(helpers_popover_);
+    auto* hdr_lay = new QHBoxLayout(hdr_row);
+    hdr_lay->setContentsMargins(2, 0, 0, 0);
+    hdr_lay->setSpacing(6);
+    auto* hdr_lbl = new QLabel(QStringLiteral("HELPERS"), hdr_row);
+    hdr_lbl->setStyleSheet(QStringLiteral("font-size: 10px; font-weight: 600; color: %1;").arg(pal.textMuted.name()));
+    hdr_lay->addWidget(hdr_lbl);
+    hdr_lay->addStretch(1);
+    auto* refresh_btn = new QPushButton(QStringLiteral("Refresh"), hdr_row);
+    refresh_btn->setCursor(Qt::PointingHandCursor);
+    refresh_btn->setStyleSheet(QStringLiteral(
+        "QPushButton { background: transparent; border: none; color: %1; font-size: 11px; padding: 2px 6px; border-radius: 5px; }"
+        "QPushButton:hover { background-color: %2; color: %3; }"
+    ).arg(pal.textSecondary.name(), pal.hoverBg.name(), pal.textPrimary.name()));
+    connect(refresh_btn, &QPushButton::clicked, this, &ComposerBar::helpersRefreshRequested);
+    hdr_lay->addWidget(refresh_btn);
+    layout->addWidget(hdr_row);
+
+    // Split helpers into running and recent finished
+    QVector<HelperSummary> running_list;
+    QVector<HelperSummary> finished_list;
+    for (const auto& h : helpers_) {
+        if (is_running(h.status)) {
+            running_list.push_back(h);
+        } else {
+            finished_list.push_back(h);
+        }
+    }
+
+    auto add_helper_row = [&](const HelperSummary& h, bool active) {
+        auto* row = new QFrame(helpers_popover_);
+        row->setProperty("helperPopoverRow", true);
+        row->setStyleSheet(QStringLiteral(
+            "QFrame { background-color: %1; border: 1px solid %2; border-radius: 8px; }"
+        ).arg(pal.surfaceBg.name(), pal.borderSubtle.name()));
+        auto* rl = new QHBoxLayout(row);
+        rl->setContentsMargins(8, 6, 6, 6);
+        rl->setSpacing(6);
+
+        auto* dot = new QLabel(row);
+        dot->setFixedSize(8, 8);
+        const QColor dot_color = active
+            ? pal.toolColor
+            : (h.status == QLatin1String("done") ? pal.textMuted : pal.dangerColor);
+        dot->setStyleSheet(QStringLiteral("background-color: %1; border-radius: 4px; border: none;").arg(dot_color.name()));
+        rl->addWidget(dot, 0, Qt::AlignVCenter);
+
+        auto* info_lay = new QVBoxLayout();
+        info_lay->setContentsMargins(0, 0, 0, 0);
+        info_lay->setSpacing(1);
+        const QString title = h.task.isEmpty()
+            ? QStringLiteral("#%1 %2").arg(h.id).arg(h.agentName.isEmpty() ? QStringLiteral("helper") : h.agentName)
+            : QStringLiteral("#%1 %2").arg(h.id).arg(h.task);
+        auto* title_lbl = new QLabel(title, row);
+        title_lbl->setStyleSheet(QStringLiteral("font-size: 12px; font-weight: 500; color: %1; border: none; background: transparent;")
+            .arg(pal.textPrimary.name()));
+        info_lay->addWidget(title_lbl);
+
+        QString detail = h.status;
+        if (active) {
+            if (!h.lastTool.isEmpty()) detail = h.lastTool;
+            else if (!h.lastThought.isEmpty()) detail = h.lastThought.simplified();
+            else if (!h.lastMessage.isEmpty()) detail = h.lastMessage.simplified();
+        } else if (!h.error.isEmpty()) {
+            detail = h.error.simplified();
+        }
+        if (detail.size() > 54) detail = detail.left(51) + QStringLiteral("\u2026");
+        auto* sub_lbl = new QLabel(detail, row);
+        sub_lbl->setStyleSheet(QStringLiteral("font-size: 10.5px; color: %1; border: none; background: transparent;")
+            .arg(pal.textMuted.name()));
+        info_lay->addWidget(sub_lbl);
+        rl->addLayout(info_lay, 1);
+
+        if (active) {
+            auto* stop_btn = new QPushButton(QStringLiteral("Stop"), row);
+            stop_btn->setProperty("helperPopoverStopBtn", true);
+            stop_btn->setCursor(Qt::PointingHandCursor);
+            stop_btn->setStyleSheet(QStringLiteral(
+                "QPushButton { background: transparent; border: 1px solid %1; border-radius: 5px; padding: 2px 7px; font-size: 11px; color: %2; }"
+                "QPushButton:hover { background-color: %3; color: %4; }"
+            ).arg(pal.border.name(), pal.textSecondary.name(), pal.hoverBg.name(), pal.textPrimary.name()));
+            const int hid = h.id;
+            connect(stop_btn, &QPushButton::clicked, this, [this, hid]() {
+                emit helperStopRequested(hid);
+            });
+            rl->addWidget(stop_btn, 0, Qt::AlignVCenter);
+        } else {
+            auto* status_lbl = new QLabel(h.status, row);
+            status_lbl->setStyleSheet(QStringLiteral("font-size: 10.5px; color: %1; border: none; background: transparent;")
+                .arg(pal.textMuted.name()));
+            rl->addWidget(status_lbl, 0, Qt::AlignVCenter);
+        }
+
+        layout->addWidget(row);
+    };
+
+    if (running_list.isEmpty() && finished_list.isEmpty()) {
+        auto* empty_lbl = new QLabel(QStringLiteral("No active background helpers"), helpers_popover_);
+        empty_lbl->setStyleSheet(QStringLiteral("font-size: 12px; padding: 4px 4px; color: %1;").arg(pal.textSecondary.name()));
+        layout->addWidget(empty_lbl);
+    } else {
+        const int run_n = qMin<int>(running_list.size(), 5);
+        for (int i = 0; i < run_n; ++i) {
+            add_helper_row(running_list[running_list.size() - 1 - i], true);
+        }
+        const int fin_n = qMin<int>(finished_list.size(), running_list.isEmpty() ? 3 : 2);
+        for (int i = 0; i < fin_n; ++i) {
+            add_helper_row(finished_list[finished_list.size() - 1 - i], false);
+        }
+    }
+
+    // Interactive helper session / launchable profiles section
+    bool has_enabled_profile = false;
+    for (const auto& p : helper_profiles_) {
+        if (p.enabled && !p.command.empty()) {
+            has_enabled_profile = true;
+            break;
+        }
+    }
+    if (interactive_helper_running_ || has_enabled_profile) {
+        auto* sep = new QFrame(helpers_popover_);
+        sep->setFrameShape(QFrame::HLine);
+        sep->setStyleSheet(QStringLiteral("color: %1; margin: 2px 0;").arg(pal.borderSubtle.name()));
+        layout->addWidget(sep);
+
+        auto* agents_hdr = new QLabel(
+            interactive_helper_running_ ? QStringLiteral("ACTIVE SESSION") : QStringLiteral("LAUNCH AGENT"),
+            helpers_popover_);
+        agents_hdr->setStyleSheet(QStringLiteral("font-size: 10px; font-weight: 600; color: %1; padding-left: 2px;")
+            .arg(pal.textMuted.name()));
+        layout->addWidget(agents_hdr);
+
+        if (interactive_helper_running_) {
+            auto* active_btn = new QPushButton(
+                QStringLiteral("Disconnect %1").arg(interactive_helper_name_.isEmpty() ? QStringLiteral("helper") : interactive_helper_name_),
+                helpers_popover_);
+            active_btn->setCursor(Qt::PointingHandCursor);
+            active_btn->setStyleSheet(QStringLiteral(
+                "QPushButton { text-align: left; padding: 6px 8px; border-radius: 7px; border: 1px solid %1; background-color: %2; color: %3; font-size: 12px; }"
+                "QPushButton:hover { background-color: %4; }"
+            ).arg(pal.border.name(), pal.surfaceBg.name(), pal.textPrimary.name(), pal.hoverBg.name()));
+            connect(active_btn, &QPushButton::clicked, this, [this]() {
+                helpers_popover_->hide();
+                emit stopInteractiveHelperRequested();
+            });
+            layout->addWidget(active_btn);
+        } else {
+            for (const auto& profile : helper_profiles_) {
+                if (!profile.enabled || profile.command.empty()) continue;
+                auto* launch_btn = new QPushButton(
+                    QString::fromStdString(profile.name),
+                    helpers_popover_);
+                launch_btn->setCursor(Qt::PointingHandCursor);
+                launch_btn->setStyleSheet(QStringLiteral(
+                    "QPushButton { text-align: left; padding: 6px 8px; border-radius: 7px; border: none; background: transparent; color: %1; font-size: 12px; }"
+                    "QPushButton:hover { background-color: %2; }"
+                ).arg(pal.textPrimary.name(), pal.hoverBg.name()));
+                connect(launch_btn, &QPushButton::clicked, this, [this, profile]() {
+                    helpers_popover_->hide();
+                    emit launchHelperProfileRequested(profile);
+                });
+                layout->addWidget(launch_btn);
+            }
+        }
+    }
+
+    // Footer actions
+    auto* sep_foot = new QFrame(helpers_popover_);
+    sep_foot->setFrameShape(QFrame::HLine);
+    sep_foot->setStyleSheet(QStringLiteral("color: %1; margin: 2px 0;").arg(pal.borderSubtle.name()));
+    layout->addWidget(sep_foot);
+
+    auto* foot_row = new QWidget(helpers_popover_);
+    auto* foot_lay = new QHBoxLayout(foot_row);
+    foot_lay->setContentsMargins(0, 0, 0, 0);
+    foot_lay->setSpacing(6);
+
+    if (!helpers_.isEmpty()) {
+        auto* sidebar_btn = new QPushButton(QStringLiteral("Show in sidebar"), foot_row);
+        sidebar_btn->setCursor(Qt::PointingHandCursor);
+        sidebar_btn->setStyleSheet(QStringLiteral(
+            "QPushButton { background: transparent; border: none; color: %1; font-size: 11.5px; padding: 4px 6px; border-radius: 6px; }"
+            "QPushButton:hover { background-color: %2; color: %3; }"
+        ).arg(pal.textSecondary.name(), pal.hoverBg.name(), pal.textPrimary.name()));
+        connect(sidebar_btn, &QPushButton::clicked, this, [this]() {
+            helpers_popover_->hide();
+            emit helpersClicked();
+        });
+        foot_lay->addWidget(sidebar_btn);
+    }
+
+    foot_lay->addStretch(1);
+
+    auto* manage_btn = new QPushButton(QStringLiteral("Manage helpers\u2026"), foot_row);
+    manage_btn->setCursor(Qt::PointingHandCursor);
+    manage_btn->setStyleSheet(QStringLiteral(
+        "QPushButton { background: transparent; border: none; color: %1; font-size: 11.5px; padding: 4px 6px; border-radius: 6px; }"
+        "QPushButton:hover { background-color: %2; color: %3; }"
+    ).arg(pal.accent.name(), pal.hoverBg.name(), pal.accent.name()));
+    connect(manage_btn, &QPushButton::clicked, this, [this]() {
+        helpers_popover_->hide();
+        emit manageHelpersRequested();
+    });
+    foot_lay->addWidget(manage_btn);
+    layout->addWidget(foot_row);
+
+    if (helpers_popover_->isVisible()) {
+        for (int i = 0; i < layout->count(); ++i) {
+            if (auto* w = layout->itemAt(i)->widget()) {
+                w->show();
+            }
+        }
+        positionPopover(helpers_popover_, helpers_btn_, false);
+    }
+}
+
 void ComposerBar::applyTheme() {
     const auto& pal = theme_->palette();
 
@@ -1561,7 +1869,6 @@ void ComposerBar::applyTheme() {
     if (jobs_btn_) jobs_btn_->setStyleSheet(chip_css);
     if (helpers_btn_) helpers_btn_->setStyleSheet(chip_css);
     if (toolsets_btn_) toolsets_btn_->setStyleSheet(chip_css);
-    if (acp_btn_) acp_btn_->setStyleSheet(chip_css);
 
     // .fig Send button: 32x32 circle, accent fill
     send_btn_->setStyleSheet(QStringLiteral(R"(

@@ -1335,26 +1335,43 @@ void test_settings_acp_rows(const fs::path&) {
 } // namespace
 
 void test_helpers_ui_widgets(const fs::path&) {
-    // ComposerBar: helpers chip hidden at 0, count text/visibility, click signal.
+    // ComposerBar: helpers chip hidden at 0, count text/visibility, no separate acp chip, popover rows & signals.
     ciel::studio::ThemeManager theme;
     ciel::studio::ComposerBar composer(&theme);
-    QPushButton* helpers_btn = nullptr;
-    for (auto* b : composer.findChildren<QPushButton*>()) {
-        if (b->text().startsWith(QLatin1String("helpers:"))) {
-            helpers_btn = b;
-            break;
-        }
-    }
+    QPushButton* helpers_btn = composer.helpersButton();
     assert(helpers_btn != nullptr);
     assert(helpers_btn->isHidden());
+    for (auto* b : composer.findChildren<QPushButton*>()) {
+        assert(!b->text().startsWith(QLatin1String("acp")));
+    }
     composer.setHelpersCount(2);
     assert(helpers_btn->text() == QLatin1String("helpers: 2"));
     assert(!helpers_btn->isHidden());
-    int clicks = 0;
-    QObject::connect(helpers_btn, &QPushButton::clicked, [&]() { ++clicks; });
-    helpers_btn->click();
-    assert(clicks == 1);
     composer.setHelpersCount(0);
+    assert(helpers_btn->isHidden());
+
+    ciel::studio::HelperSummary bh;
+    bh.id = 7;
+    bh.agentName = QStringLiteral("ciel");
+    bh.task = QStringLiteral("audit");
+    bh.status = QStringLiteral("running");
+    bh.lastTool = QStringLiteral("file.read [in_progress]");
+    composer.setHelpers({bh});
+    assert(!helpers_btn->isHidden());
+    assert(helpers_btn->text() == QLatin1String("helpers: 1"));
+    int stopped_from_popover = -1;
+    QObject::connect(&composer, &ciel::studio::ComposerBar::helperStopRequested,
+                     [&](int id) { stopped_from_popover = id; });
+    helpers_btn->click();
+    QCoreApplication::processEvents();
+    for (auto* b : composer.findChildren<QPushButton*>()) {
+        if (b->property("helperPopoverStopBtn").toBool()) {
+            b->click();
+            break;
+        }
+    }
+    assert(stopped_from_popover == 7);
+    composer.setHelpers({});
     assert(helpers_btn->isHidden());
 
     // SidebarWidget: helper rows, activity snippet, finished toggle, stop signal.

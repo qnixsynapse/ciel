@@ -472,6 +472,7 @@ void AgentBridge::createAgent() {
                 emit helpersUpdated(helpers);
                 emit noticeMessage(notice);
             }, Qt::QueuedConnection);
+            dispatchSystemEvent(ciel::format_helper_completion_event(snap), /*explicit_wake=*/true);
         },
         [this](const std::vector<ciel::HelperSnapshot>&) {
             auto helpers = snapshotHelpers();
@@ -480,10 +481,13 @@ void AgentBridge::createAgent() {
             }, Qt::QueuedConnection);
         },
         [this](const ciel::HelperSnapshot& snap, const std::string& message) {
+            const std::string label = snap.task.empty() ? snap.agent_name : snap.task;
             auto notice = QString::fromStdString("Helper #" + std::to_string(snap.id) + ": " + message);
             QMetaObject::invokeMethod(this, [this, notice]() {
                 emit noticeMessage(notice);
             }, Qt::QueuedConnection);
+            dispatchSystemEvent("Helper notice (#" + std::to_string(snap.id) + " " + label + "): " + message,
+                                /*explicit_wake=*/true);
         }
     );
 }

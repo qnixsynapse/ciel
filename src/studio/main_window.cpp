@@ -693,7 +693,14 @@ void MainWindow::wireSignals() {
             sidebar_->setVisible(true);
         }
     });
-    connect(composer, &ComposerBar::acpClicked, this, &MainWindow::handleAcpButton);
+    connect(composer, &ComposerBar::helperStopRequested, bridge_, &AgentBridge::stopHelper);
+    connect(composer, &ComposerBar::helpersRefreshRequested, bridge_, &AgentBridge::refreshHelpers);
+    connect(composer, &ComposerBar::launchHelperProfileRequested, this, &MainWindow::startAcpAgent);
+    connect(composer, &ComposerBar::stopInteractiveHelperRequested, this, &MainWindow::stopAcpAgent);
+    connect(composer, &ComposerBar::manageHelpersRequested, this, [this]() {
+        handleOpenSettings();
+        settings_page_->setActiveSection(SettingsPage::Section::AcpAgents);
+    });
     acp_profiles_ = bridge_->config().acp_agents;
     updateAcpChip();
     connect(sidebar_, &SidebarWidget::threadSelected, this, [this](const QString& tid) {
@@ -1004,12 +1011,7 @@ void MainWindow::wireSignals() {
     connect(bridge_, &AgentBridge::helpersUpdated, this, [this](const QVector<HelperSummary>& helpers) {
         if (sidebar_) sidebar_->setHelpers(helpers);
         if (chat_view_ && chat_view_->composer()) {
-            int running = 0;
-            for (const auto& h : helpers) {
-                if (h.status == QLatin1String("starting") || h.status == QLatin1String("running") ||
-                    h.status == QLatin1String("steering")) ++running;
-            }
-            chat_view_->composer()->setHelpersCount(running);
+            chat_view_->composer()->setHelpers(helpers);
         }
     });
     connect(sidebar_, &SidebarWidget::helperStopRequested, bridge_, &AgentBridge::stopHelper);
@@ -1424,76 +1426,11 @@ bool MainWindow::acpActive() const {
 void MainWindow::updateAcpChip() {
     if (!chat_view_ || !chat_view_->composer()) return;
     ComposerBar* composer = chat_view_->composer();
-
-    int enabled_count = 0;
-    for (const auto& profile : acp_profiles_) {
-        if (profile.enabled && !profile.command.empty()) {
-            ++enabled_count;
-        }
-    }
-
-    if (acp_client_ && acp_client_->isRunning()) {
-        if (acp_client_->isHandshakeDone()) {
-            const QString name = acp_client_->agentName().isEmpty()
-                ? QStringLiteral("agent")
-                : acp_client_->agentName();
-            composer->setAcpState(
-                true,
-                QStringLiteral("acp: %1 \u25cf").arg(name),
-                QStringLiteral("Connected to %1 — click to stop").arg(name));
-        } else {
-            composer->setAcpState(
-                true,
-                QStringLiteral("acp: connecting…"),
-                QStringLiteral("Connecting to ACP agent — click to cancel"));
-        }
-        return;
-    }
-
-    if (enabled_count > 0) {
-        composer->setAcpState(
-            true,
-            QStringLiteral("acp: %1").arg(enabled_count),
-            QStringLiteral("Launch an external ACP agent"));
-    } else {
-        composer->setAcpState(false, QStringLiteral("acp"), QStringLiteral("External ACP agents"));
-    }
-}
-
-void MainWindow::handleAcpButton() {
-    if (acp_client_ && acp_client_->isRunning()) {
-        stopAcpAgent();
-        return;
-    }
-    QMenu menu(this);
-    bool any_enabled = false;
-    for (const auto& profile : acp_profiles_) {
-        if (!profile.enabled || profile.command.empty()) continue;
-        any_enabled = true;
-        const QString label = QString::fromStdString(profile.name);
-        QAction* action = menu.addAction(label);
-        connect(action, &QAction::triggered, this, [this, profile]() {
-            startAcpAgent(profile);
-        });
-    }
-    if (!any_enabled) {
-        updateAcpChip();
-        return;
-    }
-    menu.addSeparator();
-    QAction* manage = menu.addAction(QStringLiteral("Manage agents..."));
-    connect(manage, &QAction::triggered, this, [this]() {
-        handleOpenSettings();
-        settings_page_->setActiveSection(SettingsPage::Section::AcpAgents);
-    });
-    if (chat_view_ && chat_view_->composer() && chat_view_->composer()->acpButton()) {
-        QPushButton* anchor = chat_view_->composer()->acpButton();
-        const QSize hint = menu.sizeHint();
-        const QPoint top_left = anchor->mapToGlobal(QPoint(0, -hint.height() - 4));
-        menu.exec(top_left);
-    } else {
-        menu.exec(QCursor::pos());
-    }
+    composer->setHelperProfiles(acp_profiles_);
+    const bool running = acp_client_ && acp_client_->isRunning();
+    const bool connected = running && acp_client_->isHandshakeDone();
+    const QString name = (running && acp_client_) ? acp_client_->agentName() : QString();
+    composer->setInteractiveHelperState(running, connected, name);
 }
 
 void MainWindow::startAcpAgent(const ciel::AcpAgentProfile& profile) {

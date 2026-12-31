@@ -185,6 +185,7 @@ void test_spawn_streaming_done(const MockEnv& env) {
 
     auto r = spawn_mock(mgr, "summarize the repo");
     assert(r.ok);
+    assert(r.snapshot.ok);
     assert(r.snapshot.id == 1);
     assert(r.snapshot.status == "starting" || r.snapshot.status == "running");
     assert(r.snapshot.task == "task: summarize the repo");
@@ -405,6 +406,7 @@ void test_rpc_roundtrip(const MockEnv& env) {
     auto r = mgr.handle_rpc(nlohmann::json{
         {"type", "helper_spawn"}, {"prompt", "gate for rpc"}, {"agent", "mock"}, {"task", "rpc task"}});
     assert(r.value("ok", false));
+    assert(r["helper"].value("ok", false));
     const int id = r["helper"]["id"].get<int>();
     assert(r["helper"]["status"].get<std::string>() == "starting" ||
            r["helper"]["status"].get<std::string>() == "running");

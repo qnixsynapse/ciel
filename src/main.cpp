@@ -1104,6 +1104,20 @@ int main(int argc, char** argv) {
         }
     );
 
+    agent.set_helper_callbacks(
+        [&](const ciel::HelperSnapshot& snap) {
+            tui.ring_bell();
+            dispatch_system_event(ciel::format_helper_completion_event(snap), /*explicit_wake=*/true);
+        },
+        nullptr,
+        [&](const ciel::HelperSnapshot& snap, const std::string& message) {
+            const std::string label = snap.task.empty() ? snap.agent_name : snap.task;
+            tui.add_warning("⚠ Helper #" + std::to_string(snap.id) + ": " + message);
+            dispatch_system_event("Helper notice (#" + std::to_string(snap.id) + " " + label + "): " + message,
+                                  /*explicit_wake=*/true);
+        }
+    );
+
     std::thread worker([&]() {
         agent.initialize();
         tui.set_input_modalities(agent.active_model_modalities(), agent.active_model());

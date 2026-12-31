@@ -60,9 +60,11 @@ public:
     void setContextStats(int used_tokens, int max_tokens);
     void setJobsCount(int running_jobs);
     void setHelpersCount(int running_helpers);
+    void setHelpers(const QVector<HelperSummary>& helpers);
+    void setHelperProfiles(const std::vector<ciel::AcpAgentProfile>& profiles);
+    void setInteractiveHelperState(bool running, bool connected, const QString& agent_name = QString());
     void setToolsetsCount(int enabled_toolsets);
-    void setAcpState(bool visible, const QString& label, const QString& tooltip);
-    [[nodiscard]] QPushButton* acpButton() const { return acp_btn_; }
+    [[nodiscard]] QPushButton* helpersButton() const { return helpers_btn_; }
     void setWorkingDirectory(const QString& dir);
     void setGenerating(bool generating);
     void setReadOnlyReason(const QString& reason);
@@ -87,7 +89,11 @@ signals:
     void sessionDiffsClicked();
     void toolsetsClicked();
     void helpersClicked();
-    void acpClicked();
+    void helperStopRequested(int helper_id);
+    void helpersRefreshRequested();
+    void launchHelperProfileRequested(const ciel::AcpAgentProfile& profile);
+    void stopInteractiveHelperRequested();
+    void manageHelpersRequested();
     void attachmentRejected(const QString& reason);
     void sttRequested(quint64 request_id, const QByteArray& wav_data);
     void cancelSttRequested(quint64 request_id);
@@ -99,6 +105,7 @@ private slots:
     void adjustInputHeight();
     void showAttachMenu();
     void toggleModelPopover();
+    void toggleHelpersPopover();
     void toggleEffortMenu();
     void applyTheme();
 
@@ -114,6 +121,7 @@ private:
     void attachDirectory();
     void rebuildAttachmentChips();
     void rebuildModelPopover();
+    void rebuildHelpersPopover();
     void updateFooterChips();
     void updateChangedFilesBadge();
     void positionPopover(QFrame* popup, QWidget* anchor, bool align_right);
@@ -130,7 +138,6 @@ private:
     QPushButton* jobs_btn_ = nullptr;
     QPushButton* helpers_btn_ = nullptr;
     QPushButton* toolsets_btn_ = nullptr;
-    QPushButton* acp_btn_ = nullptr;
     QPushButton* mic_btn_ = nullptr;
     QPushButton* send_btn_ = nullptr;
     QWidget* dir_chip_slot_ = nullptr;
@@ -138,6 +145,7 @@ private:
     QPushButton* changed_files_btn_ = nullptr;
 
     QFrame* model_popover_ = nullptr;
+    QFrame* helpers_popover_ = nullptr;
 
     struct AttachedMedia {
         QString name;
@@ -172,6 +180,11 @@ private:
     QString effort_ = QStringLiteral("Auto");
     int jobs_count_ = 0;
     int helpers_count_ = 0;
+    QVector<HelperSummary> helpers_;
+    std::vector<ciel::AcpAgentProfile> helper_profiles_;
+    bool interactive_helper_running_ = false;
+    bool interactive_helper_connected_ = false;
+    QString interactive_helper_name_;
     int toolsets_count_ = 0;
     bool generating_ = false;
     QString read_only_reason_;

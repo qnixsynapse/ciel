@@ -116,7 +116,7 @@ struct HelperManager::Helper {
     std::string error;
     std::string log_path;
     size_t total_events = 0;
-    bool ok = false;
+    bool ok = true; // healthy while starting/running/steering; set to false on failure/cancel
     bool finished = false;
     std::deque<std::string> ring;        // human-readable tail lines
     std::deque<std::string> steer_queue; // pending prompts (initial + steering)

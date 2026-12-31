@@ -71,7 +71,6 @@ private slots:
                               const QStringList& attached_files,
                               const QString& response_text);
     void handleQuitRequested();
-    void handleAcpButton();
     void applyTheme();
     void enterDreamView(bool trigger_if_due = false);
     void exitDreamView();
