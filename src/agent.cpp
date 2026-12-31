@@ -1368,22 +1368,22 @@ void Agent::describe_tool_call(
         std::string mode = get_str("mode");
         std::string content = get_str("content");
         if (mode == "record") {
-            *out_desc = "updating memories";
+            *out_desc = "updated memories";
             *out_cmd = content;
         } else {
-            *out_desc = "searching memories";
+            *out_desc = "searched memories";
             if (!content.empty()) *out_cmd = "query=" + content;
         }
     } else if (name == "memory_read") {
         std::string q = get_str("query");
-        *out_desc = q.empty() ? "Memory: search" : ("Memory: search \"" + q + "\"");
+        *out_desc = "searched memories";
         if (!q.empty()) *out_cmd = "query=" + q;
     } else if (name == "memory_record") {
         std::string cat = get_str("category");
         std::string imp = get_str("importance");
         if (cat.empty()) cat = "fact";
         if (imp.empty()) imp = "normal";
-        *out_desc = "Memory: record [" + cat + "/" + imp + "]";
+        *out_desc = "recorded memory [" + cat + "/" + imp + "]";
         *out_cmd = get_str("content");
     }
     // Other tools: the tool name is the description, matching streaming.
@@ -3125,10 +3125,11 @@ void Agent::run_turn_with_message(json initial_message) {
                     }
                 } else if (tool_calls[idx].name == "memory_read") {
                     std::string q = extract_partial_json_string(tool_calls[idx].arguments, "query");
-                    p_desc = q.empty() ? "Memory: search" : ("Memory: search \"" + q + "\"");
+                    p_desc = "searching memories";
+                    if (!q.empty()) p_cmd = "query=" + q;
                 } else if (tool_calls[idx].name == "memory_record") {
                     std::string c = extract_partial_json_string(tool_calls[idx].arguments, "content");
-                    p_desc = "Memory: record note";
+                    p_desc = "updating memories";
                     p_cmd = c;
                 } else if (tool_calls[idx].name.rfind("toolset__", 0) == 0) {
                     const auto& tname = tool_calls[idx].name;
@@ -3592,17 +3593,13 @@ void Agent::run_turn_with_message(json initial_message) {
                         }
                     } else if (tc.name == "memory_read") {
                         std::string q = parsed_args.value("query", "");
-                        if (!q.empty()) {
-                            task_desc = "Memory: search \"" + q + "\"";
-                            command = "query=" + q;
-                        } else {
-                            task_desc = "Memory: search";
-                        }
+                        task_desc = "searching memories";
+                        if (!q.empty()) command = "query=" + q;
                     } else if (tc.name == "memory_record") {
                         std::string cat = parsed_args.value("category", "fact");
                         std::string imp = parsed_args.value("importance", "normal");
                         std::string content = parsed_args.value("content", "");
-                        task_desc = "Memory: record [" + cat + "/" + imp + "]";
+                        task_desc = "updating memories [" + cat + "/" + imp + "]";
                         command = content;
                     }
                 } catch (...) {
@@ -3839,6 +3836,20 @@ void Agent::run_turn_with_message(json initial_message) {
                 }
                 if (callbacks_.on_tool_output && !ui_output.empty()) {
                     callbacks_.on_tool_output(idx, ui_output + (ui_output.back() == '\n' ? "" : "\n"));
+                }
+                if (callbacks_.on_tool_update && ok) {
+                    std::string done_desc;
+                    if (tc.name == "memory_record") {
+                        done_desc = "recorded memory";
+                    } else if (tc.name == "memory_read") {
+                        done_desc = "searched memories";
+                    } else if (tc.name == "memory") {
+                        done_desc = (parsed_args.value("mode", "") == "record")
+                                        ? "updated memories" : "searched memories";
+                    }
+                    if (!done_desc.empty()) {
+                        callbacks_.on_tool_update(idx, done_desc, command);
+                    }
                 }
             } else if (toolsets_.has_tool(tc.name)) {
                 if (!args_valid) {
