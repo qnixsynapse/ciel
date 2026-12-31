@@ -9,7 +9,11 @@ A C++20 agent harness for running LLM agents. It ships three frontends sharing o
   logs, webhooks, reminders, calendar entries, and engine health and routes
   triaged events to an agent or a desktop toast.
 
-Both frontends support streaming tool-call execution, Python REPL integration,
+Ciel Studio also serves an **HTTP Web UI** (OpenPencil design) with per-message
+actions (copy/edit/retry) and browser-side TTS, for use from any browser,
+including on phones.
+
+The frontends support streaming tool-call execution, Python REPL integration,
 long-term memory with scheduled "dreaming" consolidation, persistent conversation
 threads with context compaction, and markdown rendering.
 
@@ -25,6 +29,8 @@ threads with context compaction, and markdown rendering.
   `openai-responses` (OpenAI Responses API), `anthropic` (Anthropic Messages API),
   and `llama` / `llama-remote` (local or remote llama.cpp servers)
 - Tool-call parsing/sanitizing and partial-JSON streaming extraction
+- Toolsets: MCP tool servers with OAuth 2.1 (PKCE S256) auth, connect/enable
+  management, and per-toolset model status
 - Python shell integration with a dedicated venv, background jobs, file diff
   capture, `jobs.spawn`, `file.read`/`file.write`/`file.edit`, `memory.*`,
   and calendar/watch worker helpers. Workers are isolated in systemd cgroup v2
@@ -56,8 +62,9 @@ threads with context compaction, and markdown rendering.
   setting, Wayland support via LayerShellQt, and tray/dreaming coordination
 - **TTS playback and STT dictation** via llama-server audio endpoints (Qt Multimedia)
 - Full-page settings (provider & API, remote llama.cpp options, appearance,
-  sampling, memory & compaction, background & startup, Quick Ask), onboarding
-  dialog, XDG autostart support, system tray with dreaming/watcher status
+  sampling, memory & compaction, background & startup, Quick Ask), toolsets
+  page, onboarding dialog, XDG autostart support, system tray with
+  dreaming/watcher status
 - Built as a separate target: core and TUI stay Qt-free
 
 <p align="center">
@@ -143,7 +150,8 @@ Key options: `--llama-url` (legacy), `--provider` (`openai`, `openai-responses`,
 `anthropic`, `llama-remote`; `llama` is legacy), `--model`, `--effort`,
 `--venv-dir`, `--memory-dir`, `--ctx-size`, `--idle-compact-sec`,
 `--idle-event-sec`, `--dream-times`, `--no-auto-dream`, `--no-slot-save`,
-`--slot-save-path`, `--slot-save-min-tokens`. See `--help` for the full list.
+`--slot-save-path`, `--slot-save-min-tokens`, `--open-thread`. See `--help` for
+the full list.
 
 ### KV Slot Save/Restore (`llama-server`)
 Ciel automatically saves a thread's KV cache slot when idle and restores it on
