@@ -96,6 +96,22 @@ struct JobSummary {
     QString outputTail;
 };
 
+struct HelperSummary {
+    int id = 0;
+    QString agentName;
+    QString task;
+    QString status;       // "starting", "running", "steering", "done", "failed", "cancelled"
+    QString lastThought;  // truncated latest reasoning snippet
+    QString lastTool;     // latest tool_call title/status
+    QString lastMessage;  // tail of agent_message_chunk prose
+    QString error;
+    QString logPath;
+    double elapsedSeconds = 0.0;
+    qulonglong totalEvents = 0;
+    bool ok = false;
+    bool pendingSteer = false;
+};
+
 struct ToolsetItem {
     QString name;
     QString url;
@@ -166,6 +182,8 @@ public:
     void reloadUserProfile();
     void killJob(int job_id);
     void refreshJobs();
+    void stopHelper(int helper_id);
+    void refreshHelpers();
     void refreshToolsets();
     void requestToolsetsRefresh();
     void upsertToolset(const ciel::ToolsetConfig& cfg);
@@ -241,6 +259,7 @@ signals:
     void modelsRefreshed(const QVector<ciel::studio::ModelItem>& models, const QString& error);
     void modelActionFinished(const QString& model, bool is_load, bool ok, const QString& error);
     void jobsUpdated(const QVector<ciel::studio::JobSummary>& jobs);
+    void helpersUpdated(const QVector<ciel::studio::HelperSummary>& helpers);
     void toolsetsUpdated(const QVector<ciel::studio::ToolsetItem>& items);
     void toolsetOAuthUrlRequested(const QString& name, const QString& url);
     void toolsetOAuthStatus(const QString& name, const QString& status, bool done, bool ok);
@@ -296,6 +315,7 @@ private:
     // UI-thread only: returns true (and records) when the list differs from the last emitted one.
     bool noteThreadsIfChanged(const QVector<ThreadSummary>& threads);
     [[nodiscard]] QVector<JobSummary> snapshotJobs() const;
+    [[nodiscard]] QVector<HelperSummary> snapshotHelpers() const;
     [[nodiscard]] QString attachmentsDir() const;
     [[nodiscard]] QString threadWorkspaceDir(const std::string& thread_id) const;
     void copyAttachmentsToThreadWorkspace(const std::string& thread_id, const QStringList& attached_files);
@@ -430,6 +450,7 @@ Q_DECLARE_METATYPE(ciel::studio::ReActEventItem)
 Q_DECLARE_METATYPE(ciel::studio::ChatMessageItem)
 Q_DECLARE_METATYPE(ciel::studio::ModelItem)
 Q_DECLARE_METATYPE(ciel::studio::JobSummary)
+Q_DECLARE_METATYPE(ciel::studio::HelperSummary)
 Q_DECLARE_METATYPE(ciel::studio::ToolsetItem)
 Q_DECLARE_METATYPE(ciel::studio::CliSessionSnapshot)
 Q_DECLARE_METATYPE(ciel::ModelInputModalities)
@@ -437,4 +458,5 @@ Q_DECLARE_METATYPE(QVector<ciel::studio::ThreadSummary>)
 Q_DECLARE_METATYPE(QVector<ciel::studio::ChatMessageItem>)
 Q_DECLARE_METATYPE(QVector<ciel::studio::ModelItem>)
 Q_DECLARE_METATYPE(QVector<ciel::studio::JobSummary>)
+Q_DECLARE_METATYPE(QVector<ciel::studio::HelperSummary>)
 Q_DECLARE_METATYPE(QVector<ciel::studio::ToolsetItem>)

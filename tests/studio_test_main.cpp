@@ -2,11 +2,15 @@
 #include "bridge/acp_client.hpp"
 #include "bridge/agent_bridge.hpp"
 #include "ui/theme_manager.hpp"
+#include "widgets/composer_bar.hpp"
 #include "widgets/settings_page.hpp"
+#include "widgets/sidebar_widget.hpp"
 
 #include <QApplication>
 #include <QCheckBox>
+#include <QEvent>
 #include <QEventLoop>
+#include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
 #include <QScrollArea>
@@ -1330,6 +1334,119 @@ void test_settings_acp_rows(const fs::path&) {
 
 } // namespace
 
+void test_helpers_ui_widgets(const fs::path&) {
+    // ComposerBar: helpers chip hidden at 0, count text/visibility, click signal.
+    ciel::studio::ThemeManager theme;
+    ciel::studio::ComposerBar composer(&theme);
+    QPushButton* helpers_btn = nullptr;
+    for (auto* b : composer.findChildren<QPushButton*>()) {
+        if (b->text().startsWith(QLatin1String("helpers:"))) {
+            helpers_btn = b;
+            break;
+        }
+    }
+    assert(helpers_btn != nullptr);
+    assert(helpers_btn->isHidden());
+    composer.setHelpersCount(2);
+    assert(helpers_btn->text() == QLatin1String("helpers: 2"));
+    assert(!helpers_btn->isHidden());
+    int clicks = 0;
+    QObject::connect(helpers_btn, &QPushButton::clicked, [&]() { ++clicks; });
+    helpers_btn->click();
+    assert(clicks == 1);
+    composer.setHelpersCount(0);
+    assert(helpers_btn->isHidden());
+
+    // SidebarWidget: helper rows, activity snippet, finished toggle, stop signal.
+    ciel::studio::SidebarWidget sidebar(&theme);
+    sidebar.show();
+    QCoreApplication::processEvents();
+
+    auto count_by_prop = [&sidebar](const char* prop) {
+        int n = 0;
+        for (auto* w : sidebar.findChildren<QWidget*>()) {
+            if (w->property(prop).toBool()) ++n;
+        }
+        return n;
+    };
+    assert(count_by_prop("helperRow") == 0);
+
+    ciel::studio::HelperSummary h1;
+    h1.id = 7;
+    h1.agentName = "codex";
+    h1.task = "refactor tests";
+    h1.status = "running";
+    h1.lastTool = "file.edit tests/x.cpp";
+    h1.elapsedSeconds = 12.0;
+    h1.totalEvents = 40;
+    ciel::studio::HelperSummary h2;
+    h2.id = 8;
+    h2.agentName = "ciel";
+    h2.task = "run lints";
+    h2.status = "done";
+    h2.ok = true;
+    h2.lastMessage = "all clean";
+    sidebar.setHelpers({h1, h2});
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    QCoreApplication::processEvents();
+
+    // One running row + one collapsed-finished toggle row; terminal row hidden.
+    assert(count_by_prop("helperRow") == 1);
+    assert(count_by_prop("finishedToggle") == 1);
+    assert(count_by_prop("helperStopBtn") == 1);
+
+    // Live activity snippet rendered under the running row.
+    QLabel* activity = nullptr;
+    for (auto* lbl : sidebar.findChildren<QLabel*>()) {
+        if (lbl->objectName() == QLatin1String("jobActivity")) {
+            activity = lbl;
+            break;
+        }
+    }
+    assert(activity != nullptr);
+    assert(activity->text() == QLatin1String("file.edit tests/x.cpp"));
+
+    // Status pill shows the helper status.
+    bool saw_running_status = false;
+    for (auto* lbl : sidebar.findChildren<QLabel*>()) {
+        if (lbl->objectName() == QLatin1String("jobStatus") &&
+            lbl->text() == QLatin1String("RUNNING")) {
+            saw_running_status = true;
+        }
+    }
+    assert(saw_running_status);
+
+    // Stop button on the running row emits helperStopRequested with its id.
+    int stopped_id = -1;
+    QObject::connect(&sidebar, &ciel::studio::SidebarWidget::helperStopRequested,
+                     [&](int id) { stopped_id = id; });
+    for (auto* b : sidebar.findChildren<QPushButton*>()) {
+        if (b->property("helperStopBtn").toBool()) {
+            b->click();
+            break;
+        }
+    }
+    assert(stopped_id == 7);
+
+    // Expanding the finished toggle reveals the terminal helper row.
+    for (auto* b : sidebar.findChildren<QPushButton*>()) {
+        if (b->property("finishedToggle").toBool()) {
+            b->click();
+            break;
+        }
+    }
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    QCoreApplication::processEvents();
+    assert(count_by_prop("helperRow") == 2);
+
+    // Clearing helpers hides the section and removes the rows.
+    sidebar.setHelpers({});
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    QCoreApplication::processEvents();
+    assert(count_by_prop("helperRow") == 0);
+    assert(count_by_prop("finishedToggle") == 0);
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--acp-mock") {
         return run_acp_mock_agent(argc, argv);
@@ -1365,6 +1482,7 @@ int main(int argc, char** argv) {
     test_acp_client_permission();
     test_acp_config_persistence(base_tmp);
     test_settings_acp_rows(base_tmp);
+    test_helpers_ui_widgets(base_tmp);
 
     fs::current_path(prev_cwd);
     fs::remove_all(base_tmp);

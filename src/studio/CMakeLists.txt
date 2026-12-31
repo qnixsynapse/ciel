@@ -135,8 +135,12 @@ add_executable(ciel_studio_tests
     service/watch_daemon_manager.cpp
     ui/theme_manager.hpp
     ui/theme_manager.cpp
+    widgets/composer_bar.hpp
+    widgets/composer_bar.cpp
     widgets/settings_page.hpp
     widgets/settings_page.cpp
+    widgets/sidebar_widget.hpp
+    widgets/sidebar_widget.cpp
     widgets/toolsets_page.hpp
     widgets/toolsets_page.cpp
 )
@@ -152,6 +156,7 @@ target_include_directories(ciel_studio_tests PRIVATE
 target_link_libraries(ciel_studio_tests PRIVATE
     ciel_core
     Qt6::Widgets
+    Qt6::Multimedia
 )
 target_compile_options(ciel_studio_tests PRIVATE -Wall -Wextra -Wpedantic -UNDEBUG -g)
 add_test(NAME ciel_studio_tests COMMAND ciel_studio_tests)

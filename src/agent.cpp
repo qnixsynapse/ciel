@@ -261,11 +261,30 @@ Agent::Agent(Config config, AgentCallbacks callbacks)
     helpers_.set_callbacks(
         [this](const HelperSnapshot& snap) {
             enqueue_system_event(format_helper_completion_event(snap));
+            std::function<void(const HelperSnapshot&)> cb;
+            {
+                std::lock_guard<std::mutex> lock(helpers_cb_mutex_);
+                cb = user_on_helper_done_;
+            }
+            if (cb) cb(snap);
         },
-        nullptr,
+        [this](const std::vector<HelperSnapshot>& snaps) {
+            std::function<void(const std::vector<HelperSnapshot>&)> cb;
+            {
+                std::lock_guard<std::mutex> lock(helpers_cb_mutex_);
+                cb = user_on_helpers_changed_;
+            }
+            if (cb) cb(snaps);
+        },
         [this](const HelperSnapshot& snap, const std::string& message) {
             const std::string label = snap.task.empty() ? snap.agent_name : snap.task;
             enqueue_system_event("Helper notice (#" + std::to_string(snap.id) + " " + label + "): " + message);
+            std::function<void(const HelperSnapshot&, const std::string&)> cb;
+            {
+                std::lock_guard<std::mutex> lock(helpers_cb_mutex_);
+                cb = user_on_helper_notice_;
+            }
+            if (cb) cb(snap, message);
         }
     );
     shell_.set_helper_callback(

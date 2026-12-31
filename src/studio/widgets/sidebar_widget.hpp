@@ -35,6 +35,7 @@ public:
     void setModelLoadingState(const QString& modelName, bool loading, double progress = -1.0);
     void setContextStats(int used_tokens, int max_tokens);
     void setJobs(const QVector<JobSummary>& jobs);
+    void setHelpers(const QVector<HelperSummary>& helpers);
     void setTelemetryChecked(bool checked);
     void setTelemetryVisible(bool visible);
 
@@ -51,6 +52,9 @@ signals:
     void toolsetsRequested();
     void settingsRequested();
     void jobsPanelRequested();
+    void helperStopRequested(int helper_id);
+    // Periodic re-snapshot while helpers are running (live activity snippets).
+    void helpersRefreshRequested();
     void quitRequested();
 
 private slots:
@@ -92,6 +96,13 @@ private:
     void addJobRow(const JobSummary& job);
     void addFinishedToggleRow(int total, int killed, int failed, int done);
 
+    void rebuildHelpers();
+    void addHelperRow(const HelperSummary& helper);
+    void addHelpersFinishedToggleRow(int total, int failed, int cancelled, int done);
+    void syncHelpersRefreshTimer();
+    // Shared job/helper row theming loop (applied to a row container layout).
+    void applyJobListTheme(QVBoxLayout* layout);
+
     ThemeManager* theme_ = nullptr;
     QMenu* theme_menu_ = nullptr;
     QWidget* brand_dot_ = nullptr;
@@ -120,6 +131,12 @@ private:
     QWidget* jobs_container_ = nullptr;
     QVBoxLayout* jobs_layout_ = nullptr;
 
+    QLabel* helpers_hdr_label_ = nullptr;
+    QLabel* helpers_count_badge_ = nullptr;
+    QWidget* helpers_section_ = nullptr;
+    QVBoxLayout* helpers_layout_ = nullptr;
+    QTimer* helpers_refresh_timer_ = nullptr;
+
     QListWidget* chats_list_ = nullptr;
     QProgressBar* threads_loading_bar_ = nullptr;
     bool threads_loaded_ = false;
@@ -141,6 +158,8 @@ private:
     QVector<JobSummary> jobs_;
     QHash<int, QPair<QString, QString>> dismissed_terminal_jobs_;
     bool finished_jobs_expanded_ = false;
+    QVector<HelperSummary> helpers_;
+    bool helpers_finished_expanded_ = false;
     int context_max_ = 0;
 };
 

@@ -682,6 +682,17 @@ void MainWindow::wireSignals() {
     connect(sidebar_, &SidebarWidget::toolsetsRequested, this, open_toolsets_section);
     // .fig composer footer: toolsets chip jumps straight to Toolsets & MCP
     connect(composer, &ComposerBar::toolsetsClicked, this, open_toolsets_section);
+    // .fig composer footer: helpers chip reveals the sidebar helpers section
+    connect(composer, &ComposerBar::helpersClicked, this, [this]() {
+        if (in_dream_view_) {
+            exitDreamView();
+        }
+        stack_->setCurrentWidget(chat_view_);
+        if (sidebar_ && !sidebar_->isVisible()) {
+            user_collapsed_sidebar_ = false;
+            sidebar_->setVisible(true);
+        }
+    });
     connect(composer, &ComposerBar::acpClicked, this, &MainWindow::handleAcpButton);
     acp_profiles_ = bridge_->config().acp_agents;
     updateAcpChip();
@@ -990,6 +1001,19 @@ void MainWindow::wireSignals() {
             }
         }
     });
+    connect(bridge_, &AgentBridge::helpersUpdated, this, [this](const QVector<HelperSummary>& helpers) {
+        if (sidebar_) sidebar_->setHelpers(helpers);
+        if (chat_view_ && chat_view_->composer()) {
+            int running = 0;
+            for (const auto& h : helpers) {
+                if (h.status == QLatin1String("starting") || h.status == QLatin1String("running") ||
+                    h.status == QLatin1String("steering")) ++running;
+            }
+            chat_view_->composer()->setHelpersCount(running);
+        }
+    });
+    connect(sidebar_, &SidebarWidget::helperStopRequested, bridge_, &AgentBridge::stopHelper);
+    connect(sidebar_, &SidebarWidget::helpersRefreshRequested, bridge_, &AgentBridge::refreshHelpers);
     connect(bridge_, &AgentBridge::sessionDiffsChanged, this, [this](const QVector<ToolDiffItem>& diffs) {
         chat_view_->composer()->setSessionDiffs(diffs);
         if (diff_sidebar_) {

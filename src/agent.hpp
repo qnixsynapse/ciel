@@ -177,6 +177,25 @@ public:
     void set_watchdog_limits(int stall_min, int max_runtime_sec, bool auto_kill) {
         shell_.set_watchdog_limits(stall_min, max_runtime_sec, auto_kill);
     }
+    std::vector<HelperSnapshot> list_helpers(bool include_finished = true) const {
+        return helpers_.list(include_finished);
+    }
+    bool get_helper(int helper_id, HelperSnapshot& out, std::vector<std::string>* tail_out = nullptr) const {
+        return helpers_.get(helper_id, out, tail_out);
+    }
+    bool stop_helper(int helper_id) { return helpers_.stop(helper_id).ok; }
+    // UI-layer observer callbacks, chained AFTER the internal system-event
+    // wiring (which stays in Agent); registered once at bridge setup.
+    void set_helper_callbacks(
+        std::function<void(const HelperSnapshot& snap)> on_helper_done,
+        std::function<void(const std::vector<HelperSnapshot>& snaps)> on_helpers_changed = nullptr,
+        std::function<void(const HelperSnapshot& snap, const std::string& message)> on_helper_notice = nullptr
+    ) {
+        std::lock_guard<std::mutex> lock(helpers_cb_mutex_);
+        user_on_helper_done_ = std::move(on_helper_done);
+        user_on_helpers_changed_ = std::move(on_helpers_changed);
+        user_on_helper_notice_ = std::move(on_helper_notice);
+    }
     const Provider& provider() const { return *provider_; }
     ToolsetManager& toolsets() { return toolsets_; }
     const ToolsetManager& toolsets() const { return toolsets_; }
@@ -350,6 +369,10 @@ private:
     MemoryManager memory_;
     PythonShell shell_;
     HelperManager helpers_;
+    mutable std::mutex helpers_cb_mutex_;
+    std::function<void(const HelperSnapshot&)> user_on_helper_done_;
+    std::function<void(const std::vector<HelperSnapshot>&)> user_on_helpers_changed_;
+    std::function<void(const HelperSnapshot&, const std::string&)> user_on_helper_notice_;
     SlotStateStore slot_store_;
     ToolsetManager toolsets_;
 

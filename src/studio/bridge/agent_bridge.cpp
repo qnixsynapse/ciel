@@ -460,6 +460,32 @@ void AgentBridge::createAgent() {
             }, Qt::QueuedConnection);
         }
     );
+    agent_->set_helper_callbacks(
+        [this](const ciel::HelperSnapshot& snap) {
+            QString notice = QStringLiteral("Helper #%1 (%2) %3 in %4s.")
+                .arg(snap.id)
+                .arg(QString::fromStdString(snap.agent_name))
+                .arg(QString::fromStdString(snap.status))
+                .arg(static_cast<int>(snap.elapsed_seconds));
+            auto helpers = snapshotHelpers();
+            QMetaObject::invokeMethod(this, [this, helpers = std::move(helpers), notice]() {
+                emit helpersUpdated(helpers);
+                emit noticeMessage(notice);
+            }, Qt::QueuedConnection);
+        },
+        [this](const std::vector<ciel::HelperSnapshot>&) {
+            auto helpers = snapshotHelpers();
+            QMetaObject::invokeMethod(this, [this, helpers = std::move(helpers)]() {
+                emit helpersUpdated(helpers);
+            }, Qt::QueuedConnection);
+        },
+        [this](const ciel::HelperSnapshot& snap, const std::string& message) {
+            auto notice = QString::fromStdString("Helper #" + std::to_string(snap.id) + ": " + message);
+            QMetaObject::invokeMethod(this, [this, notice]() {
+                emit noticeMessage(notice);
+            }, Qt::QueuedConnection);
+        }
+    );
 }
 
 void AgentBridge::start() {
@@ -482,16 +508,18 @@ void AgentBridge::start() {
         const auto st = agent_->context_stats();
         auto threads = loadThreadSummaries();
         auto jobs = snapshotJobs();
+        auto helpers = snapshotHelpers();
         const QString sessions_file = QString::fromStdString(agent_->active_sessions_file());
         const QString threads_dir = QString::fromStdString(agent_->threads_dir());
 
-        QMetaObject::invokeMethod(this, [this, model, mods, effort, st, threads = std::move(threads), jobs = std::move(jobs), sessions_file, threads_dir]() {
+        QMetaObject::invokeMethod(this, [this, model, mods, effort, st, threads = std::move(threads), jobs = std::move(jobs), helpers = std::move(helpers), sessions_file, threads_dir]() {
             emit initialized(model, effort, st.used_tokens, st.max_tokens, st.predicted_tps);
             emit activeModalitiesChanged(mods, model);
             if (noteThreadsIfChanged(threads)) {
                 emit threadsRefreshed(threads);
             }
             emit jobsUpdated(jobs);
+            emit helpersUpdated(helpers);
             setupCliSessionWatchers(sessions_file, threads_dir);
             pollCliSessionsAndThreads(false);
         }, Qt::QueuedConnection);
@@ -2953,6 +2981,21 @@ void AgentBridge::refreshJobs() {
     emit jobsUpdated(jobs);
 }
 
+void AgentBridge::stopHelper(int helper_id) {
+    enqueueTask([this, helper_id]() {
+        agent_->stop_helper(helper_id);
+        auto helpers = snapshotHelpers();
+        QMetaObject::invokeMethod(this, [this, helpers = std::move(helpers)]() {
+            emit helpersUpdated(helpers);
+        }, Qt::QueuedConnection);
+    });
+}
+
+void AgentBridge::refreshHelpers() {
+    auto helpers = snapshotHelpers();
+    emit helpersUpdated(helpers);
+}
+
 void AgentBridge::triggerDream() {
     if (busy_.load()) return;
     touchActivity();
@@ -3037,6 +3080,29 @@ QVector<JobSummary> AgentBridge::snapshotJobs() const {
     }
     for (const auto& ag : extra_agents) {
         append_jobs(*ag);
+    }
+    return out;
+}
+
+QVector<HelperSummary> AgentBridge::snapshotHelpers() const {
+    QVector<HelperSummary> out;
+    if (!agent_) return out;
+    for (const auto& h : agent_->list_helpers()) {
+        out.push_back({
+            h.id,
+            QString::fromStdString(h.agent_name),
+            QString::fromStdString(h.task),
+            QString::fromStdString(h.status),
+            QString::fromStdString(h.last_thought),
+            QString::fromStdString(h.last_tool),
+            QString::fromStdString(h.last_message),
+            QString::fromStdString(h.error),
+            QString::fromStdString(h.log_path),
+            h.elapsed_seconds,
+            static_cast<qulonglong>(h.total_events),
+            h.ok,
+            h.pending_steer
+        });
     }
     return out;
 }

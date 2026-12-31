@@ -278,7 +278,7 @@ ComposerBar::ComposerBar(ThemeManager* theme, QWidget* parent)
     shell_v->addLayout(row);
 
     // .fig Composer footer chips (inside the card, bottom-left):
-    // [model] [reasoning] [jobs] [toolsets]
+    // [model] [reasoning] [jobs] [helpers] [toolsets]
     chips_bar_ = new QWidget(shell_);
     chips_layout_ = new QHBoxLayout(chips_bar_);
     chips_layout_->setContentsMargins(2, 0, 2, 0);
@@ -306,6 +306,12 @@ ComposerBar::ComposerBar(ThemeManager* theme, QWidget* parent)
     jobs_btn_->setToolTip(QStringLiteral("Running background jobs"));
     jobs_btn_->hide();
     chips_layout_->addWidget(jobs_btn_);
+
+    helpers_btn_ = makeChip(QStringLiteral("helpers: 0"));
+    helpers_btn_->setToolTip(QStringLiteral("Running background helpers"));
+    helpers_btn_->hide();
+    connect(helpers_btn_, &QPushButton::clicked, this, &ComposerBar::helpersClicked);
+    chips_layout_->addWidget(helpers_btn_);
 
     toolsets_btn_ = makeChip(QStringLiteral("toolsets: 0"));
     toolsets_btn_->setToolTip(QStringLiteral("Enabled toolsets — click to manage in Settings"));
@@ -552,7 +558,7 @@ void ComposerBar::rebuildAttachmentChips() {
         QLayoutItem* item = chips_layout_->itemAt(i);
         QWidget* w = item ? item->widget() : nullptr;
         if (!w || w == model_btn_ || w == reasoning_btn_ || w == jobs_btn_ ||
-            w == toolsets_btn_ || w == acp_btn_) {
+            w == helpers_btn_ || w == toolsets_btn_ || w == acp_btn_) {
             continue;
         }
         chips_layout_->takeAt(i);
@@ -904,6 +910,11 @@ void ComposerBar::setJobsCount(int running_jobs) {
     updateFooterChips();
 }
 
+void ComposerBar::setHelpersCount(int running_helpers) {
+    helpers_count_ = qMax(0, running_helpers);
+    updateFooterChips();
+}
+
 void ComposerBar::setToolsetsCount(int enabled_toolsets) {
     toolsets_count_ = qMax(0, enabled_toolsets);
     updateFooterChips();
@@ -920,6 +931,10 @@ void ComposerBar::updateFooterChips() {
     if (jobs_btn_) {
         jobs_btn_->setText(QStringLiteral("jobs: %1").arg(jobs_count_));
         jobs_btn_->setVisible(jobs_count_ > 0);
+    }
+    if (helpers_btn_) {
+        helpers_btn_->setText(QStringLiteral("helpers: %1").arg(helpers_count_));
+        helpers_btn_->setVisible(helpers_count_ > 0);
     }
     if (toolsets_btn_) {
         toolsets_btn_->setText(QStringLiteral("toolsets: %1").arg(toolsets_count_));
@@ -1544,6 +1559,7 @@ void ComposerBar::applyTheme() {
     model_btn_->setStyleSheet(chip_css);
     if (reasoning_btn_) reasoning_btn_->setStyleSheet(chip_css);
     if (jobs_btn_) jobs_btn_->setStyleSheet(chip_css);
+    if (helpers_btn_) helpers_btn_->setStyleSheet(chip_css);
     if (toolsets_btn_) toolsets_btn_->setStyleSheet(chip_css);
     if (acp_btn_) acp_btn_->setStyleSheet(chip_css);
 
