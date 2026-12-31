@@ -17,6 +17,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace ciel {
@@ -186,6 +187,9 @@ public:
     std::string workspace_dir() const;
     void set_workspace_dir(const std::string& dir);
     bool set_working_directory(const std::string& dir);
+    void record_thread_approved_outside_path(const std::string& path);
+    bool is_thread_approved_outside_path(const std::string& path) const;
+    void clear_thread_outside_approvals();
     std::vector<nlohmann::json> thread_messages() const;
     // Compaction checkpoint marks (display-only; resume uses the latest summary).
     std::vector<nlohmann::json> thread_compaction_marks() const;
@@ -196,6 +200,22 @@ public:
     // Exposed for unit testing SSE delta parsing and prefix preservation
     static nlohmann::json build_tool_schema(
         const ModelInputModalities& modalities = ModelInputModalities{}
+    );
+    struct ToolExecOutcome {
+        bool ok = false;
+        std::string output;
+        std::vector<std::string> media;
+        std::vector<FileDiff> file_diffs;
+    };
+    static ToolExecOutcome execute_file_tool(
+        const std::string& name,
+        const nlohmann::json& args,
+        const std::string& workspace_dir,
+        const std::function<OutsideWorkspaceDecision(
+            const std::string& action,
+            const std::string& path,
+            const std::string& workspace
+        )>& confirm_outside_workspace = nullptr
     );
     static bool normalize_reasoning_effort(const std::string& raw, std::string& out_normalized);
     static nlohmann::json build_chat_request(
@@ -388,6 +408,7 @@ private:
     bool resumed_from_disk_ = false;
     int last_used_slot_id_ = -1;
     std::string last_saved_prefix_hash_;
+    std::unordered_set<std::string> thread_approved_outside_paths_;
     bool slot_save_unsupported_ = false;
     std::string slot_support_checked_provider_;
     std::string slot_support_checked_url_;

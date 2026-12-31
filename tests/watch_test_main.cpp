@@ -93,8 +93,12 @@ public:
 void test_no_new_tools_and_instruction_note() {
     auto schema = ciel::Agent::build_tool_schema();
     assert(schema.is_array());
-    assert(schema.size() == 1);
+    assert(schema.size() == 5);
     assert(schema[0]["function"]["name"] == "python_shell");
+    assert(schema[1]["function"]["name"] == "read");
+    assert(schema[2]["function"]["name"] == "edit");
+    assert(schema[3]["function"]["name"] == "write");
+    assert(schema[4]["function"]["name"] == "memory");
 
     const std::string py_desc = schema[0]["function"]["description"].get<std::string>();
     // Memory API docs live in the bootstrap prompt now; the tool description
@@ -102,7 +106,7 @@ void test_no_new_tools_and_instruction_note() {
     assert(py_desc.find("skills.api.description") != std::string::npos);
     assert(py_desc.find("`memory`") != std::string::npos);
     const std::string prompt = ciel::Agent::build_bootstrap_system_prompt(true);
-    assert(prompt.find("memory.search") != std::string::npos);
+    assert(prompt.find("`memory` tool") != std::string::npos);
     assert(prompt.find("memory.read_topic") != std::string::npos);
     assert(prompt.find("memory.record_note") != std::string::npos);
     assert(prompt.find("memory.search_threads") != std::string::npos);

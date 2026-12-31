@@ -1,14 +1,20 @@
 #include "agent.hpp"
+#include "media_utils.hpp"
+#include "path_security.hpp"
 #include "provider/llama-provider.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <ctime>
+#include <fstream>
+#include <iomanip>
 #include <limits>
 #include <optional>
 #include <sstream>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <pwd.h>
@@ -223,8 +229,15 @@ Agent::Agent(Config config, AgentCallbacks callbacks)
     memory_.set_reasoning_effort(reasoning_effort_);
     shell_.set_confirm_outside_workspace_callback(
         [this](const std::string& action, const std::string& path, const std::string& workspace) -> OutsideWorkspaceDecision {
+            if (is_thread_approved_outside_path(path)) {
+                return OutsideWorkspaceDecision{true, OutsideWorkspaceScope::Thread};
+            }
             if (callbacks_.on_confirm_outside_workspace) {
-                return callbacks_.on_confirm_outside_workspace(action, path, workspace);
+                auto dec = callbacks_.on_confirm_outside_workspace(action, path, workspace);
+                if (dec.approved && dec.scope == OutsideWorkspaceScope::Thread) {
+                    record_thread_approved_outside_path(path);
+                }
+                return dec;
             }
             return {};
         }
@@ -322,36 +335,41 @@ json Agent::build_compaction_request(
     return req;
 }
 
+static std::string format_modality_list(const ModelInputModalities& modalities, bool& out_has_image) {
+    std::vector<std::string> supported;
+    out_has_image = modalities.supports(AttachmentModality::Image);
+    const bool has_audio = modalities.supports(AttachmentModality::Audio);
+    const bool has_video = modalities.supports(AttachmentModality::Video);
+    if (out_has_image) supported.emplace_back("image");
+    if (has_audio) supported.emplace_back("audio");
+    if (has_video) supported.emplace_back("video");
+
+    std::string list;
+    for (size_t i = 0; i < supported.size(); ++i) {
+        if (i > 0) {
+            list += (i + 1 == supported.size()) ? (supported.size() == 2 ? " and " : ", and ") : ", ";
+        }
+        list += supported[i];
+    }
+    return list;
+}
+
 static std::string build_python_shell_description(const ModelInputModalities& modalities) {
     std::string desc =
-        "Stateful Python REPL (CodeAct) in an isolated virtual environment; variables, functions, and imports persist across calls. "
-        "Use it to perform calculations, inspect or edit files, search memory, and manage background jobs.\n"
+        "Stateful Python REPL (CodeAct) in an isolated virtual environment; variables, functions, and imports persist across calls unless backgrounded. "
         "\n"
         "Preloaded globals (already available, no import needed): `file`, `jobs`, `memory`, `watch`, `calendar`, `skills`.\n"
         "To inspect helper APIs on demand, call `skills.api.list()` or `skills.api.description(<helper_or_name>)` "
         "(e.g. `skills.api.description(file)` or `skills.api.description('memory')`).\n"
         "\n"
         "Shell & long-running work:\n"
-        "- Avoid `subprocess` and bash overuse; prefer `file` and native Python.\n"
+        "- Avoid `subprocess` and bash overuse.\n"
         "- For long-running work, use `jobs.spawn(...)` or call-level `timeout=0` on `python_shell` with a plain blocking inner call.\n"
         "- Never pass `timeout<=0` to an inner `subprocess` (blocked; CPython would kill the child with `TimeoutExpired`).";
 
-    std::vector<std::string> supported;
-    const bool has_image = modalities.supports(AttachmentModality::Image);
-    const bool has_audio = modalities.supports(AttachmentModality::Audio);
-    const bool has_video = modalities.supports(AttachmentModality::Video);
-    if (has_image) supported.emplace_back("image");
-    if (has_audio) supported.emplace_back("audio");
-    if (has_video) supported.emplace_back("video");
-
-    if (!supported.empty()) {
-        std::string list;
-        for (size_t i = 0; i < supported.size(); ++i) {
-            if (i > 0) {
-                list += (i + 1 == supported.size()) ? (supported.size() == 2 ? " and " : ", and ") : ", ";
-            }
-            list += supported[i];
-        }
+    bool has_image = false;
+    const std::string list = format_modality_list(modalities, has_image);
+    if (!list.empty()) {
         desc += "\nNative media attachment is supported by the active model (" + list + "): "
                 "call `attach_media(path_or_bytes, mime=None)` to attach " + list + " to the tool result";
         if (has_image) {
@@ -360,6 +378,18 @@ static std::string build_python_shell_description(const ModelInputModalities& mo
         desc += ".";
     } else if (modalities.known) {
         desc += "\nNative media attachments are not supported by the active model.";
+    }
+    return desc;
+}
+
+static std::string build_read_description(const ModelInputModalities& modalities) {
+    bool has_image = false;
+    const std::string list = format_modality_list(modalities, has_image);
+    std::string desc = "Read a text file (capped at 1000 lines per call)";
+    if (!list.empty()) {
+        desc += " or attach a media file (" + list + ").";
+    } else {
+        desc += ".";
     }
     return desc;
 }
@@ -390,8 +420,668 @@ json Agent::build_tool_schema(const ModelInputModalities& modalities) {
                     {"required", json::array({"brief", "code"})}
                 }}
             }}
+        },
+        {
+            {"type", "function"},
+            {"function", {
+                {"name", "read"},
+                {"description", build_read_description(modalities)},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"file_path", {
+                            {"type", "string"},
+                            {"description", "Path to the file."}
+                        }},
+                        {"start_line", {
+                            {"type", "integer"},
+                            {"description", "1-based start line."}
+                        }},
+                        {"end_line", {
+                            {"type", "integer"},
+                            {"description", "1-based inclusive end line."}
+                        }}
+                    }},
+                    {"required", json::array({"file_path"})}
+                }}
+            }}
+        },
+        {
+            {"type", "function"},
+            {"function", {
+                {"name", "edit"},
+                {"description", "Replace exact text in a file."},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"file_path", {
+                            {"type", "string"},
+                            {"description", "Path to the file."}
+                        }},
+                        {"old_str", {
+                            {"type", "string"},
+                            {"description", "Exact text to replace."}
+                        }},
+                        {"new_str", {
+                            {"type", "string"},
+                            {"description", "Replacement text."}
+                        }},
+                        {"replace_all", {
+                            {"type", "boolean"},
+                            {"description", "Replace all matches (default false)."}
+                        }}
+                    }},
+                    {"required", json::array({"file_path", "old_str", "new_str"})}
+                }}
+            }}
+        },
+        {
+            {"type", "function"},
+            {"function", {
+                {"name", "write"},
+                {"description", "Write content to a file."},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"file_path", {
+                            {"type", "string"},
+                            {"description", "Path to the file."}
+                        }},
+                        {"content", {
+                            {"type", "string"},
+                            {"description", "File content."}
+                        }}
+                    }},
+                    {"required", json::array({"file_path", "content"})}
+                }}
+            }}
+        },
+        {
+            {"type", "function"},
+            {"function", {
+                {"name", "memory"},
+                {"description", "Search memory or record an enduring note."},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"mode", {
+                            {"type", "string"},
+                            {"enum", json::array({"record", "search"})},
+                            {"description", "Action to perform."}
+                        }},
+                        {"content", {
+                            {"type", "string"},
+                            {"description", "Note to record or search query."}
+                        }}
+                    }},
+                    {"required", json::array({"mode", "content"})}
+                }}
+            }}
         }
     });
+}
+
+namespace {
+
+constexpr size_t kMaxReadLines = 1000;
+constexpr size_t kMaxReadTextBytes = 5 * 1024 * 1024;
+constexpr size_t kMaxReadImageBytes = 10 * 1024 * 1024;
+constexpr size_t kMaxReadMediaBytes = 25 * 1024 * 1024;
+
+std::vector<std::string> split_lines_normalized(const std::string& text) {
+    std::vector<std::string> lines;
+    if (text.empty()) return lines;
+    size_t start = 0;
+    while (start < text.size()) {
+        const size_t nl = text.find('\n', start);
+        if (nl == std::string::npos) {
+            std::string line = text.substr(start);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            lines.push_back(std::move(line));
+            break;
+        }
+        size_t len = nl - start;
+        if (len > 0 && text[start + len - 1] == '\r') --len;
+        lines.push_back(text.substr(start, len));
+        start = nl + 1;
+    }
+    return lines;
+}
+
+std::filesystem::path resolve_tool_path(const std::string& workspace_dir, const std::string& raw_path) {
+    std::filesystem::path p(raw_path);
+    if (p.is_relative() && !workspace_dir.empty()) {
+        return std::filesystem::path(workspace_dir) / p;
+    }
+    return p;
+}
+
+std::string display_path_relative(const std::string& workspace_dir, const std::filesystem::path& abs_path, const std::string& fallback) {
+    if (!workspace_dir.empty()) {
+        std::error_code ec;
+        auto rel = std::filesystem::relative(abs_path, workspace_dir, ec);
+        if (!ec && !rel.empty()) {
+            const std::string s = rel.string();
+            if (s.rfind("..", 0) != 0) return s;
+        }
+    }
+    return fallback;
+}
+
+bool read_file_all_bytes(const std::filesystem::path& path, size_t max_bytes, std::string& out_data, std::string& out_error) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) {
+        out_error = "Failed to open file: " + path.string();
+        return false;
+    }
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(path, ec);
+    if (!ec && sz > max_bytes) {
+        out_error = "Refusing to read large file " + path.string() + " (" +
+                    std::to_string(sz) + " bytes > " + std::to_string(max_bytes) + " bytes)";
+        return false;
+    }
+    out_data.clear();
+    std::vector<char> buf(65536);
+    while (true) {
+        in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+        const std::streamsize got = in.gcount();
+        if (got > 0) {
+            const size_t n = static_cast<size_t>(got);
+            if (out_data.size() + n > max_bytes) {
+                out_error = "File exceeds maximum allowed size (" + std::to_string(max_bytes) + " bytes)";
+                return false;
+            }
+            out_data.append(buf.data(), n);
+        }
+        if (!in) {
+            if (!in.eof()) {
+                out_error = "Failed while reading file: " + path.string();
+                return false;
+            }
+            break;
+        }
+    }
+    return true;
+}
+
+bool atomic_write_text_file(
+    const std::filesystem::path& path,
+    const std::string& content,
+    std::string& out_error
+) {
+    std::error_code ec;
+    const bool path_exists = std::filesystem::exists(path, ec);
+    ec.clear();
+    const bool existed = path_exists && std::filesystem::is_regular_file(path, ec);
+    ec.clear();
+    const std::filesystem::path abs_p = std::filesystem::absolute(path, ec);
+    if (ec) {
+        out_error = "Failed to resolve file path: " + ec.message();
+        return false;
+    }
+    // Write through symlinks: when the target is a symlink to an existing file,
+    // rename onto the resolved real path instead of replacing the link itself.
+    // Dangling or unresolvable links fall back to replacing the link (new-path behavior).
+    std::filesystem::path dest = abs_p;
+    if (path_exists && std::filesystem::is_symlink(abs_p, ec) && !ec) {
+        std::error_code rec;
+        auto real = std::filesystem::canonical(abs_p, rec);
+        if (!rec) {
+            dest = real;
+        }
+    }
+    const std::filesystem::path parent = dest.parent_path();
+    if (!parent.empty()) {
+        ec.clear();
+        std::filesystem::create_directories(parent, ec);
+        if (ec) {
+            out_error = "Failed to create parent directory: " + ec.message();
+            return false;
+        }
+    }
+
+    std::string tmpl = (parent / ".ciel_tmp_XXXXXX").string();
+    std::vector<char> tmpl_buf(tmpl.begin(), tmpl.end());
+    tmpl_buf.push_back('\0');
+    const int fd = ::mkstemp(tmpl_buf.data());
+    if (fd < 0) {
+        out_error = "Failed to create temporary file: " + std::string(std::strerror(errno));
+        return false;
+    }
+    const std::string tmp_path(tmpl_buf.data());
+
+    size_t written = 0;
+    while (written < content.size()) {
+        const ssize_t n = ::write(fd, content.data() + written, content.size() - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            out_error = "Failed to write file: " + std::string(std::strerror(errno));
+            ::close(fd);
+            ::unlink(tmp_path.c_str());
+            return false;
+        }
+        written += static_cast<size_t>(n);
+    }
+    ::fsync(fd);
+    ::close(fd);
+
+    if (existed) {
+        struct stat st{};
+        if (::stat(dest.c_str(), &st) == 0) {
+            ::chmod(tmp_path.c_str(), st.st_mode & 07777);
+        }
+    } else {
+        // mkstemp creates 0600; apply the process umask so new files get the
+        // usual open()-style permissions (e.g. 0644) instead of owner-only.
+        const mode_t old_mask = ::umask(0);
+        ::umask(old_mask);
+        ::chmod(tmp_path.c_str(), 0666 & ~old_mask);
+    }
+    if (::rename(tmp_path.c_str(), dest.c_str()) != 0) {
+        out_error = "Failed to replace file: " + std::string(std::strerror(errno));
+        ::unlink(tmp_path.c_str());
+        return false;
+    }
+    return true;
+}
+
+FileDiff build_file_diff(
+    const std::string& display_path,
+    const std::string& old_text,
+    const std::string& new_text,
+    bool is_new,
+    bool is_outside_workspace
+) {
+    FileDiff fd;
+    fd.path = display_path;
+    fd.is_new = is_new;
+    fd.is_outside_workspace = is_outside_workspace;
+    fd.is_binary = (old_text.find('\0') != std::string::npos) || (new_text.find('\0') != std::string::npos);
+    if (fd.is_binary || old_text == new_text) {
+        return fd;
+    }
+
+    const auto old_lines = is_new ? std::vector<std::string>{} : split_lines_normalized(old_text);
+    const auto new_lines = split_lines_normalized(new_text);
+
+    // Trim common prefix and suffix to emit a compact hunk with up to 3 lines of context.
+    size_t prefix = 0;
+    const size_t min_len = std::min(old_lines.size(), new_lines.size());
+    while (prefix < min_len && old_lines[prefix] == new_lines[prefix]) {
+        ++prefix;
+    }
+    size_t old_end = old_lines.size();
+    size_t new_end = new_lines.size();
+    while (old_end > prefix && new_end > prefix && old_lines[old_end - 1] == new_lines[new_end - 1]) {
+        --old_end;
+        --new_end;
+    }
+
+    constexpr size_t kContext = 3;
+    const size_t ctx_start = (prefix > kContext) ? (prefix - kContext) : 0;
+    const size_t old_ctx_end = std::min(old_lines.size(), old_end + kContext);
+    const size_t new_ctx_end = std::min(new_lines.size(), new_end + kContext);
+
+    std::ostringstream oss;
+    const size_t old_hunk_start = (old_ctx_end == ctx_start) ? 0 : (ctx_start + 1);
+    const size_t new_hunk_start = (new_ctx_end == ctx_start) ? 0 : (ctx_start + 1);
+    oss << "@@ -" << old_hunk_start << "," << (old_ctx_end - ctx_start)
+        << " +" << new_hunk_start << "," << (new_ctx_end - ctx_start) << " @@\n";
+    for (size_t i = ctx_start; i < prefix; ++i) {
+        oss << ' ' << old_lines[i] << '\n';
+    }
+    for (size_t i = prefix; i < old_end; ++i) {
+        oss << '-' << old_lines[i] << '\n';
+        ++fd.removed_lines;
+    }
+    for (size_t i = prefix; i < new_end; ++i) {
+        oss << '+' << new_lines[i] << '\n';
+        ++fd.added_lines;
+    }
+    for (size_t i = old_end; i < old_ctx_end; ++i) {
+        oss << ' ' << old_lines[i] << '\n';
+    }
+    fd.diff = oss.str();
+    return fd;
+}
+
+void filter_and_annotate_media(
+    std::vector<std::string>& tool_media,
+    const ModelInputModalities& mods,
+    const std::string& model_name,
+    std::string& tool_output,
+    const std::function<void(const std::string&)>& on_note
+) {
+    if (tool_media.empty()) return;
+    std::vector<std::string> accepted;
+    accepted.reserve(tool_media.size());
+    size_t img_count = 0;
+    size_t audio_count = 0;
+    size_t video_count = 0;
+    std::vector<std::string> notes;
+
+    for (auto& uri : tool_media) {
+        AttachmentModality mod = AttachmentModality::Image;
+        if (uri.rfind("data:audio/", 0) == 0) {
+            mod = AttachmentModality::Audio;
+        } else if (uri.rfind("data:video/", 0) == 0) {
+            mod = AttachmentModality::Video;
+        }
+        if (mods.supports(mod)) {
+            accepted.push_back(std::move(uri));
+            if (mod == AttachmentModality::Image) ++img_count;
+            else if (mod == AttachmentModality::Audio) ++audio_count;
+            else ++video_count;
+        } else {
+            notes.push_back(
+                "[omitted " + std::string(Provider::modality_label(mod)) +
+                " attachment: " + mods.rejection_reason(mod, model_name) + "]"
+            );
+        }
+    }
+    tool_media = std::move(accepted);
+    if (img_count + audio_count + video_count > 0) {
+        std::string attached = "[attached ";
+        bool first = true;
+        auto add_cnt = [&](size_t n, const char* label) {
+            if (n == 0) return;
+            if (!first) attached += ", ";
+            first = false;
+            attached += std::to_string(n) + " " + label;
+        };
+        add_cnt(img_count, "image(s)");
+        add_cnt(audio_count, "audio(s)");
+        add_cnt(video_count, "video(s)");
+        attached += "]";
+        notes.insert(notes.begin(), std::move(attached));
+    }
+    for (const auto& note : notes) {
+        if (!tool_output.empty() && tool_output.back() != '\n') tool_output += '\n';
+        tool_output += note;
+        if (on_note) on_note(note + "\n");
+    }
+}
+
+} // namespace
+
+Agent::ToolExecOutcome Agent::execute_file_tool(
+    const std::string& name,
+    const nlohmann::json& args,
+    const std::string& workspace_dir,
+    const std::function<OutsideWorkspaceDecision(
+        const std::string& action,
+        const std::string& path,
+        const std::string& workspace
+    )>& confirm_outside_workspace
+) {
+    ToolExecOutcome out;
+    if (!args.is_object()) {
+        out.output = "Error: invalid JSON arguments for " + name;
+        return out;
+    }
+
+    auto get_req_str = [&](const char* key, std::string& val, bool allow_empty = false) -> bool {
+        auto it = args.find(key);
+        if (it == args.end() || !it->is_string()) {
+            out.output = std::string("Error: '") + key + "' must be a string.";
+            return false;
+        }
+        val = it->get<std::string>();
+        if (!allow_empty && val.empty()) {
+            out.output = std::string("Error: '") + key + "' must not be empty.";
+            return false;
+        }
+        return true;
+    };
+
+    std::string raw_path;
+    if (!get_req_str("file_path", raw_path)) return out;
+    if (has_embedded_null(raw_path)) {
+        out.output = "Error: 'file_path' contains an embedded NUL byte.";
+        return out;
+    }
+
+    const std::filesystem::path target_path = resolve_tool_path(workspace_dir, raw_path);
+    const std::string disp_path = display_path_relative(workspace_dir, target_path, raw_path);
+    const bool outside_ws = !workspace_dir.empty() && !is_path_within_workspace(workspace_dir, target_path);
+
+    if (name == "read") {
+        std::error_code ec;
+        if (!std::filesystem::exists(target_path, ec) || !std::filesystem::is_regular_file(target_path, ec)) {
+            out.output = "Error: no such file: " + raw_path;
+            return out;
+        }
+
+        std::string head;
+        {
+            std::ifstream in(target_path, std::ios::binary);
+            if (!in.is_open()) {
+                out.output = "Error: failed to open file: " + raw_path;
+                return out;
+            }
+            head.resize(8192);
+            in.read(head.data(), static_cast<std::streamsize>(head.size()));
+            head.resize(static_cast<size_t>(in.gcount()));
+        }
+
+        const std::string media_mime = infer_media_mime(head, target_path);
+        if (!media_mime.empty()) {
+            const bool is_img = media_mime.rfind("image/", 0) == 0;
+            const size_t max_bytes = is_img ? kMaxReadImageBytes : kMaxReadMediaBytes;
+            std::string raw_bytes;
+            std::string read_err;
+            if (!read_file_all_bytes(target_path, max_bytes, raw_bytes, read_err)) {
+                out.output = "Error: " + read_err;
+                return out;
+            }
+            if (raw_bytes.empty()) {
+                out.output = "Error: media file is empty: " + raw_path;
+                return out;
+            }
+            out.media.push_back("data:" + media_mime + ";base64," + base64_encode(raw_bytes));
+            out.ok = true;
+            out.output = disp_path + " (" + media_mime + ", " + std::to_string(raw_bytes.size()) + " bytes)";
+            return out;
+        }
+
+        if (head.find('\0') != std::string::npos) {
+            out.output = "Error: refusing to read binary file: " + raw_path;
+            return out;
+        }
+
+        size_t start_line = 1;
+        bool has_end_line = false;
+        size_t end_line = 0;
+        if (auto it = args.find("start_line"); it != args.end() && !it->is_null()) {
+            if (!it->is_number_integer() || it->get<int64_t>() < 1) {
+                out.output = "Error: 'start_line' must be an integer >= 1.";
+                return out;
+            }
+            start_line = static_cast<size_t>(it->get<int64_t>());
+        }
+        if (auto it = args.find("end_line"); it != args.end() && !it->is_null()) {
+            if (!it->is_number_integer() || it->get<int64_t>() < static_cast<int64_t>(start_line)) {
+                out.output = "Error: 'end_line' must be an integer >= start_line (" + std::to_string(start_line) + ").";
+                return out;
+            }
+            has_end_line = true;
+            end_line = static_cast<size_t>(it->get<int64_t>());
+        }
+
+        std::string raw_text;
+        std::string read_err;
+        if (!read_file_all_bytes(target_path, kMaxReadTextBytes, raw_text, read_err)) {
+            out.output = "Error: " + read_err;
+            return out;
+        }
+
+        const auto all_lines = split_lines_normalized(raw_text);
+        const size_t total_lines = all_lines.size();
+        out.ok = true;
+        if (total_lines == 0) {
+            out.output = disp_path + ": 0 lines (empty file)";
+            return out;
+        }
+        if (start_line > total_lines) {
+            out.output = disp_path + ": " + std::to_string(total_lines) +
+                         " lines (start_line=" + std::to_string(start_line) + " > " +
+                         std::to_string(total_lines) + ")";
+            return out;
+        }
+
+        const size_t max_allowed_end = start_line + kMaxReadLines - 1;
+        const size_t effective_end = has_end_line
+            ? std::min({total_lines, end_line, max_allowed_end})
+            : std::min(total_lines, max_allowed_end);
+        const bool capped = (!has_end_line && effective_end < total_lines) ||
+                            (has_end_line && end_line > max_allowed_end && effective_end < total_lines);
+
+        const size_t width = std::to_string(effective_end).size();
+        std::ostringstream oss;
+        oss << disp_path << ": lines " << start_line << "-" << effective_end << " of " << total_lines;
+        for (size_t i = start_line; i <= effective_end; ++i) {
+            oss << '\n' << std::setw(static_cast<int>(width)) << i << ": " << all_lines[i - 1];
+        }
+        if (capped) {
+            oss << "\n... (" << (total_lines - effective_end)
+                << " more lines; pass start_line=" << (effective_end + 1) << " to continue)";
+        }
+        out.output = oss.str();
+        return out;
+    }
+
+    if (name == "edit") {
+        std::string old_str;
+        std::string new_str;
+        if (!get_req_str("old_str", old_str, false)) return out;
+        if (!get_req_str("new_str", new_str, true)) return out;
+        bool replace_all = false;
+        if (auto it = args.find("replace_all"); it != args.end() && !it->is_null()) {
+            if (!it->is_boolean()) {
+                out.output = "Error: 'replace_all' must be a boolean.";
+                return out;
+            }
+            replace_all = it->get<bool>();
+        }
+
+        std::error_code ec;
+        if (!std::filesystem::exists(target_path, ec) || !std::filesystem::is_regular_file(target_path, ec)) {
+            out.output = "Error: no such file: " + raw_path;
+            return out;
+        }
+        if (outside_ws) {
+            OutsideWorkspaceDecision dec = confirm_outside_workspace
+                ? confirm_outside_workspace("modify", target_path.string(), workspace_dir)
+                : OutsideWorkspaceDecision{};
+            if (!dec.approved) {
+                out.output = "Error: denied modification outside workspace: " + raw_path;
+                return out;
+            }
+        }
+
+        std::string data;
+        std::string read_err;
+        if (!read_file_all_bytes(target_path, kMaxReadTextBytes, data, read_err)) {
+            out.output = "Error: " + read_err;
+            return out;
+        }
+        if (data.find('\0') != std::string::npos) {
+            out.output = "Error: refusing to edit binary file: " + raw_path;
+            return out;
+        }
+
+        size_t count = 0;
+        size_t pos = 0;
+        while ((pos = data.find(old_str, pos)) != std::string::npos) {
+            ++count;
+            pos += old_str.size();
+        }
+        if (count == 0) {
+            out.output = "Error: exact text not found in " + disp_path;
+            return out;
+        }
+        if (count > 1 && !replace_all) {
+            out.output = "Error: matched " + std::to_string(count) + " times in " + disp_path +
+                         "; include more context or set replace_all=true.";
+            return out;
+        }
+
+        std::string updated;
+        if (replace_all) {
+            updated.reserve(data.size());
+            size_t cur = 0;
+            while ((pos = data.find(old_str, cur)) != std::string::npos) {
+                updated.append(data, cur, pos - cur);
+                updated.append(new_str);
+                cur = pos + old_str.size();
+            }
+            updated.append(data, cur, std::string::npos);
+        } else {
+            pos = data.find(old_str);
+            updated = data.substr(0, pos) + new_str + data.substr(pos + old_str.size());
+        }
+
+        std::string write_err;
+        if (!atomic_write_text_file(target_path, updated, write_err)) {
+            out.output = "Error: " + write_err;
+            return out;
+        }
+
+        FileDiff fd = build_file_diff(disp_path, data, updated, false, outside_ws);
+        const size_t total_lines = split_lines_normalized(updated).size();
+        const size_t applied = replace_all ? count : 1;
+        out.ok = true;
+        out.output = disp_path + ": " + std::to_string(applied) + " edit(s) applied (" +
+                     std::to_string(total_lines) + " lines, +" + std::to_string(fd.added_lines) +
+                     " -" + std::to_string(fd.removed_lines) + ")";
+        if (data != updated) {
+            out.file_diffs.push_back(std::move(fd));
+        }
+        return out;
+    }
+
+    if (name == "write") {
+        std::string content;
+        if (!get_req_str("content", content, true)) return out;
+
+        if (outside_ws) {
+            OutsideWorkspaceDecision dec = confirm_outside_workspace
+                ? confirm_outside_workspace("modify", target_path.string(), workspace_dir)
+                : OutsideWorkspaceDecision{};
+            if (!dec.approved) {
+                out.output = "Error: denied write outside workspace: " + raw_path;
+                return out;
+            }
+        }
+
+        std::error_code ec;
+        const bool existed = std::filesystem::exists(target_path, ec) && std::filesystem::is_regular_file(target_path, ec);
+        std::string old_data;
+        if (existed) {
+            std::string read_err;
+            read_file_all_bytes(target_path, kMaxReadTextBytes, old_data, read_err);
+        }
+
+        std::string write_err;
+        if (!atomic_write_text_file(target_path, content, write_err)) {
+            out.output = "Error: " + write_err;
+            return out;
+        }
+
+        FileDiff fd = build_file_diff(disp_path, old_data, content, !existed, outside_ws);
+        const size_t total_lines = split_lines_normalized(content).size();
+        out.ok = true;
+        out.output = disp_path + ": " + std::to_string(total_lines) + " lines (+" +
+                     std::to_string(fd.added_lines) + " -" + std::to_string(fd.removed_lines) + ")";
+        if (!existed || old_data != content) {
+            out.file_diffs.push_back(std::move(fd));
+        }
+        return out;
+    }
+
+    out.output = "Error: unknown file tool: " + name;
+    return out;
 }
 
 static void append_media_parts(json& parts, const std::vector<std::string>& media_urls) {
@@ -592,6 +1282,52 @@ void Agent::describe_tool_call(
         std::string brief = get_str("brief");
         *out_desc = brief.empty() ? "Performed an action" : brief;
         *out_cmd = get_str("code");
+    } else if (name == "read") {
+        std::string fp = get_str("file_path");
+        std::string line_info;
+        int64_t start = 0;
+        int64_t end = 0;
+        if (auto it = parsed.find("start_line"); it != parsed.end() && it->is_number_integer()) {
+            start = it->get<int64_t>();
+        }
+        if (auto it = parsed.find("end_line"); it != parsed.end() && it->is_number_integer()) {
+            end = it->get<int64_t>();
+        }
+        if (start > 0 && end > 0) {
+            line_info = (start == end)
+                ? (":" + std::to_string(start))
+                : (":" + std::to_string(start) + "-" + std::to_string(end));
+        } else if (start > 0) {
+            line_info = ":" + std::to_string(start) + "+";
+        } else if (end > 0) {
+            line_info = ":1-" + std::to_string(end);
+        }
+        std::string fname = fp.empty() ? "" : std::filesystem::path(fp).filename().string();
+        if (fname.empty()) fname = fp;
+        *out_desc = fname.empty() ? "read" : ("read " + fname + line_info);
+        *out_cmd = fp;
+    } else if (name == "edit") {
+        std::string fp = get_str("file_path");
+        std::string fname = fp.empty() ? "" : std::filesystem::path(fp).filename().string();
+        if (fname.empty()) fname = fp;
+        *out_desc = fname.empty() ? "edited" : ("edited " + fname);
+        *out_cmd = fp;
+    } else if (name == "write") {
+        std::string fp = get_str("file_path");
+        std::string fname = fp.empty() ? "" : std::filesystem::path(fp).filename().string();
+        if (fname.empty()) fname = fp;
+        *out_desc = fname.empty() ? "written" : ("written " + fname);
+        *out_cmd = fp;
+    } else if (name == "memory") {
+        std::string mode = get_str("mode");
+        std::string content = get_str("content");
+        if (mode == "record") {
+            *out_desc = "updating memories";
+            *out_cmd = content;
+        } else {
+            *out_desc = "searching memories";
+            if (!content.empty()) *out_cmd = "query=" + content;
+        }
     } else if (name == "memory_read") {
         std::string q = get_str("query");
         *out_desc = q.empty() ? "Memory: search" : ("Memory: search \"" + q + "\"");
@@ -806,8 +1542,8 @@ std::string Agent::build_bootstrap_system_prompt(bool memory_reachable) {
     if (memory_reachable) {
         sys << "\n## Memory Bootstrap\n"
             << "You do not have a `memory.md` yet — this onboarding prompt is temporary.\n"
-            << "- Use `memory.record_note(...)` in `python_shell` to record enduring facts: user profile, standing directives, active projects, environment details, key decisions, and operational habits you want to keep.\n"
-            << "- Use `memory.search(...)`, `memory.read_topic(...)`, `memory.search_threads(...)`, and `memory.read_thread(...)` in `python_shell` to search and read topic pages and past conversation threads.\n"
+            << "- Use the `memory` tool (`mode: \"record\"`) or `memory.record_note(...)` in `python_shell` to record enduring facts: user profile, standing directives, active projects, environment details, key decisions, and operational habits you want to keep.\n"
+            << "- Use the `memory` tool (`mode: \"search\"`) to search memory, or `memory.read_topic(...)`, `memory.search_threads(...)`, and `memory.read_thread(...)` in `python_shell` to read topic pages and past conversation threads.\n"
             << "- After dream consolidation creates your `memory.md`, it replaces this bootstrap prompt as your system prompt for future sessions.\n";
     }
     return sys.str();
@@ -1222,7 +1958,7 @@ void Agent::reset_conversation() {
     }
     reload_session_memory();
     refresh_system_prompt();
-    shell_.clear_thread_outside_approvals();
+    clear_thread_outside_approvals();
     if (callbacks_.on_stats_updated) {
         callbacks_.on_stats_updated();
     }
@@ -1407,7 +2143,7 @@ bool Agent::resume_thread(const std::string& thread_id_or_filename, std::string*
     if (callbacks_.on_stats_updated) {
         callbacks_.on_stats_updated();
     }
-    shell_.clear_thread_outside_approvals();
+    clear_thread_outside_approvals();
     return true;
 }
 
@@ -1503,6 +2239,28 @@ bool Agent::continue_latest_thread(std::string* out_error) {
         return false;
     }
     return resume_thread(threads.front().id, out_error);
+}
+
+void Agent::record_thread_approved_outside_path(const std::string& path) {
+    auto canon = canonicalize_path(path);
+    if (!canon) return;
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    thread_approved_outside_paths_.insert(canon->string());
+}
+
+bool Agent::is_thread_approved_outside_path(const std::string& path) const {
+    auto canon = canonicalize_path(path);
+    if (!canon) return false;
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return thread_approved_outside_paths_.count(canon->string()) > 0;
+}
+
+void Agent::clear_thread_outside_approvals() {
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        thread_approved_outside_paths_.clear();
+    }
+    shell_.clear_thread_outside_approvals();
 }
 
 void Agent::reset_thread_state_locked() {
@@ -2289,6 +3047,34 @@ void Agent::run_turn_with_message(json initial_message) {
                 if (tool_calls[idx].name == "python_shell" || tool_calls[idx].name.empty()) {
                     p_desc = extract_partial_json_string(tool_calls[idx].arguments, "brief");
                     p_cmd = extract_partial_json_string(tool_calls[idx].arguments, "code");
+                } else if (tool_calls[idx].name == "read") {
+                    std::string fp = extract_partial_json_string(tool_calls[idx].arguments, "file_path");
+                    std::string fname = fp.empty() ? "" : std::filesystem::path(fp).filename().string();
+                    if (fname.empty()) fname = fp;
+                    p_desc = fname.empty() ? "reading" : ("reading " + fname);
+                    p_cmd = fp;
+                } else if (tool_calls[idx].name == "edit") {
+                    std::string fp = extract_partial_json_string(tool_calls[idx].arguments, "file_path");
+                    std::string fname = fp.empty() ? "" : std::filesystem::path(fp).filename().string();
+                    if (fname.empty()) fname = fp;
+                    p_desc = fname.empty() ? "editing" : ("editing " + fname);
+                    p_cmd = fp;
+                } else if (tool_calls[idx].name == "write") {
+                    std::string fp = extract_partial_json_string(tool_calls[idx].arguments, "file_path");
+                    std::string fname = fp.empty() ? "" : std::filesystem::path(fp).filename().string();
+                    if (fname.empty()) fname = fp;
+                    p_desc = fname.empty() ? "writing" : ("writing " + fname);
+                    p_cmd = fp;
+                } else if (tool_calls[idx].name == "memory") {
+                    std::string mode = extract_partial_json_string(tool_calls[idx].arguments, "mode");
+                    std::string c = extract_partial_json_string(tool_calls[idx].arguments, "content");
+                    if (mode == "record") {
+                        p_desc = "updating memories";
+                        p_cmd = c;
+                    } else {
+                        p_desc = "searching memories";
+                        if (!c.empty()) p_cmd = "query=" + c;
+                    }
                 } else if (tool_calls[idx].name == "memory_read") {
                     std::string q = extract_partial_json_string(tool_calls[idx].arguments, "query");
                     p_desc = q.empty() ? "Memory: search" : ("Memory: search \"" + q + "\"");
@@ -2671,12 +3457,16 @@ void Agent::run_turn_with_message(json initial_message) {
             const auto& tc = tool_calls[idx];
             if (is_cancelled()) break;
 
+            auto is_file_tool = [](const std::string& name) {
+                return name == "read" || name == "edit" || name == "write";
+            };
             auto is_memory_tool = [](const std::string& name) {
-                return name == "memory_read" || name == "memory_record";
+                return name == "memory" || name == "memory_read" || name == "memory_record";
             };
 
             std::string command;
             std::string task_desc;
+            std::string file_brief_suffix;
             json parsed_args = json::object();
             bool args_valid = true;
             if (tc.name == "python_shell") {
@@ -2689,6 +3479,51 @@ void Agent::run_turn_with_message(json initial_message) {
                     task_desc = "Invalid tool arguments";
                     args_valid = false;
                 }
+            } else if (is_file_tool(tc.name)) {
+                try {
+                    if (!tc.arguments.empty()) {
+                        parsed_args = json::parse(tc.arguments);
+                    }
+                    if (!parsed_args.is_object()) {
+                        args_valid = false;
+                    } else {
+                        std::string fp = parsed_args.value("file_path", "");
+                        command = fp;
+                        std::string fname = fp.empty() ? "" : std::filesystem::path(fp).filename().string();
+                        if (fname.empty()) fname = fp;
+                        if (tc.name == "read") {
+                            std::string line_info;
+                            int64_t start = 0;
+                            int64_t end = 0;
+                            if (auto it = parsed_args.find("start_line"); it != parsed_args.end() && it->is_number_integer()) {
+                                start = it->get<int64_t>();
+                            }
+                            if (auto it = parsed_args.find("end_line"); it != parsed_args.end() && it->is_number_integer()) {
+                                end = it->get<int64_t>();
+                            }
+                            if (start > 0 && end > 0) {
+                                line_info = (start == end)
+                                    ? (":" + std::to_string(start))
+                                    : (":" + std::to_string(start) + "-" + std::to_string(end));
+                            } else if (start > 0) {
+                                line_info = ":" + std::to_string(start) + "+";
+                            } else if (end > 0) {
+                                line_info = ":1-" + std::to_string(end);
+                            }
+                            file_brief_suffix = fname.empty() ? "" : (" " + fname + line_info);
+                            task_desc = "reading" + file_brief_suffix;
+                        } else if (tc.name == "edit") {
+                            file_brief_suffix = fname.empty() ? "" : (" " + fname);
+                            task_desc = "editing" + file_brief_suffix;
+                        } else {
+                            file_brief_suffix = fname.empty() ? "" : (" " + fname);
+                            task_desc = "writing" + file_brief_suffix;
+                        }
+                    }
+                } catch (...) {
+                    args_valid = false;
+                    task_desc = tc.name + " (invalid arguments)";
+                }
             } else if (is_memory_tool(tc.name)) {
                 task_desc = "Memory: " + tc.name;
                 try {
@@ -2697,6 +3532,16 @@ void Agent::run_turn_with_message(json initial_message) {
                     }
                     if (!parsed_args.is_object()) {
                         args_valid = false;
+                    } else if (tc.name == "memory") {
+                        std::string mode = parsed_args.value("mode", "");
+                        std::string content = parsed_args.value("content", "");
+                        if (mode == "record") {
+                            task_desc = "updating memories";
+                            command = content;
+                        } else {
+                            task_desc = "searching memories";
+                            if (!content.empty()) command = "query=" + content;
+                        }
                     } else if (tc.name == "memory_read") {
                         std::string q = parsed_args.value("query", "");
                         if (!q.empty()) {
@@ -2813,57 +3658,15 @@ void Agent::run_turn_with_message(json initial_message) {
                         }
                     }
                     if (!tool_images.empty()) {
-                        const ModelInputModalities mods = active_model_modalities();
-                        const std::string model_name = active_model();
-                        std::vector<std::string> accepted_media;
-                        accepted_media.reserve(tool_images.size());
-                        size_t img_count = 0;
-                        size_t audio_count = 0;
-                        size_t video_count = 0;
-                        std::vector<std::string> notes;
-
-                        for (auto& uri : tool_images) {
-                            AttachmentModality mod = AttachmentModality::Image;
-                            if (uri.rfind("data:audio/", 0) == 0) {
-                                mod = AttachmentModality::Audio;
-                            } else if (uri.rfind("data:video/", 0) == 0) {
-                                mod = AttachmentModality::Video;
+                        filter_and_annotate_media(
+                            tool_images,
+                            active_model_modalities(),
+                            active_model(),
+                            tool_output,
+                            [&](const std::string& note) {
+                                if (callbacks_.on_tool_output) callbacks_.on_tool_output(idx, note);
                             }
-                            if (mods.supports(mod)) {
-                                accepted_media.push_back(std::move(uri));
-                                if (mod == AttachmentModality::Image) ++img_count;
-                                else if (mod == AttachmentModality::Audio) ++audio_count;
-                                else ++video_count;
-                            } else {
-                                notes.push_back(
-                                    "[omitted " + std::string(Provider::modality_label(mod)) +
-                                    " attachment: " + mods.rejection_reason(mod, model_name) + "]"
-                                );
-                            }
-                        }
-                        tool_images = std::move(accepted_media);
-                        if (img_count + audio_count + video_count > 0) {
-                            std::string attached = "[attached ";
-                            bool first = true;
-                            auto add_cnt = [&](size_t n, const char* label) {
-                                if (n == 0) return;
-                                if (!first) attached += ", ";
-                                first = false;
-                                attached += std::to_string(n) + " " + label;
-                            };
-                            add_cnt(img_count, "image(s)");
-                            add_cnt(audio_count, "audio(s)");
-                            add_cnt(video_count, "video(s)");
-                            attached += "]";
-                            notes.insert(notes.begin(), std::move(attached));
-                        }
-                        for (const auto& note : notes) {
-                            if (!tool_output.empty() && tool_output.back() != '\n') tool_output += '\n';
-                            tool_output += note;
-                            if (callbacks_.on_tool_output) {
-                                callbacks_.on_tool_output(idx, note + "\n");
-                            }
-                        }
+                        );
                     }
                 } else if (!args_valid) {
                     tool_output = "Error: invalid JSON arguments for python_shell";
@@ -2872,10 +3675,104 @@ void Agent::run_turn_with_message(json initial_message) {
                 if (tool_output.empty()) {
                     tool_output = ok ? "(no output)" : "(failed with no output)";
                 }
+            } else if (is_file_tool(tc.name)) {
+                if (!args_valid) {
+                    tool_output = "Error: invalid JSON arguments for " + tc.name;
+                    ok = false;
+                } else {
+                    auto f_res = execute_file_tool(
+                        tc.name,
+                        parsed_args,
+                        workspace_dir(),
+                        [this](const std::string& action, const std::string& path, const std::string& workspace) {
+                            if (is_thread_approved_outside_path(path)) {
+                                return OutsideWorkspaceDecision{true, OutsideWorkspaceScope::Thread};
+                            }
+                            if (callbacks_.on_confirm_outside_workspace) {
+                                auto dec = callbacks_.on_confirm_outside_workspace(action, path, workspace);
+                                if (dec.approved && dec.scope == OutsideWorkspaceScope::Thread) {
+                                    record_thread_approved_outside_path(path);
+                                }
+                                return dec;
+                            }
+                            return OutsideWorkspaceDecision{};
+                        }
+                    );
+                    ok = f_res.ok;
+                    tool_output = std::move(f_res.output);
+                    tool_images = std::move(f_res.media);
+                    if (ok && tc.name == "write" && !f_res.file_diffs.empty() &&
+                        f_res.file_diffs[0].is_new && f_res.file_diffs[0].is_outside_workspace) {
+                        const std::string raw_fp = parsed_args.value("file_path", "");
+                        if (!raw_fp.empty()) {
+                            std::filesystem::path p(raw_fp);
+                            const std::string ws = workspace_dir();
+                            if (p.is_relative() && !ws.empty()) {
+                                p = std::filesystem::path(ws) / p;
+                            }
+                            record_thread_approved_outside_path(p.string());
+                        }
+                    }
+                    if (!f_res.file_diffs.empty()) {
+                        tool_diffs = std::move(f_res.file_diffs);
+                        if (callbacks_.on_tool_diffs) {
+                            callbacks_.on_tool_diffs(idx, tool_diffs);
+                        }
+                    }
+                    if (!tool_images.empty()) {
+                        filter_and_annotate_media(
+                            tool_images,
+                            active_model_modalities(),
+                            active_model(),
+                            tool_output,
+                            [&](const std::string& note) {
+                                if (callbacks_.on_tool_output) callbacks_.on_tool_output(idx, note);
+                            }
+                        );
+                    }
+                }
+                if (callbacks_.on_tool_output && !tool_output.empty()) {
+                    callbacks_.on_tool_output(idx, tool_output + (tool_output.back() == '\n' ? "" : "\n"));
+                }
+                if (callbacks_.on_tool_update && ok) {
+                    const char* done_verb = nullptr;
+                    if (tc.name == "read") done_verb = "read";
+                    else if (tc.name == "write") done_verb = "written";
+                    else if (tc.name == "edit") done_verb = "edited";
+                    if (done_verb) {
+                        callbacks_.on_tool_update(idx, std::string(done_verb) + file_brief_suffix, command);
+                    }
+                }
             } else if (is_memory_tool(tc.name)) {
                 if (!args_valid) {
                     tool_output = "Error: invalid JSON arguments for " + tc.name;
                     ok = false;
+                } else if (tc.name == "memory") {
+                    const std::string mode = parsed_args.value("mode", "");
+                    const std::string content = parsed_args.value("content", "");
+                    if (mode == "record") {
+                        tool_output = memory_.execute_tool(
+                            "memory_record",
+                            json{{"content", content}},
+                            &ok,
+                            current_thread_id()
+                        );
+                        if (ok) {
+                            MemoryStatus st = memory_.get_status();
+                            std::lock_guard<std::mutex> lock(state_mutex_);
+                            mem_status_ = std::move(st);
+                        }
+                    } else if (mode == "search") {
+                        tool_output = memory_.execute_tool(
+                            "memory_read",
+                            json{{"query", content}},
+                            &ok,
+                            current_thread_id()
+                        );
+                    } else {
+                        tool_output = "Error: 'mode' must be 'record' or 'search'.";
+                        ok = false;
+                    }
                 } else {
                     tool_output = memory_.execute_tool(tc.name, parsed_args, &ok, current_thread_id());
                     if (ok && tc.name == "memory_record") {
@@ -2889,6 +3786,8 @@ void Agent::run_turn_with_message(json initial_message) {
                     std::string cat = parsed_args.value("category", "fact");
                     std::string imp = parsed_args.value("importance", "normal");
                     ui_output = "Recorded episodic memory [" + cat + " | " + imp + "]. Will be consolidated during the next dream cycle.";
+                } else if (ok && tc.name == "memory" && parsed_args.value("mode", "") == "record") {
+                    ui_output = "Recorded episodic memory. Will be consolidated during the next dream cycle.";
                 }
                 if (callbacks_.on_tool_output && !ui_output.empty()) {
                     callbacks_.on_tool_output(idx, ui_output + (ui_output.back() == '\n' ? "" : "\n"));

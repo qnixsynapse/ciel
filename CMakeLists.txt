@@ -28,6 +28,18 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(nlohmann_json)
 
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/python_worker.py"
+)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/src/python_worker.py" CIEL_PYTHON_WORKER_SCRIPT)
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/python_worker_script.hpp"
+    "#pragma once\n\n"
+    "namespace ciel {\n\n"
+    "inline constexpr const char* kWorkerScript = R\"PY(${CIEL_PYTHON_WORKER_SCRIPT})PY\";\n\n"
+    "} // namespace ciel\n"
+)
+
 add_library(ciel_core STATIC
     src/config.cpp
     src/engine/hw_probe_linux.cpp
@@ -65,6 +77,8 @@ add_library(ciel_core STATIC
 target_include_directories(ciel_core
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/src
+    PRIVATE
+        ${CMAKE_CURRENT_BINARY_DIR}/generated
 )
 
 target_link_libraries(ciel_core

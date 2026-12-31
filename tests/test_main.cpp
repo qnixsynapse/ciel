@@ -26,6 +26,7 @@
 #include <queue>
 #include <string>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -35,7 +36,7 @@ namespace fs = std::filesystem;
 void test_tool_schema() {
     auto schema = ciel::Agent::build_tool_schema();
     assert(schema.is_array());
-    assert(schema.size() == 1);
+    assert(schema.size() == 5);
     assert(schema[0]["type"] == "function");
     assert(schema[0]["function"]["name"] == "python_shell");
     auto props = schema[0]["function"]["parameters"]["properties"];
@@ -63,7 +64,47 @@ void test_tool_schema() {
     assert(desc.find("timeout=0") != std::string::npos);
     assert(desc.find("Avoid `subprocess`") != std::string::npos);
 
-    assert(schema.size() == 1);
+    assert(schema.size() == 5);
+    assert(schema[1]["function"]["name"] == "read");
+    {
+        auto p = schema[1]["function"]["parameters"]["properties"];
+        assert(p.size() == 3);
+        assert(p.contains("file_path"));
+        assert(p.contains("start_line"));
+        assert(p.contains("end_line"));
+        auto r = schema[1]["function"]["parameters"]["required"];
+        assert(r.size() == 1 && r[0] == "file_path");
+    }
+    assert(schema[2]["function"]["name"] == "edit");
+    {
+        auto p = schema[2]["function"]["parameters"]["properties"];
+        assert(p.size() == 4);
+        assert(p.contains("file_path"));
+        assert(p.contains("old_str"));
+        assert(p.contains("new_str"));
+        assert(p.contains("replace_all"));
+        auto r = schema[2]["function"]["parameters"]["required"];
+        assert(r.size() == 3);
+    }
+    assert(schema[3]["function"]["name"] == "write");
+    {
+        auto p = schema[3]["function"]["parameters"]["properties"];
+        assert(p.size() == 2);
+        assert(p.contains("file_path"));
+        assert(p.contains("content"));
+        auto r = schema[3]["function"]["parameters"]["required"];
+        assert(r.size() == 2);
+    }
+    assert(schema[4]["function"]["name"] == "memory");
+    {
+        auto p = schema[4]["function"]["parameters"]["properties"];
+        assert(p.size() == 2);
+        assert(p.contains("mode"));
+        assert(p.contains("content"));
+        assert(p["mode"]["enum"] == nlohmann::json::array({"record", "search"}));
+        auto r = schema[4]["function"]["parameters"]["required"];
+        assert(r.size() == 2);
+    }
     assert(desc.find("file") != std::string::npos);
     assert(desc.find("memory") != std::string::npos);
     assert(desc.find("watch") != std::string::npos);
@@ -668,6 +709,30 @@ void test_describe_tool_call() {
     ciel::Agent::describe_tool_call("memory_record", "{}", &desc, &cmd);
     assert(desc == "Memory: record [fact/normal]");
 
+    // Dedicated read/edit/write/memory tools
+    ciel::Agent::describe_tool_call("read", R"({"file_path":"src/a.cpp"})", &desc, &cmd);
+    assert(desc == "read a.cpp");
+    assert(cmd == "src/a.cpp");
+    ciel::Agent::describe_tool_call("read", R"({"file_path":"src/a.cpp","start_line":10,"end_line":40})", &desc, &cmd);
+    assert(desc == "read a.cpp:10-40");
+    assert(cmd == "src/a.cpp");
+    ciel::Agent::describe_tool_call("read", R"({"file_path":"src/a.cpp","start_line":15,"end_line":15})", &desc, &cmd);
+    assert(desc == "read a.cpp:15");
+    ciel::Agent::describe_tool_call("read", R"({"file_path":"src/a.cpp","start_line":20})", &desc, &cmd);
+    assert(desc == "read a.cpp:20+");
+    ciel::Agent::describe_tool_call("edit", R"({"file_path":"src/a.cpp","old_str":"a","new_str":"b"})", &desc, &cmd);
+    assert(desc == "edited a.cpp");
+    assert(cmd == "src/a.cpp");
+    ciel::Agent::describe_tool_call("write", R"({"file_path":"src/a.cpp","content":"hi"})", &desc, &cmd);
+    assert(desc == "written a.cpp");
+    assert(cmd == "src/a.cpp");
+    ciel::Agent::describe_tool_call("memory", R"({"mode":"record","content":"remember me"})", &desc, &cmd);
+    assert(desc == "updating memories");
+    assert(cmd == "remember me");
+    ciel::Agent::describe_tool_call("memory", R"({"mode":"search","content":"postgres"})", &desc, &cmd);
+    assert(desc == "searching memories");
+    assert(cmd == "query=postgres");
+
     // Other tools show the bare name; malformed args fall back gracefully.
     ciel::Agent::describe_tool_call("file_read", R"({"path":"x"})", &desc, &cmd);
     assert(desc == "file_read");
@@ -677,6 +742,264 @@ void test_describe_tool_call() {
     assert(cmd.empty());
     ciel::Agent::describe_tool_call("", "", &desc, &cmd);
     assert(desc == "Tool call");
+}
+
+void test_native_file_tools() {
+    std::error_code ec;
+    fs::path tmp = fs::temp_directory_path() / ("ciel_file_tools_test_" + std::to_string(getpid()));
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+
+    // write new file
+    {
+        auto res = ciel::Agent::execute_file_tool(
+            "write",
+            {{"file_path", "sub/hello.txt"}, {"content", "alpha\nbeta\nalpha\n"}},
+            tmp.string()
+        );
+        assert(res.ok);
+        assert(res.file_diffs.size() == 1);
+        assert(res.file_diffs[0].is_new);
+        assert(res.file_diffs[0].added_lines == 3);
+    }
+
+    // read full file
+    {
+        auto res = ciel::Agent::execute_file_tool(
+            "read",
+            {{"file_path", "sub/hello.txt"}},
+            tmp.string()
+        );
+        assert(res.ok);
+        assert(res.output.find("1: alpha") != std::string::npos);
+        assert(res.output.find("2: beta") != std::string::npos);
+    }
+
+    // read with line range
+    {
+        auto res = ciel::Agent::execute_file_tool(
+            "read",
+            {{"file_path", "sub/hello.txt"}, {"start_line", 2}, {"end_line", 2}},
+            tmp.string()
+        );
+        assert(res.ok);
+        assert(res.output.find("2: beta") != std::string::npos);
+        assert(res.output.find("alpha") == std::string::npos);
+    }
+
+    // read capped to 1000 lines per call
+    {
+        std::string big;
+        for (int i = 1; i <= 1205; ++i) {
+            big += "line " + std::to_string(i) + "\n";
+        }
+        auto wres = ciel::Agent::execute_file_tool(
+            "write",
+            {{"file_path", "big.txt"}, {"content", big}},
+            tmp.string()
+        );
+        assert(wres.ok);
+
+        auto r1 = ciel::Agent::execute_file_tool("read", {{"file_path", "big.txt"}}, tmp.string());
+        assert(r1.ok);
+        assert(r1.output.find("lines 1-1000 of 1205") != std::string::npos);
+        assert(r1.output.find("205 more lines; pass start_line=1001 to continue") != std::string::npos);
+
+        auto r2 = ciel::Agent::execute_file_tool(
+            "read",
+            {{"file_path", "big.txt"}, {"start_line", 1001}, {"end_line", 2500}},
+            tmp.string()
+        );
+        assert(r2.ok);
+        assert(r2.output.find("lines 1001-1205 of 1205") != std::string::npos);
+    }
+
+    // read multimodal PNG image
+    {
+        const std::string png_bytes("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR", 16);
+        std::ofstream out(tmp / "pic.png", std::ios::binary);
+        out.write(png_bytes.data(), static_cast<std::streamsize>(png_bytes.size()));
+        out.close();
+
+        auto r_img = ciel::Agent::execute_file_tool("read", {{"file_path", "pic.png"}}, tmp.string());
+        assert(r_img.ok);
+        assert(r_img.media.size() == 1);
+        assert(r_img.media[0].rfind("data:image/png;base64,", 0) == 0);
+    }
+
+    // read rejects non-media binary file; edit also refuses binary files
+    {
+        const std::string bin_bytes("ABC\0DEF", 7);
+        std::ofstream out(tmp / "blob.bin", std::ios::binary);
+        out.write(bin_bytes.data(), static_cast<std::streamsize>(bin_bytes.size()));
+        out.close();
+
+        auto r_bin = ciel::Agent::execute_file_tool("read", {{"file_path", "blob.bin"}}, tmp.string());
+        assert(!r_bin.ok);
+        assert(r_bin.output.find("binary") != std::string::npos);
+
+        auto e_bin = ciel::Agent::execute_file_tool(
+            "edit",
+            {{"file_path", "blob.bin"}, {"old_str", "ABC"}, {"new_str", "XYZ"}},
+            tmp.string()
+        );
+        assert(!e_bin.ok);
+        assert(e_bin.output.find("binary") != std::string::npos);
+    }
+
+    // edit rejects ambiguous multi-match when replace_all is false (default)
+    {
+        auto res = ciel::Agent::execute_file_tool(
+            "edit",
+            {{"file_path", "sub/hello.txt"}, {"old_str", "alpha"}, {"new_str", "ALPHA"}},
+            tmp.string()
+        );
+        assert(!res.ok);
+        assert(res.output.find("matched 2 times") != std::string::npos);
+    }
+
+    // edit replace_all=true replaces all occurrences
+    {
+        auto res = ciel::Agent::execute_file_tool(
+            "edit",
+            {{"file_path", "sub/hello.txt"}, {"old_str", "alpha"}, {"new_str", "ALPHA"}, {"replace_all", true}},
+            tmp.string()
+        );
+        assert(res.ok);
+        assert(res.file_diffs.size() == 1);
+        auto r = ciel::Agent::execute_file_tool("read", {{"file_path", "sub/hello.txt"}}, tmp.string());
+        assert(r.ok);
+        assert(r.output.find("1: ALPHA") != std::string::npos);
+        assert(r.output.find("3: ALPHA") != std::string::npos);
+    }
+
+    // edit single match + missing match
+    {
+        auto res = ciel::Agent::execute_file_tool(
+            "edit",
+            {{"file_path", "sub/hello.txt"}, {"old_str", "beta"}, {"new_str", "BETA"}},
+            tmp.string()
+        );
+        assert(res.ok);
+
+        auto miss = ciel::Agent::execute_file_tool(
+            "edit",
+            {{"file_path", "sub/hello.txt"}, {"old_str", "nonexistent"}, {"new_str", "x"}},
+            tmp.string()
+        );
+        assert(!miss.ok);
+    }
+
+    // New files get umask-style permissions, not mkstemp's 0600
+    {
+        auto res = ciel::Agent::execute_file_tool(
+            "write",
+            {{"file_path", "perm.txt"}, {"content", "x\n"}},
+            tmp.string()
+        );
+        assert(res.ok);
+        struct stat st{};
+        assert(::stat((tmp / "perm.txt").c_str(), &st) == 0);
+        const mode_t mask = ::umask(0);
+        ::umask(mask);
+        assert((st.st_mode & 0777) == ((0666 & ~mask) & 0777));
+    }
+
+    // edit through a symlink writes the target file and preserves the link
+    {
+        std::ofstream out(tmp / "link_target.txt");
+        out << "alpha\nbeta\n";
+        out.close();
+        fs::path link = tmp / "link.txt";
+        fs::create_symlink("link_target.txt", link, ec);
+        if (!ec) {
+            auto res = ciel::Agent::execute_file_tool(
+                "edit",
+                {{"file_path", "link.txt"}, {"old_str", "beta"}, {"new_str", "BETA"}},
+                tmp.string()
+            );
+            assert(res.ok);
+            std::error_code lec;
+            assert(fs::is_symlink(link, lec) && !lec);
+            std::ifstream in(tmp / "link_target.txt");
+            const std::string contents((std::istreambuf_iterator<char>(in)),
+                                       std::istreambuf_iterator<char>());
+            assert(contents.find("BETA") != std::string::npos);
+            fs::remove(link, ec);
+        }
+        fs::remove(tmp / "link_target.txt", ec);
+    }
+
+    // write outside workspace respects confirm callback
+    {
+        fs::path outside = fs::temp_directory_path() / ("ciel_outside_test_" + std::to_string(getpid()) + ".txt");
+        fs::remove(outside, ec);
+        bool prompted = false;
+        auto denied = ciel::Agent::execute_file_tool(
+            "write",
+            {{"file_path", outside.string()}, {"content", "nope"}},
+            tmp.string(),
+            [&](const std::string&, const std::string&, const std::string&) {
+                prompted = true;
+                return ciel::OutsideWorkspaceDecision{false, ciel::OutsideWorkspaceScope::Call};
+            }
+        );
+        assert(prompted);
+        assert(!denied.ok);
+        assert(!fs::exists(outside));
+
+        // Symlink inside workspace pointing outside must also trigger confirmation
+        fs::path sym = tmp / "escape_link.txt";
+        fs::create_symlink(outside, sym, ec);
+        if (!ec) {
+            bool sym_prompted = false;
+            auto sym_denied = ciel::Agent::execute_file_tool(
+                "write",
+                {{"file_path", "escape_link.txt"}, {"content", "nope"}},
+                tmp.string(),
+                [&](const std::string&, const std::string&, const std::string&) {
+                    sym_prompted = true;
+                    return ciel::OutsideWorkspaceDecision{false, ciel::OutsideWorkspaceScope::Call};
+                }
+            );
+            assert(sym_prompted);
+            assert(!sym_denied.ok);
+            assert(!fs::exists(outside));
+            fs::remove(sym, ec);
+        }
+        fs::remove(outside, ec);
+    }
+
+    // Thread-approved / Ciel-authored outside-workspace path tracking
+    {
+        fs::path outside = fs::temp_directory_path() / ("ciel_authored_test_" + std::to_string(getpid()) + ".txt");
+        fs::remove(outside, ec);
+
+        ciel::Config cfg;
+        cfg.memory_dir = (tmp / "mem").string();
+        cfg.venv_dir = (tmp / "venv").string();
+        ciel::Agent agent(cfg, {});
+        agent.set_workspace_dir(tmp.string());
+
+        assert(!agent.is_thread_approved_outside_path(outside.string()));
+        agent.record_thread_approved_outside_path(outside.string());
+        assert(agent.is_thread_approved_outside_path(outside.string()));
+
+        // Symlink pointing to the authored file resolves to the same canonical path
+        fs::path sym = tmp / "authored_link.txt";
+        fs::create_symlink(outside, sym, ec);
+        if (!ec) {
+            assert(agent.is_thread_approved_outside_path(sym.string()));
+            fs::remove(sym, ec);
+        }
+
+        // Clearing thread approvals resets the cache
+        agent.clear_thread_outside_approvals();
+        assert(!agent.is_thread_approved_outside_path(outside.string()));
+        fs::remove(outside, ec);
+    }
+
+    fs::remove_all(tmp, ec);
 }
 
 void test_compaction_marker_layout() {
@@ -5781,6 +6104,7 @@ int main() {
     test_python_shell_isolated_venv_and_state();
     test_partial_json_extraction();
     test_describe_tool_call();
+    test_native_file_tools();
     test_compaction_marker_layout();
     test_compaction_marks_persistence();
     test_tui_bracketed_paste();

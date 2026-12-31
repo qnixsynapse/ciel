@@ -19,6 +19,8 @@ std::vector<fs::path> normalized_components(const fs::path& p) {
     return comps;
 }
 
+} // namespace
+
 std::optional<fs::path> canonicalize_path(const fs::path& p) {
     if (p.empty() || has_embedded_null(p.native())) {
         return std::nullopt;
@@ -28,14 +30,37 @@ std::optional<fs::path> canonicalize_path(const fs::path& p) {
     if (ec) {
         return std::nullopt;
     }
-    fs::path canon = fs::weakly_canonical(abs_p, ec);
+    // Resolve dangling leaf symlinks explicitly because weakly_canonical
+    // may leave a symlink component unresolved when its target does not exist yet.
+    fs::path cur = abs_p;
+    constexpr int kMaxSymlinkDepth = 40;
+    int depth = 0;
+    while (depth < kMaxSymlinkDepth) {
+        ec.clear();
+        if (!fs::is_symlink(cur, ec)) {
+            break;
+        }
+        if (ec) {
+            return std::nullopt;
+        }
+        ec.clear();
+        fs::path target = fs::read_symlink(cur, ec);
+        if (ec || target.empty()) {
+            return std::nullopt;
+        }
+        cur = target.is_absolute() ? target : (cur.parent_path() / target);
+        ++depth;
+    }
+    if (depth >= kMaxSymlinkDepth) {
+        return std::nullopt;
+    }
+    ec.clear();
+    fs::path canon = fs::weakly_canonical(cur, ec);
     if (ec) {
-        canon = abs_p.lexically_normal();
+        canon = cur.lexically_normal();
     }
     return canon;
 }
-
-} // namespace
 
 bool has_embedded_null(std::string_view raw_path) {
     return raw_path.find('\0') != std::string_view::npos;

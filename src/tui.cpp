@@ -1,4 +1,5 @@
 #include "tui.hpp"
+#include "media_utils.hpp"
 #include "markdown.hpp"
 
 #include <algorithm>
@@ -2410,33 +2411,7 @@ bool Tui::handle_picker_key_locked(
 }
 
 std::string Tui::base64_encode(const std::string& raw) {
-    static constexpr char kTable[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    out.reserve(((raw.size() + 2) / 3) * 4);
-    size_t i = 0;
-    while (i + 2 < raw.size()) {
-        uint32_t v = (static_cast<uint8_t>(raw[i]) << 16) |
-                     (static_cast<uint8_t>(raw[i + 1]) << 8) |
-                     static_cast<uint8_t>(raw[i + 2]);
-        out.push_back(kTable[(v >> 18) & 0x3F]);
-        out.push_back(kTable[(v >> 12) & 0x3F]);
-        out.push_back(kTable[(v >> 6) & 0x3F]);
-        out.push_back(kTable[v & 0x3F]);
-        i += 3;
-    }
-    if (i < raw.size()) {
-        uint32_t v = static_cast<uint8_t>(raw[i]) << 16;
-        bool has_second = (i + 1 < raw.size());
-        if (has_second) {
-            v |= static_cast<uint8_t>(raw[i + 1]) << 8;
-        }
-        out.push_back(kTable[(v >> 18) & 0x3F]);
-        out.push_back(kTable[(v >> 12) & 0x3F]);
-        out.push_back(has_second ? kTable[(v >> 6) & 0x3F] : '=');
-        out.push_back('=');
-    }
-    return out;
+    return ciel::base64_encode(raw);
 }
 
 std::optional<AttachmentModality> Tui::classify_media_extension(const std::string& path) {
@@ -2481,25 +2456,15 @@ std::string Tui::infer_image_mime(const std::string& raw, const std::string& pat
 }
 
 std::string Tui::infer_media_mime(const std::string& raw, const std::string& path_hint, AttachmentModality* out_modality) {
-    std::string img = infer_image_mime(raw, path_hint);
-    if (!img.empty()) {
-        if (out_modality) *out_modality = AttachmentModality::Image;
-        return img;
+    const std::string mime = ciel::infer_media_mime(raw, path_hint);
+    if (!mime.empty()) {
+        if (out_modality) {
+            if (mime.rfind("image/", 0) == 0) *out_modality = AttachmentModality::Image;
+            else if (mime.rfind("audio/", 0) == 0) *out_modality = AttachmentModality::Audio;
+            else if (mime.rfind("video/", 0) == 0) *out_modality = AttachmentModality::Video;
+        }
+        return mime;
     }
-    std::string ext = to_lower_ascii(std::filesystem::path(path_hint).extension().string());
-    if (ext == ".wav")  { if (out_modality) *out_modality = AttachmentModality::Audio; return "audio/wav"; }
-    if (ext == ".mp3")  { if (out_modality) *out_modality = AttachmentModality::Audio; return "audio/mpeg"; }
-    if (ext == ".flac") { if (out_modality) *out_modality = AttachmentModality::Audio; return "audio/flac"; }
-    if (ext == ".ogg")  { if (out_modality) *out_modality = AttachmentModality::Audio; return "audio/ogg"; }
-    if (ext == ".m4a")  { if (out_modality) *out_modality = AttachmentModality::Audio; return "audio/mp4"; }
-    if (ext == ".aac")  { if (out_modality) *out_modality = AttachmentModality::Audio; return "audio/aac"; }
-    if (ext == ".opus") { if (out_modality) *out_modality = AttachmentModality::Audio; return "audio/opus"; }
-    if (ext == ".mp4")  { if (out_modality) *out_modality = AttachmentModality::Video; return "video/mp4"; }
-    if (ext == ".webm") { if (out_modality) *out_modality = AttachmentModality::Video; return "video/webm"; }
-    if (ext == ".mkv")  { if (out_modality) *out_modality = AttachmentModality::Video; return "video/x-matroska"; }
-    if (ext == ".mov")  { if (out_modality) *out_modality = AttachmentModality::Video; return "video/quicktime"; }
-    if (ext == ".avi")  { if (out_modality) *out_modality = AttachmentModality::Video; return "video/x-msvideo"; }
-    if (ext == ".m4v")  { if (out_modality) *out_modality = AttachmentModality::Video; return "video/x-m4v"; }
     return {};
 }
 
