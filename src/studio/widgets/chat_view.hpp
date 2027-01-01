@@ -111,8 +111,10 @@ private:
     bool finished_ = false;
     bool ok_ = true;
     bool detail_dirty_ = false;
+    bool diffs_dirty_ = false;
     void refreshDetailText();
     void syncDetailHeight();
+    void updateDiffSummary();
     void rebuildDiffWidgets();
 };
 

@@ -3328,7 +3328,8 @@ void AgentBridge::mergeSessionDiffs(const QVector<ToolDiffItem>& diffs) {
                 } else if (existing.isDeleted && !d.isDeleted) {
                     existing.isDeleted = false;
                 }
-                if (!d.diff.isEmpty()) {
+                if (!d.diff.isEmpty()
+                    && existing.diff.size() < static_cast<qsizetype>(kMaxSessionDiffChars)) {
                     if (existing.diff.isEmpty()) {
                         existing.diff = d.diff;
                     } else if (existing.diff != d.diff) {
@@ -3336,6 +3337,12 @@ void AgentBridge::mergeSessionDiffs(const QVector<ToolDiffItem>& diffs) {
                             existing.diff += QLatin1Char('\n');
                         }
                         existing.diff += d.diff;
+                    }
+                    // Keep accumulated per-file diff text bounded; counts above
+                    // stay exact and a notice marks any omitted tail.
+                    if (static_cast<size_t>(existing.diff.size()) > kMaxSessionDiffChars) {
+                        const QString notice = QStringLiteral("\n[... diff truncated: too many changes for this file ...]\n");
+                        existing.diff = existing.diff.left(static_cast<qsizetype>(kMaxSessionDiffChars)) + notice;
                     }
                 }
                 found = true;

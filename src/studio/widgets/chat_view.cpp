@@ -971,19 +971,18 @@ void ToolCallCard::appendOutput(const QString& chunk) {
 
 void ToolCallCard::setDiffs(const QVector<ToolDiffItem>& diffs) {
     diffs_ = diffs;
-    rebuildDiffWidgets();
-    applyTheme();
+    updateDiffSummary();
+    if (expanded_) {
+        diffs_dirty_ = false;
+        rebuildDiffWidgets();
+    } else {
+        // Defer building the (potentially large) diff widgets until the user
+        // expands the card; the header badge above is already updated.
+        diffs_dirty_ = true;
+    }
 }
 
-void ToolCallCard::rebuildDiffWidgets() {
-    while (diff_layout_->count() > 0) {
-        QLayoutItem* item = diff_layout_->takeAt(0);
-        if (item->widget()) {
-            item->widget()->deleteLater();
-        }
-        delete item;
-    }
-
+void ToolCallCard::updateDiffSummary() {
     if (diffs_.isEmpty()) {
         diff_summary_label_->hide();
         return;
@@ -993,10 +992,6 @@ void ToolCallCard::rebuildDiffWidgets() {
     const bool dark = (pal.mode == ThemeMode::Dark);
     const QString add_fg = dark ? QStringLiteral("#4ade80") : QStringLiteral("#15803d");
     const QString del_fg = dark ? QStringLiteral("#f87171") : QStringLiteral("#b91c1c");
-    const QColor add_bg = dark ? QColor(34, 197, 94, 34) : QColor(34, 197, 94, 28);
-    const QColor del_bg = dark ? QColor(239, 68, 68, 34) : QColor(239, 68, 68, 28);
-    const QColor hunk_bg = dark ? QColor(99, 102, 241, 30) : QColor(99, 102, 241, 20);
-    const QColor hunk_fg = dark ? QColor(165, 180, 252) : QColor(79, 70, 229);
 
     int total_add = 0;
     int total_del = 0;
@@ -1015,6 +1010,29 @@ void ToolCallCard::rebuildDiffWidgets() {
         .arg(del_fg)
         .arg(total_del));
     diff_summary_label_->show();
+}
+
+void ToolCallCard::rebuildDiffWidgets() {
+    while (diff_layout_->count() > 0) {
+        QLayoutItem* item = diff_layout_->takeAt(0);
+        if (item->widget()) {
+            item->widget()->deleteLater();
+        }
+        delete item;
+    }
+
+    if (diffs_.isEmpty()) {
+        return;
+    }
+
+    const auto& pal = theme_->palette();
+    const bool dark = (pal.mode == ThemeMode::Dark);
+    const QString add_fg = dark ? QStringLiteral("#4ade80") : QStringLiteral("#15803d");
+    const QString del_fg = dark ? QStringLiteral("#f87171") : QStringLiteral("#b91c1c");
+    const QColor add_bg = dark ? QColor(34, 197, 94, 34) : QColor(34, 197, 94, 28);
+    const QColor del_bg = dark ? QColor(239, 68, 68, 34) : QColor(239, 68, 68, 28);
+    const QColor hunk_bg = dark ? QColor(99, 102, 241, 30) : QColor(99, 102, 241, 20);
+    const QColor hunk_fg = dark ? QColor(165, 180, 252) : QColor(79, 70, 229);
 
     for (const auto& d : diffs_) {
         auto* card = new QFrame(body_widget_);
@@ -1074,8 +1092,17 @@ void ToolCallCard::rebuildDiffWidgets() {
         } else if (d.diff.trimmed().isEmpty()) {
             diff_view->setPlainText(QStringLiteral("(no textual diff)"));
         } else {
-            const QStringList lines = d.diff.split(QLatin1Char('\n'));
+            // Cap rendered lines so one huge diff cannot churn the GUI thread;
+            // the header badge and per-file counts always reflect the full diff.
+            QStringList lines = d.diff.split(QLatin1Char('\n'));
+            bool truncated = false;
+            if (lines.size() > static_cast<qsizetype>(kMaxDiffLines)) {
+                truncated = true;
+                lines.erase(lines.begin() + kMaxDiffLines, lines.end());
+                lines << QStringLiteral("[... diff truncated: showing first %1 lines ...]").arg(kMaxDiffLines);
+            }
             QTextCursor cur(diff_view->document());
+            cur.beginEditBlock();
             for (int i = 0; i < lines.size(); ++i) {
                 const QString& ln = lines[i];
                 if (i > 0) cur.insertBlock();
@@ -1091,7 +1118,8 @@ void ToolCallCard::rebuildDiffWidgets() {
                 } else if (ln.startsWith(QLatin1Char('-')) && !ln.startsWith(QLatin1String("---"))) {
                     bf.setBackground(del_bg);
                     cf.setForeground(QColor(del_fg));
-                } else if (ln.startsWith(QLatin1String("+++")) || ln.startsWith(QLatin1String("---"))) {
+                } else if (ln.startsWith(QLatin1String("+++")) || ln.startsWith(QLatin1String("---"))
+                           || (truncated && ln.startsWith(QLatin1String("[...")))) {
                     cf.setForeground(pal.textMuted);
                 } else {
                     cf.setForeground(pal.textSecondary);
@@ -1100,6 +1128,7 @@ void ToolCallCard::rebuildDiffWidgets() {
                 cur.setCharFormat(cf);
                 cur.insertText(ln);
             }
+            cur.endEditBlock();
         }
 
         const int line_cnt = std::max(1, diff_view->document()->blockCount());
@@ -1120,9 +1149,15 @@ void ToolCallCard::setFinished(bool ok) {
 
 void ToolCallCard::toggleExpanded() {
     expanded_ = !expanded_;
-    if (expanded_ && detail_dirty_) {
-        detail_dirty_ = false;
-        refreshDetailText();
+    if (expanded_) {
+        if (detail_dirty_) {
+            detail_dirty_ = false;
+            refreshDetailText();
+        }
+        if (diffs_dirty_) {
+            diffs_dirty_ = false;
+            rebuildDiffWidgets();
+        }
     }
     body_widget_->setVisible(expanded_);
     if (expanded_) {
@@ -1135,6 +1170,15 @@ void ToolCallCard::toggleExpanded() {
 void ToolCallCard::applyTheme() {
     const auto& pal = theme_->palette();
     setStyleSheet(QStringLiteral("#toolCallCard { background: transparent; border: none; }"));
+
+    // Diff card colors are baked into per-widget stylesheets; re-render any
+    // visible diff widgets (or mark them dirty if collapsed) on theme change.
+    if (!diffs_.isEmpty() && expanded_) {
+        diffs_dirty_ = false;
+        rebuildDiffWidgets();
+    } else if (!diffs_.isEmpty()) {
+        diffs_dirty_ = true;
+    }
 
     header_btn_->setStyleSheet(QStringLiteral(R"(
         QPushButton {

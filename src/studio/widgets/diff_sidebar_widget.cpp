@@ -1,6 +1,5 @@
 #include "widgets/diff_sidebar_widget.hpp"
 
-#include <QAbstractTextDocumentLayout>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QPlainTextEdit>
@@ -123,50 +122,15 @@ void SessionDiffSidebarWidget::setJobs(const QVector<JobSummary>& jobs) {
     rebuildList();
 }
 
-bool SessionDiffSidebarWidget::hasRunningJobs() const {
-    return std::any_of(jobs_.cbegin(), jobs_.cend(), [](const JobSummary& j) {
-        return j.status == QStringLiteral("running");
-    });
-}
-
-void SessionDiffSidebarWidget::showEvent(QShowEvent* event) {
-    QWidget::showEvent(event);
-    emit refreshJobsRequested();
-    if (hasRunningJobs() && !jobs_refresh_timer_->isActive()) {
-        jobs_refresh_timer_->start();
-    }
-}
-
-void SessionDiffSidebarWidget::hideEvent(QHideEvent* event) {
-    jobs_refresh_timer_->stop();
-    QWidget::hideEvent(event);
-}
-
-void SessionDiffSidebarWidget::applyTheme() {
-    const auto& pal = theme_->palette();
-    setStyleSheet(QStringLiteral(
-        "#diffSidebarRoot { background-color: %1; border-left: 1px solid %2; }"
-    ).arg(pal.sidebarBg.name(), pal.border.name()));
-
-    title_label_->setStyleSheet(QStringLiteral(
-        "font-size: 13px; font-weight: 600; color: %1; background: transparent;"
-    ).arg(pal.textPrimary.name()));
-
-    close_btn_->setStyleSheet(QStringLiteral(
-        "QPushButton { background: transparent; border: none; border-radius: 6px; "
-        "font-size: 13px; color: %1; }"
-        "QPushButton:hover { background-color: %2; color: %3; }"
-    ).arg(pal.textMuted.name(), pal.hoverBg.name(), pal.textPrimary.name()));
-
-    scroll_->setStyleSheet(QStringLiteral(
-        "QScrollArea { background: transparent; border: none; }"
-    ));
-    list_container_->setStyleSheet(QStringLiteral("background: transparent;"));
-
-    rebuildList();
-}
-
 void SessionDiffSidebarWidget::rebuildList() {
+    if (!isVisible()) {
+        // Rebuilding destroys and recreates every card; while hidden there is
+        // nothing to paint, so defer until the sidebar is shown again.
+        list_dirty_ = true;
+        return;
+    }
+    list_dirty_ = false;
+
     while (list_layout_->count() > 0) {
         QLayoutItem* item = list_layout_->takeAt(0);
         if (item->widget()) {
@@ -263,6 +227,57 @@ void SessionDiffSidebarWidget::rebuildList() {
     }
 
     list_layout_->addStretch(1);
+}
+
+bool SessionDiffSidebarWidget::hasRunningJobs() const {
+    return std::any_of(jobs_.cbegin(), jobs_.cend(), [](const JobSummary& j) {
+        return j.status == QStringLiteral("running");
+    });
+}
+
+void SessionDiffSidebarWidget::showEvent(QShowEvent* event) {
+    QWidget::showEvent(event);
+    if (list_dirty_) {
+        rebuildList();
+    }
+    emit refreshJobsRequested();
+    if (hasRunningJobs() && !jobs_refresh_timer_->isActive()) {
+        jobs_refresh_timer_->start();
+    }
+}
+
+void SessionDiffSidebarWidget::hideEvent(QHideEvent* event) {
+    jobs_refresh_timer_->stop();
+    QWidget::hideEvent(event);
+}
+
+void SessionDiffSidebarWidget::applyTheme() {
+    const auto& pal = theme_->palette();
+    setStyleSheet(QStringLiteral(
+        "#diffSidebarRoot { background-color: %1; border-left: 1px solid %2; }"
+    ).arg(pal.sidebarBg.name(), pal.border.name()));
+
+    title_label_->setStyleSheet(QStringLiteral(
+        "font-size: 13px; font-weight: 600; color: %1; background: transparent;"
+    ).arg(pal.textPrimary.name()));
+
+    close_btn_->setStyleSheet(QStringLiteral(
+        "QPushButton { background: transparent; border: none; border-radius: 6px; "
+        "font-size: 13px; color: %1; }"
+        "QPushButton:hover { background-color: %2; color: %3; }"
+    ).arg(pal.textMuted.name(), pal.hoverBg.name(), pal.textPrimary.name()));
+
+    scroll_->setStyleSheet(QStringLiteral(
+        "QScrollArea { background: transparent; border: none; }"
+    ));
+    list_container_->setStyleSheet(QStringLiteral("background: transparent;"));
+
+    // Card colors are baked in at build time; a hidden sidebar rebuilds on show.
+    if (isVisible()) {
+        rebuildList();
+    } else {
+        list_dirty_ = true;
+    }
 }
 
 void SessionDiffSidebarWidget::addSectionHeader(const QString& title, const QString& right_rich_text) {
@@ -376,10 +391,6 @@ void SessionDiffSidebarWidget::addDiffCard(const ToolDiffItem& d, bool expanded)
     const QString add_fg = is_dark ? QStringLiteral("#4ade80") : QStringLiteral("#15803d");
     const QString del_fg = is_dark ? QStringLiteral("#f87171") : QStringLiteral("#b91c1c");
     const QString warn_fg = is_dark ? QStringLiteral("#fbbf24") : QStringLiteral("#b45309");
-    const QColor add_bg = is_dark ? QColor(34, 197, 94, 28) : QColor(22, 163, 74, 22);
-    const QColor del_bg = is_dark ? QColor(239, 68, 68, 28) : QColor(220, 38, 38, 22);
-    const QColor hunk_bg = ThemeManager::withAlpha(pal.accent, is_dark ? 0.14 : 0.10);
-    const QColor hunk_fg = pal.accent;
 
     auto* card = new QFrame(list_container_);
     card->setStyleSheet(QStringLiteral(
@@ -453,8 +464,9 @@ void SessionDiffSidebarWidget::addDiffCard(const ToolDiffItem& d, bool expanded)
     auto* diff_view = new QPlainTextEdit(card);
     diff_view->setReadOnly(true);
     diff_view->setFrameShape(QFrame::NoFrame);
-    diff_view->setLineWrapMode(QPlainTextEdit::WidgetWidth);
-    diff_view->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    // NoWrap: WidgetWidth relayout churns CPU on every width change.
+    diff_view->setLineWrapMode(QPlainTextEdit::NoWrap);
+    diff_view->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     diff_view->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     diff_view->setStyleSheet(QStringLiteral(
         "QPlainTextEdit { background: transparent; border: none; padding: 6px 8px; "
@@ -462,45 +474,10 @@ void SessionDiffSidebarWidget::addDiffCard(const ToolDiffItem& d, bool expanded)
     ).arg(pal.textSecondary.name()));
     cl->addWidget(diff_view);
 
-    if (d.isBinary) {
-        diff_view->setPlainText(QStringLiteral("(binary file modified)"));
-    } else if (d.diff.trimmed().isEmpty()) {
-        diff_view->setPlainText(QStringLiteral("(no textual diff)"));
-    } else {
-        const QStringList lines = d.diff.split(QLatin1Char('\n'));
-        QTextCursor cur(diff_view->document());
-        for (int i = 0; i < lines.size(); ++i) {
-            const QString& ln = lines[i];
-            if (i > 0) cur.insertBlock();
-            QTextBlockFormat bf;
-            QTextCharFormat cf;
-            if (ln.startsWith(QLatin1String("@@"))) {
-                bf.setBackground(hunk_bg);
-                cf.setForeground(hunk_fg);
-                cf.setFontWeight(QFont::DemiBold);
-            } else if (ln.startsWith(QLatin1Char('+')) && !ln.startsWith(QLatin1String("+++"))) {
-                bf.setBackground(add_bg);
-                cf.setForeground(QColor(add_fg));
-            } else if (ln.startsWith(QLatin1Char('-')) && !ln.startsWith(QLatin1String("---"))) {
-                bf.setBackground(del_bg);
-                cf.setForeground(QColor(del_fg));
-            } else if (ln.startsWith(QLatin1String("+++")) || ln.startsWith(QLatin1String("---"))) {
-                cf.setForeground(pal.textMuted);
-            } else {
-                cf.setForeground(pal.textSecondary);
-            }
-            cur.setBlockFormat(bf);
-            cur.setCharFormat(cf);
-            cur.insertText(ln);
-        }
-    }
-
-    // Fit the view to its wrapped content height so cards never clip text and
-    // the panel stays scannable; long diffs cap out and scroll internally.
-    // Note: QPlainTextDocumentLayout::documentSize().height() is the *line
-    // count* (post-wrap), not pixels, so multiply by the line spacing.
+    // Fit the view to its content height so cards never clip text and the panel
+    // stays scannable; long diffs cap out and scroll internally.
     auto fit_height = [diff_view]() {
-        const int lines = qMax(1, diff_view->document()->lineCount());
+        const int lines = qMax(1, diff_view->document()->blockCount());
         const int line_h = qMax(1, diff_view->fontMetrics().lineSpacing());
         const int h = lines * line_h + 16;
         const int clamped = std::clamp(h, 40, 340);
@@ -508,14 +485,28 @@ void SessionDiffSidebarWidget::addDiffCard(const ToolDiffItem& d, bool expanded)
             diff_view->setFixedHeight(clamped);
         }
     };
-    connect(diff_view->document()->documentLayout(), &QAbstractTextDocumentLayout::documentSizeChanged,
-            diff_view, [fit_height](const QSizeF&) { fit_height(); });
-    fit_height();
+
+    // Populate lazily: building the document for every collapsed card is wasted
+    // GUI work; the header badge already shows path and +/- counts.
+    auto populate = [this, diff_view, d, fit_height]() {
+        if (diff_view->property("diff_populated").toBool()) {
+            return;
+        }
+        diff_view->setProperty("diff_populated", true);
+        populateDiffView(diff_view, d, theme_);
+        fit_height();
+    };
 
     diff_view->setVisible(expanded);
+    if (expanded) {
+        populate();
+    }
 
-    connect(hdr_btn, &QPushButton::clicked, this, [diff_view, chev_lbl, fit_height]() {
+    connect(hdr_btn, &QPushButton::clicked, this, [diff_view, chev_lbl, populate, fit_height]() {
         const bool next_vis = !diff_view->isVisible();
+        if (next_vis) {
+            populate();
+        }
         diff_view->setVisible(next_vis);
         chev_lbl->setText(next_vis ? QStringLiteral("▾") : QStringLiteral("▸"));
         if (next_vis) {
@@ -524,6 +515,65 @@ void SessionDiffSidebarWidget::addDiffCard(const ToolDiffItem& d, bool expanded)
     });
 
     list_layout_->addWidget(card);
+}
+
+void SessionDiffSidebarWidget::populateDiffView(QPlainTextEdit* view, const ToolDiffItem& d, ThemeManager* theme) {
+    const auto& pal = theme->palette();
+    const bool is_dark = theme->isDark();
+    const QString add_fg = is_dark ? QStringLiteral("#4ade80") : QStringLiteral("#15803d");
+    const QString del_fg = is_dark ? QStringLiteral("#f87171") : QStringLiteral("#b91c1c");
+    const QColor add_bg = is_dark ? QColor(34, 197, 94, 28) : QColor(22, 163, 74, 22);
+    const QColor del_bg = is_dark ? QColor(239, 68, 68, 28) : QColor(220, 38, 38, 22);
+    const QColor hunk_bg = ThemeManager::withAlpha(pal.accent, is_dark ? 0.14 : 0.10);
+    const QColor hunk_fg = pal.accent;
+
+    if (d.isBinary) {
+        view->setPlainText(QStringLiteral("(binary file modified)"));
+        return;
+    }
+    if (d.diff.trimmed().isEmpty()) {
+        view->setPlainText(QStringLiteral("(no textual diff)"));
+        return;
+    }
+
+    // Cap rendered lines so one huge diff cannot churn the GUI thread; the
+    // header counts always reflect the full diff.
+    QStringList lines = d.diff.split(QLatin1Char('\n'));
+    bool truncated = false;
+    if (lines.size() > static_cast<qsizetype>(kMaxDiffLines)) {
+        truncated = true;
+        lines.erase(lines.begin() + kMaxDiffLines, lines.end());
+        lines << QStringLiteral("[... diff truncated: showing first %1 lines ...]").arg(kMaxDiffLines);
+    }
+
+    QTextCursor cur(view->document());
+    cur.beginEditBlock();
+    for (int i = 0; i < lines.size(); ++i) {
+        const QString& ln = lines[i];
+        if (i > 0) cur.insertBlock();
+        QTextBlockFormat bf;
+        QTextCharFormat cf;
+        if (ln.startsWith(QLatin1String("@@"))) {
+            bf.setBackground(hunk_bg);
+            cf.setForeground(hunk_fg);
+            cf.setFontWeight(QFont::DemiBold);
+        } else if (ln.startsWith(QLatin1Char('+')) && !ln.startsWith(QLatin1String("+++"))) {
+            bf.setBackground(add_bg);
+            cf.setForeground(QColor(add_fg));
+        } else if (ln.startsWith(QLatin1Char('-')) && !ln.startsWith(QLatin1String("---"))) {
+            bf.setBackground(del_bg);
+            cf.setForeground(QColor(del_fg));
+        } else if (ln.startsWith(QLatin1String("+++")) || ln.startsWith(QLatin1String("---"))
+                   || (truncated && ln.startsWith(QLatin1String("[...")))) {
+            cf.setForeground(pal.textMuted);
+        } else {
+            cf.setForeground(pal.textSecondary);
+        }
+        cur.setBlockFormat(bf);
+        cur.setCharFormat(cf);
+        cur.insertText(ln);
+    }
+    cur.endEditBlock();
 }
 
 } // namespace ciel::studio

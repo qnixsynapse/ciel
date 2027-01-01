@@ -774,19 +774,35 @@ FileDiff build_file_diff(
     const size_t new_hunk_start = (new_ctx_end == ctx_start) ? 0 : (ctx_start + 1);
     oss << "@@ -" << old_hunk_start << "," << (old_ctx_end - ctx_start)
         << " +" << new_hunk_start << "," << (new_ctx_end - ctx_start) << " @@\n";
+
+    // Emit at most kMaxDiffLines text lines; counts stay exact and truncated
+    // diffs get a notice line so the consumer knows content was omitted.
+    size_t emitted = 0;
+    size_t truncated = 0;
+    const auto emit_line = [&](char prefix, const std::string& line) {
+        if (emitted < kMaxDiffLines) {
+            oss << prefix << line << '\n';
+            ++emitted;
+        } else {
+            ++truncated;
+        }
+    };
     for (size_t i = ctx_start; i < prefix; ++i) {
-        oss << ' ' << old_lines[i] << '\n';
+        emit_line(' ', old_lines[i]);
     }
     for (size_t i = prefix; i < old_end; ++i) {
-        oss << '-' << old_lines[i] << '\n';
+        emit_line('-', old_lines[i]);
         ++fd.removed_lines;
     }
     for (size_t i = prefix; i < new_end; ++i) {
-        oss << '+' << new_lines[i] << '\n';
+        emit_line('+', new_lines[i]);
         ++fd.added_lines;
     }
     for (size_t i = old_end; i < old_ctx_end; ++i) {
-        oss << ' ' << old_lines[i] << '\n';
+        emit_line(' ', old_lines[i]);
+    }
+    if (truncated > 0) {
+        oss << " [... " << truncated << " more lines not shown ...]\n";
     }
     fd.diff = oss.str();
     return fd;

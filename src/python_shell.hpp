@@ -15,6 +15,13 @@
 
 namespace ciel {
 
+// Caps on emitted per-file diff payloads. The GUI renders diffs line-by-line and
+// session diffs accumulate across turns, so unbounded diffs stall the UI thread.
+// added_lines/removed_lines counts always stay accurate; truncated diffs carry a
+// notice line instead of the omitted text.
+inline constexpr size_t kMaxDiffLines = 600;         // lines emitted per file diff
+inline constexpr size_t kMaxSessionDiffChars = 256 * 1024; // accumulated text per file
+
 struct FileDiff {
     std::string path;
     std::string diff;

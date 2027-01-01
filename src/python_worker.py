@@ -25,6 +25,9 @@ _MAX_IMAGES = 8
 _MAX_IMAGE_BYTES = 10 * 1024 * 1024
 _MAX_MEDIA_BYTES = 25 * 1024 * 1024
 _MAX_DIFF_FILE_BYTES = 2 * 1024 * 1024
+# Mirrors ciel::kMaxDiffLines: cap emitted diff text so GUI diff rendering
+# stays bounded; added/removed counts remain exact and truncation is noticed.
+_MAX_DIFF_LINES = 600
 _SKIP_BACKUP = object()
 _diff_tracking_active = False
 _touched_backups = {}
@@ -343,6 +346,7 @@ def _compute_file_diffs():
                     n=3,
                 ))
                 filtered = []
+                truncated = 0
                 for line in udiff:
                     if line.startswith("--- ") or line.startswith("+++ "):
                         continue
@@ -350,9 +354,14 @@ def _compute_file_diffs():
                         added += 1
                     elif line.startswith("-"):
                         removed += 1
+                    if len(filtered) >= _MAX_DIFF_LINES:
+                        truncated += 1
+                        continue
                     if not line.endswith("\n"):
                         line += "\n"
                     filtered.append(line)
+                if truncated:
+                    filtered.append("[... %d more lines not shown ...]\n" % truncated)
                 diff_text = "".join(filtered)
             except UnicodeDecodeError:
                 is_binary = True
