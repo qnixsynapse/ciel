@@ -201,12 +201,28 @@ SidebarWidget::SidebarWidget(ThemeManager* theme, QWidget* parent)
     model_load_label_ = new QLabel(session_card);
     model_load_bar_ = new QProgressBar(session_card);
 
-    jobs_hdr_btn_ = new QPushButton(this);
+    // Background Jobs section: mirrors HELPERS; hidden while no jobs exist.
+    auto* jobs_row = new QHBoxLayout();
+    jobs_row->setContentsMargins(6, 4, 6, 0);
+    jobs_row->setSpacing(6);
+    jobs_hdr_btn_ = new QPushButton(QStringLiteral("JOBS"), this);
+    jobs_hdr_btn_->setCursor(Qt::PointingHandCursor);
+    jobs_hdr_btn_->setToolTip(QStringLiteral("Open background jobs & session activity panel"));
     jobs_hdr_btn_->hide();
-    jobs_clear_btn_ = new QPushButton(this);
+    connect(jobs_hdr_btn_, &QPushButton::clicked, this, &SidebarWidget::jobsPanelRequested);
+    jobs_clear_btn_ = new QPushButton(QStringLiteral("Clear"), this);
+    jobs_clear_btn_->setCursor(Qt::PointingHandCursor);
+    jobs_clear_btn_->setToolTip(QStringLiteral("Dismiss finished jobs"));
     jobs_clear_btn_->hide();
+    connect(jobs_clear_btn_, &QPushButton::clicked, this, &SidebarWidget::clearFinishedJobs);
     jobs_count_badge_ = new QLabel(this);
     jobs_count_badge_->hide();
+    jobs_row->addWidget(jobs_hdr_btn_);
+    jobs_row->addStretch(1);
+    jobs_row->addWidget(jobs_clear_btn_, 0, Qt::AlignVCenter);
+    jobs_row->addWidget(jobs_count_badge_, 0, Qt::AlignVCenter);
+    root->addLayout(jobs_row);
+
     jobs_empty_ = new QLabel(this);
     jobs_empty_->hide();
     jobs_container_ = new QWidget(this);
@@ -214,6 +230,7 @@ SidebarWidget::SidebarWidget(ThemeManager* theme, QWidget* parent)
     jobs_layout_->setContentsMargins(0, 0, 0, 0);
     jobs_layout_->setSpacing(2);
     jobs_container_->hide();
+    root->addWidget(jobs_container_);
 
     // Helpers section: background ACP helpers; hidden while no helpers exist.
     auto* helpers_row = new QHBoxLayout();
@@ -491,11 +508,13 @@ void SidebarWidget::rebuildJobs() {
     jobs_clear_btn_->setVisible(!terminal_jobs.isEmpty());
 
     if (running_jobs.isEmpty() && terminal_jobs.isEmpty()) {
+        jobs_hdr_btn_->hide();
         jobs_container_->hide();
-        jobs_empty_->show();
+        jobs_empty_->hide();
         return;
     }
 
+    jobs_hdr_btn_->show();
     jobs_empty_->hide();
     jobs_container_->show();
 

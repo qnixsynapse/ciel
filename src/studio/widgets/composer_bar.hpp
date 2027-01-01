@@ -87,6 +87,7 @@ signals:
     void dreamRequested();
     void compactRequested();
     void sessionDiffsClicked();
+    void jobsClicked();
     void toolsetsClicked();
     void helpersClicked();
     void helperStopRequested(int helper_id);

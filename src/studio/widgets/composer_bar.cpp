@@ -303,8 +303,9 @@ ComposerBar::ComposerBar(ThemeManager* theme, QWidget* parent)
     chips_layout_->addWidget(reasoning_btn_);
 
     jobs_btn_ = makeChip(QStringLiteral("jobs: 0"));
-    jobs_btn_->setToolTip(QStringLiteral("Running background jobs"));
+    jobs_btn_->setToolTip(QStringLiteral("Running background jobs — click to inspect or stop"));
     jobs_btn_->hide();
+    connect(jobs_btn_, &QPushButton::clicked, this, &ComposerBar::jobsClicked);
     chips_layout_->addWidget(jobs_btn_);
 
     helpers_btn_ = makeChip(QStringLiteral("helpers: 0"));
@@ -954,8 +955,16 @@ void ComposerBar::setToolsetsCount(int enabled_toolsets) {
 
 void ComposerBar::updateFooterChips() {
     if (jobs_btn_) {
-        jobs_btn_->setText(QStringLiteral("jobs: %1").arg(jobs_count_));
-        jobs_btn_->setVisible(jobs_count_ > 0);
+        if (jobs_count_ > 0) {
+            jobs_btn_->setText(QStringLiteral("jobs: %1 \u25cf").arg(jobs_count_));
+            jobs_btn_->setToolTip(QStringLiteral("%1 running background %2 — click to inspect or stop")
+                .arg(jobs_count_)
+                .arg(jobs_count_ == 1 ? QStringLiteral("job") : QStringLiteral("jobs")));
+            jobs_btn_->setVisible(true);
+        } else {
+            jobs_btn_->setText(QStringLiteral("jobs: 0"));
+            jobs_btn_->setVisible(false);
+        }
     }
     if (helpers_btn_) {
         int enabled_profiles = 0;
@@ -1866,7 +1875,28 @@ void ComposerBar::applyTheme() {
             pal.hoverBg.name(), pal.textPrimary.name());
     model_btn_->setStyleSheet(chip_css);
     if (reasoning_btn_) reasoning_btn_->setStyleSheet(chip_css);
-    if (jobs_btn_) jobs_btn_->setStyleSheet(chip_css);
+    if (jobs_btn_) {
+        const QColor job_bg = ThemeManager::withAlpha(pal.accent, 0.14);
+        const QColor job_border = ThemeManager::withAlpha(pal.accent, 0.42);
+        const QColor job_hover = ThemeManager::withAlpha(pal.accent, 0.24);
+        jobs_btn_->setStyleSheet(QStringLiteral(R"(
+            QPushButton {
+                background-color: %1;
+                color: %2;
+                border: 1px solid %3;
+                border-radius: 6px;
+                padding: 0 9px;
+                font-size: 12px;
+                font-weight: 500;
+            }
+            QPushButton:hover {
+                background-color: %4;
+                color: %5;
+            }
+        )").arg(job_bg.name(QColor::HexArgb), pal.accentFg.name(),
+                job_border.name(QColor::HexArgb), job_hover.name(QColor::HexArgb),
+                pal.textPrimary.name()));
+    }
     if (helpers_btn_) helpers_btn_->setStyleSheet(chip_css);
     if (toolsets_btn_) toolsets_btn_->setStyleSheet(chip_css);
 

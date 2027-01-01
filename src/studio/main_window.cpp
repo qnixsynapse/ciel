@@ -910,6 +910,7 @@ void MainWindow::wireSignals() {
         diff_sidebar_->setVisible(!diff_sidebar_->isVisible());
     };
     connect(composer, &ComposerBar::sessionDiffsClicked, this, toggleRightPanel);
+    connect(composer, &ComposerBar::jobsClicked, this, toggleRightPanel);
     connect(sidebar_, &SidebarWidget::jobsPanelRequested, this, toggleRightPanel);
     connect(diff_sidebar_, &SessionDiffSidebarWidget::closeRequested, diff_sidebar_, &QWidget::hide);
     connect(diff_sidebar_, &SessionDiffSidebarWidget::killJobRequested, bridge_, &AgentBridge::killJob);
