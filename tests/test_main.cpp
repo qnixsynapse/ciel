@@ -696,19 +696,19 @@ void test_describe_tool_call() {
     assert(desc == "Performed an action");
     assert(cmd == "ls");
 
-    // Memory tools format like the live path.
+    // Memory tools use past tense on completion (tense convention, 710ca49).
     ciel::Agent::describe_tool_call("memory_read", R"({"query":"ciel crashes"})", &desc, &cmd);
-    assert(desc == "Memory: search \"ciel crashes\"");
+    assert(desc == "searched memories");
     assert(cmd == "query=ciel crashes");
     ciel::Agent::describe_tool_call("memory_read", "{}", &desc, &cmd);
-    assert(desc == "Memory: search");
+    assert(desc == "searched memories");
     assert(cmd.empty());
     ciel::Agent::describe_tool_call("memory_record",
         R"({"content":"note","category":"fact","importance":"high"})", &desc, &cmd);
-    assert(desc == "Memory: record [fact/high]");
+    assert(desc == "recorded memory [fact/high]");
     assert(cmd == "note");
     ciel::Agent::describe_tool_call("memory_record", "{}", &desc, &cmd);
-    assert(desc == "Memory: record [fact/normal]");
+    assert(desc == "recorded memory [fact/normal]");
 
     // Dedicated read/edit/write/memory tools
     ciel::Agent::describe_tool_call("read", R"({"file_path":"src/a.cpp"})", &desc, &cmd);
@@ -728,10 +728,10 @@ void test_describe_tool_call() {
     assert(desc == "written a.cpp");
     assert(cmd == "src/a.cpp");
     ciel::Agent::describe_tool_call("memory", R"({"mode":"record","content":"remember me"})", &desc, &cmd);
-    assert(desc == "updating memories");
+    assert(desc == "updated memories");
     assert(cmd == "remember me");
     ciel::Agent::describe_tool_call("memory", R"({"mode":"search","content":"postgres"})", &desc, &cmd);
-    assert(desc == "searching memories");
+    assert(desc == "searched memories");
     assert(cmd == "query=postgres");
 
     // Other tools show the bare name; malformed args fall back gracefully.
@@ -5503,8 +5503,8 @@ void test_provider_slots_and_thread_inbox() {
     // 1. MemoryStore active session registry + dead PID pruning + thread inbox
     {
         ciel::MemoryStore store((tmp_dir / "mem").string());
-        ciel::ActiveSessionInfo dead{99999999L, "cli", "dead_t", true, true, 1000};
-        ciel::ActiveSessionInfo live{static_cast<long>(::getpid()), "studio", "live_t", false, true, 2000};
+        ciel::ActiveSessionInfo dead{99999999L, "cli", "dead_t", true, true, 1000, "", ""};
+        ciel::ActiveSessionInfo live{static_cast<long>(::getpid()), "studio", "live_t", false, true, 2000, "", ""};
         store.register_active_session(dead);
         store.register_active_session(live);
 
