@@ -101,16 +101,21 @@ void test_no_new_tools_and_instruction_note() {
     assert(schema[4]["function"]["name"] == "memory");
 
     const std::string py_desc = schema[0]["function"]["description"].get<std::string>();
-    // Memory API docs live in the bootstrap prompt now; the tool description
-    // must still name the memory global and point at skills.api introspection.
+    // Memory API docs live in the bootstrap prompt now; the python_shell
+    // description must point at the native tools + skills.api introspection and
+    // no longer list the file/memory globals as preloaded duplicates.
     assert(py_desc.find("skills.api.description") != std::string::npos);
-    assert(py_desc.find("`memory`") != std::string::npos);
+    assert(py_desc.find("native tools") != std::string::npos);
+    assert(py_desc.find("`memory`") == std::string::npos);
+    assert(py_desc.find("`file`") == std::string::npos);
     const std::string prompt = ciel::Agent::build_bootstrap_system_prompt(true);
     assert(prompt.find("`memory` tool") != std::string::npos);
-    assert(prompt.find("memory.read_topic") != std::string::npos);
-    assert(prompt.find("memory.record_note") != std::string::npos);
-    assert(prompt.find("memory.search_threads") != std::string::npos);
-    assert(prompt.find("memory.read_thread") != std::string::npos);
+    assert(prompt.find("mode: \"record\"") != std::string::npos);
+    assert(prompt.find("\"read_topic\"") != std::string::npos);
+    assert(prompt.find("\"search_threads\"") != std::string::npos);
+    assert(prompt.find("\"read_thread\"") != std::string::npos);
+    assert(prompt.find("memory.read_topic") == std::string::npos);
+    assert(prompt.find("memory.record_note") == std::string::npos);
     assert(prompt.find("## Harness Tools") == std::string::npos);
 
     assert(ciel::parse_ciel_thread_uri("ciel://thread/abc-123") == "abc-123");

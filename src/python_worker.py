@@ -135,7 +135,9 @@ def _backup_file(path_like):
             path = os.fsdecode(path)
         if not isinstance(path, str):
             return
-        abs_path = os.path.abspath(path)
+        # Resolve symlinks so backup tracking keys match _confirm_outside_workspace
+        # and _is_within_workspace (both operate on realpath-resolved targets).
+        abs_path = os.path.realpath(os.path.abspath(path))
     except (TypeError, ValueError):
         return
     if not _should_track_path(abs_path) or abs_path in _touched_backups:
@@ -192,6 +194,7 @@ def _tracked_io_open(file, mode="r", *args, **kwargs):
     m = kwargs.get("mode", mode) if isinstance(mode, str) else mode
     if isinstance(m, str) and any(ch in m for ch in ("w", "a", "x", "+")):
         _confirm_outside_workspace("modify", file)
+        _warn_raw_text_overwrite(file, m)
         _backup_file(file)
     return _real_io_open(file, mode, *args, **kwargs)
 
@@ -473,13 +476,13 @@ def display_image(obj, mime: str = None):
     """Attach an image (path, bytes, PIL.Image, or _repr_png_ object) to the tool result."""
     if isinstance(obj, (bytes, bytearray)):
         raw = bytes(obj)
-        _append_image_bytes(raw, mime or _infer_mime(raw))
+        _append_media_bytes(raw, mime or _infer_mime(raw), strict=True)
         return
     if isinstance(obj, os.PathLike) or isinstance(obj, str):
         path = os.fspath(obj)
         with open(path, "rb") as f:
             raw = f.read(_MAX_IMAGE_BYTES + 1)
-        _append_image_bytes(raw, mime or _infer_mime(raw, path))
+        _append_media_bytes(raw, mime or _infer_mime(raw, path), strict=True)
         return
     if _try_capture_repr_image(obj):
         return
@@ -487,7 +490,7 @@ def display_image(obj, mime: str = None):
     if callable(save_fn):
         buf = io.BytesIO()
         save_fn(buf, format="PNG")
-        _append_image_bytes(buf.getvalue(), mime or "image/png")
+        _append_media_bytes(buf.getvalue(), mime or "image/png", strict=True)
         return
     raise TypeError(f"Unsupported image object for display_image: {type(obj).__name__}")
 
@@ -598,7 +601,9 @@ class _Jobs:
         if pid <= 0 or not rec.get("live", False):
             return False
         def _alive():
-            return os.path.exists(f"/proc/{pid}")
+            state = _proc_state(pid)
+            # Missing /proc entry or zombie (exited but unreaped) both mean dead.
+            return state is not None and state != "Z"
         def _send(sig):
             try:
                 os.killpg(pid, sig)
@@ -874,12 +879,21 @@ class _Watch:
     @classmethod
     def _save(cls, cfg: dict) -> None:
         p = cls._config_path()
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        tmp = p + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, indent=2)
-            f.write("\n")
-        os.replace(tmp, p)
+        parent = os.path.dirname(p) or "."
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".ciel_watch_tmp_", dir=parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, indent=2)
+                f.write("\n")
+            _real_os_replace(tmp, p)
+        except Exception:
+            try:
+                if os.path.lexists(tmp):
+                    _real_os_remove(tmp)
+            except OSError:
+                pass
+            raise
 
     @staticmethod
     def _new_id(prefix: str) -> str:
@@ -1052,12 +1066,21 @@ class _Calendar:
     @classmethod
     def _save(cls, items: list) -> None:
         p = cls._calendar_path()
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        tmp = p + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(items, f, indent=2)
-            f.write("\n")
-        os.replace(tmp, p)
+        parent = os.path.dirname(p) or "."
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".ciel_calendar_tmp_", dir=parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(items, f, indent=2)
+                f.write("\n")
+            _real_os_replace(tmp, p)
+        except Exception:
+            try:
+                if os.path.lexists(tmp):
+                    _real_os_remove(tmp)
+            except OSError:
+                pass
+            raise
 
     @classmethod
     def list(cls, include_past: bool = False) -> list:
@@ -1111,6 +1134,8 @@ class _Calendar:
 
     @classmethod
     def update(cls, event_id: str, **kwargs) -> dict:
+        if "id" in kwargs:
+            raise ValueError("calendar.update: 'id' cannot be overwritten; remove, add, or update fields only")
         items = cls._load()
         for item in items:
             if isinstance(item, dict) and item.get("id") == event_id:
@@ -1366,17 +1391,16 @@ class _File:
                     f"Refusing to clobber existing file {p}; pass overwrite=True or use file.edit(...)"
                 )
             if os.path.isfile(p):
-                with open(p, "r", encoding="utf-8", errors="replace", newline="") as f:
-                    old_text = f.read()
-                old_bytes = len(old_text.encode("utf-8", "replace"))
+                with _real_open(p, "rb") as src:
+                    raw_old = src.read()
+                old_text = raw_old.decode("utf-8", "replace")
+                old_bytes = len(raw_old)
                 new_bytes = len(content.encode("utf-8"))
                 if not force and old_bytes >= 64 and new_bytes * 4 < old_bytes:
                     raise ValueError(
                         f"Refusing suspiciously truncated overwrite of {p} "
                         f"({new_bytes} bytes < 25% of existing {old_bytes} bytes); pass force=True to allow"
                     )
-                with _real_open(p, "rb") as src:
-                    raw_old = src.read()
                 backup_path = cls._save_backup(p, raw_old)
 
         cls._atomic_write_text(p, content, newline="")
@@ -1581,6 +1605,15 @@ class _SkillsApi:
         for name, obj in _PRELOADED_GLOBAL_TARGETS.items():
             if id(obj) == obj_id:
                 return _SKILLS_API_ALIASES.get(name, name)
+        # Bound/unbound methods and aliases (e.g. helper.monitor -> helpers.monitor):
+        # resolve through the owning object or class.
+        for attr in ("__self__", "__func__"):
+            owner = getattr(target, attr, None)
+            if owner is None:
+                continue
+            for name, obj in _PRELOADED_GLOBAL_TARGETS.items():
+                if obj is owner or (isinstance(owner, type) and isinstance(obj, owner)):
+                    return _SKILLS_API_ALIASES.get(name, name)
         return None
 
     def list(self):
@@ -1652,19 +1685,7 @@ for _proxy_name in _IMPORT_PROXY_NAMES:
     sys.modules[_proxy_name] = _make_global_proxy_module(_proxy_name, _PRELOADED_GLOBAL_TARGETS[_proxy_name])
 builtins.__import__ = _guarded_import
 
-env_globals = {
-    "__name__": "__main__",
-    "attach_media": attach_media,
-    "display_image": display_image,
-    "calendar": calendar,
-    "file": file,
-    "helper": helper,
-    "helpers": helpers,
-    "jobs": jobs,
-    "memory": memory,
-    "skills": skills,
-    "watch": watch,
-}
+env_globals = {"__name__": "__main__", **_PRELOADED_GLOBAL_TARGETS}
 
 def _check_shell_command_outside_workspace(cmd: str):
     try:

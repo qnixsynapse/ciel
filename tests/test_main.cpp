@@ -99,15 +99,24 @@ void test_tool_schema() {
     assert(schema[4]["function"]["name"] == "memory");
     {
         auto p = schema[4]["function"]["parameters"]["properties"];
-        assert(p.size() == 2);
+        assert(p.size() == 4);
         assert(p.contains("mode"));
         assert(p.contains("content"));
-        assert(p["mode"]["enum"] == nlohmann::json::array({"record", "search"}));
+        assert(p.contains("category"));
+        assert(p.contains("importance"));
+        assert(p["mode"]["enum"] == nlohmann::json::array(
+            {"record", "search", "read_topic", "search_threads", "read_thread"}));
+        assert(p["importance"]["enum"] == nlohmann::json::array({"normal", "high", "critical"}));
+        assert(p["category"]["description"] == "record: fact|preference|project|instruction|insight");
         auto r = schema[4]["function"]["parameters"]["required"];
-        assert(r.size() == 2);
+        assert(r.size() == 2 && r[0] == "mode" && r[1] == "content");
     }
-    assert(desc.find("file") != std::string::npos);
-    assert(desc.find("memory") != std::string::npos);
+    // Native-tool duplicates (file, memory globals) are no longer listed in the
+    // python_shell description; the tool description points at the native tools
+    // and skills.api introspection instead.
+    assert(desc.find("`file`") == std::string::npos);
+    assert(desc.find("`memory`") == std::string::npos);
+    assert(desc.find("native tools") != std::string::npos);
     assert(desc.find("watch") != std::string::npos);
     assert(desc.find("calendar") != std::string::npos);
     // Detailed per-method docs now live in skills.api rather than bloating the tool schema
@@ -406,6 +415,43 @@ void test_python_shell_isolated_venv_and_state() {
     auto r_skills_unk = shell.execute("skills.api.description('no_such_helper')", nullptr);
     assert(r_skills_unk.ok);
     assert(r_skills_unk.output.find("Unknown harness API") != std::string::npos);
+
+    // skills.api.description resolves method aliases (helper.monitor -> helpers)
+    auto r_skills_method = shell.execute("skills.api.description(helper.monitor)", nullptr);
+    assert(r_skills_method.ok);
+    assert(r_skills_method.output.find("helpers.monitor(") != std::string::npos);
+
+    // display_image is strict: an empty payload raises ValueError instead of a silent no-op
+    auto r_disp_empty = shell.execute(
+        "try:\n"
+        "    display_image(b'')\n"
+        "    print('no_error')\n"
+        "except ValueError as e:\n"
+        "    print('ValueError:', e)\n",
+        nullptr
+    );
+    assert(r_disp_empty.ok);
+    assert(r_disp_empty.output.find("ValueError: Media data is empty.") != std::string::npos);
+
+    // calendar.update refuses to overwrite 'id'; calendar config writes go through
+    // untracked atomic writes (no outside-workspace confirmation for Ciel's own data)
+    const std::string cal_xdg = (tmp / "cal_xdg").string();
+    fs::create_directories(cal_xdg);
+    auto r_cal = shell.execute(
+        "import os\n"
+        "os.environ['XDG_DATA_HOME'] = '" + cal_xdg + "'\n"
+        "ev = calendar.add('Standup', '2027-01-02T09:00:00')\n"
+        "try:\n"
+        "    calendar.update(ev['id'], id='other')\n"
+        "    print('no_error')\n"
+        "except ValueError:\n"
+        "    print('id_guard_ok')\n"
+        "print(calendar.update(ev['id'], title='Renamed')['title'])\n",
+        nullptr
+    );
+    assert(r_cal.ok);
+    assert(r_cal.output.find("id_guard_ok") != std::string::npos);
+    assert(r_cal.output.find("Renamed") != std::string::npos);
 
     // Preloaded global import guards: no error, one-line note once per helper, proxy still works
     auto r_imp_mem1 = shell.execute("import memory\nprint('has_search=', hasattr(memory, 'search'))", nullptr);
@@ -728,11 +774,24 @@ void test_describe_tool_call() {
     assert(desc == "written a.cpp");
     assert(cmd == "src/a.cpp");
     ciel::Agent::describe_tool_call("memory", R"({"mode":"record","content":"remember me"})", &desc, &cmd);
-    assert(desc == "updated memories");
+    assert(desc == "recorded memory");
     assert(cmd == "remember me");
+    ciel::Agent::describe_tool_call(
+        "memory", R"({"mode":"record","content":"note","category":"preference","importance":"high"})", &desc, &cmd);
+    assert(desc == "recorded memory [preference/high]");
+    assert(cmd == "note");
     ciel::Agent::describe_tool_call("memory", R"({"mode":"search","content":"postgres"})", &desc, &cmd);
     assert(desc == "searched memories");
     assert(cmd == "query=postgres");
+    ciel::Agent::describe_tool_call("memory", R"({"mode":"read_topic","content":"ciel.md:10-20"})", &desc, &cmd);
+    assert(desc == "read memory topic");
+    assert(cmd == "ciel.md:10-20");
+    ciel::Agent::describe_tool_call("memory", R"({"mode":"search_threads","content":"kubernetes"})", &desc, &cmd);
+    assert(desc == "searched past threads");
+    assert(cmd == "query=kubernetes");
+    ciel::Agent::describe_tool_call("memory", R"({"mode":"read_thread","content":"thread_abc:tail"})", &desc, &cmd);
+    assert(desc == "read past thread");
+    assert(cmd == "thread_abc:tail");
 
     // Other tools show the bare name; malformed args fall back gracefully.
     ciel::Agent::describe_tool_call("file_read", R"({"path":"x"})", &desc, &cmd);
@@ -1401,8 +1460,15 @@ void test_onboarding_and_owner_profile() {
     {
         const std::string boot = ciel::Agent::build_bootstrap_system_prompt(true);
         assert(boot.find("# Onboarding") == 0);
-        assert(boot.find("memory.record_note") != std::string::npos);
-        assert(boot.find("memory.search") != std::string::npos);
+        // Bootstrap points at the native `memory` tool modes, not python_shell globals.
+        assert(boot.find("`memory` tool") != std::string::npos);
+        assert(boot.find("mode: \"record\"") != std::string::npos);
+        assert(boot.find("mode: \"search\"") != std::string::npos);
+        assert(boot.find("\"read_topic\"") != std::string::npos);
+        assert(boot.find("\"search_threads\"") != std::string::npos);
+        assert(boot.find("\"read_thread\"") != std::string::npos);
+        assert(boot.find("memory.record_note") == std::string::npos);
+        assert(boot.find("in `python_shell`") == std::string::npos);
         assert(boot.find("After dream consolidation creates your `memory.md`, it replaces this bootstrap prompt") != std::string::npos);
 
         // Empty profile omits section
@@ -2114,6 +2180,72 @@ void test_dream_scheduler_and_catchup() {
 
         std::string rd_empty = mgr.execute_tool("memory_read", nlohmann::json::object(), &ok);
         assert(!ok && rd_empty.find("query") != std::string::npos);
+    }
+    fs::remove_all(tmp_dir);
+}
+
+void test_native_memory_tool_modes() {
+    namespace fs = std::filesystem;
+    fs::path tmp_dir = fs::temp_directory_path() / (
+        "ciel_test_mem_tool_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+    );
+    fs::remove_all(tmp_dir);
+    {
+        ciel::MemoryManager mgr(tmp_dir.string(), "http://127.0.0.1:1", {}, false);
+
+        // record with explicit category/importance
+        auto rec = ciel::Agent::execute_memory_tool(mgr, {
+            {"mode", "record"},
+            {"content", "Prefers Ninja over Make"},
+            {"category", "preference"},
+            {"importance", "high"}
+        });
+        assert(rec.ok && rec.recorded);
+        assert(rec.category == "preference" && rec.importance == "high");
+        assert(rec.output.find("Recorded episodic memory [preference | high]") != std::string::npos);
+
+        // record defaults to fact/normal
+        auto rec_def = ciel::Agent::execute_memory_tool(mgr, {
+            {"mode", "record"},
+            {"content", "Plain fact"}
+        });
+        assert(rec_def.ok && rec_def.recorded);
+        assert(rec_def.category == "fact" && rec_def.importance == "normal");
+
+        // search routes to memory_read
+        auto srch = ciel::Agent::execute_memory_tool(mgr, {{"mode", "search"}, {"content", "Ninja"}});
+        assert(srch.ok && srch.output.find("Ninja") != std::string::npos);
+
+        // read_topic with and without a numeric line-range suffix
+        mgr.store().write_topic("build_notes", "# Build Notes\nUse Ninja generator.\nRun ctest after edits.\n", "replace");
+        auto topic = ciel::Agent::execute_memory_tool(mgr, {{"mode", "read_topic"}, {"content", "build_notes"}});
+        assert(topic.ok && topic.output.find("Use Ninja generator.") != std::string::npos);
+        auto topic_range = ciel::Agent::execute_memory_tool(mgr, {{"mode", "read_topic"}, {"content", "build_notes:2-3"}});
+        assert(topic_range.ok && topic_range.output.find("Use Ninja generator.") != std::string::npos);
+        // A non-numeric suffix is not a range: the whole string stays the topic name -> not found
+        auto topic_bad = ciel::Agent::execute_memory_tool(mgr, {{"mode", "read_topic"}, {"content", "build_notes:tail"}});
+        assert(!topic_bad.ok);
+
+        // search_threads + read_thread with a :section suffix
+        std::vector<nlohmann::json> msgs = {
+            {{"role", "system"}, {"content", "SYS"}},
+            {{"role", "user"}, {"content", "How do I configure Redis sentinel?"}},
+            {{"role", "assistant"}, {"content", "Edit sentinel.conf and set quorum to 2."}}
+        };
+        mgr.store().save_thread("thread_memtool", "2027-01-01T10:00:00Z", msgs);
+        auto thr = ciel::Agent::execute_memory_tool(mgr, {{"mode", "search_threads"}, {"content", "sentinel"}});
+        assert(thr.ok && thr.output.find("thread_memtool") != std::string::npos);
+        auto thr_read = ciel::Agent::execute_memory_tool(mgr, {{"mode", "read_thread"}, {"content", "thread_memtool"}});
+        assert(thr_read.ok && thr_read.output.find("sentinel.conf") != std::string::npos);
+        auto thr_tail = ciel::Agent::execute_memory_tool(mgr, {{"mode", "read_thread"}, {"content", "thread_memtool:tail"}});
+        assert(thr_tail.ok && thr_tail.output.find("quorum") != std::string::npos);
+
+        // Unknown mode is a clean error
+        auto bad = ciel::Agent::execute_memory_tool(mgr, {{"mode", "nope"}, {"content", "x"}});
+        assert(!bad.ok && bad.output.find("Error:") != std::string::npos);
+        // Non-object args are a clean error
+        auto bad_args = ciel::Agent::execute_memory_tool(mgr, nlohmann::json("scalar"));
+        assert(!bad_args.ok && bad_args.output.find("invalid JSON arguments") != std::string::npos);
     }
     fs::remove_all(tmp_dir);
 }
@@ -6128,6 +6260,7 @@ int main() {
     test_reasoning_effort_and_compaction_request();
     test_settings_persistence();
     test_inhouse_memory_store();
+    test_native_memory_tool_modes();
     test_dream_scheduler_and_catchup();
     test_streaming_dream_consolidation_and_cancel();
     test_system_events_fallback();

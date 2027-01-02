@@ -254,6 +254,20 @@ public:
             const std::string& workspace
         )>& confirm_outside_workspace = nullptr
     );
+    struct MemoryToolOutcome {
+        bool ok = false;
+        bool recorded = false;      // true when a record succeeded (caller may refresh MemoryStatus)
+        std::string output;
+        std::string category;       // record mode: effective category
+        std::string importance;     // record mode: effective importance
+    };
+    // Dispatches the native `memory` tool (modes: record, search, read_topic,
+    // search_threads, read_thread) onto MemoryManager primitives.
+    static MemoryToolOutcome execute_memory_tool(
+        MemoryManager& memory,
+        const nlohmann::json& args,
+        const std::string& current_thread_id = ""
+    );
     static bool normalize_reasoning_effort(const std::string& raw, std::string& out_normalized);
     static nlohmann::json build_chat_request(
         const std::vector<nlohmann::json>& messages,

@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <ctime>
 #include <fstream>
 #include <iomanip>
@@ -403,9 +404,9 @@ static std::string build_python_shell_description(const ModelInputModalities& mo
     std::string desc =
         "Stateful Python REPL (CodeAct) in an isolated virtual environment; variables, functions, and imports persist across calls unless backgrounded. "
         "\n"
-        "Preloaded globals (already available, no import needed): `file`, `jobs`, `helper`, `helpers`, `memory`, `watch`, `calendar`, `skills`.\n"
-        "To inspect helper APIs on demand, call `skills.api.list()` or `skills.api.description(<helper_or_name>)` "
-        "(e.g. `skills.api.description(file)` or `skills.api.description('memory')`).\n"
+        "Preloaded globals (already available, no import needed): `jobs`, `helper`, `helpers`, `watch`, `calendar`, `skills`.\n"
+        "File and memory operations are provided by the dedicated native tools above.\n"
+        "To inspect helper APIs on demand, call `skills.api.list()` or `skills.api.description(<name_or_obj>)`.\n"
         "\n"
         "Shell & long-running work:\n"
         "- Avoid `subprocess` and bash overuse.\n"
@@ -552,12 +553,21 @@ json Agent::build_tool_schema(const ModelInputModalities& modalities) {
                     {"properties", {
                         {"mode", {
                             {"type", "string"},
-                            {"enum", json::array({"record", "search"})},
+                            {"enum", json::array({"record", "search", "read_topic", "search_threads", "read_thread"})},
                             {"description", "Action to perform."}
                         }},
                         {"content", {
                             {"type", "string"},
-                            {"description", "Note to record or search query."}
+                            {"description", "Note, query, topic[:start-end], or thread_id[:section]"}
+                        }},
+                        {"category", {
+                            {"type", "string"},
+                            {"description", "record: fact|preference|project|instruction|insight"}
+                        }},
+                        {"importance", {
+                            {"type", "string"},
+                            {"enum", json::array({"normal", "high", "critical"})},
+                            {"description", "record (default normal)."}
                         }}
                     }},
                     {"required", json::array({"mode", "content"})}
@@ -1146,6 +1156,139 @@ Agent::ToolExecOutcome Agent::execute_file_tool(
     return out;
 }
 
+namespace {
+
+// Splits "topic:10" or "topic:10-20" into (base, start, end); suffix must look
+// like <digits> or <digits>-<digits>, otherwise the whole string is the base.
+void split_line_suffix(
+    const std::string& raw,
+    std::string& base,
+    std::optional<int>& out_start,
+    std::optional<int>& out_end
+) {
+    base = raw;
+    out_start.reset();
+    out_end.reset();
+    const size_t colon = raw.rfind(':');
+    if (colon == std::string::npos) return;
+    const std::string suffix = raw.substr(colon + 1);
+    const size_t dash = suffix.find('-');
+    auto all_digits = [](const std::string& s) {
+        return !s.empty() && s.find_first_not_of("0123456789") == std::string::npos;
+    };
+    if (dash == std::string::npos) {
+        if (!all_digits(suffix)) return;
+        out_start = std::max(1, std::atoi(suffix.c_str()));
+        out_end = out_start;
+    } else {
+        const std::string a = suffix.substr(0, dash);
+        const std::string b = suffix.substr(dash + 1);
+        if (!all_digits(a) || !all_digits(b)) return;
+        out_start = std::max(1, std::atoi(a.c_str()));
+        out_end = std::atoi(b.c_str());
+        if (out_end.value() < out_start.value()) std::swap(out_start, out_end);
+    }
+    base = raw.substr(0, colon);
+}
+
+// Splits "thread_id:section" at the last colon; the suffix is the section.
+void split_section_suffix(const std::string& raw, std::string& id, std::string& section) {
+    const size_t colon = raw.rfind(':');
+    if (colon == std::string::npos || colon + 1 >= raw.size()) {
+        id = raw;
+        section.clear();
+        return;
+    }
+    id = raw.substr(0, colon);
+    section = raw.substr(colon + 1);
+}
+
+} // namespace
+
+Agent::MemoryToolOutcome Agent::execute_memory_tool(
+    MemoryManager& memory,
+    const nlohmann::json& args,
+    const std::string& current_thread_id
+) {
+    MemoryToolOutcome out;
+    if (!args.is_object()) {
+        out.output = "Error: invalid JSON arguments for memory";
+        return out;
+    }
+    auto get_opt_str = [&args](const char* key) -> std::string {
+        auto it = args.find(key);
+        return (it != args.end() && it->is_string()) ? it->get<std::string>() : std::string();
+    };
+    const std::string mode = get_opt_str("mode");
+    const std::string content = get_opt_str("content");
+    auto rpc_result = [&memory, &current_thread_id](const json& req) -> std::pair<bool, std::string> {
+        const json resp = memory.execute_python_memory_rpc(req, current_thread_id);
+        if (resp.value("ok", false)) {
+            return {true, resp.value("result", "")};
+        }
+        return {false, "Error: " + resp.value("error", "memory operation failed")};
+    };
+
+    if (mode == "record") {
+        std::string cat = get_opt_str("category");
+        if (cat.empty()) cat = "fact";
+        std::string imp = get_opt_str("importance");
+        if (imp.empty()) imp = "normal";
+        out.category = cat;
+        out.importance = imp;
+        out.output = memory.execute_tool(
+            "memory_record",
+            json{{"content", content}, {"category", cat}, {"importance", imp}},
+            &out.ok,
+            current_thread_id
+        );
+        out.recorded = out.ok;
+        return out;
+    }
+    if (mode == "search") {
+        out.output = memory.execute_tool("memory_read", json{{"query", content}}, &out.ok, current_thread_id);
+        return out;
+    }
+    if (mode == "read_topic") {
+        std::string base;
+        std::optional<int> start_line;
+        std::optional<int> end_line;
+        split_line_suffix(content, base, start_line, end_line);
+        if (base.empty()) {
+            out.output = "Error: 'content' must name a topic (optionally ':start-end' or ':line').";
+            return out;
+        }
+        json req = {{"op", "read_topic"}, {"filename", base}};
+        if (start_line) req["start_line"] = *start_line;
+        if (end_line) req["end_line"] = *end_line;
+        auto [ok, text] = rpc_result(req);
+        out.ok = ok;
+        out.output = std::move(text);
+        return out;
+    }
+    if (mode == "search_threads") {
+        auto [ok, text] = rpc_result(json{{"op", "search_threads"}, {"query", content}});
+        out.ok = ok;
+        out.output = std::move(text);
+        return out;
+    }
+    if (mode == "read_thread") {
+        std::string id;
+        std::string section;
+        split_section_suffix(content, id, section);
+        if (id.empty()) {
+            out.output = "Error: 'content' must name a thread id (optionally ':section').";
+            return out;
+        }
+        auto [ok, text] = rpc_result(json{{"op", "read_thread"}, {"id", id}, {"section", section}});
+        out.ok = ok;
+        out.output = std::move(text);
+        return out;
+    }
+    out.output = "Error: 'mode' must be 'record', 'search', 'read_topic', 'search_threads', or 'read_thread'.";
+    return out;
+}
+
 static void append_media_parts(json& parts, const std::vector<std::string>& media_urls) {
     for (const auto& media_url : media_urls) {
         if (media_url.rfind("data:audio/", 0) == 0) {
@@ -1384,7 +1527,21 @@ void Agent::describe_tool_call(
         std::string mode = get_str("mode");
         std::string content = get_str("content");
         if (mode == "record") {
-            *out_desc = "updated memories";
+            std::string cat = get_str("category");
+            std::string imp = get_str("importance");
+            *out_desc = (cat.empty() && imp.empty())
+                ? "recorded memory"
+                : ("recorded memory [" + (cat.empty() ? std::string("fact") : cat) + "/"
+                   + (imp.empty() ? std::string("normal") : imp) + "]");
+            *out_cmd = content;
+        } else if (mode == "read_topic") {
+            *out_desc = "read memory topic";
+            *out_cmd = content;
+        } else if (mode == "search_threads") {
+            *out_desc = "searched past threads";
+            if (!content.empty()) *out_cmd = "query=" + content;
+        } else if (mode == "read_thread") {
+            *out_desc = "read past thread";
             *out_cmd = content;
         } else {
             *out_desc = "searched memories";
@@ -1604,8 +1761,8 @@ std::string Agent::build_bootstrap_system_prompt(bool memory_reachable) {
     if (memory_reachable) {
         sys << "\n## Memory Bootstrap\n"
             << "You do not have a `memory.md` yet — this onboarding prompt is temporary.\n"
-            << "- Use the `memory` tool (`mode: \"record\"`) or `memory.record_note(...)` in `python_shell` to record enduring facts: user profile, standing directives, active projects, environment details, key decisions, and operational habits you want to keep.\n"
-            << "- Use the `memory` tool (`mode: \"search\"`) to search memory, or `memory.read_topic(...)`, `memory.search_threads(...)`, and `memory.read_thread(...)` in `python_shell` to read topic pages and past conversation threads.\n"
+            << "- Use the `memory` tool with `mode: \"record\"` to record enduring facts: user profile, standing directives, active projects, environment details, key decisions, and operational habits you want to keep (optionally set `category` and `importance`).\n"
+            << "- Use the `memory` tool to read memory back: `mode: \"search\"` for keyword search, `mode: \"read_topic\"` for a topic page (append `:start-end` for a line range), `mode: \"search_threads\"` to find past conversation threads, and `mode: \"read_thread\"` to read one (append `:section`, e.g. `:tail`).\n"
             << "- After dream consolidation creates your `memory.md`, it replaces this bootstrap prompt as your system prompt for future sessions.\n";
     }
     return sys.str();
@@ -3635,7 +3792,18 @@ void Agent::run_turn_with_message(json initial_message) {
                         std::string mode = parsed_args.value("mode", "");
                         std::string content = parsed_args.value("content", "");
                         if (mode == "record") {
-                            task_desc = "updating memories";
+                            std::string cat = parsed_args.value("category", "fact");
+                            std::string imp = parsed_args.value("importance", "normal");
+                            task_desc = "updating memories [" + cat + "/" + imp + "]";
+                            command = content;
+                        } else if (mode == "read_topic") {
+                            task_desc = "reading memory topic";
+                            command = content;
+                        } else if (mode == "search_threads") {
+                            task_desc = "searching past threads";
+                            if (!content.empty()) command = "query=" + content;
+                        } else if (mode == "read_thread") {
+                            task_desc = "reading past thread";
                             command = content;
                         } else {
                             task_desc = "searching memories";
@@ -3839,34 +4007,23 @@ void Agent::run_turn_with_message(json initial_message) {
                     }
                 }
             } else if (is_memory_tool(tc.name)) {
+                std::string mem_cat = "fact";
+                std::string mem_imp = "normal";
                 if (!args_valid) {
                     tool_output = "Error: invalid JSON arguments for " + tc.name;
                     ok = false;
                 } else if (tc.name == "memory") {
-                    const std::string mode = parsed_args.value("mode", "");
-                    const std::string content = parsed_args.value("content", "");
-                    if (mode == "record") {
-                        tool_output = memory_.execute_tool(
-                            "memory_record",
-                            json{{"content", content}},
-                            &ok,
-                            current_thread_id()
-                        );
-                        if (ok) {
-                            MemoryStatus st = memory_.get_status();
-                            std::lock_guard<std::mutex> lock(state_mutex_);
-                            mem_status_ = std::move(st);
-                        }
-                    } else if (mode == "search") {
-                        tool_output = memory_.execute_tool(
-                            "memory_read",
-                            json{{"query", content}},
-                            &ok,
-                            current_thread_id()
-                        );
-                    } else {
-                        tool_output = "Error: 'mode' must be 'record' or 'search'.";
-                        ok = false;
+                    const MemoryToolOutcome mem_res = execute_memory_tool(
+                        memory_, parsed_args, current_thread_id()
+                    );
+                    ok = mem_res.ok;
+                    tool_output = mem_res.output;
+                    if (!mem_res.category.empty()) mem_cat = mem_res.category;
+                    if (!mem_res.importance.empty()) mem_imp = mem_res.importance;
+                    if (ok && mem_res.recorded) {
+                        MemoryStatus st = memory_.get_status();
+                        std::lock_guard<std::mutex> lock(state_mutex_);
+                        mem_status_ = std::move(st);
                     }
                 } else {
                     tool_output = memory_.execute_tool(tc.name, parsed_args, &ok, current_thread_id());
@@ -3877,12 +4034,14 @@ void Agent::run_turn_with_message(json initial_message) {
                     }
                 }
                 std::string ui_output = tool_output;
+                std::string mem_mode = parsed_args.value("mode", "");
                 if (ok && tc.name == "memory_record") {
                     std::string cat = parsed_args.value("category", "fact");
                     std::string imp = parsed_args.value("importance", "normal");
                     ui_output = "Recorded episodic memory [" + cat + " | " + imp + "]. Will be consolidated during the next dream cycle.";
-                } else if (ok && tc.name == "memory" && parsed_args.value("mode", "") == "record") {
-                    ui_output = "Recorded episodic memory. Will be consolidated during the next dream cycle.";
+                } else if (ok && tc.name == "memory" && mem_mode == "record") {
+                    ui_output = "Recorded episodic memory [" + mem_cat + " | " + mem_imp
+                              + "]. Will be consolidated during the next dream cycle.";
                 }
                 if (callbacks_.on_tool_output && !ui_output.empty()) {
                     callbacks_.on_tool_output(idx, ui_output + (ui_output.back() == '\n' ? "" : "\n"));
@@ -3894,8 +4053,11 @@ void Agent::run_turn_with_message(json initial_message) {
                     } else if (tc.name == "memory_read") {
                         done_desc = "searched memories";
                     } else if (tc.name == "memory") {
-                        done_desc = (parsed_args.value("mode", "") == "record")
-                                        ? "updated memories" : "searched memories";
+                        if (mem_mode == "record") done_desc = "recorded memory";
+                        else if (mem_mode == "read_topic") done_desc = "read memory topic";
+                        else if (mem_mode == "search_threads") done_desc = "searched past threads";
+                        else if (mem_mode == "read_thread") done_desc = "read past thread";
+                        else done_desc = "searched memories";
                     }
                     if (!done_desc.empty()) {
                         callbacks_.on_tool_update(idx, done_desc, command);
