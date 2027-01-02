@@ -24,6 +24,7 @@
 #include <iostream>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sstream>
 #include <queue>
 #include <string>
 #include <sys/socket.h>
@@ -2247,6 +2248,133 @@ void test_native_memory_tool_modes() {
         auto bad_args = ciel::Agent::execute_memory_tool(mgr, nlohmann::json("scalar"));
         assert(!bad_args.ok && bad_args.output.find("invalid JSON arguments") != std::string::npos);
     }
+    fs::remove_all(tmp_dir);
+}
+
+void test_thread_search_time_filters() {
+    namespace fs = std::filesystem;
+    fs::path tmp_dir = fs::temp_directory_path() / (
+        "ciel_test_thread_timefilters_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+    );
+    fs::remove_all(tmp_dir);
+
+    {
+        ciel::MemoryManager mgr(tmp_dir.string(), "http://127.0.0.1:1", {"03:00"}, false);
+
+        // save_thread stamps updated_at = now; overwrite it with a controlled value.
+        auto save_with_ts = [&](const std::string& id, const std::string& created,
+                                const std::string& updated, const std::vector<nlohmann::json>& msgs) {
+            std::string path = mgr.store().save_thread(id, created, msgs);
+            assert(!path.empty());
+            std::ifstream in(path);
+            std::stringstream buf;
+            buf << in.rdbuf();
+            auto doc = nlohmann::json::parse(buf.str());
+            doc["updated_at"] = updated;
+            std::ofstream out(path, std::ios::trunc);
+            out << doc.dump(2) << "\n";
+            assert(!path.empty());
+        };
+
+        // Old thread with high TF for "radeon"; newer thread with a single mention.
+        std::vector<nlohmann::json> old_msgs = {
+            {{"role", "user"}, {"content", "radeon radeon radeon radeon radeon radeon"}}
+        };
+        for (int i = 0; i < 6; ++i) {
+            old_msgs.push_back({{"role", "assistant"}, {"content", "radeon note " + std::to_string(i)}});
+        }
+        save_with_ts("thread_old", "2026-11-01T10:00:00Z", "2026-11-01T12:00:00Z", old_msgs);
+
+        // Stored with a +05:30 offset; 2027-01-02T06:00:00+05:30 == 2027-01-02T00:30:00Z.
+        std::vector<nlohmann::json> new_msgs = {
+            {{"role", "user"}, {"content", "radeon driver issues"}}
+        };
+        save_with_ts("thread_new", "2027-01-01T09:00:00+05:30", "2027-01-02T06:00:00+05:30", new_msgs);
+
+        // 2027-01-01T02:00:00+05:30 == 2026-12-31T20:30:00Z (still Dec 31 in UTC).
+        std::vector<nlohmann::json> off_msgs = {
+            {{"role", "user"}, {"content", "zorb calibration session"}}
+        };
+        save_with_ts("thread_off", "2027-01-01T01:00:00+05:30", "2027-01-01T02:00:00+05:30", off_msgs);
+
+        std::vector<nlohmann::json> utc_msgs = {
+            {{"role", "user"}, {"content", "zorb overnight run"}}
+        };
+        save_with_ts("thread_after", "2027-01-01T00:00:00Z", "2027-01-01T01:30:00Z", utc_msgs);
+
+        auto rpc = [&](const nlohmann::json& req) -> nlohmann::json {
+            return mgr.execute_python_memory_rpc(req, "");
+        };
+        auto res_of = [&](const nlohmann::json& req) -> std::string {
+            auto r = rpc(req);
+            assert(r.value("ok", false));
+            return r.value("result", "");
+        };
+        auto pos = [](const std::string& s, const std::string& needle) { return s.find(needle); };
+
+        // 1. Keyword query: relevance puts the high-TF old thread first;
+        //    sort:recent puts the newer thread first (snippets stay attached).
+        std::string rel = res_of({{"op", "search_threads"}, {"query", "radeon"}});
+        std::string rec = res_of({{"op", "search_threads"}, {"query", "radeon"}, {"sort", "recent"}});
+        assert(pos(rel, "thread_old") < pos(rel, "thread_new"));
+        assert(pos(rec, "thread_new") < pos(rec, "thread_old"));
+        assert(rec.find("radeon driver issues") != std::string::npos);
+
+        // 2. Empty query + since:YYYY-MM-DD -> only in-range threads, newest first.
+        std::string listed = res_of({{"op", "search_threads"}, {"query", ""}, {"since", "2026-12-31"}});
+        assert(pos(listed, "thread_old") == std::string::npos);
+        assert(pos(listed, "thread_new") < pos(listed, "thread_after"));
+        assert(pos(listed, "thread_after") < pos(listed, "thread_off"));
+
+        // 3. until:YYYY-MM-DD expands to end of day 23:59:59Z in UTC.
+        //    thread_off (20:30Z on Dec 31, stored as +05:30) is in range even
+        //    though its raw string sorts after the bound lexicographically;
+        //    thread_after (01:30Z Jan 1) and thread_new are not.
+        std::string until_d = res_of({{"op", "search_threads"}, {"query", ""}, {"until", "2026-12-31"}});
+        assert(pos(until_d, "thread_off") != std::string::npos);
+        assert(pos(until_d, "thread_old") != std::string::npos);
+        assert(pos(until_d, "thread_after") == std::string::npos);
+        assert(pos(until_d, "thread_new") == std::string::npos);
+
+        // 4. ISO-8601 bounds with offset: since 2026-12-31T23:30:00Z
+        //    (= 2027-01-01T05:00:00+05:30) drops thread_off (20:30Z).
+        std::string since_iso = res_of(
+            {{"op", "search_threads"}, {"query", ""}, {"since", "2027-01-01T05:00:00+05:30"}});
+        assert(pos(since_iso, "thread_off") == std::string::npos);
+        assert(pos(since_iso, "thread_new") != std::string::npos);
+        assert(pos(since_iso, "thread_after") != std::string::npos);
+        assert(pos(since_iso, "thread_old") == std::string::npos);
+
+        // 5. Invalid bounds / sort values are clean errors.
+        auto bad_since = rpc({{"op", "search_threads"}, {"query", ""}, {"since", "not-a-date"}});
+        assert(!bad_since.value("ok", true));
+        auto bad_until = rpc({{"op", "search_threads"}, {"query", ""}, {"until", "2027-13-45"}});
+        assert(!bad_until.value("ok", true));
+        auto bad_sort = rpc({{"op", "search_threads"}, {"query", ""}, {"sort", "oldest"}});
+        assert(!bad_sort.value("ok", true));
+        assert(bad_sort.value("error", "").find("sort") != std::string::npos);
+
+        // 6. Inline directives through Agent::execute_memory_tool.
+        auto tool_rec = ciel::Agent::execute_memory_tool(mgr, {
+            {"mode", "search_threads"}, {"content", "radeon sort:recent"}
+        });
+        assert(tool_rec.ok);
+        assert(pos(tool_rec.output, "thread_new") < pos(tool_rec.output, "thread_old"));
+        // Date-only filter: query becomes empty, directives stripped.
+        auto tool_since = ciel::Agent::execute_memory_tool(mgr, {
+            {"mode", "search_threads"}, {"content", "since:2027-01-01"}
+        });
+        assert(tool_since.ok);
+        assert(pos(tool_since.output, "thread_old") == std::string::npos);
+        assert(pos(tool_since.output, "thread_new") != std::string::npos);
+        assert(pos(tool_since.output, "thread_after") != std::string::npos);
+        assert(pos(tool_since.output, "thread_off") == std::string::npos);
+        auto tool_bad = ciel::Agent::execute_memory_tool(mgr, {
+            {"mode", "search_threads"}, {"content", "radeon sort:bogus"}
+        });
+        assert(!tool_bad.ok && tool_bad.output.find("Error:") != std::string::npos);
+    }
+
     fs::remove_all(tmp_dir);
 }
 
@@ -6261,6 +6389,7 @@ int main() {
     test_settings_persistence();
     test_inhouse_memory_store();
     test_native_memory_tool_modes();
+    test_thread_search_time_filters();
     test_dream_scheduler_and_catchup();
     test_streaming_dream_consolidation_and_cancel();
     test_system_events_fallback();
@@ -7538,7 +7667,9 @@ int main() {
         assert(s_recent.value("result", "").find("thread_big_2") != std::string::npos);
         assert(s_recent.value("result", "").find("thread_small_1") == std::string::npos);
 
-        // 2. End-to-end PythonShell execution of all 5 memory.* commands
+        // 2. End-to-end PythonShell execution of the remaining memory.* helpers
+        // (memory.search_threads was removed from the Python worker; thread
+        // search goes through the native memory tool / RPC instead).
         ciel::PythonShell shell((tmp_dir / "venv").string());
         shell.set_memory_callback([&](const nlohmann::json& req) -> nlohmann::json {
             return mgr.execute_python_memory_rpc(req, "active_thread_xyz");
@@ -7562,9 +7693,15 @@ int main() {
         assert(r_topic.ok);
         assert(r_topic.output.find("L2: Use Ninja generator") != std::string::npos);
 
-        auto r_th_search = run_py("print(memory.search_threads('Radeon'))");
-        assert(r_th_search.ok);
-        assert(r_th_search.output.find("thread_small_1") != std::string::npos);
+        // Python helper removed: memory.search_threads no longer exists, but
+        // the RPC and native memory tool still cover thread search.
+        auto r_missing = run_py("print(hasattr(memory, 'search_threads'))");
+        assert(r_missing.ok);
+        assert(r_missing.output.find("False") != std::string::npos);
+        auto r_th_search = mgr.execute_python_memory_rpc(
+            {{"op", "search_threads"}, {"query", "Radeon"}}, "active_thread_xyz");
+        assert(r_th_search.value("ok", false));
+        assert(r_th_search.value("result", "").find("thread_small_1") != std::string::npos);
 
         auto r_th_small = run_py("print(memory.read_thread('thread_small_1'))");
         assert(r_th_small.ok);

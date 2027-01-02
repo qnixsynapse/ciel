@@ -1267,7 +1267,38 @@ Agent::MemoryToolOutcome Agent::execute_memory_tool(
         return out;
     }
     if (mode == "search_threads") {
-        auto [ok, text] = rpc_result(json{{"op", "search_threads"}, {"query", content}});
+        // Inline whitespace-separated directives: since:<val>, until:<val>,
+        // sort:<relevance|recent>. Anything else forms the clean query (which
+        // may end up empty when filtering by date alone).
+        std::string clean_query;
+        std::string since;
+        std::string until;
+        std::string sort;
+        std::istringstream iss(content);
+        std::string tok;
+        while (iss >> tok) {
+            auto strip_directive = [&tok](const char* prefix, std::string& dst) -> bool {
+                const size_t n = std::strlen(prefix);
+                if (tok.size() > n && tok.compare(0, n, prefix) == 0) {
+                    dst = tok.substr(n);
+                    return true;
+                }
+                return false;
+            };
+            std::string val;
+            if (strip_directive("since:", val)) since = val;
+            else if (strip_directive("until:", val)) until = val;
+            else if (strip_directive("sort:", val)) sort = val;
+            else {
+                if (!clean_query.empty()) clean_query += ' ';
+                clean_query += tok;
+            }
+        }
+        json req = {{"op", "search_threads"}, {"query", clean_query}};
+        if (!since.empty()) req["since"] = since;
+        if (!until.empty()) req["until"] = until;
+        if (!sort.empty()) req["sort"] = sort;
+        auto [ok, text] = rpc_result(req);
         out.ok = ok;
         out.output = std::move(text);
         return out;

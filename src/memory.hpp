@@ -168,11 +168,28 @@ public:
         double score = 0.0;
         std::vector<std::pair<int, std::string>> snippets; // (1-based non-system msg index, snippet)
     };
+    struct ThreadSearchOptions {
+        // Date/datetime bounds: "YYYY-MM-DD" (since = start of day 00:00:00Z,
+        // until = end of day 23:59:59Z) or a full ISO-8601 timestamp.
+        // Empty string = unbounded on that side.
+        std::string since;
+        std::string until;
+        // "relevance" (default: BM25 score with a mild recency boost) or
+        // "recent" (newest-first by parsed updated_at/created_at epoch).
+        std::string sort = "relevance";
+    };
     std::vector<ThreadSearchMatch> search_threads(
         const std::string& query,
         const std::string& exclude_thread_id = "",
         size_t limit = 10,
         const std::string& model_filter = ""
+    );
+    std::vector<ThreadSearchMatch> search_threads(
+        const std::string& query,
+        const std::string& exclude_thread_id,
+        size_t limit,
+        const std::string& model_filter,
+        const ThreadSearchOptions& options
     );
     std::string format_thread(
         const std::string& thread_id_or_filename,

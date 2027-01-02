@@ -791,7 +791,7 @@ helpers = _Helpers()
 helper.monitor = helpers.monitor  # convenience alias
 
 class _Memory:
-    """Memory helper: memory.search(query), memory.read_topic(filename, start_line=1, end_line=None), memory.record_note(content, category="fact", importance="normal"), memory.search_threads(query="", limit=10), memory.read_thread(id, section=None)."""
+    """Memory helper: memory.search(query), memory.read_topic(filename, start_line=1, end_line=None), memory.record_note(content, category="fact", importance="normal"), memory.read_thread(id, section=None)."""
 
     @staticmethod
     def _rpc(payload: dict) -> str:
@@ -833,14 +833,6 @@ class _Memory:
             "category": str(category or "fact"),
             "importance": str(importance or "normal"),
         })
-
-    @classmethod
-    def search_threads(cls, query: str = "", limit: int = 10) -> str:
-        if query is None:
-            query = ""
-        if not isinstance(query, str):
-            raise ValueError("'query' must be a string")
-        return cls._rpc({"op": "search_threads", "query": query, "limit": int(limit)})
 
     @classmethod
     def read_thread(cls, id: str, section=None) -> str:
@@ -1514,7 +1506,6 @@ _SKILLS_API_DOCS = {
             "- memory.search(query): searches across topic pages, active journal notes, and past conversation threads.\n"
             "- memory.read_topic(filename, start_line=1, end_line=None): reads a topic page from topics/.\n"
             "- memory.record_note(content, category='fact', importance='normal'): records an enduring fact, preference, project detail, instruction, or insight (importance: 'normal'|'high'|'critical') to the episodic journal for future dream consolidation.\n"
-            "- memory.search_threads(query='', limit=10): lists recent threads or searches past conversation threads by keyword (returning thread IDs and matching [#msg] indices).\n"
             "- memory.read_thread(id, section=None): returns a compact, agent-friendly formatted thread (section: None/'overview', 'head', 'tail', 'compaction', '<start>-<end>', or '<idx>')."
         ),
     },

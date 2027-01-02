@@ -1187,11 +1187,116 @@ bool parse_positive_int(const std::string& s, int& out) {
 
 } // namespace
 
+static std::time_t parse_journal_iso_sec(const std::string& ts) {
+    // Supports ISO-8601 with local offset (e.g. "+05:30"), "Z", "+00:00", or naive local time.
+    if (ts.size() < 19) return 0;
+    std::tm tm_val{};
+    int y = 0, mo = 0, d = 0, h = 0, mi = 0, se = 0;
+    if (std::sscanf(ts.c_str(), "%d-%d-%dT%d:%d:%d", &y, &mo, &d, &h, &mi, &se) != 6) {
+        return 0;
+    }
+    tm_val.tm_year = y - 1900;
+    tm_val.tm_mon = mo - 1;
+    tm_val.tm_mday = d;
+    tm_val.tm_hour = h;
+    tm_val.tm_min = mi;
+    tm_val.tm_sec = se;
+    tm_val.tm_isdst = -1;
+
+    std::string_view tail = std::string_view(ts).substr(19);
+    if (!tail.empty() && (tail.front() == '.' || tail.front() == ',')) {
+        size_t pos = 1;
+        while (pos < tail.size() && std::isdigit(static_cast<unsigned char>(tail[pos]))) {
+            ++pos;
+        }
+        tail = tail.substr(pos);
+    }
+
+    if (!tail.empty() && (tail.front() == 'Z' || tail.front() == 'z')) {
+        tm_val.tm_isdst = 0;
+        return timegm(&tm_val);
+    }
+
+    if (tail.size() >= 3 && (tail.front() == '+' || tail.front() == '-')) {
+        const int sign = (tail.front() == '-') ? -1 : 1;
+        int off_h = 0, off_m = 0;
+        if (tail.size() >= 6 && tail[3] == ':') {
+            std::sscanf(std::string(tail.substr(1, 5)).c_str(), "%2d:%2d", &off_h, &off_m);
+        } else if (tail.size() >= 5) {
+            std::sscanf(std::string(tail.substr(1, 4)).c_str(), "%2d%2d", &off_h, &off_m);
+        } else {
+            std::sscanf(std::string(tail.substr(1, 2)).c_str(), "%2d", &off_h);
+        }
+        tm_val.tm_isdst = 0;
+        const std::time_t utc_base = timegm(&tm_val);
+        if (utc_base < 0) return 0;
+        return utc_base - static_cast<std::time_t>(sign * (off_h * 3600 + off_m * 60));
+    }
+
+    return std::mktime(&tm_val);
+}
+
+// Parses a thread-search date bound. Accepts "YYYY-MM-DD" (start of day
+// 00:00:00Z when end_of_day is false, end of day 23:59:59Z when true) or a
+// full ISO-8601 timestamp via parse_journal_iso_sec(). An empty input is
+// treated as "unbounded" (returns true, sets epoch to 0); invalid non-empty
+// input returns false.
+static bool parse_search_bound(const std::string& bound, std::time_t& out_epoch, bool end_of_day) {
+    const std::string t = trim_copy(bound);
+    if (t.empty()) {
+        out_epoch = 0;
+        return true;
+    }
+    if (t.size() == 10 && t[4] == '-' && t[7] == '-') {
+        auto is_digit = [](char c) { return c >= '0' && c <= '9'; };
+        if (is_digit(t[0]) && is_digit(t[1]) && is_digit(t[2]) && is_digit(t[3]) &&
+            is_digit(t[5]) && is_digit(t[6]) && is_digit(t[8]) && is_digit(t[9])) {
+            const int y = (t[0] - '0') * 1000 + (t[1] - '0') * 100 + (t[2] - '0') * 10 + (t[3] - '0');
+            const int mo = (t[5] - '0') * 10 + (t[6] - '0');
+            const int d = (t[8] - '0') * 10 + (t[9] - '0');
+            if (y > 0 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+                std::tm tv{};
+                tv.tm_year = y - 1900;
+                tv.tm_mon = mo - 1;
+                tv.tm_mday = d;
+                tv.tm_hour = end_of_day ? 23 : 0;
+                tv.tm_min = end_of_day ? 59 : 0;
+                tv.tm_sec = end_of_day ? 59 : 0;
+                tv.tm_isdst = 0;
+                const std::time_t e = timegm(&tv);
+                if (e < 0) return false;
+                std::tm rt{};
+                if (gmtime_r(&e, &rt) == nullptr ||
+                    rt.tm_year != y - 1900 || rt.tm_mon != mo - 1 || rt.tm_mday != d) {
+                    return false;
+                }
+                out_epoch = e;
+                return true;
+            }
+        }
+        return false;
+    }
+    const std::time_t e = parse_journal_iso_sec(t);
+    if (e <= 0) return false;
+    out_epoch = e;
+    return true;
+}
+
 std::vector<MemoryStore::ThreadSearchMatch> MemoryStore::search_threads(
     const std::string& query,
     const std::string& exclude_thread_id,
     size_t limit,
     const std::string& model_filter
+) {
+    return search_threads(query, exclude_thread_id, limit, model_filter, ThreadSearchOptions());
+}
+
+std::vector<MemoryStore::ThreadSearchMatch> MemoryStore::search_threads(
+    const std::string& query,
+    const std::string& exclude_thread_id,
+    size_t limit,
+    const std::string& model_filter,
+    const ThreadSearchOptions& options
 ) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     std::vector<ThreadSearchMatch> out;
@@ -1203,6 +1308,24 @@ std::vector<MemoryStore::ThreadSearchMatch> MemoryStore::search_threads(
     const std::string target_model_key = trimmed_model_filter.empty()
         ? std::string()
         : model_key_for(trimmed_model_filter);
+
+    // Parse date bounds once. Invalid bounds yield no results; the RPC layer
+    // validates and reports a proper error before callers reach this point.
+    std::time_t since_epoch = 0;
+    std::time_t until_epoch = 0;
+    if (!parse_search_bound(options.since, since_epoch, false)) return out;
+    if (!parse_search_bound(options.until, until_epoch, true)) return out;
+    const bool sort_recent = (trim_copy(options.sort) == "recent");
+    auto in_date_range = [&](const std::string& updated_at, const std::string& created_at) {
+        if (since_epoch == 0 && until_epoch == 0) return true;
+        const std::string ts = !updated_at.empty() ? updated_at : created_at;
+        const std::time_t e = parse_journal_iso_sec(ts);
+        if (e <= 0) return false;
+        if (since_epoch > 0 && e < since_epoch) return false;
+        if (until_epoch > 0 && e > until_epoch) return false;
+        return true;
+    };
+
     auto all_threads = list_threads();
 
     std::string trimmed_q = trim_copy(query);
@@ -1212,6 +1335,7 @@ std::vector<MemoryStore::ThreadSearchMatch> MemoryStore::search_threads(
                 (th.id == exclude_tid || th.filename == exclude_tid || th.filename == exclude_filename)) {
                 continue;
             }
+            if (!in_date_range(th.updated_at, th.created_at)) continue;
             ThreadSearchMatch m;
             m.thread_id = th.id;
             m.filename = th.filename;
@@ -1250,7 +1374,16 @@ std::vector<MemoryStore::ThreadSearchMatch> MemoryStore::search_threads(
                 }
             }
             out.push_back(std::move(m));
-            if (out.size() >= limit) break;
+            if (!sort_recent && out.size() >= limit) break;
+        }
+        if (sort_recent) {
+            std::stable_sort(out.begin(), out.end(), [](const ThreadSearchMatch& a, const ThreadSearchMatch& b) {
+                const std::time_t ae = parse_journal_iso_sec(a.timestamp);
+                const std::time_t be = parse_journal_iso_sec(b.timestamp);
+                if (ae != be) return ae > be;
+                return a.filename > b.filename;
+            });
+            if (out.size() > limit) out.resize(limit);
         }
         return out;
     }
@@ -1280,6 +1413,7 @@ std::vector<MemoryStore::ThreadSearchMatch> MemoryStore::search_threads(
         std::string filename;
         std::string timestamp;
         size_t message_count = 0;
+        std::time_t epoch = 0;
     };
 
     std::vector<ThreadMeta> metas;
@@ -1290,6 +1424,8 @@ std::vector<MemoryStore::ThreadSearchMatch> MemoryStore::search_threads(
             (th.id == exclude_tid || th.filename == exclude_tid || th.filename == exclude_filename)) {
             continue;
         }
+        // Filter on dates before reading/scoring message bodies.
+        if (!in_date_range(th.updated_at, th.created_at)) continue;
         std::string raw;
         if (!read_file_text(th.path, raw)) continue;
         try {
@@ -1310,6 +1446,10 @@ std::vector<MemoryStore::ThreadSearchMatch> MemoryStore::search_threads(
             meta.id = th.id;
             meta.filename = th.filename;
             meta.timestamp = doc.value("updated_at", doc.value("created_at", ""));
+            if (meta.timestamp.empty()) {
+                meta.timestamp = !th.updated_at.empty() ? th.updated_at : th.created_at;
+            }
+            meta.epoch = parse_journal_iso_sec(meta.timestamp);
             meta.message_count = msgs.size();
             metas.push_back(std::move(meta));
 
@@ -1406,6 +1546,29 @@ std::vector<MemoryStore::ThreadSearchMatch> MemoryStore::search_threads(
         if (grouped[sc.thread_idx].snippets.size() < 3) {
             grouped[sc.thread_idx].snippets.emplace_back(sc.msg_idx, sc.snippet);
         }
+    }
+
+    if (sort_recent) {
+        // Newest-first by parsed epoch seconds; snippets/scores stay attached.
+        std::stable_sort(thread_order.begin(), thread_order.end(), [&](size_t a, size_t b) {
+            if (metas[a].epoch != metas[b].epoch) return metas[a].epoch > metas[b].epoch;
+            return metas[a].filename > metas[b].filename;
+        });
+    } else {
+        // Mild recency boost so a fresh thread is not buried under slightly
+        // higher-TF older threads: score *= 1 + 0.25 / (1 + age_days / 30).
+        const std::time_t now = std::time(nullptr);
+        for (const auto& idx : thread_order) {
+            if (metas[idx].epoch <= 0) continue;
+            double age_days = std::difftime(now, metas[idx].epoch) / 86400.0;
+            if (age_days < 0.0) age_days = 0.0;
+            const double freshness = 1.0 / (1.0 + age_days / 30.0);
+            grouped[idx].score *= (1.0 + 0.25 * freshness);
+        }
+        std::stable_sort(thread_order.begin(), thread_order.end(), [&](size_t a, size_t b) {
+            if (grouped[a].score != grouped[b].score) return grouped[a].score > grouped[b].score;
+            return metas[a].epoch > metas[b].epoch;
+        });
     }
 
     for (size_t idx : thread_order) {
@@ -1852,6 +2015,11 @@ std::vector<ThreadInfo> MemoryStore::list_threads() {
             }
         }
         std::sort(threads.begin(), threads.end(), [](const ThreadInfo& a, const ThreadInfo& b) {
+            // Compare parsed epoch seconds first so mixed timezone offsets
+            // (e.g. "+05:30" vs "Z") sort chronologically, not lexicographically.
+            const std::time_t ae = parse_journal_iso_sec(a.updated_at);
+            const std::time_t be = parse_journal_iso_sec(b.updated_at);
+            if (ae != be) return ae > be;
             if (a.updated_at != b.updated_at) return a.updated_at > b.updated_at;
             return a.filename > b.filename;
         });
@@ -1973,55 +2141,6 @@ std::time_t MemoryStore::load_last_dream_epoch() {
         }
     } catch (...) {}
     return 0;
-}
-
-static std::time_t parse_journal_iso_sec(const std::string& ts) {
-    // Supports ISO-8601 with local offset (e.g. "+05:30"), "Z", "+00:00", or naive local time.
-    if (ts.size() < 19) return 0;
-    std::tm tm_val{};
-    int y = 0, mo = 0, d = 0, h = 0, mi = 0, se = 0;
-    if (std::sscanf(ts.c_str(), "%d-%d-%dT%d:%d:%d", &y, &mo, &d, &h, &mi, &se) != 6) {
-        return 0;
-    }
-    tm_val.tm_year = y - 1900;
-    tm_val.tm_mon = mo - 1;
-    tm_val.tm_mday = d;
-    tm_val.tm_hour = h;
-    tm_val.tm_min = mi;
-    tm_val.tm_sec = se;
-    tm_val.tm_isdst = -1;
-
-    std::string_view tail = std::string_view(ts).substr(19);
-    if (!tail.empty() && (tail.front() == '.' || tail.front() == ',')) {
-        size_t pos = 1;
-        while (pos < tail.size() && std::isdigit(static_cast<unsigned char>(tail[pos]))) {
-            ++pos;
-        }
-        tail = tail.substr(pos);
-    }
-
-    if (!tail.empty() && (tail.front() == 'Z' || tail.front() == 'z')) {
-        tm_val.tm_isdst = 0;
-        return timegm(&tm_val);
-    }
-
-    if (tail.size() >= 3 && (tail.front() == '+' || tail.front() == '-')) {
-        const int sign = (tail.front() == '-') ? -1 : 1;
-        int off_h = 0, off_m = 0;
-        if (tail.size() >= 6 && tail[3] == ':') {
-            std::sscanf(std::string(tail.substr(1, 5)).c_str(), "%2d:%2d", &off_h, &off_m);
-        } else if (tail.size() >= 5) {
-            std::sscanf(std::string(tail.substr(1, 4)).c_str(), "%2d%2d", &off_h, &off_m);
-        } else {
-            std::sscanf(std::string(tail.substr(1, 2)).c_str(), "%2d", &off_h);
-        }
-        tm_val.tm_isdst = 0;
-        const std::time_t utc_base = timegm(&tm_val);
-        if (utc_base < 0) return 0;
-        return utc_base - static_cast<std::time_t>(sign * (off_h * 3600 + off_m * 60));
-    }
-
-    return std::mktime(&tm_val);
 }
 
 bool MemoryStore::has_journal_since(std::time_t epoch) {
@@ -4426,7 +4545,28 @@ nlohmann::json MemoryManager::execute_python_memory_rpc(
             int lim = request["limit"].get<int>();
             if (lim > 0) limit = static_cast<size_t>(std::min(lim, 50));
         }
-        auto matches = store_.search_threads(query, current_thread_id, limit, store_.model_id());
+        std::string since = request.contains("since") && request["since"].is_string()
+            ? trim_copy(request["since"].get<std::string>()) : "";
+        std::string until = request.contains("until") && request["until"].is_string()
+            ? trim_copy(request["until"].get<std::string>()) : "";
+        std::string sort = request.contains("sort") && request["sort"].is_string()
+            ? trim_copy(request["sort"].get<std::string>()) : "";
+        std::time_t since_epoch = 0;
+        std::time_t until_epoch = 0;
+        if (!since.empty() && !parse_search_bound(since, since_epoch, false)) {
+            return {{"ok", false}, {"error", "'since' must be YYYY-MM-DD or a full ISO-8601 timestamp"}};
+        }
+        if (!until.empty() && !parse_search_bound(until, until_epoch, true)) {
+            return {{"ok", false}, {"error", "'until' must be YYYY-MM-DD or a full ISO-8601 timestamp"}};
+        }
+        if (!sort.empty() && sort != "relevance" && sort != "recent") {
+            return {{"ok", false}, {"error", "'sort' must be 'relevance' or 'recent'"}};
+        }
+        MemoryStore::ThreadSearchOptions opts;
+        opts.since = since;
+        opts.until = until;
+        opts.sort = sort.empty() ? "relevance" : sort;
+        auto matches = store_.search_threads(query, current_thread_id, limit, store_.model_id(), opts);
         if (matches.empty()) {
             return {{"ok", true}, {"result", query.empty()
                 ? "No saved conversation threads found."
